@@ -14,8 +14,13 @@ internal sealed class RelaySide(Stream stream) : IDisposable
     /// </summary>
     private const int MaxUnread = 16 << 20;
 
-    /// <summary>How long a side that is about to end may take for what is left, to write or to read.</summary>
+    /// <summary>
+    /// How long a side that is about to end may take for what is left, to write or to read, without any of it going through.
+    /// </summary>
     public static readonly TimeSpan TimeToFinish = TimeSpan.FromSeconds(5);
+
+    /// <summary>How long it may take in all, when it goes on slowly.</summary>
+    public static readonly TimeSpan LongestFinish = TimeSpan.FromMinutes(2);
 
     /// <summary>How much goes out in one write: its end shows that this side is still there.</summary>
     private const int MaxWrite = 32 * 1024;
@@ -29,6 +34,9 @@ internal sealed class RelaySide(Stream stream) : IDisposable
 
     /// <summary>Not 0 if something went out since <see cref="IsTakingOutput"/> last looked.</summary>
     private int _hasWritten;
+
+    /// <summary>Called for each part that went out or came in, once this side finishes.</summary>
+    private volatile Action? _hasMoved;
 
     private Task<int>? _reading;
     private Task? _writing;
@@ -129,8 +137,10 @@ internal sealed class RelaySide(Stream stream) : IDisposable
     /// <summary>
     /// Writes what is queued, and drops what comes meanwhile: the peer may write before it reads again. Does not fail.
     /// </summary>
-    public async Task FinishAsync()
+    /// <param name="hasMoved">Called for each part written or dropped, from any thread.</param>
+    public async Task FinishAsync(Action hasMoved)
     {
+        _hasMoved = hasMoved;
         _ = DrainAsync();
         try
         {
@@ -182,6 +192,7 @@ internal sealed class RelaySide(Stream stream) : IDisposable
             {
                 await stream.WriteAsync(data.AsMemory(written, Math.Min(MaxWrite, data.Length - written))).ConfigureAwait(false);
                 Interlocked.Exchange(ref _hasWritten, 1);
+                _hasMoved?.Invoke();
             }
         }
 
@@ -195,6 +206,7 @@ internal sealed class RelaySide(Stream stream) : IDisposable
             while (await (_reading ?? stream.ReadAsync(_buffer).AsTask()).ConfigureAwait(false) != 0)
             {
                 _reading = null;
+                _hasMoved?.Invoke();
             }
         }
         catch (Exception)

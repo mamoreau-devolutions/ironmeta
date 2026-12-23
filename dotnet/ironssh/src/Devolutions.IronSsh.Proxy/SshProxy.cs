@@ -31,12 +31,12 @@ public sealed class SshProxy(ServerConfig config)
     /// </summary>
     public Func<ISecurityContext>? KerberosAcceptor { get; init; }
 
-    /// <summary>The clock of the keepalives. Tests change it.</summary>
+    /// <summary>The clock of the keepalives and of the end. Tests change it.</summary>
     internal TimeProvider Clock { get; init; } = TimeProvider.System;
 
     /// <summary>
-    /// Serves one client until either side ends, and disposes of both connections. What is queued then still goes out, for a few
-    /// seconds.
+    /// Serves one client until either side ends, and disposes of both connections. What is queued then still goes out: it may
+    /// take two minutes, but not five seconds without any progress.
     /// </summary>
     /// <param name="client">The connection of the client.</param>
     /// <param name="filter">What to let through. It serves one connection only.</param>

@@ -225,7 +225,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     /// [`LAST_WRITES`].
     async fn finish(&mut self) {
         self.collect_output();
-        let last_writes = write_last(&mut self.reader, &mut self.writer, &mut self.out);
+        let moved = tokio::sync::Notify::new();
+        let last_writes = write_last(&mut self.reader, &mut self.writer, &mut self.out, &moved);
         let _ = tokio::time::timeout(LAST_WRITES, last_writes).await;
     }
 
@@ -614,8 +615,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
 }
 
 /// Writes `out` at the end of a connection, and closes the stream. What still arrives is read and dropped, as the peer
-/// may write before it reads again.
-pub(crate) async fn write_last<R, W>(reader: &mut R, writer: &mut W, out: &mut Vec<u8>)
+/// may write before it reads again. `moved` is told of each part written or dropped.
+pub(crate) async fn write_last<R, W>(reader: &mut R, writer: &mut W, out: &mut Vec<u8>, moved: &tokio::sync::Notify)
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -629,8 +630,14 @@ where
                 if written.is_err() {
                     return;
                 }
+                moved.notify_one();
             }
-            read = reader.read(&mut dropped), if reading => reading = matches!(read, Ok(n) if n > 0),
+            read = reader.read(&mut dropped), if reading => {
+                reading = matches!(read, Ok(n) if n > 0);
+                if reading {
+                    moved.notify_one();
+                }
+            }
         }
     }
     let _ = writer.shutdown().await;

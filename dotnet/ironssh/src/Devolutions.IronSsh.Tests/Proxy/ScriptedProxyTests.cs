@@ -496,14 +496,20 @@ public class ScriptedProxyTests
     }
 
     /// <summary>
-    /// A client that is still writing when the server leaves, and reads nothing until it is done, gets the last output.
+    /// A client that is still writing when the server leaves, and reads nothing until it is done, gets the last output, however
+    /// slow it is: it had five seconds in all, even while its data came in. It cannot go on like that for ever, though.
     /// </summary>
-    [Fact]
-    public async Task AClientThatStillWritesGetsTheEnd()
+    [Theory]
+    [InlineData(200, true)]
+    [InlineData(3000, false)]
+    public async Task AClientThatStillWritesGetsTheEnd(int milliseconds, bool isInTime)
     {
+        var clock = new ManualClock();
+        var hasLeft = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var proxy = new ProxyFixture
         {
-            Upstream = () => ProxyFixture.Inject(ScriptedServer.Start((server, received) =>
+            Clock = clock,
+            Upstream = () => ProxyFixture.Inject(new EndReport(ScriptedServer.Start((server, received) =>
             {
                 if (received is ServerEvent.ChannelRequest request)
                 {
@@ -512,14 +518,23 @@ public class ScriptedProxyTests
                 }
 
                 return Task.FromResult(received is not ServerEvent.ChannelRequest);
-            }).Client),
+            }).Client, hasLeft)),
         };
         using var client = await SlowClient.LogInAsync(
-            proxy, stream: proxy.Serve(stream => new SlowReads(stream), capacity: 4096));
+            proxy,
+            stream: proxy.Serve(
+                stream => new SlowReadsAfter(stream, hasLeft.Task, clock, TimeSpan.FromMilliseconds(milliseconds)), capacity: 4096));
         var channel = await client.OpenSessionAsync();
         client.Connector.SendChannelRequest(channel, new ChannelRequestKind.Exec("leave"), true);
         client.Connector.SendData(channel, new byte[400_000]);
-        await client.SendAsync();
+        if (!isInTime)
+        {
+            await Assert.ThrowsAsync<IOException>(() => client.SendAsync(TimeSpan.FromSeconds(60)));
+            await proxy.Ended.WaitAsync(ClientFixture.Limit);
+            return;
+        }
+
+        await client.SendAsync(TimeSpan.FromSeconds(60));
         var length = 0;
         await client.WaitAsync<ClientEvent>(received =>
         {

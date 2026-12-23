@@ -143,7 +143,7 @@ impl SlowClient {
     }
 
     /// Exchanges bytes until an event fits.
-    async fn wait(&mut self, fits: impl Fn(&Event) -> bool) -> Event {
+    async fn wait(&mut self, mut fits: impl FnMut(&Event) -> bool) -> Event {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             while let Some(event) = self.connector.poll_event() {
@@ -1289,4 +1289,98 @@ async fn refusals_nobody_reads_are_bounded() {
     }
     let left = client.connector.pending_data(channel);
     assert!(left > LEN / 2, "the proxy took all but {left} bytes");
+}
+
+/// Reads nothing for `pause` before each read once the server `left`, and little at a time.
+struct SlowReads {
+    stream: DuplexStream,
+    pause: Duration,
+    left: std::sync::Arc<core::sync::atomic::AtomicBool>,
+    timer: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl AsyncRead for SlowReads {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        if self.left.load(core::sync::atomic::Ordering::SeqCst) {
+            let pause = self.pause;
+            let timer = self.timer.get_or_insert_with(|| Box::pin(tokio::time::sleep(pause)));
+            core::task::ready!(timer.as_mut().poll(cx));
+        }
+        core::task::ready!(Pin::new(&mut self.stream).poll_read(cx, buf))?;
+        self.timer = None;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for SlowReads {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// A client that is still writing when the server leaves, and reads nothing until it is done, gets the last output, however
+/// slow it is: it had five seconds in all, even while its data came in. It cannot go on like that for ever, though.
+#[tokio::test(start_paused = true)]
+async fn a_client_that_still_writes_gets_the_end() {
+    for (pause, in_time) in [(200, true), (3000, false)] {
+        let left = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let leaves = std::sync::Arc::clone(&left);
+        let filter = common::TestFilter {
+            log: std::sync::Arc::default(),
+            alice_key: None,
+            upstream: Box::new(move || {
+                let leaves = std::sync::Arc::clone(&leaves);
+                let server = scripted(server_config(), move |server, event| {
+                    if let ServerEvent::Exec { channel, .. } = event {
+                        server.send_data(channel, &[b'x'; 100_000]).unwrap();
+                        server.close(channel).unwrap();
+                        server
+                            .disconnect(ironssh_pdu::DisconnectReason::BY_APPLICATION, "bye")
+                            .unwrap();
+                        leaves.store(true, core::sync::atomic::Ordering::SeqCst);
+                    }
+                    Duration::ZERO
+                });
+                Some(Upstream::new(Box::new(server), common::injected_config()))
+            }),
+            recorders: std::collections::HashMap::new(),
+        };
+        let (client_end, stream) = tokio::io::duplex(4096);
+        let proxy_end = SlowReads {
+            stream,
+            pause: Duration::from_millis(pause),
+            left,
+            timer: None,
+        };
+        let proxy = tokio::spawn(relay(proxy_end, common::proxy_config(), filter));
+        let mut client = SlowClient::login(client_end, alice()).await;
+        let channel = client.open_session().await;
+        client.connector.exec(channel, "leave").unwrap();
+        client.connector.send_data(channel, &[b'x'; 400_000]).unwrap();
+        let output = client.connector.take_output();
+        let written = client.stream.write_all(&output).await;
+        assert_eq!(written.is_ok(), in_time, "{written:?}");
+        if in_time {
+            let mut length = 0;
+            client
+                .wait(|event| {
+                    if let Event::ChannelData { data, .. } = event {
+                        length += data.len();
+                    }
+                    matches!(event, Event::ChannelClosed(_))
+                })
+                .await;
+            assert_eq!(length, 100_000);
+        }
+        drop(client);
+        proxy.await.unwrap().unwrap();
+    }
 }

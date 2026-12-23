@@ -61,11 +61,15 @@ internal sealed class ManualClock : TimeProvider
     /// </summary>
     public async Task AdvanceSlowlyAsync(TimeSpan time)
     {
-        if (!Advance(time))
+        if (Advance(time))
         {
-            return;
+            await WaitForTimerAsync();
         }
+    }
 
+    /// <summary>Waits a while until something waits for this clock.</summary>
+    public async Task WaitForTimerAsync()
+    {
         for (var i = 0; i < 200; i++)
         {
             lock (_gate)

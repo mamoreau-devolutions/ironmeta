@@ -91,6 +91,46 @@ internal sealed class SlowReads(Stream inner) : StubbornStream(inner)
     }
 }
 
+/// <summary>Reports the end of what the peer sent.</summary>
+internal sealed class EndReport(Stream inner, TaskCompletionSource end) : StubbornStream(inner)
+{
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        var count = await base.ReadAsync(buffer, cancellationToken);
+        if (count == 0)
+        {
+            end.TrySetResult();
+        }
+
+        return count;
+    }
+}
+
+/// <summary>
+/// Reads freely at first, and then nothing until <paramref name="end"/>, after which each read takes <paramref name="time"/> of
+/// <paramref name="clock"/>.
+/// </summary>
+internal sealed class SlowReadsAfter(Stream inner, Task end, ManualClock clock, TimeSpan time) : StubbornStream(inner)
+{
+    private const int Free = 60_000;
+    private int _length;
+
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (_length >= Free)
+        {
+            await end;
+            // Whoever measures the time has begun to.
+            await clock.WaitForTimerAsync();
+            await clock.AdvanceSlowlyAsync(time);
+        }
+
+        var count = await base.ReadAsync(buffer, cancellationToken);
+        _length += count;
+        return count;
+    }
+}
+
 /// <summary>A slow link: it takes a little, then nothing for a while of <paramref name="clock"/>.</summary>
 internal sealed class SlowWrites(Stream inner, ManualClock clock) : StubbornStream(inner)
 {

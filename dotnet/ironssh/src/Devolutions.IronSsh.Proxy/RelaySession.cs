@@ -71,9 +71,11 @@ internal sealed class RelaySession(
         using var login = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         login.CancelAfter(graceTime);
         _login = login.Token;
+        var hasEnded = false;
         try
         {
             await RelayAsync(cancellationToken).ConfigureAwait(false);
+            hasEnded = server.IsAuthenticated;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -88,7 +90,9 @@ internal sealed class RelaySession(
         }
         finally
         {
-            await FinishAsync().ConfigureAwait(false);
+            await (hasEnded
+                ? FinishAsync(RelaySide.LongestFinish, cancellationToken)
+                : FinishAsync(RelaySide.TimeToFinish, CancellationToken.None)).ConfigureAwait(false);
         }
     }
 
@@ -104,18 +108,39 @@ internal sealed class RelaySession(
     /// What is queued still goes out: the last data of the side that left, or the message that says why. The filter learns that
     /// the channels are closed.
     /// </summary>
-    private async Task FinishAsync()
+    /// <param name="longest">
+    /// How long this may take. It ends sooner when nothing goes through any more: after a side left, a slow one still gets it all.
+    /// </param>
+    /// <param name="cancellationToken">Ends it at once.</param>
+    private async Task FinishAsync(TimeSpan longest, CancellationToken cancellationToken)
     {
         await _ending.CancelAsync().ConfigureAwait(false);
         down.Send(server.TakeOutput());
-        var finishing = down.FinishAsync();
+        var start = clock.GetTimestamp();
+        var lastMove = start;
+        void HasMoved() => Interlocked.Exchange(ref lastMove, clock.GetTimestamp());
+        var finishing = down.FinishAsync(HasMoved);
         if (_up is not null)
         {
             _up.Side.Send(_up.Connector.TakeOutput());
-            finishing = Task.WhenAll(finishing, _up.Side.FinishAsync());
+            finishing = Task.WhenAll(finishing, _up.Side.FinishAsync(HasMoved));
         }
 
-        await Task.WhenAny(finishing, Task.Delay(RelaySide.TimeToFinish)).ConfigureAwait(false);
+        while (!finishing.IsCompleted && !cancellationToken.IsCancellationRequested)
+        {
+            var idle = RelaySide.TimeToFinish - clock.GetElapsedTime(Interlocked.Read(ref lastMove));
+            var left = longest - clock.GetElapsedTime(start);
+            var wait = idle < left ? idle : left;
+            if (wait <= TimeSpan.Zero)
+            {
+                break;
+            }
+
+            // Rounded up, as the delay itself is not.
+            await Task.WhenAny(finishing, Task.Delay(wait + TimeSpan.FromMilliseconds(1), clock, cancellationToken))
+                .ConfigureAwait(false);
+        }
+
         foreach (var link in _links)
         {
             filter.OnChannelClosed(link.Down);

@@ -70,6 +70,8 @@ const MAX_UNANSWERED: usize = 1024;
 /// channel windows let through, so only a side that asks without reading the answers gets there. Nor from the client
 /// when it is the server's: what the client asks for waits there, and needs no window.
 const MAX_UNREAD: usize = 16 << 20;
+/// How long the last writes may take in all after a side left, when they go on slowly.
+const LONGEST_END: core::time::Duration = core::time::Duration::from_secs(120);
 const AGENT_REQUEST: &str = ironssh_connector::AUTH_AGENT_REQUEST;
 const AGENT_CHANNEL: &str = ironssh_connector::AUTH_AGENT_CHANNEL;
 
@@ -336,7 +338,8 @@ struct Relay<F> {
     down_waiting: usize,
 }
 
-/// Runs a proxy session on `downstream` (a client's connection) until either side ends. `config.delegate` is
+/// Runs a proxy session on `downstream` (a client's connection) until either side ends. What is queued then
+/// still goes out: it may take two minutes, but not five seconds without any progress. `config.delegate` is
 /// set by the relay; its host key is the proxy's own.
 pub async fn relay<S, F>(downstream: S, mut config: ServerConfig, filter: F) -> TokioResult<()>
 where
@@ -364,19 +367,35 @@ where
         .run(&mut down_reader, &mut down_writer, &mut down_out, login_deadline)
         .await;
     // What is queued when the session ends still goes out: the last data of the side that left, or a
-    // disconnect message. Best effort, as either side may be gone.
+    // disconnect message. Best effort, as either side may be gone; a slow one gets it all, if it goes on.
+    let longest = if result.is_ok() && relay.server.is_authenticated() {
+        LONGEST_END
+    } else {
+        crate::driver::LAST_WRITES
+    };
+    let moved = tokio::sync::Notify::new();
+    let stalled = async {
+        while tokio::time::timeout(crate::driver::LAST_WRITES, moved.notified())
+            .await
+            .is_ok()
+        {}
+    };
     let last_writes = async {
         down_out.extend(relay.server.take_output());
-        let down = crate::driver::write_last(&mut down_reader, &mut down_writer, &mut down_out);
+        let down = crate::driver::write_last(&mut down_reader, &mut down_writer, &mut down_out, &moved);
         let up = async {
             if let Some(up) = &mut relay.up {
                 up.out.extend(up.connector.take_output());
-                crate::driver::write_last(&mut up.reader, &mut up.writer, &mut up.out).await;
+                crate::driver::write_last(&mut up.reader, &mut up.writer, &mut up.out, &moved).await;
             }
         };
         tokio::join!(down, up);
     };
-    let _ = tokio::time::timeout(crate::driver::LAST_WRITES, last_writes).await;
+    tokio::select! {
+        () = last_writes => {}
+        () = stalled => {}
+        () = tokio::time::sleep(longest) => {}
+    }
     relay.close_remaining();
     result
 }
