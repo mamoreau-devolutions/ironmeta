@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronSql.Connector;
@@ -194,6 +195,15 @@ public sealed class ClientTests
         var error = await Assert.ThrowsAsync<SqlException>(() => Client.ConnectAsync(Config(server, settings)));
         Assert.True(error.IsConnectionError);
 
+        // The errors of SChannel for an authority that is not trusted.
+        Assert.Equal(unchecked((int)0x80090325), error.Number);
+        Assert.Contains("issued by an authority that is not trusted", error.Message, StringComparison.Ordinal);
+        Assert.Contains(
+            settings.Contains("Strict", StringComparison.Ordinal) ? "pre-login handshake" : "login process",
+            error.Message,
+            StringComparison.Ordinal);
+        Assert.IsAssignableFrom<AuthenticationException>(error.InnerException);
+
         // The application decides, and sees what is wrong.
         var errors = SslPolicyErrors.None;
         X509Certificate? seen = null;
@@ -280,6 +290,60 @@ public sealed class ClientTests
             Client.ConnectAsync(SqlConfig.FromConnectionString($"Server=tcp:127.0.0.1,{port};User Id=a;Password=b")));
         Assert.True(error.IsConnectionError);
         Assert.Equal(20, error.Class);
+    }
+
+    [Theory]
+    [InlineData(SslPolicyErrors.RemoteCertificateNameMismatch, 0x80090322)]
+    [InlineData(SslPolicyErrors.RemoteCertificateChainErrors, 0x80090327)]
+    [InlineData(SslPolicyErrors.RemoteCertificateNotAvailable, 0x80090327)]
+    [InlineData(SslPolicyErrors.None, 0x80090327)]
+    public void Says_what_is_wrong_with_a_certificate(SslPolicyErrors errors, uint number) =>
+        Assert.Equal(unchecked((int)number), CertificateRefusedException.For(null, errors).Number);
+
+    /// <summary>Applications tell by the number whether to try again, and by the sentence what to show.</summary>
+    [Theory]
+    [InlineData(false, "pre-login handshake")]
+    [InlineData(true, "login process")]
+    public async Task A_connection_lost_in_the_login_has_the_number_of_one(bool isAnswered, string phase)
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var serving = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync();
+            var stream = socket.GetStream();
+            var buffer = new byte[Packet.DefaultSize];
+            Assert.NotEqual(0, await stream.ReadAsync(buffer));
+            if (isAnswered)
+            {
+                // Version 16.0, and no encryption at all.
+                await stream.WriteAsync(Convert.FromHexString("0401001A00000100" + "00000B0006" + "0100110001" + "FF" + "100000000000" + "02"));
+                Assert.NotEqual(0, await stream.ReadAsync(buffer));
+            }
+        });
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var error = await Assert.ThrowsAsync<SqlException>(() => Client.ConnectAsync(SqlConfig.FromConnectionString(
+            $"Server=tcp:127.0.0.1,{port};User Id=a;Password=b;Encrypt=False;ConnectRetryCount=0")));
+        await serving;
+        Assert.InRange(error.Number, 10_053, 10_054);
+        Assert.Contains(phase, error.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>The time is up before anything answered: not the same as a server that is slow to log in.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task An_unreachable_server_is_not_a_slow_one(bool async)
+    {
+        var config = SqlConfig.FromConnectionString(
+            "Server=tcp:nowhere;User Id=a;Password=b;Connect Timeout=1;ConnectRetryCount=0");
+        var error = await Assert.ThrowsAsync<SqlException>(async () =>
+            await Client.Connect(async, config, new ClientOptions { StreamConnector = new Unreachable() }, NoToken));
+        Assert.Equal(258, error.Number);
+        Assert.Equal(20, error.Class);
+        Assert.True(error.IsConnectionError);
+        Assert.StartsWith("A network-related or instance-specific error", error.Message, StringComparison.Ordinal);
+        Assert.Equal(258, Assert.IsType<System.ComponentModel.Win32Exception>(error.InnerException).NativeErrorCode);
     }
 
     /// <summary>A server that says nothing: connecting ends at its timeout, and so does a cancellation.</summary>
@@ -494,6 +558,15 @@ public sealed class ClientTests
     }
 
     /// <summary>Connects elsewhere than asked.</summary>
+    private sealed class Unreachable : IStreamConnector
+    {
+        public async ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            throw new InvalidOperationException();
+        }
+    }
+
     private sealed class Redirect(IPEndPoint target, bool isTlsTerminated = false) : IStreamConnector
     {
         public ConcurrentQueue<(string Host, int Port)> Asked { get; } = new();

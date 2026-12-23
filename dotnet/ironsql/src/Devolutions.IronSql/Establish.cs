@@ -86,10 +86,11 @@ internal static class Establish
         if (established.Result.Routing is { } routing)
         {
             await established.Transport.Close(async).ConfigureAwait(false);
-            throw SqlErrors.PreLogin(
+            throw SqlErrors.Login(
                 config.Host,
                 TcpProvider,
-                new SqlProtocolException($"the server redirects to {routing.Host}, which a caller's stream cannot follow"));
+                new SqlProtocolException($"the server redirects to {routing.Host}, which a caller's stream cannot follow"),
+                isAnswered: true);
         }
 
         return established;
@@ -114,10 +115,11 @@ internal static class Establish
             await established.Transport.Close(async).ConfigureAwait(false);
             if (redirections == config.MaxRedirections)
             {
-                throw SqlErrors.PreLogin(
+                throw SqlErrors.Login(
                     config.Host,
                     endpoint.Provider,
-                    new SqlProtocolException($"more than {config.MaxRedirections} redirections"));
+                    new SqlProtocolException($"more than {config.MaxRedirections} redirections"),
+                    isAnswered: true);
             }
 
             config = config.FollowRouting(routing);
@@ -137,6 +139,7 @@ internal static class Establish
     private static async ValueTask<Endpoint> Open(bool async, SqlConfig config, ClientOptions options, Deadline deadline)
     {
         var server = config.Host;
+        var provider = config.Transport == SqlTransport.NamedPipe ? PipeProvider : TcpProvider;
         try
         {
             if (options.StreamConnector is null)
@@ -178,12 +181,17 @@ internal static class Establish
         }
         catch (Exception e) when (e is not SqlException)
         {
+            if (deadline.IsExpired)
+            {
+                throw SqlErrors.Unreachable(server, provider);
+            }
+
             ThrowIfOver(deadline, server, e);
             throw e is SocketException or IOException or UnauthorizedAccessException or PlatformNotSupportedException
                 ? SqlErrors.Connect(
                     server,
                     e,
-                    config.Transport == SqlTransport.NamedPipe ? PipeProvider : TcpProvider,
+                    provider,
                     config.Transport == SqlTransport.NamedPipe && FindWindowsError(e) is { } code ? code : null)
                 : e;
         }
@@ -203,7 +211,11 @@ internal static class Establish
         }
         catch (Exception e) when (e is SocketException or TimeoutException or WireFormatException)
         {
-            ThrowIfOver(deadline, host, e);
+            if (!deadline.IsExpired)
+            {
+                ThrowIfOver(deadline, host, e);
+            }
+
             throw SqlErrors.Instance($@"{host}\{instance}", e);
         }
     }
@@ -424,15 +436,22 @@ internal static class Establish
         {
             await endpoint.Stream.DisposeAsync().ConfigureAwait(false);
             ThrowIfOver(deadline, config.Host, e);
+            var isAnswered = driver is { IsAnswered: true };
             throw e switch
             {
                 SqlLoginException login => SqlErrors.Server(login.Errors),
                 AuthenticationException when e is SecurityContextException security =>
                     SqlErrors.Authentication(config.Host, security, security.Status),
-                AuthenticationException => SqlErrors.PreLogin(config.Host, "SSL Provider", e, CertificateNotTrusted),
-                SqlEncryptionException => SqlErrors.PreLogin(config.Host, "SSL Provider", e),
-                WireFormatException or IOException or SocketException or ObjectDisposedException =>
-                    SqlErrors.PreLogin(config.Host, endpoint.Provider, e, SqlErrors.FindNumber(e)),
+                AuthenticationException => SqlErrors.Login(
+                    config.Host,
+                    "SSL Provider",
+                    e,
+                    isAnswered,
+                    e is CertificateRefusedException refused ? refused.Number : 0),
+                SqlEncryptionException => SqlErrors.Login(config.Host, "SSL Provider", e, isAnswered),
+                WireFormatException => SqlErrors.Login(config.Host, endpoint.Provider, e, isAnswered),
+                IOException or SocketException or ObjectDisposedException =>
+                    SqlErrors.Login(config.Host, endpoint.Provider, e, isAnswered, SqlErrors.FindNumber(e)),
                 _ => e,
             };
         }
@@ -469,15 +488,12 @@ internal static class Establish
             : credentials;
     }
 
-    /// <summary>CERT_E_UNTRUSTEDROOT, what SqlClient gives for a certificate that is refused.</summary>
-    private const int CertificateNotTrusted = unchecked((int)0x800B0109);
-
     /// <summary>Throws what the end of the connect timeout, or of the caller's patience, caused.</summary>
     private static void ThrowIfOver(Deadline deadline, string server, Exception cause)
     {
         if (deadline.IsExpired)
         {
-            throw SqlErrors.ConnectTimeout(server, cause);
+            throw SqlErrors.ConnectTimeout(server);
         }
 
         if (deadline.Token.IsCancellationRequested)
@@ -498,6 +514,9 @@ internal static class Establish
         private PreLoginStream? _inner;
         private ChannelBinding? _binding;
         private byte[]? _certificate;
+
+        /// <summary>Whether the server said anything yet.</summary>
+        public bool IsAnswered { get; private set; }
 
         public async ValueTask<Established> Run(bool async, byte[]? recovery)
         {
@@ -524,6 +543,7 @@ internal static class Establish
                         break;
                     case ConnectorStep.Receive:
                         var message = await _channel.ReadMessage(async, ClientConnector.MaxLoginResponseLength).ConfigureAwait(false);
+                        IsAnswered = true;
                         step = connector.Step(message);
                         break;
                     case ConnectorStep.TlsHandshake handshake:

@@ -1,4 +1,5 @@
 using System.Collections;
+using System.ComponentModel;
 using System.Data.Common;
 using System.Net.Sockets;
 using Devolutions.IronSql.Pdu;
@@ -148,6 +149,15 @@ internal static class SqlErrors
     public static SqlException Server(IReadOnlyCollection<ServerMessage> messages) =>
         new([.. messages.Select(message => new SqlError(message))]);
 
+    /// <summary>The number SqlClient gives when the time to connect is up before anything answers.</summary>
+    private const int WaitTimeout = 258;
+
+    /// <summary>What SqlClient has under its timeouts.</summary>
+    private static Win32Exception TimedOut => new(WaitTimeout, "The wait operation timed out.");
+
+    /// <summary>The time to connect was up before anything answered at the address of the server.</summary>
+    public static SqlException Unreachable(string server, string provider) => Connect(server, TimedOut, provider, WaitTimeout);
+
     /// <summary>A connection could not be made.</summary>
     public static SqlException Connect(string server, Exception cause, string provider = "TCP Provider", int? number = null)
     {
@@ -169,9 +179,7 @@ internal static class SqlErrors
     /// <summary>The connection was lost.</summary>
     public static SqlException Transport(string server, Exception cause, bool sending)
     {
-        var code = FindSocketError(cause) is { } error && error != SocketError.OperationAborted
-            ? (int)error
-            : ConnectionResetNumber;
+        var code = FindNumber(cause);
         var when = sending ? "sending the request to the server" : "receiving results from the server";
         return Fatal(
             code,
@@ -181,10 +189,12 @@ internal static class SqlErrors
     }
 
     /// <summary>The connection failed after it was made, before the login ended.</summary>
-    public static SqlException PreLogin(string server, string provider, Exception cause, int number = 0) => Fatal(
+    /// <param name="isAnswered">Whether the server had answered PRELOGIN: SqlClient has another sentence for each.</param>
+    public static SqlException Login(string server, string provider, Exception cause, bool isAnswered, int number = 0) => Fatal(
         number,
         server,
-        "A connection was successfully established with the server, but then an error occurred during the pre-login handshake. "
+        "A connection was successfully established with the server, but then an error occurred during the "
+        + (isAnswered ? "login process. " : "pre-login handshake. ")
         + $"(provider: {provider}, error: 0 - {cause.Message})",
         cause);
 
@@ -204,18 +214,18 @@ internal static class SqlErrors
         return new SqlException([error], cause) { SecurityStatus = status };
     }
 
-    public static SqlException ConnectTimeout(string server, Exception? cause = null) => new(
+    public static SqlException ConnectTimeout(string server) => new(
         [
             new SqlError(
                 TimeoutNumber,
                 0,
                 11,
                 server,
-                "Connection Timeout Expired. The timeout period elapsed before the connection to the server was ready.",
+                "Connection Timeout Expired.  The timeout period elapsed before the connection to the server was ready.",
                 "",
                 0),
         ],
-        cause,
+        TimedOut,
         isConnectionError: true);
 
     public static SqlException CommandTimeout(string server) => new(
@@ -229,7 +239,8 @@ internal static class SqlErrors
                 + "not responding.",
                 "",
                 0),
-        ]);
+        ],
+        TimedOut);
 
     /// <summary>A statement failed, and the server did not say why.</summary>
     public static SqlException Severe(string server) => new([SevereError(server)]);
@@ -243,9 +254,9 @@ internal static class SqlErrors
     public static SqlException Fatal(int number, string server, string message, Exception? cause) =>
         new([new SqlError(number, 0, FatalClass, server, message, "", 0)], cause, isConnectionError: true);
 
-    /// <summary>The number of the socket error under <paramref name="exception"/>, or 0.</summary>
+    /// <summary>The number of the socket error under <paramref name="exception"/>, or that of a lost connection.</summary>
     public static int FindNumber(Exception exception) =>
-        FindSocketError(exception) is { } error and not SocketError.OperationAborted ? (int)error : 0;
+        FindSocketError(exception) is { } error and not SocketError.OperationAborted ? (int)error : ConnectionResetNumber;
 
     private static SqlError SevereError(string server) => new(
         0,

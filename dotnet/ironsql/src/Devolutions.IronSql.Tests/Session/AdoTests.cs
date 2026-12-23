@@ -31,6 +31,11 @@ public sealed class AdoTests
             "close" => [new Reply.Close()],
             "xml" => [Reply.Scalar("x", SqlValue.Xml("hello"))],
             "commit, begin" => [session.BeginTransaction()],
+            "commit, fail" =>
+            [
+                new Reply.EnvChange(new EnvChangeToken.Transaction(EnvChangeToken.TransactionKind.Rollback, session.TransactionDescriptor ?? 0)),
+                new Reply.Error(50_000, "bad"),
+            ],
             _ when query.Sql.Contains("TOP 0", StringComparison.OrdinalIgnoreCase) => [new Reply.Rows([Int("a"), Int("b")], [])],
             _ when query.Parameter("@p") is { } value => [Reply.Scalar("p", value)],
             _ => [Reply.Scalar("sql", query.Sql)],
@@ -377,7 +382,40 @@ public sealed class AdoTests
         command.Transaction = transaction;
         command.ExecuteNonQuery();
         Assert.Null(transaction.Connection);
+        Assert.Throws<InvalidOperationException>(transaction.Commit);
+
+        // The first rollback finds the work done, and does nothing.
+        transaction.Rollback();
         Assert.Throws<InvalidOperationException>(transaction.Rollback);
+    }
+
+    /// <summary>A rollback in a <c>catch</c> does not hide the error after which the server rolled back itself.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Rolls_back_what_the_server_rolled_back(bool async)
+    {
+        using var connection = Open();
+        using var transaction = connection.BeginTransaction();
+        using var command = Command(connection, "commit, fail");
+        command.Transaction = transaction;
+        Assert.Equal(50_000, Assert.Throws<SqlException>(() => command.ExecuteNonQuery()).Number);
+        if (async)
+        {
+            await transaction.RollbackAsync();
+        }
+        else
+        {
+            transaction.Rollback();
+        }
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => transaction.RollbackAsync());
+        Assert.Equal("ok", Command(connection, "ok").ExecuteScalar());
+
+        // A connection that is lost, or closed, is another matter.
+        var last = connection.BeginTransaction();
+        connection.Close();
+        Assert.Throws<InvalidOperationException>(last.Rollback);
     }
 
     /// <summary>Tokens and what is in the address of a KDC proxy are secrets, as passwords are.</summary>

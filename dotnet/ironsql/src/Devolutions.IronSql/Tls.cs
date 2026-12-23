@@ -32,6 +32,7 @@ internal static class Tls
     {
         var inner = new PreLoginStream(connection, inPreLogin);
         var tls = new SslStream(inner, leaveInnerStreamOpen: true);
+        CertificateRefusedException? refused = null;
         var authentication = new SslClientAuthenticationOptions
         {
             TargetHost = config.TlsServerName,
@@ -44,7 +45,11 @@ internal static class Tls
             EnabledSslProtocols = inPreLogin ? SslProtocols.Tls12 : SslProtocols.Tls12 | SslProtocols.Tls13,
             ApplicationProtocols = inPreLogin ? null : [Tds8],
             RemoteCertificateValidationCallback = (sender, certificate, chain, errors) =>
-                Validate(config, options, loginOnly, deadline, sender, certificate, chain, errors),
+            {
+                var isAccepted = Validate(config, options, loginOnly, deadline, sender, certificate, chain, errors);
+                refused = isAccepted ? null : CertificateRefusedException.For(chain, errors);
+                return isAccepted;
+            },
         };
         try
         {
@@ -59,6 +64,12 @@ internal static class Tls
 
             await inner.StopWrapping(async).ConfigureAwait(false);
             return (tls, inner);
+        }
+        catch (AuthenticationException) when (refused is not null)
+        {
+            // SslStream says only that the callback refused it.
+            await tls.DisposeAsync().ConfigureAwait(false);
+            throw refused;
         }
         catch
         {

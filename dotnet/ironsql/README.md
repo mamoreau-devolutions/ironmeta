@@ -192,6 +192,11 @@ which is only verified for a user that was given with a domain.
 - `Encrypt=Optional` does not check the certificate, as SqlClient; the Rust client does.
 - A cancelled `CancellationToken` gives an `OperationCanceledException`; `Cancel()` gives SqlClient's `SqlException`.
 - `InfoMessage` is raised once for each message. As with SqlClient, what its handlers throw is lost.
+- The errors of a `SqlException` do not include messages below severity 11, as `PRINT` or "The statement has been terminated".
+- Under errors of the network is the exception of .NET (`SocketException`, `IOException`, `AuthenticationException`), not a
+  `Win32Exception`, except for timeouts. A host name that is unknown is error 11001 at once: named pipes are not tried.
+- `Integrated Security=True` with `User ID` and `Password` logs in as that Windows user. SqlClient ignores both.
+- A reader that is neither closed nor read to its end keeps the connection busy, also after it was garbage collected.
 - `TransactionScope` is not supported: `Open` throws inside one, unless `Enlist=False`.
 - `Min Pool Size` keeps connections, but does not open them ahead. The first login is not retried.
 - `CommandBehavior.SequentialAccess` changes nothing: a row is in memory as a whole.

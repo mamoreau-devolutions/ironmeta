@@ -12,6 +12,7 @@ internal sealed class PreLoginStream(Stream connection, bool wrapping) : Stream
 {
     private readonly byte[] _header = new byte[PacketHeader.Size];
     private readonly WireWriter _unframed = new();
+    private readonly ReadAhead _ahead = new(connection);
     private bool _wrapping = wrapping;
     private bool _detached;
 
@@ -54,7 +55,7 @@ internal sealed class PreLoginStream(Stream connection, bool wrapping) : Stream
         BeforeRead(async: false, default).GetAwaiter().GetResult();
         if (_remaining == 0)
         {
-            return _wrapping ? 0 : connection.Read(buffer);
+            return _wrapping ? 0 : _ahead.Read(buffer);
         }
 
         // SslStream waits for data with empty reads.
@@ -70,7 +71,7 @@ internal sealed class PreLoginStream(Stream connection, bool wrapping) : Stream
         await BeforeRead(async: true, cancellationToken).ConfigureAwait(false);
         if (_remaining == 0)
         {
-            return _wrapping ? 0 : await connection.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            return _wrapping ? 0 : await _ahead.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
         }
 
         var part = buffer[..Math.Min(buffer.Length, _remaining)];

@@ -43,10 +43,15 @@ internal abstract class Transport
 /// <param name="connection">The connection.</param>
 internal sealed partial class StreamTransport(Stream stream, Stream connection, bool encrypted) : Transport
 {
+    /// <summary>Null with TLS, which reads ahead under it: see <see cref="PreLoginStream"/>.</summary>
+    private readonly ReadAhead? _ahead = ReferenceEquals(stream, connection) ? new ReadAhead(stream) : null;
+
     public override bool IsEncrypted => encrypted;
 
     public override ValueTask<int> Read(bool async, Memory<byte> buffer) =>
-        async ? stream.ReadAsync(buffer) : new ValueTask<int>(stream.Read(buffer.Span));
+        async
+            ? _ahead?.ReadAsync(buffer) ?? stream.ReadAsync(buffer)
+            : new ValueTask<int>(_ahead?.Read(buffer.Span) ?? stream.Read(buffer.Span));
 
     public override async ValueTask Write(bool async, ReadOnlyMemory<byte> packet)
     {
@@ -64,6 +69,11 @@ internal sealed partial class StreamTransport(Stream stream, Stream connection, 
 
     public override bool IsAlive()
     {
+        if (_ahead is { HasData: true })
+        {
+            return false;
+        }
+
         try
         {
             return connection switch

@@ -12,6 +12,7 @@ public sealed class SqlTransaction : DbTransaction
     private readonly Client _client;
     private readonly ulong _descriptor;
     private SqlConnection? _connection;
+    private bool _isEndedByServer;
 
     internal SqlTransaction(SqlConnection connection, Client client, IsolationLevel isolationLevel)
     {
@@ -29,6 +30,7 @@ public sealed class SqlTransaction : DbTransaction
             // The server may end it, after an error or because of a ROLLBACK statement, and have another one by now.
             if (_connection is not null && !(IsCurrent && _descriptor != 0 && _client.Transaction == _descriptor))
             {
+                _isEndedByServer = IsCurrent && !_client.IsBroken;
                 Detach();
             }
 
@@ -49,10 +51,14 @@ public sealed class SqlTransaction : DbTransaction
     public override Task CommitAsync(CancellationToken cancellationToken = default) =>
         End(async: true, new TmRequest.Commit(""), cancellationToken).AsTask();
 
-    public override void Rollback() => End(async: false, new TmRequest.Rollback(""), default).GetAwaiter().GetResult();
+    /// <summary>
+    /// Rolls the transaction back. When the server did already, after an error, this does nothing the first time, as with
+    /// SqlClient: who rolls back in a <c>catch</c> would get another exception than the one that matters.
+    /// </summary>
+    public override void Rollback() => RollBack(async: false, default).GetAwaiter().GetResult();
 
     public override Task RollbackAsync(CancellationToken cancellationToken = default) =>
-        End(async: true, new TmRequest.Rollback(""), cancellationToken).AsTask();
+        RollBack(async: true, cancellationToken).AsTask();
 
     public override void Save(string savepointName) =>
         Run(async: false, new TmRequest.Save(Checked(savepointName)), default).GetAwaiter().GetResult();
@@ -116,6 +122,17 @@ public sealed class SqlTransaction : DbTransaction
             // The server rolls back what it lost.
             Detach();
         }
+    }
+
+    private async ValueTask RollBack(bool async, CancellationToken cancellationToken)
+    {
+        if (Connection is null && _isEndedByServer)
+        {
+            _isEndedByServer = false;
+            return;
+        }
+
+        await End(async, new TmRequest.Rollback(""), cancellationToken).ConfigureAwait(false);
     }
 
     private async ValueTask End(bool async, TmRequest request, CancellationToken cancellationToken)
