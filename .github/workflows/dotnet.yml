@@ -58,9 +58,14 @@ jobs:
         shell: bash
         run: for solution in */*.slnx; do dotnet build "$solution" -c Release; done
 
+      # When no test ends for five minutes, the run of that solution stops and names the tests that were still running.
       - name: Test
+        timeout-minutes: 30
         shell: bash
         run: |
           status=0
-          for solution in */*.slnx; do dotnet test "$solution" -c Release --no-build || status=1; done
+          for solution in */*.slnx; do
+            dotnet test "$solution" -c Release --no-build \
+              --blame-hang-timeout 5m --blame-hang-dump-type none || status=1
+          done
           exit $status
