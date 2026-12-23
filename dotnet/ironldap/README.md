@@ -96,6 +96,8 @@ certificates trusted by thumbprint. `AdapterTests` has a test for each need of t
 
 - `LapsPassword` reads `msLAPS-Password`. `LapsEncryptedPassword` gives the blob of `msLAPS-EncryptedPassword`, for
   `DpapiNg.UnprotectAsync` of `Devolutions.IronMeta.Security`; `LapsPassword.ParseDecrypted` reads the result.
+  This is tested with blobs that the tests encrypt themselves, for a real domain in the live one: no value that Windows
+  LAPS stored has been read.
 - `ManagedPassword` reads `msDS-ManagedPassword`, the password of a group managed service account.
 - `ActiveDirectory` converts security identifiers, dates and passwords, and finds the Win32 error in a diagnostic message;
   `UserAccountControl` names the flags; `DistinguishedName` splits, escapes and compares names.

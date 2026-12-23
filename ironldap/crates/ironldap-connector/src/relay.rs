@@ -28,7 +28,7 @@ use ironldap_pdu::{
 };
 
 use crate::bind::EXTERNAL;
-use crate::{ConnectorError, ConnectorResult};
+use crate::{ConnectorError, ConnectorResult, ReceiveBuffer};
 
 /// The largest LDAP message the relay accepts by default: 64 MiB.
 pub const DEFAULT_MAX_MESSAGE_LEN: usize = 64 * 1024 * 1024;
@@ -149,8 +149,8 @@ enum Mode {
 pub struct Relay<F> {
     filter: F,
     options: RelayOptions,
-    client: Vec<u8>,
-    server: Vec<u8>,
+    client: ReceiveBuffer,
+    server: ReceiveBuffer,
     pending: HashMap<u32, Pending>,
     mode: Mode,
 }
@@ -160,8 +160,8 @@ impl<F: MessageFilter> Relay<F> {
         Self {
             filter,
             options,
-            client: Vec::new(),
-            server: Vec::new(),
+            client: ReceiveBuffer::default(),
+            server: ReceiveBuffer::default(),
             pending: HashMap::new(),
             mode: Mode::Messages,
         }
@@ -214,7 +214,7 @@ impl<F: MessageFilter> Relay<F> {
         if self.mode == Mode::StartingTls && direction == Direction::ClientToServer && !bytes.is_empty() {
             return Err(ConnectorError::protocol("the client sent data before TLS started"));
         }
-        self.buffer(direction).extend_from_slice(bytes);
+        self.buffer(direction).tail().extend_from_slice(bytes);
         loop {
             if self.mode == Mode::AfterLayeredBind {
                 match self.buffer(direction).first() {
@@ -231,7 +231,7 @@ impl<F: MessageFilter> Relay<F> {
                         }
                         self.mode = Mode::Opaque;
                         out.push(Output::SaslLayer);
-                        let rest = core::mem::take(self.buffer(direction));
+                        let rest = core::mem::take(self.buffer(direction).tail());
                         out.push(pass(direction, rest));
                         return Ok(out);
                     }
@@ -250,7 +250,8 @@ impl<F: MessageFilter> Relay<F> {
             if buffer.len() < len {
                 break;
             }
-            let frame: Vec<u8> = buffer.drain(..len).collect();
+            let frame = buffer[..len].to_vec();
+            buffer.consume(len);
             let message: LdapMessage = decode_exact(&frame).map_err(ConnectorError::Decode)?;
             match direction {
                 Direction::ClientToServer => self.request(message, frame, &mut out)?,
@@ -273,7 +274,7 @@ impl<F: MessageFilter> Relay<F> {
         Ok(out)
     }
 
-    fn buffer(&mut self, direction: Direction) -> &mut Vec<u8> {
+    fn buffer(&mut self, direction: Direction) -> &mut ReceiveBuffer {
         match direction {
             Direction::ClientToServer => &mut self.client,
             Direction::ServerToClient => &mut self.server,
@@ -523,6 +524,30 @@ mod tests {
 
     fn allow_all(_: Direction, _: &LdapMessage) -> Verdict {
         Verdict::Forward
+    }
+
+    /// Many small messages at once, as a caller with a large read buffer gives them: each must not move the others.
+    #[test]
+    fn many_messages_in_one_read() {
+        const COUNT: usize = 400_000;
+        let abandon = bytes(&LdapMessage::new(
+            2,
+            ProtocolOp::AbandonRequest(ironldap_pdu::AbandonRequest { message_id: 1 }),
+        ));
+        let mut relay = forwarding();
+        let started = std::time::Instant::now();
+        let forwarded: usize = relay
+            .from_client(&abandon.repeat(COUNT))
+            .unwrap()
+            .iter()
+            .map(|output| match output {
+                Output::ToServer(bytes) => bytes.len(),
+                other => panic!("{other:?}"),
+            })
+            .sum();
+        assert_eq!(forwarded, abandon.len() * COUNT);
+        // Far less than a second; minutes when each message moves the rest.
+        assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
     }
 
     fn forwarding() -> Relay<fn(Direction, &LdapMessage) -> Verdict> {
