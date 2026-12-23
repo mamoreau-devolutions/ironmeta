@@ -21,7 +21,7 @@ The Tokio LDAP client on top of `ironldap-connector`:
   search (RFC 2696) page after page.
 - Add, modify, delete, modify DN, compare, extended operations, "Who am I?", TTL refresh of dynamic objects
   (`Client::ttl_refresh`), Active Directory batches (`Client::batch`: searches and writes run in order, and
-  undone together when one fails), rootDSE, abandon, unbind.
+  undone together when one fails), rootDSE, abandon, unbind (`Client::closed` waits until the server has the last requests).
 - A Notice of Disconnection, or any loss of the connection, fails the requests in progress with
   `Error::Closed`.
 - `Client::read_all_values` reads every value of a large attribute, such as a group's `member`, range after

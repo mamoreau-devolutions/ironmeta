@@ -575,7 +575,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     }
 
     /// Sends an unbind request and closes the stream; returns it, closed, for a caller that must wait for the
-    /// transport to finish closing (a browser WebSocket's close event comes later). Fails, without sending
+    /// transport to finish closing (a browser WebSocket's close event comes later). A socket dropped before the server
+    /// closed its side may lose the last requests: read it to its end first. Fails, without sending
     /// anything, when other handles share the connection: drop them first.
     pub async fn unbind(self) -> Result<S> {
         if self.handles() > 1 {

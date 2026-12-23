@@ -118,7 +118,7 @@ public sealed class KdcProxy(string kdcHost, int kdcPort = 88, SslStreamCertific
         timeout.CancelAfter(Timeout);
         if (certificate is not null)
         {
-            var tls = new SslStream(stream, leaveInnerStreamOpen: false);
+            var tls = new TlsStream(stream);
             stream = tls;
             var options = new SslServerAuthenticationOptions { ServerCertificateContext = certificate };
 
@@ -135,6 +135,9 @@ public sealed class KdcProxy(string kdcHost, int kdcPort = 88, SslStreamCertific
             await stream.WriteAsync((byte[])[.. Encoding.ASCII.GetBytes(head), .. body], timeout.Token)
                 .ConfigureAwait(false);
             await stream.FlushAsync(timeout.Token).ConfigureAwait(false);
+
+            // A request that was refused may not have been read to its end.
+            await LastWrites.CloseAsync(stream, null, null, timeout.Token).ConfigureAwait(false);
         }
     }
 

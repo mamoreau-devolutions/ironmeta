@@ -3,6 +3,7 @@
 mod directory;
 mod dn;
 mod kdc_proxy;
+mod last_writes;
 mod matching;
 mod server;
 

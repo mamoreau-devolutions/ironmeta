@@ -21,9 +21,6 @@ internal sealed partial class TerminatedSession : IAsyncDisposable
     /// </summary>
     private const int MaxUnreadBytes = 4 * 1024 * 1024;
 
-    /// <summary>How long the client has to take the end of its connection.</summary>
-    private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(5);
-
     private readonly LdapProxy _proxy;
     private readonly LdapProxyAuthenticator _authenticator;
     private readonly IMessageFilter _filter;
@@ -86,8 +83,18 @@ internal sealed partial class TerminatedSession : IAsyncDisposable
 
     public async Task RunAsync()
     {
-        await ServeAsync().ConfigureAwait(false);
-        await _client.ShutdownAsync(CloseTimeout, _stop.Token).ConfigureAwait(false);
+        try
+        {
+            await ServeAsync().ConfigureAwait(false);
+        }
+        catch (WireFormatException)
+        {
+            // The answers to the requests before still get to the client.
+            await _client.CloseAsync(null, _stop.Token).ConfigureAwait(false);
+            throw;
+        }
+
+        await _client.CloseAsync(null, _stop.Token).ConfigureAwait(false);
     }
 
     public async ValueTask DisposeAsync()

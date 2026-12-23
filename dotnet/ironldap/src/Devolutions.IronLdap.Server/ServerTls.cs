@@ -26,7 +26,7 @@ internal static class ServerTls
         X509Certificate2Collection? clientAuthorities,
         CancellationToken cancellationToken)
     {
-        var tls = new SslStream(inner, leaveInnerStreamOpen: false);
+        var tls = new TlsStream(inner);
         try
         {
             var asksCertificate = clientAuthorities is { Count: > 0 };

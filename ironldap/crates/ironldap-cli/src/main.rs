@@ -471,6 +471,7 @@ async fn run(args: Args) -> Result<(), Failure> {
     let client = Client::connect(&args.config).await.map_err(|e| e.to_string())?;
     let result = command(&client, &args).await;
     let _ = client.unbind();
+    client.closed().await;
     result
 }
 
@@ -505,6 +506,7 @@ async fn check(args: &Args) -> Result<(), Failure> {
     }
     .await;
     let _ = client.unbind();
+    client.closed().await;
     result
 }
 

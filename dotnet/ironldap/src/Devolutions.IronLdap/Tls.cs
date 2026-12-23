@@ -20,7 +20,7 @@ internal static class Tls
         LdapTlsOptions options,
         ConnectTimeout timeout)
     {
-        var stream = new SslStream(inner, leaveInnerStreamOpen: false);
+        var stream = new TlsStream(inner);
         var settings = new SslClientAuthenticationOptions
         {
             TargetHost = serverName,

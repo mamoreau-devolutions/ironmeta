@@ -279,6 +279,12 @@ impl Client {
         self.inner.commands.is_closed()
     }
 
+    /// Waits until the connection is closed. After [`Client::unbind`], the server then has the last requests: a program
+    /// that ends before may lose them.
+    pub async fn closed(&self) {
+        self.inner.commands.closed().await;
+    }
+
     fn next_id(&self) -> Result<u32> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         if id == 0 || id > MAX_INT {

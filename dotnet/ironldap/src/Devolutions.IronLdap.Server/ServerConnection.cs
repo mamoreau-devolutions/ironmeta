@@ -3,6 +3,7 @@ using System.Net.Security;
 using System.Text;
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
+using Devolutions.IronMeta.Core;
 
 namespace Devolutions.IronLdap.Server;
 
@@ -73,11 +74,22 @@ internal sealed partial class ServerConnection : IAsyncDisposable
                 await StartTlsAsync(cancellationToken).ConfigureAwait(false);
             }
 
-            while (await ReceiveAsync(cancellationToken).ConfigureAwait(false) is { } message
-                && message.ProtocolOp is not UnbindRequest)
+            try
             {
-                await AnswerAsync(message, cancellationToken).ConfigureAwait(false);
+                while (await ReceiveAsync(cancellationToken).ConfigureAwait(false) is { } message
+                    && message.ProtocolOp is not UnbindRequest)
+                {
+                    await AnswerAsync(message, cancellationToken).ConfigureAwait(false);
+                }
             }
+            catch (WireFormatException)
+            {
+                // The answers to the requests before still get to the client.
+                await EndAsync(cancellationToken).ConfigureAwait(false);
+                throw;
+            }
+
+            await EndAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (Exception e)
             when (e is IOException or ObjectDisposedException && cancellationToken.IsCancellationRequested)
@@ -102,6 +114,10 @@ internal sealed partial class ServerConnection : IAsyncDisposable
         _layerChange?.Layer?.Dispose();
         _layer?.Dispose();
     }
+
+    /// <summary>Ends the connection once the client has what was sent.</summary>
+    private Task EndAsync(CancellationToken cancellationToken) =>
+        LastWrites.CloseAsync(_stream!, _reading, null, cancellationToken);
 
     /// <summary>
     /// The next message; null when the client closed the connection, or sent something else than a message.

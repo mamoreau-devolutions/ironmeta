@@ -1,6 +1,7 @@
 using System.Net.Security;
 using System.Runtime.ExceptionServices;
 using Devolutions.IronLdap.Connector;
+using Devolutions.IronMeta.Core;
 
 namespace Devolutions.IronLdap.Proxy;
 
@@ -94,7 +95,18 @@ internal sealed class RelaySession : IAsyncDisposable
                     return;
                 }
 
-                var outputs = from == _client ? _relay.FromClient(bytes.Span) : _relay.FromServer(bytes.Span);
+                IReadOnlyList<RelayOutput> outputs;
+                try
+                {
+                    outputs = from == _client ? _relay.FromClient(bytes.Span) : _relay.FromServer(bytes.Span);
+                }
+                catch (WireFormatException)
+                {
+                    // What came before still goes where it must.
+                    await Task.WhenAll(CloseAsync(_client), CloseAsync(_server)).ConfigureAwait(false);
+                    throw;
+                }
+
                 foreach (var output in outputs)
                 {
                     if (from == _client && output is RelayOutput.ToClient { Bytes.Length: var length })
@@ -154,11 +166,9 @@ internal sealed class RelaySession : IAsyncDisposable
     }
 
     /// <summary>Sends a side all that waits for it, then the end.</summary>
-    private async Task CloseAsync(Side side)
-    {
-        await side.DrainAsync(CloseTimeout, _cancellationToken).ConfigureAwait(false);
-        await side.Peer.ShutdownAsync(CloseTimeout, _cancellationToken).ConfigureAwait(false);
-    }
+    private Task CloseAsync(Side side) => side.Peer.CloseAsync(
+        () => side.DrainAsync(CloseTimeout, _cancellationToken).AsTask(),
+        _cancellationToken);
 
     /// <summary>One of the two connections, with what waits to be written to it.</summary>
     private sealed class Side(Stream stream) : IAsyncDisposable

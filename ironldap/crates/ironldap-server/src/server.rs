@@ -44,7 +44,7 @@ use tokio_rustls::rustls;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use crate::directory::{Directory, Entry, LINKED_ATTRIBUTES, TIME_TO_DIE_ATTRIBUTE, entry_ttl};
-use crate::{dn, matching};
+use crate::{dn, last_writes, matching};
 use ironldap_connector::ReceiveBuffer;
 use ironldap_connector::acceptor::{
     Acceptor, AuthPackage, AuthStep, ChannelBindingCheck, KerberosService, NtlmUser, authenticate_user,
@@ -266,8 +266,22 @@ impl Server {
         self.serve_tls(Box::new(stream), None).await
     }
 
-    /// Serves a connection; `tls` is `Some` on a TLS connection, with the client's certificate, if any.
-    async fn serve_tls(&self, mut stream: Box<dyn Stream>, tls: Option<Option<Vec<u8>>>) -> io::Result<()> {
+    /// Serves a connection, then ends it once the client has the answers; `tls` is `Some` on a TLS connection, with the client's certificate, if any.
+    async fn serve_tls(&self, stream: Box<dyn Stream>, tls: Option<Option<Vec<u8>>>) -> io::Result<()> {
+        let mut stream = Some(stream);
+        let result = self.run(&mut stream, tls).await;
+        let is_over = match &result {
+            Ok(()) => true,
+            Err(error) => error.kind() == io::ErrorKind::InvalidData,
+        };
+        if is_over && let Some(stream) = &mut stream {
+            last_writes::close(stream, &[]).await;
+        }
+        result
+    }
+
+    /// Serves the connection in `slot`, and leaves it there unless StartTLS failed.
+    async fn run(&self, slot: &mut Option<Box<dyn Stream>>, tls: Option<Option<Vec<u8>>>) -> io::Result<()> {
         let mut connection = Connection::new(self);
         connection.tls = tls.is_some();
         connection.client_certificate = tls.flatten();
@@ -275,7 +289,7 @@ impl Server {
         // Bytes as received, and LDAP messages once a security layer has unwrapped them.
         let mut raw = Vec::new();
         let mut plain = ReceiveBuffer::default();
-        loop {
+        while let Some(stream) = slot.as_mut() {
             connection.unwrap_layer(&mut raw, &mut plain)?;
             // Active Directory drops a connection whose request is larger than it accepts, or unreadable, without
             // an answer.
@@ -296,7 +310,7 @@ impl Server {
                         }
                         _ = changes.recv(), if !connection.watches.is_empty() => {
                             for message in connection.notifications() {
-                                connection.send(&mut stream, &message).await?;
+                                connection.send(stream, &message).await?;
                             }
                         }
                     }
@@ -312,7 +326,7 @@ impl Server {
                         response_value: None,
                     };
                     let notice = LdapMessage::new(0, ProtocolOp::ExtendedResponse(notice));
-                    connection.send(&mut stream, &notice).await?;
+                    connection.send(stream, &notice).await?;
                     return Ok(());
                 }
             };
@@ -321,10 +335,10 @@ impl Server {
                 return Ok(());
             }
             for response in connection.handle(message) {
-                connection.send(&mut stream, &response).await?;
+                connection.send(stream, &response).await?;
             }
             if let Some(bytes) = connection.raw_reply.take() {
-                connection.send_bytes(&mut stream, bytes).await?;
+                connection.send_bytes(stream, bytes).await?;
             }
             if connection.start_tls {
                 connection.start_tls = false;
@@ -334,9 +348,12 @@ impl Server {
                 if !raw.is_empty() || !plain.is_empty() {
                     return Err(invalid_data("data after the StartTLS request"));
                 }
+                let Some(stream) = slot.take() else {
+                    break;
+                };
                 let tls = acceptor.accept(stream).await?;
                 connection.client_certificate = client_certificate(&tls);
-                stream = Box::new(tls);
+                *slot = Some(Box::new(tls));
                 connection.tls = true;
             }
             // A bind changes the security layer after its response.
@@ -350,6 +367,7 @@ impl Server {
                 connection.sealed = protected.then_some(true);
             }
         }
+        Ok(())
     }
 
     fn read<T>(&self, f: impl FnOnce(&Directory) -> T) -> T {

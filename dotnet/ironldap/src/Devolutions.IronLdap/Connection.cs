@@ -13,7 +13,9 @@ namespace Devolutions.IronLdap;
 /// </summary>
 internal sealed class Connection : IAsyncDisposable
 {
-    /// <summary>The time the last requests and the unbind request get to leave when the connection closes.</summary>
+    /// <summary>
+    /// How long the server may take nothing of the last requests and the unbind request when the connection closes.
+    /// </summary>
     private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(5);
 
     private readonly object _gate = new();
@@ -25,6 +27,13 @@ internal sealed class Connection : IAsyncDisposable
 
     /// <summary>Not disposed: the connection may close from several sides at once.</summary>
     private readonly CancellationTokenSource _stop = new();
+
+    /// <summary>
+    /// Cancelled when the client unbinds: the reader waits for nobody any more, so that the server goes on reading.
+    /// </summary>
+    private readonly CancellationTokenSource _leaving = new();
+    private long _received;
+    private volatile bool _isEndingWriting;
     private readonly Task _completion;
     private readonly List<SaslLayer> _layers = [];
 
@@ -132,10 +141,45 @@ internal sealed class Connection : IAsyncDisposable
             Enqueue(new LdapMessage(_nextId <= int.MaxValue ? NextId() : 1, new UnbindRequest()));
             _outgoing.Writer.TryComplete();
         }
+
+        _leaving.Cancel();
     }
 
     /// <summary>Closes the connection at once. Requests in progress fail with this reason.</summary>
     public void Close(string reason, Exception? cause = null)
+    {
+        Fail(reason, cause);
+        _stop.Cancel();
+        _leaving.Cancel();
+
+        // Some streams do not cancel their reads.
+        _stream.Dispose();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        Unbind();
+        try
+        {
+            await _completion.WaitAsync(CloseTimeout * 2).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            // It goes on without its owner, up to a limit: the server is slow, or the stream neither reads, writes nor
+            // fails.
+        }
+    }
+
+    internal static string DisconnectionReason(LdapMessage message) => message.ProtocolOp switch
+    {
+        ExtendedResponse { IsNoticeOfDisconnection: true } notice =>
+            $"Notice of Disconnection: {notice.Result.ResultCode} {notice.Result.DiagnosticMessage.TrimEnd('\0')}",
+        ExtendedResponse response => $"unsolicited notification {response.ResponseName}",
+        var other => $"unsolicited {other.Name}",
+    };
+
+    /// <summary>Requests in progress fail with this reason, and no more are sent. Only the first reason counts.</summary>
+    private void Fail(string reason, Exception? cause = null)
     {
         List<Route> routes;
         lock (_gate)
@@ -155,33 +199,7 @@ internal sealed class Connection : IAsyncDisposable
         {
             route.Close(_closed);
         }
-
-        _stop.Cancel();
-
-        // Some streams do not cancel their reads.
-        _stream.Dispose();
     }
-
-    public async ValueTask DisposeAsync()
-    {
-        Unbind();
-        try
-        {
-            await _completion.WaitAsync(CloseTimeout * 2).ConfigureAwait(false);
-        }
-        catch (TimeoutException)
-        {
-            // The stream neither reads, writes nor fails: nothing more to do for it.
-        }
-    }
-
-    internal static string DisconnectionReason(LdapMessage message) => message.ProtocolOp switch
-    {
-        ExtendedResponse { IsNoticeOfDisconnection: true } notice =>
-            $"Notice of Disconnection: {notice.Result.ResultCode} {notice.Result.DiagnosticMessage.TrimEnd('\0')}",
-        ExtendedResponse response => $"unsolicited notification {response.ResponseName}",
-        var other => $"unsolicited {other.Name}",
-    };
 
     private void ThrowIfClosed()
     {
@@ -245,7 +263,9 @@ internal sealed class Connection : IAsyncDisposable
 
     private async Task RunAsync()
     {
-        await Task.WhenAll(WriteAsync(), ReadAsync()).ConfigureAwait(false);
+        var reading = ReadAsync();
+        await WriteAsync(reading).ConfigureAwait(false);
+        await reading.ConfigureAwait(false);
         await _stream.DisposeAsync().ConfigureAwait(false);
         lock (_gate)
         {
@@ -254,7 +274,7 @@ internal sealed class Connection : IAsyncDisposable
         }
     }
 
-    private async Task WriteAsync()
+    private async Task WriteAsync(Task reading)
     {
         try
         {
@@ -268,14 +288,24 @@ internal sealed class Connection : IAsyncDisposable
 
                     // It may hold a password.
                     CryptographicOperations.ZeroMemory(request);
+                    if (_leaving.IsCancellationRequested)
+                    {
+                        _stop.CancelAfter(CloseTimeout);
+                    }
                 }
 
                 await _stream.FlushAsync(_stop.Token).ConfigureAwait(false);
             }
 
-            if (_stream is SslStream tls)
+            // The server closes the connection. Closed here first, with responses on their way, the last requests could
+            // be lost.
+            _isEndingWriting = true;
+            if (await LastWrites.EndWritingAsync(_stream, _stop.Token).ConfigureAwait(false))
             {
-                await tls.ShutdownAsync().WaitAsync(_stop.Token).ConfigureAwait(false);
+                Fail("unbound");
+                _stop.CancelAfter(Timeout.InfiniteTimeSpan);
+                await LastWrites.WaitAsync(reading, () => Interlocked.Read(ref _received), _stop.Token)
+                    .ConfigureAwait(false);
             }
 
             Close("unbound");
@@ -306,7 +336,7 @@ internal sealed class Connection : IAsyncDisposable
                     {
                         // The messages after a bind response may use a new security layer: decode nothing more until
                         // the client has handled the response. Only the client knows whether it ends the bind.
-                        var change = await bindEnd.WaitAsync(_stop.Token).ConfigureAwait(false);
+                        var change = await bindEnd.WaitAsync(_leaving.Token).ConfigureAwait(false);
                         if (change.Replaces)
                         {
                             framer.ReplaceLayer(change.Layer);
@@ -314,7 +344,7 @@ internal sealed class Connection : IAsyncDisposable
                     }
                 }
 
-                await _unread.WaitAsync(_stop.Token).ConfigureAwait(false);
+                await _unread.WaitAsync(_leaving.Token).ConfigureAwait(false);
                 var count = await _stream.ReadAsync(framer.GetMemory(), _stop.Token).ConfigureAwait(false);
                 if (count == 0)
                 {
@@ -322,8 +352,19 @@ internal sealed class Connection : IAsyncDisposable
                     return;
                 }
 
+                Interlocked.Increment(ref _received);
                 framer.Advance(count);
             }
+        }
+        catch (Exception) when (_isEndingWriting && !_stop.IsCancellationRequested)
+        {
+            await LastWrites.DropRawAsync(_stream, () => Interlocked.Increment(ref _received), _stop.Token)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!_stop.IsCancellationRequested)
+        {
+            await LastWrites.DropAsync(_stream, null, () => Interlocked.Increment(ref _received), _stop.Token)
+                .ConfigureAwait(false);
         }
         catch (Exception e)
         {

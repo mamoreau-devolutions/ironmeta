@@ -6,6 +6,7 @@ mod connection;
 mod discovery;
 mod error;
 mod kdc_proxy;
+mod last_writes;
 pub mod proxy;
 mod referral;
 mod srv;

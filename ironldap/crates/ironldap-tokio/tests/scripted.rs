@@ -840,6 +840,7 @@ async fn relay_sends_what_came_before_a_reset() {
             buf: Vec::new(),
         };
         assert_eq!(to.recv().await.message_id, 1);
+        drop(to);
         let ended = tokio::time::timeout(PATIENCE, relay).await.expect("the relay goes on");
         assert!(matches!(ended.unwrap(), Err(Error::Io(_))));
     }

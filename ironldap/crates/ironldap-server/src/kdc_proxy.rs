@@ -17,6 +17,8 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
+use crate::last_writes;
+
 /// Largest request accepted, headers included.
 const MAX_REQUEST: usize = 64 * 1024;
 /// Largest KDC reply accepted.
@@ -121,8 +123,11 @@ impl KdcProxy {
                 response("400 Bad Request", b"")
             }
         };
-        stream.write_all(&response).await?;
-        stream.shutdown().await
+        if last_writes::close(&mut stream, &response).await {
+            Ok(())
+        } else {
+            Err(io::Error::other("the client did not take the response"))
+        }
     }
 
     /// Sends a framed Kerberos message to the KDC; returns its reply in a `KDC-PROXY-MESSAGE`.

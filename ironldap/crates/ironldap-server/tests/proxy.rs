@@ -1753,6 +1753,10 @@ async fn proxy_closes_on_clear_requests_after_start_tls_and_reused_ids() {
             .flat_map(|request| ironldap_pdu::encode_vec(request).unwrap())
             .collect();
         client.write_all(&bytes).await.unwrap();
+        let mut rest = Vec::new();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(15), client.read_to_end(&mut rest)).await;
+        assert!(ended.is_ok(), "{name}: the proxy kept the connection");
+        drop(client);
         let result = tokio::time::timeout(std::time::Duration::from_secs(15), proxy).await;
         let result = result.unwrap_or_else(|_| panic!("{name}: the proxy kept the connection"));
         assert!(

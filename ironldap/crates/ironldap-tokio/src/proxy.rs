@@ -55,9 +55,9 @@ use tokio::sync::mpsc;
 
 use crate::client::Unsent;
 use crate::config::{Auth, ClientConfig, TlsMode};
-use crate::connection::{CLOSE_TIMEOUT, MAX_MESSAGE_LEN, Setup};
+use crate::connection::{MAX_MESSAGE_LEN, Setup};
 use crate::transport::{self, BoxedStream as Boxed};
-use crate::{Client, Error, Exchange, Result, tls};
+use crate::{Client, Error, Exchange, Result, last_writes, tls};
 
 /// Settings of the proxy.
 #[derive(Debug, Clone)]
@@ -325,15 +325,22 @@ async fn run_with<F: MessageFilter>(client: Boxed, server: Boxed, config: &Proxy
             ended => {
                 // What this side sent last still goes to the other, however its connection ended.
                 let to = if from_server { &mut client } else { &mut server };
-                to.send_all(CLOSE_TIMEOUT).await?;
-                shut_down(&mut to.stream).await;
+                to.close().await?;
                 return Ok(ended.map(|_| ())?);
             }
         };
         let outputs = if from_server {
-            relay.from_server(&server.incoming[..len])?
+            relay.from_server(&server.incoming[..len])
         } else {
-            relay.from_client(&client.incoming[..len])?
+            relay.from_client(&client.incoming[..len])
+        };
+        let outputs = match outputs {
+            Ok(outputs) => outputs,
+            Err(error) => {
+                // What came before still goes where it must.
+                let _ = tokio::join!(client.close(), server.close());
+                return Err(error.into());
+            }
         };
         for output in outputs {
             match output {
@@ -346,10 +353,8 @@ async fn run_with<F: MessageFilter>(client: Boxed, server: Boxed, config: &Proxy
                 }
                 Output::SaslLayer => tracing::debug!("a SASL security layer hides the messages from here on"),
                 Output::Close => {
-                    let sent = tokio::try_join!(client.send_all(CLOSE_TIMEOUT), server.send_all(CLOSE_TIMEOUT));
-                    shut_down(&mut client.stream).await;
-                    shut_down(&mut server.stream).await;
-                    return sent.map(|_| ());
+                    let (to_client, to_server) = tokio::join!(client.close(), server.close());
+                    return to_client.and(to_server);
                 }
                 Output::StartTls { upstream } => {
                     let limit = config.upstream.connect_timeout;
@@ -385,11 +390,6 @@ struct Side {
     /// At most how much of `outgoing` answers this side's own requests.
     own: usize,
     is_flushed: bool,
-}
-
-/// Closes a stream; a peer that does not read does not hold it.
-async fn shut_down(stream: &mut Boxed) {
-    let _ = tokio::time::timeout(CLOSE_TIMEOUT, stream.shutdown()).await;
 }
 
 /// Waits for what the client must take, no longer than `limit`.
@@ -443,6 +443,17 @@ impl Side {
             self.is_flushed = true;
         }
         Ok(Poll::Ready(()))
+    }
+
+    /// Writes all that waits, then ends the connection once the peer has it.
+    async fn close(&mut self) -> Result<()> {
+        if last_writes::close(&mut self.stream, self.outgoing.make_contiguous()).await {
+            Ok(())
+        } else {
+            Err(Error::Closed(String::from(
+                "the peer did not take what was left for it",
+            )))
+        }
     }
 
     /// Writes all that waits; fails when the peer takes nothing for `limit`.
@@ -633,6 +644,10 @@ async fn terminate_with<A: Authenticator, F: MessageFilter>(
 /// Serves the client, then unbinds the server connection.
 async fn finish<A: Authenticator, F: MessageFilter>(mut terminated: Terminated<'_, A, F>) -> Result<()> {
     let result = terminated.run().await;
+    if matches!(result, Err(Error::Decode(_) | Error::Protocol(_) | Error::Connector(_))) {
+        // The answers to the requests before still get to the client.
+        last_writes::close(&mut terminated.client, &[]).await;
+    }
     if let Some(upstream) = terminated.upstream.client() {
         let _ = upstream.unbind();
     }
@@ -894,7 +909,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                     self.raw.extend_from_slice(&read[..n]);
                     self.unwrap_layer()?;
                     if !self.requests().await? {
-                        shut_down(&mut self.client).await;
+                        last_writes::close(&mut self.client, &[]).await;
                         return Ok(());
                     }
                 }
@@ -909,13 +924,13 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                     }
                     // Requests that waited for room.
                     if !self.requests().await? {
-                        shut_down(&mut self.client).await;
+                        last_writes::close(&mut self.client, &[]).await;
                         return Ok(());
                     }
                 }
                 () = sleep_until(deadline) => {
                     tracing::debug!(self.first_request, "the client was idle too long");
-                    shut_down(&mut self.client).await;
+                    last_writes::close(&mut self.client, &[]).await;
                     return Ok(());
                 }
             }

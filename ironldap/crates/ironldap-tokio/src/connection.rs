@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use ironldap_connector::sspi::network_client::NetworkClient;
 use ironldap_connector::{
@@ -21,7 +20,7 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::config::{Auth, ClientConfig, TlsMode};
 use crate::kdc_proxy::KdcNetworkClient;
-use crate::{Error, Result};
+use crate::{Error, Result, last_writes};
 
 /// The largest LDAP message accepted: 64 MiB.
 pub(crate) const MAX_MESSAGE_LEN: usize = 64 * 1024 * 1024;
@@ -479,9 +478,6 @@ pub(crate) enum Command {
     Close { reason: &'static str },
 }
 
-/// The time the last requests and the unbind request get to leave when the connection closes.
-pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// The encoded requests on their way out.
 #[derive(Default)]
 struct Outgoing {
@@ -518,21 +514,18 @@ impl Outgoing {
         Ok(())
     }
 
-    /// Sends the rest and an unbind request.
-    async fn finish<W: AsyncWrite + Unpin>(&mut self, framer: &mut Framer, writer: &mut W, message_id: u32) {
-        if self
-            .push(framer, &LdapMessage::new(message_id, ProtocolOp::UnbindRequest))
-            .is_err()
-        {
+    /// Sends the rest and an unbind request, and waits for the server to close the connection. Closed here first, with
+    /// responses on their way, the last requests could be lost.
+    async fn finish<S>(&mut self, framer: &mut Framer, stream: &mut S, message_id: u32)
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let unbind = LdapMessage::new(message_id, ProtocolOp::UnbindRequest);
+        if self.push(framer, &unbind).is_err() {
             return;
         }
-        let sent = tokio::time::timeout(CLOSE_TIMEOUT, async {
-            while self.unflushed {
-                self.advance(writer).await?;
-            }
-            writer.shutdown().await
-        });
-        if !matches!(sent.await, Ok(Ok(()))) {
+        let rest = self.bytes.get(self.written..).unwrap_or_default();
+        if !last_writes::close(stream, rest).await {
             tracing::debug!("the unbind request was not sent");
         }
     }
@@ -571,7 +564,9 @@ pub(crate) async fn run<S>(
             Event::Command(None) => {
                 // Every client handle is gone. A request's message ID is not zero (RFC 4511 4.1.1.1).
                 let message_id = if last_id >= MAX_INT { 1 } else { last_id + 1 };
-                outgoing.finish(&mut framer, &mut writer, message_id).await;
+                outgoing
+                    .finish(&mut framer, &mut reader.unsplit(writer), message_id)
+                    .await;
                 break String::from("the client was dropped");
             }
             Event::Command(Some(Command::EndBind { layer })) => {
@@ -619,7 +614,9 @@ pub(crate) async fn run<S>(
                 }
             }
             Event::Command(Some(Command::Unbind { message_id })) => {
-                outgoing.finish(&mut framer, &mut writer, message_id).await;
+                outgoing
+                    .finish(&mut framer, &mut reader.unsplit(writer), message_id)
+                    .await;
                 break String::from("unbound");
             }
             Event::Command(Some(Command::Close { reason })) => break String::from(reason),
