@@ -63,14 +63,27 @@ public class SocketEndingTests
     public Task TheLastAnswersGetToASlowClient(Answering answering, Transport transport, bool isViolation) =>
         LastAnswersAsync(answering, transport, isViolation, TimeSpan.FromMilliseconds(10));
 
+    /// <summary>
+    /// The network stands still for longer than a peer may do nothing: while the server writes, and when it is done, so that
+    /// it closes the connection meanwhile.
+    /// </summary>
+    [Fact]
+    public Task TheLastAnswersGetThroughAPauseOfTheNetwork() => Task.WhenAll(
+        from standsStillAt in new[] { Reads * ReadLength / 4, Reads * ReadLength - 1000 }
+        from isViolation in new[] { false, true }
+        select LastAnswersAsync(
+            Answering.Server, Transport.Tcp, isViolation, TimeSpan.FromMilliseconds(1), standsStillAt));
+
     private static async Task LastAnswersAsync(
-        Answering answering, Transport transport, bool isViolation, TimeSpan pause)
+        Answering answering, Transport transport, bool isViolation, TimeSpan pause, int? standsStillAt = null)
     {
         await using var server = LocalServer.Start();
         await File.WriteAllBytesAsync(server.PathOf("large.bin"), TestData.Pattern(Reads * ReadLength, 3));
         await ManageAsync(Reads, async () =>
         {
-            await using var connection = await PairAsync(transport, server);
+            await using var connection = standsStillAt is { } at
+                ? await ThroughAPauseAsync(at)
+                : await PairAsync(transport, server);
             var serving = ServeAsync(answering, server, connection.Far);
             using var client = await RawClient.ConnectAsync(connection.Near, server.Options, TestServer.Credential);
             await client.AuthenticateAsync();
@@ -86,10 +99,18 @@ public class SocketEndingTests
             var sending = isViolation ? BreakAsync(client) : EndWritingAsync(connection.Near);
             await Task.Delay(300);
             var received = 0;
-            while (await client.TryReceiveAsync() is { } responses)
+            try
             {
-                received += responses.Count(response => response.Body is ReadResponse { Data.Length: ReadLength });
-                await Task.Delay(pause);
+                while (await client.TryReceiveAsync() is { } responses)
+                {
+                    received += responses.Count(response => response.Body is ReadResponse { Data.Length: ReadLength });
+                    await Task.Delay(pause);
+                }
+            }
+            catch (TimeoutException) when (transport != Transport.Quic && serving.IsCompleted)
+            {
+                // The other side closed the connection long ago, and the machine lost that: nobody sends a reset again.
+                return -1;
             }
 
             client.Dispose();
@@ -377,6 +398,52 @@ public class SocketEndingTests
             }),
             accepting.AuthenticateAsServerAsync(certificate));
         return new Pair(client, accepting);
+    }
+
+    /// <summary>
+    /// A connection through a network that stands still once, for longer than a peer may do nothing, when the near end is due
+    /// so many bytes.
+    /// </summary>
+    private static async Task<Pair> ThroughAPauseAsync(int standsStillAt)
+    {
+        var near = await PairAsync(Transport.Tcp);
+        var far = await PairAsync(Transport.Tcp);
+        var network = Task.WhenAll(
+            CopyAsync(near.Far, far.Near, long.MaxValue), CopyAsync(far.Near, near.Far, standsStillAt));
+        return new Pair(near.Near, far.Far)
+        {
+            EndAsync = async () =>
+            {
+                await network.WaitAsync(TestServer.Patience);
+                await near.DisposeAsync();
+                await far.DisposeAsync();
+            },
+        };
+
+        static async Task CopyAsync(Stream from, Stream to, long standsStillAt)
+        {
+            var (buffer, copied) = (new byte[4096], 0L);
+            try
+            {
+                while (await from.ReadAsync(buffer) is var count and not 0)
+                {
+                    if (copied < standsStillAt && copied + count >= standsStillAt)
+                    {
+                        await Task.Delay(LastWrites.Patience * 1.4);
+                    }
+
+                    copied += count;
+                    await to.WriteAsync(buffer.AsMemory(0, count));
+                }
+
+                await EndWritingAsync(to);
+            }
+            catch (Exception e) when (e is IOException or SocketException or ObjectDisposedException)
+            {
+                // One end is gone, which the other learns.
+                await to.DisposeAsync();
+            }
+        }
     }
 
     /// <summary>A connection that the server accepts by itself.</summary>
