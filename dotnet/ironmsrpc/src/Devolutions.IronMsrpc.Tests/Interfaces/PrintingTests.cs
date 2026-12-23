@@ -59,6 +59,58 @@ public class PrintingTests
         }
     }
 
+    /// <summary>
+    /// The operations that the Rust crate had no vectors for: worked out from the IDL of MS-RPRN 6.
+    /// </summary>
+    [Fact]
+    public void JobAndPrinterRequests()
+    {
+        Assert.Equal(
+            (2, 3, 7), (PrintSystem.SetJob.Opnum, PrintSystem.GetJob.Opnum, PrintSystem.SetPrinter.Opnum));
+        byte[] handle = [0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 3, 0, 4, 4, 4, 4, 4, 4, 4, 4];
+
+        // The job, the level, no buffer, its size.
+        Check(
+            PrintSystem.GetJob,
+            NdrSyntax.Ndr20,
+            (Handle, 7u, 4u, null, 0u),
+            [.. handle, 7, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        Check(
+            PrintSystem.GetJob,
+            NdrSyntax.Ndr64,
+            (Handle, 7u, 4u, new byte[2], 2u),
+            [
+                .. handle, 7, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 2, 0, 0, 0,
+            ]);
+
+        // The job, a null JOB_CONTAINER, the command.
+        var setJob = new SetJobRequest { Printer = Handle, JobId = 7, Command = PrintJobCommand.Delete };
+        Check(PrintSystem.SetJob, NdrSyntax.Ndr20, setJob, [.. handle, 7, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0]);
+        Check(PrintSystem.SetJob, NdrSyntax.Ndr64, setJob, [.. handle, 7, 0, 0, 0, .. new byte[8], 5, 0, 0, 0]);
+
+        // PRINTER_CONTAINER (the level, the same as the discriminant, a null pointer), DEVMODE_CONTAINER and
+        // SECURITY_CONTAINER (a size, a null pointer), and the command.
+        var setPrinter = new SetPrinterRequest { Printer = Handle, Command = PrinterCommand.Purge };
+        Check(PrintSystem.SetPrinter, NdrSyntax.Ndr20, setPrinter, [.. handle, .. new byte[28], 3, 0, 0, 0]);
+        Check(PrintSystem.SetPrinter, NdrSyntax.Ndr64, setPrinter, [.. handle, .. new byte[60], 3, 0, 0, 0]);
+
+        // Settings of a job, and another level of a printer.
+        Assert.Throws<WireFormatException>(() => PrintSystem.SetJob.Request.Decode(
+            NdrSyntax.Ndr20, (byte[])[.. handle, 7, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 5, 0, 0, 0]));
+        byte[] level2 = [.. handle, 2, 0, 0, 0, 2, 0, 0, 0, .. new byte[24]];
+        Assert.Throws<WireFormatException>(() => PrintSystem.SetPrinter.Request.Decode(NdrSyntax.Ndr20, level2));
+
+        static void Check<TRequest, TResponse>(
+            RpcOperation<TRequest, TResponse> operation, NdrSyntax syntax, TRequest request, byte[] expected)
+        {
+            Assert.Equal(expected, operation.Request.Encode(syntax, request));
+            Assert.Equal(
+                expected, operation.Request.Encode(syntax, operation.Request.Decode(syntax, expected)));
+            CheckHostile(operation.Request, syntax, expected);
+        }
+    }
+
     [Theory]
     [MemberData(nameof(Syntaxes))]
     public void Responses(NdrSyntax syntax)
@@ -202,6 +254,92 @@ public class PrintingTests
         Assert.Null(PrintJob.DecodeAll(info.Buffer, 1)[0].Submitted);
     }
 
+    /// <summary>Every field is at its own place: the offsets of _DRIVER_INFO_6 (MS-RPRN 2.2.2.4.6).</summary>
+    [Fact]
+    public void FieldsOfADriver()
+    {
+        var info = new Info(1, 80).Number(0, 0, 4);
+        foreach (var field in new[] { 4, 8, 12, 16, 20, 24, 32, 36, 64, 68, 72, 76 })
+        {
+            info.Text(0, field, $"text {field}");
+        }
+
+        // The other files and the previous names are not read.
+        info.Number(0, 28, uint.MaxValue).Number(0, 40, uint.MaxValue);
+        var date = new DateTime(2006, 6, 21, 0, 0, 0, DateTimeKind.Utc);
+        BinaryPrimitives.WriteInt64LittleEndian(info.Buffer.AsSpan(44), date.ToFileTimeUtc());
+        BinaryPrimitives.WriteUInt64LittleEndian(info.Buffer.AsSpan(56), 0x000A_0000_65F4_0001);
+        Assert.Equal(
+            new PrinterDriverDetails
+            {
+                Version = 4,
+                Name = "text 4",
+                Environment = "text 8",
+                DriverPath = "text 12",
+                DataFile = "text 16",
+                ConfigurationFile = "text 20",
+                HelpFile = "text 24",
+                MonitorName = "text 32",
+                DataType = "text 36",
+                Date = date,
+                DriverVersion = new Version(10, 0, 26100, 1),
+                Manufacturer = "text 64",
+                ManufacturerUrl = "text 68",
+                HardwareId = "text 72",
+                Provider = "text 76",
+            },
+            Assert.Single(PrinterDriverDetails.DecodeAll(info.Buffer, 1)));
+        info.Buffer.AsSpan(44, 8).Fill(0xFF);
+        Assert.Null(PrinterDriverDetails.DecodeAll(info.Buffer, 1)[0].Date);
+        Assert.Throws<WireFormatException>(() => PrinterDriverDetails.DecodeAll(new byte[79], 1));
+    }
+
+    /// <summary>Every field is at its own place: the offsets of _JOB_INFO_4 (MS-RPRN 2.2.2.6.4).</summary>
+    [Fact]
+    public void FieldsOfAJob()
+    {
+        var info = new Info(1, 108).Time(0, 80, Submitted);
+        foreach (var field in new[] { 4, 8, 12, 16, 20, 24, 28, 32, 36, 44 })
+        {
+            info.Text(0, field, $"text {field}");
+        }
+
+        foreach (var field in new[] { 0, 52, 56, 60, 64, 68, 72, 76, 96, 100, 104 })
+        {
+            info.Number(0, field, (uint)field + 1);
+        }
+
+        // The device mode and the security descriptor are not read, wherever they are.
+        info.Number(0, 40, uint.MaxValue).Number(0, 48, uint.MaxValue);
+        Assert.Equal(
+            new PrintJobDetails
+            {
+                Id = 1,
+                PrinterName = "text 4",
+                MachineName = "text 8",
+                UserName = "text 12",
+                DocumentName = "text 16",
+                NotifyName = "text 20",
+                DataType = "text 24",
+                PrintProcessor = "text 28",
+                Parameters = "text 32",
+                DriverName = "text 36",
+                StatusText = "text 44",
+                Status = (PrintJobStatus)53,
+                Priority = 57,
+                Position = 61,
+                StartTime = 65,
+                UntilTime = 69,
+                TotalPages = 73,
+                Size = 0x69_0000_004D,
+                Submitted = Submitted,
+                PrintingTime = TimeSpan.FromMilliseconds(97),
+                PagesPrinted = 101,
+            },
+            Assert.Single(PrintJobDetails.DecodeAll(info.Buffer, 1)));
+        Assert.Throws<WireFormatException>(() => PrintJobDetails.DecodeAll(new byte[107], 1));
+    }
+
     [Fact]
     public void HostileBuffers()
     {
@@ -274,6 +412,62 @@ public class PrintingTests
         Assert.EndsWith("unidrv.dll", driver.DriverPath);
         await FailsAsync(PrintError.InvalidEnvironment, () => client.GetDriversAsync("Windows ARM64"));
         Assert.Equal(Spooler.Ports, await client.GetPortsAsync());
+
+        // With more about each.
+        var details = await client.GetDriverDetailsAsync();
+        Assert.Equal(drivers.Select(d => (d.Name, d.Version)), details.Select(d => (d.Name, d.Version)));
+        Assert.All(details, d => Assert.Equal(("Contoso", new Version(1, 2, 3, 4)), (d.Provider, d.DriverVersion)));
+        await FailsAsync(PrintError.InvalidEnvironment, () => client.GetDriverDetailsAsync("Windows ARM64"));
+        var ports = await client.GetPortDetailsAsync();
+        Assert.Equal(Spooler.Ports, ports.Select(p => p.Name));
+        Assert.Equal(
+            new PrinterPort
+            {
+                Name = "10.0.0.50",
+                MonitorName = "Standard TCP/IP Port",
+                Description = "Office floor 2",
+                Types = PrinterPortTypes.Write | PrinterPortTypes.NetworkAttached,
+            },
+            ports[^1]);
+    }
+
+    [Theory]
+    [MemberData(nameof(Syntaxes))]
+    public async Task ControlsPrintersAndJobs(NdrSyntax syntax)
+    {
+        var spooler = new Spooler();
+        await using var rpc = await ConnectAsync(spooler, syntax);
+        var client = new PrintClient(rpc);
+        await using var office = await client.OpenPrinterAsync("Office", PrintAccess.PrinterAdminister);
+        var jobs = await office.GetJobDetailsAsync();
+        Assert.Equal([2u, 3u, 5u], jobs.Select(j => j.Id));
+        Assert.Equal(jobs[1], Assert.Single(await office.GetJobDetailsAsync(1, 1)));
+        Assert.Equal(jobs[1], await office.GetJobAsync(3));
+        Assert.Equal(
+            ("bob", "HP Universal Printing PCL 6", 0x1_0000_0003ul),
+            (jobs[1].UserName, jobs[1].DriverName, jobs[1].Size));
+        await FailsAsync(PrintError.InvalidParameter, () => office.GetJobAsync(99));
+
+        // A job.
+        await office.ControlJobAsync(3, PrintJobCommand.Resume);
+        Assert.Equal(PrintJobStatus.None, (await office.GetJobAsync(3)).Status);
+        await office.ControlJobAsync(3, PrintJobCommand.Pause);
+        Assert.Equal(PrintJobStatus.Paused, (await office.GetJobAsync(3)).Status);
+        await office.ControlJobAsync(3, PrintJobCommand.Delete);
+        await FailsAsync(
+            PrintError.InvalidParameter, () => office.ControlJobAsync(3, PrintJobCommand.Restart));
+        Assert.Equal([2u, 5u], (await office.GetJobsAsync()).Select(j => j.Id));
+
+        // The printer.
+        await office.ControlAsync(PrinterCommand.Pause);
+        Assert.True((await office.GetInfoAsync()).Status.HasFlag(PrinterStatus.Paused));
+        await office.ControlAsync(PrinterCommand.Resume);
+        Assert.Equal(PrinterStatus.TonerLow, (await office.GetInfoAsync()).Status);
+        await office.ControlAsync(PrinterCommand.Purge);
+        Assert.Empty(await office.GetJobsAsync());
+
+        await using var user = await client.OpenPrinterAsync("Office");
+        await FailsAsync(PrintError.AccessDenied, () => user.ControlAsync(PrinterCommand.Pause));
     }
 
     [Theory]
@@ -381,7 +575,8 @@ public class PrintingTests
                 .Serve(PrintSystem.OpenPrinter, (_, _) => (Handle, 0u))
                 .Serve(PrintSystem.ClosePrinter, (_, _) => (default(ContextHandle), 0u))
                 .Serve(PrintSystem.EnumPorts, (_, r) => (null, Next(r.BufferSize), 0u, PrintError.InsufficientBuffer))
-                .Serve(PrintSystem.GetPrinter, (_, r) => (null, Next(r.BufferSize), PrintError.InsufficientBuffer));
+                .Serve(PrintSystem.GetPrinter, (_, r) => (null, Next(r.BufferSize), PrintError.InsufficientBuffer))
+                .Serve(PrintSystem.GetJob, (_, r) => (null, Next(r.BufferSize), PrintError.InsufficientBuffer));
             await using var rpc = await TestServer.ConnectAsync(service);
             var client = new PrintClient(rpc);
             await Assert.ThrowsAsync<TException>(() => client.GetPortsAsync());
@@ -389,6 +584,9 @@ public class PrintingTests
             calls = 0;
             await using var printer = await client.OpenPrinterAsync("Office");
             await Assert.ThrowsAsync<TException>(() => printer.GetInfoAsync());
+            Assert.Equal(enumerated, calls);
+            calls = 0;
+            await Assert.ThrowsAsync<TException>(() => printer.GetJobAsync(1));
             Assert.Equal(enumerated, calls);
             return calls;
 
@@ -409,7 +607,8 @@ public class PrintingTests
             .Serve(PrintSystem.ClosePrinter, (_, _) => (default(ContextHandle), 0u))
             .Serve(PrintSystem.EnumPrinters, (_, _) => (new byte[84], 84u, uint.MaxValue, 0u))
             .Serve(PrintSystem.EnumJobs, (_, _) => (null, 0u, 1u, 0u))
-            .Serve(PrintSystem.GetPrinter, (_, _) => (null, 0u, 0u));
+            .Serve(PrintSystem.GetPrinter, (_, _) => (null, 0u, 0u))
+            .Serve(PrintSystem.GetJob, (_, _) => (null, 0u, 0u));
         await using var rpc = await TestServer.ConnectAsync(service);
         var client = new PrintClient(rpc);
         await Assert.ThrowsAsync<WireFormatException>(() => client.GetPrintersAsync());
@@ -417,6 +616,8 @@ public class PrintingTests
         await using var printer = await client.OpenPrinterAsync("Office");
         await Assert.ThrowsAsync<WireFormatException>(() => printer.GetJobsAsync());
         await Assert.ThrowsAsync<WireFormatException>(() => printer.GetInfoAsync());
+        await Assert.ThrowsAsync<WireFormatException>(() => printer.GetJobAsync(1));
+        await Assert.ThrowsAsync<WireFormatException>(() => printer.GetJobDetailsAsync());
     }
 
     /// <summary>With NTLM and packet privacy, as Windows wants.</summary>
@@ -556,19 +757,23 @@ public class PrintingTests
             Job(5, "alice", "Slides.pptx", PrintJobStatus.Spooling, 40),
         ];
 
+        private readonly HashSet<PrinterInfo> _paused = [];
         private int _nextHandle = 1;
         private uint _nextJob = 6;
 
         public Spooler() => _service = new RpcService(PrintSystem.Interface)
             .Serve(PrintSystem.EnumPrinters, (_, r) => EnumPrinters(r.Name, r.Level, r.BufferSize))
-            .Serve(PrintSystem.EnumPrinterDrivers, (_, r) => EnumDrivers(r.Environment, r.BufferSize))
-            .Serve(PrintSystem.EnumPorts, (_, r) => EnumPorts(r.BufferSize))
+            .Serve(PrintSystem.EnumPrinterDrivers, (_, r) => EnumDrivers(r.Environment, r.Level, r.BufferSize))
+            .Serve(PrintSystem.EnumPorts, (_, r) => EnumPorts(r.Level, r.BufferSize))
             .Serve(PrintSystem.OpenPrinter, (_, r) => Open(r.PrinterName ?? "", r.Access))
             .Serve(PrintSystem.GetPrinter, (_, r) => GetPrinter(r.Printer, r.Level, r.BufferSize))
             .Serve(PrintSystem.ClosePrinter, (_, handle) => Handles.Remove(handle.Uuid)
                 ? (default(ContextHandle), 0u)
                 : (handle, PrintError.InvalidHandle))
-            .Serve(PrintSystem.EnumJobs, (_, r) => EnumJobs(r.Printer, r.First, r.Count, r.BufferSize))
+            .Serve(PrintSystem.EnumJobs, (_, r) => EnumJobs(r.Printer, r.First, r.Count, r.Level, r.BufferSize))
+            .Serve(PrintSystem.GetJob, (_, r) => GetJob(r.Printer, r.JobId, r.Level, r.BufferSize))
+            .Serve(PrintSystem.SetJob, (_, r) => SetJob(r.Printer, r.JobId, r.Command))
+            .Serve(PrintSystem.SetPrinter, (_, r) => SetPrinter(r.Printer, r.Command))
             .Serve(PrintSystem.StartDocument, (_, r) => Start(r.Printer, r.Document))
             .Serve(PrintSystem.AbortPrinter, (_, handle) => Abort(handle));
 
@@ -609,7 +814,8 @@ public class PrintingTests
             return (size == 0 ? null : buffer, needed, 0);
         }
 
-        private static (byte[]? Buffer, uint Needed, uint Count, uint Error) EnumDrivers(string? environment, uint size)
+        private static (byte[]? Buffer, uint Needed, uint Count, uint Error) EnumDrivers(
+            string? environment, uint level, uint size)
         {
             var drivers = Drivers.Where(d => d.Environment == (environment ?? PrintSystem.EnvironmentX64)).ToArray();
             if (drivers.Length == 0)
@@ -617,22 +823,31 @@ public class PrintingTests
                 return (null, 0, 0, PrintError.InvalidEnvironment);
             }
 
-            var info = new Info(drivers.Length, 24);
+            var info = new Info(drivers.Length, level == 6 ? 80 : 24);
             for (var i = 0; i < drivers.Length; i++)
             {
                 info.Number(i, 0, drivers[i].Version).Text(i, 4, drivers[i].Name).Text(i, 8, drivers[i].Environment)
                     .Text(i, 12, @"C:\Windows\System32\spool\DRIVERS\3\unidrv.dll");
+                if (level == 6)
+                {
+                    info.Number(i, 56, 0x0003_0004).Number(i, 60, 0x0001_0002).Text(i, 76, "Contoso");
+                }
             }
 
             return Enumeration(info, size);
         }
 
-        private static (byte[]? Buffer, uint Needed, uint Count, uint Error) EnumPorts(uint size)
+        private static (byte[]? Buffer, uint Needed, uint Count, uint Error) EnumPorts(uint level, uint size)
         {
-            var info = new Info(Ports.Length, 4);
+            var info = new Info(Ports.Length, level == 2 ? 20 : 4);
             for (var i = 0; i < Ports.Length; i++)
             {
                 info.Text(i, 0, Ports[i]);
+            }
+
+            if (level == 2)
+            {
+                info.Text(3, 4, "Standard TCP/IP Port").Text(3, 8, "Office floor 2").Number(3, 12, 9);
             }
 
             return Enumeration(info, size);
@@ -651,10 +866,11 @@ public class PrintingTests
                     continue;
                 }
 
+                var status = printer.Status | (_paused.Contains(printer) ? PrinterStatus.Paused : 0);
                 info.Text(i, 0, Server).Text(i, 4, printer.Name).Text(i, 8, printer.ShareName)
                     .Text(i, 12, printer.PortName).Text(i, 16, printer.DriverName).Text(i, 20, printer.Comment)
                     .Text(i, 24, printer.Location).Text(i, 36, "winprint").Text(i, 40, "RAW")
-                    .Number(i, 52, (uint)printer.Attributes).Number(i, 56, 1).Number(i, 72, (uint)printer.Status)
+                    .Number(i, 52, (uint)printer.Attributes).Number(i, 56, 1).Number(i, 72, (uint)status)
                     .Number(i, 76, printer == _printers[1] ? (uint)_jobs.Count : 0);
             }
 
@@ -700,7 +916,7 @@ public class PrintingTests
         }
 
         private (byte[]? Buffer, uint Needed, uint Count, uint Error) EnumJobs(
-            ContextHandle handle, uint first, uint count, uint size)
+            ContextHandle handle, uint first, uint count, uint level, uint size)
         {
             if (Find(handle) is not { Printer: { } printer })
             {
@@ -709,16 +925,97 @@ public class PrintingTests
 
             var jobs = _jobs.Select((job, i) => (Job: job, Position: (uint)i + 1))
                 .Where(j => j.Position > first && j.Position - first <= count).ToArray();
-            var info = new Info(jobs.Length, 64);
+            return Enumeration(Describe(level, printer, jobs), size);
+        }
+
+        private static Info Describe(uint level, PrinterInfo printer, (PrintJob Job, uint Position)[] jobs)
+        {
+            var info = new Info(jobs.Length, level == 4 ? 108 : 64);
             for (var i = 0; i < jobs.Length; i++)
             {
                 var (job, position) = jobs[i];
                 info.Number(i, 0, job.Id).Text(i, 4, printer.Name).Text(i, 8, @"\\LAPTOP-7").Text(i, 12, job.UserName)
-                    .Text(i, 16, job.DocumentName).Text(i, 20, job.DataType).Number(i, 28, (uint)job.Status)
-                    .Number(i, 32, 1).Number(i, 36, position).Number(i, 40, job.TotalPages).Time(i, 48, Submitted);
+                    .Text(i, 16, job.DocumentName);
+                if (level == 4)
+                {
+                    info.Text(i, 24, job.DataType).Text(i, 36, printer.DriverName).Number(i, 52, (uint)job.Status)
+                        .Number(i, 60, position).Number(i, 76, job.Id).Time(i, 80, Submitted).Number(i, 104, 1);
+                    continue;
+                }
+
+                info.Text(i, 20, job.DataType).Number(i, 28, (uint)job.Status).Number(i, 32, 1)
+                    .Number(i, 36, position).Number(i, 40, job.TotalPages).Time(i, 48, Submitted);
             }
 
-            return Enumeration(info, size);
+            return info;
+        }
+
+        private (byte[]? Buffer, uint Needed, uint Error) GetJob(
+            ContextHandle handle, uint id, uint level, uint size)
+        {
+            if (Find(handle) is not { Printer: { } printer })
+            {
+                return (null, 0, PrintError.InvalidHandle);
+            }
+
+            var index = _jobs.FindIndex(j => j.Id == id);
+            return index < 0
+                ? (null, 0, PrintError.InvalidParameter)
+                : Sized(Describe(level, printer, [(_jobs[index], (uint)index + 1)]), size);
+        }
+
+        private uint SetJob(ContextHandle handle, uint id, PrintJobCommand command)
+        {
+            if (Find(handle) is not { Printer: not null })
+            {
+                return PrintError.InvalidHandle;
+            }
+
+            var index = _jobs.FindIndex(j => j.Id == id);
+            if (index < 0)
+            {
+                return PrintError.InvalidParameter;
+            }
+
+            if (command is PrintJobCommand.Cancel or PrintJobCommand.Delete)
+            {
+                _jobs.RemoveAt(index);
+                return 0;
+            }
+
+            _jobs[index] = _jobs[index] with
+            {
+                Status = command == PrintJobCommand.Pause ? PrintJobStatus.Paused : PrintJobStatus.None,
+            };
+            return 0;
+        }
+
+        private uint SetPrinter(ContextHandle handle, PrinterCommand command)
+        {
+            if (Find(handle) is not { Printer: { } printer } open)
+            {
+                return PrintError.InvalidHandle;
+            }
+
+            if (!open.Access.HasFlag(PrintAccess.PrinterAdminister))
+            {
+                return PrintError.AccessDenied;
+            }
+
+            switch (command)
+            {
+                case PrinterCommand.Pause:
+                    _paused.Add(printer);
+                    return 0;
+                case PrinterCommand.Resume:
+                    _paused.Remove(printer);
+                    return 0;
+                case PrinterCommand.Purge:
+                    _jobs.Clear();
+                    return 0;
+                default:
+                    return PrintError.InvalidParameter;
+            }
         }
 
         private (uint JobId, uint Error) Start(ContextHandle handle, DocumentInfo.Container container)

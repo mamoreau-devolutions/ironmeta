@@ -166,6 +166,9 @@ public static class SamStatus
 
     /// <summary>Some names or RIDs were not found.</summary>
     public const uint SomeNotMapped = 0x0000_0107;
+
+    /// <summary>Nothing follows the last account that was read.</summary>
+    public const uint NoMoreEntries = 0x8000_001A;
     public const uint AccessDenied = 0xC000_0022;
     public const uint UserExists = 0xC000_0063;
 

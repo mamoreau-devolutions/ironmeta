@@ -66,25 +66,40 @@ public sealed class PrintClient(RpcClient rpc)
 
     /// <summary>The drivers installed.</summary>
     /// <param name="environment">
-    /// The systems they are for, such as <see cref="PrintSystem.EnvironmentX64"/>; that of the server if null.
+    /// The systems they are for, such as <see cref="PrintSystem.EnvironmentX64"/>; that of the server if null. Windows
+    /// takes <c>All</c> for the drivers of every environment.
     /// </param>
     /// <param name="cancellationToken">Cancels the calls.</param>
     public async Task<IReadOnlyList<PrinterDriver>> GetDriversAsync(
         string? environment = null, CancellationToken cancellationToken = default)
     {
-        var (buffer, count) = await Rpc.EnumerateAsync(
-            PrintSystem.EnumPrinterDrivers,
-            (buffer, size) => (null, environment, 2, buffer, size),
-            cancellationToken).ConfigureAwait(false);
+        var (buffer, count) = await GetDriversAsync(environment, 2, cancellationToken).ConfigureAwait(false);
         return PrinterDriver.DecodeAll(buffer, count);
+    }
+
+    /// <summary>
+    /// The drivers installed, with their versions, dates and publishers, with the parameters of
+    /// <see cref="GetDriversAsync(string?, CancellationToken)"/>.
+    /// </summary>
+    public async Task<IReadOnlyList<PrinterDriverDetails>> GetDriverDetailsAsync(
+        string? environment = null, CancellationToken cancellationToken = default)
+    {
+        var (buffer, count) = await GetDriversAsync(environment, 6, cancellationToken).ConfigureAwait(false);
+        return PrinterDriverDetails.DecodeAll(buffer, count);
     }
 
     /// <summary>The names of the ports.</summary>
     public async Task<IReadOnlyList<string>> GetPortsAsync(CancellationToken cancellationToken = default)
     {
-        var (buffer, count) = await Rpc.EnumerateAsync(
-            PrintSystem.EnumPorts, (buffer, size) => (null, 1, buffer, size), cancellationToken).ConfigureAwait(false);
+        var (buffer, count) = await GetPortsAsync(1, cancellationToken).ConfigureAwait(false);
         return PrintSystem.DecodePorts(buffer, count);
+    }
+
+    /// <summary>The ports, with their monitors and descriptions.</summary>
+    public async Task<IReadOnlyList<PrinterPort>> GetPortDetailsAsync(CancellationToken cancellationToken = default)
+    {
+        var (buffer, count) = await GetPortsAsync(2, cancellationToken).ConfigureAwait(false);
+        return PrinterPort.DecodeAll(buffer, count);
     }
 
     /// <summary>Opens a printer, or the print server itself.</summary>
@@ -105,6 +120,17 @@ public sealed class PrintClient(RpcClient rpc)
         RpcException.ThrowIfFailed(PrintSystem.OpenPrinter.Name, error);
         return new RemotePrinter(Rpc, handle);
     }
+
+    private Task<(byte[] Buffer, uint Count)> GetDriversAsync(
+        string? environment, uint level, CancellationToken cancellationToken) =>
+        Rpc.EnumerateAsync(
+            PrintSystem.EnumPrinterDrivers,
+            (buffer, size) => (null, environment, level, buffer, size),
+            cancellationToken);
+
+    private Task<(byte[] Buffer, uint Count)> GetPortsAsync(uint level, CancellationToken cancellationToken) =>
+        Rpc.EnumerateAsync(
+            PrintSystem.EnumPorts, (buffer, size) => (null, level, buffer, size), cancellationToken);
 }
 
 /// <summary>
@@ -135,21 +161,9 @@ public sealed class RemotePrinter : IAsyncDisposable
         PrinterInfo.DecodeAll(await GetInfoAsync(2, cancellationToken).ConfigureAwait(false), 1)[0];
 
     /// <summary>The buffer of <c>RpcGetPrinter</c> at any level (MS-RPRN 2.2.2.9).</summary>
-    public async Task<byte[]> GetInfoAsync(uint level, CancellationToken cancellationToken = default)
-    {
-        var size = 0u;
-        for (var attempt = 1; ; attempt++)
-        {
-            var (buffer, needed, error) = await Rpc.CallAsync(
-                PrintSystem.GetPrinter,
-                (Handle, level, PrintBuffers.Create(size), size),
-                cancellationToken).ConfigureAwait(false);
-            if (!PrintBuffers.Grow(PrintSystem.GetPrinter.Name, error, needed, attempt, ref size))
-            {
-                return buffer ?? [];
-            }
-        }
-    }
+    public Task<byte[]> GetInfoAsync(uint level, CancellationToken cancellationToken = default) =>
+        Rpc.QueryAsync(
+            PrintSystem.GetPrinter, (buffer, size) => (Handle, level, buffer, size), cancellationToken);
 
     /// <summary>The jobs in the queue.</summary>
     /// <param name="first">The position of the first one to return, from 0.</param>
@@ -158,11 +172,54 @@ public sealed class RemotePrinter : IAsyncDisposable
     public async Task<IReadOnlyList<PrintJob>> GetJobsAsync(
         uint first = 0, uint count = uint.MaxValue, CancellationToken cancellationToken = default)
     {
-        var (buffer, returned) = await Rpc.EnumerateAsync(
-            PrintSystem.EnumJobs,
-            (buffer, size) => (Handle, first, count, 1u, buffer, size),
-            cancellationToken).ConfigureAwait(false);
+        var (buffer, returned) = await GetJobsAsync(first, count, 1, cancellationToken).ConfigureAwait(false);
         return PrintJob.DecodeAll(buffer, returned);
+    }
+
+    /// <summary>
+    /// The jobs in the queue, with their sizes and how they are printed, with the parameters of
+    /// <see cref="GetJobsAsync(uint, uint, CancellationToken)"/>.
+    /// </summary>
+    public async Task<IReadOnlyList<PrintJobDetails>> GetJobDetailsAsync(
+        uint first = 0, uint count = uint.MaxValue, CancellationToken cancellationToken = default)
+    {
+        var (buffer, returned) = await GetJobsAsync(first, count, PrintJobDetails.Level, cancellationToken)
+            .ConfigureAwait(false);
+        return PrintJobDetails.DecodeAll(buffer, returned);
+    }
+
+    /// <summary>
+    /// One job. It fails with <see cref="PrintError.InvalidParameter"/> when the job is no longer in the queue.
+    /// </summary>
+    public async Task<PrintJobDetails> GetJobAsync(uint jobId, CancellationToken cancellationToken = default)
+    {
+        var buffer = await Rpc.QueryAsync(
+            PrintSystem.GetJob,
+            (buffer, size) => (Handle, jobId, PrintJobDetails.Level, buffer, size),
+            cancellationToken).ConfigureAwait(false);
+        return PrintJobDetails.DecodeAll(buffer, 1)[0];
+    }
+
+    /// <summary>
+    /// Pauses, resumes, deletes or restarts a job. Users may do it with their own jobs; with those of others, only who
+    /// manages the documents of the printer.
+    /// </summary>
+    public async Task ControlJobAsync(
+        uint jobId, PrintJobCommand command, CancellationToken cancellationToken = default)
+    {
+        var request = new SetJobRequest { Printer = Handle, JobId = jobId, Command = command };
+        var error = await Rpc.CallAsync(PrintSystem.SetJob, request, cancellationToken).ConfigureAwait(false);
+        RpcException.ThrowIfFailed(PrintSystem.SetJob.Name, error);
+    }
+
+    /// <summary>
+    /// Pauses or resumes the printer, or deletes all its jobs. It takes <see cref="PrintAccess.PrinterAdminister"/>.
+    /// </summary>
+    public async Task ControlAsync(PrinterCommand command, CancellationToken cancellationToken = default)
+    {
+        var request = new SetPrinterRequest { Printer = Handle, Command = command };
+        var error = await Rpc.CallAsync(PrintSystem.SetPrinter, request, cancellationToken).ConfigureAwait(false);
+        RpcException.ThrowIfFailed(PrintSystem.SetPrinter.Name, error);
     }
 
     /// <summary>
@@ -195,6 +252,13 @@ public sealed class RemotePrinter : IAsyncDisposable
             await Rpc.CloseAsync(PrintSystem.ClosePrinter, _handle).ConfigureAwait(false);
         }
     }
+
+    private Task<(byte[] Buffer, uint Count)> GetJobsAsync(
+        uint first, uint count, uint level, CancellationToken cancellationToken) =>
+        Rpc.EnumerateAsync(
+            PrintSystem.EnumJobs,
+            (buffer, size) => (Handle, first, count, level, buffer, size),
+            cancellationToken);
 }
 
 /// <summary>The buffers of the queries: a first call without one asks for the size.</summary>
@@ -216,6 +280,25 @@ internal static class PrintBuffers
 
         RpcException.ThrowIfFailed(operation, error);
         return false;
+    }
+
+    /// <summary>The buffer of a query for one structure.</summary>
+    public static async Task<byte[]> QueryAsync<TRequest>(
+        this RpcClient rpc,
+        RpcOperation<TRequest, (byte[]? Buffer, uint Needed, uint Error)> operation,
+        Func<byte[]?, uint, TRequest> request,
+        CancellationToken cancellationToken)
+    {
+        var size = 0u;
+        for (var attempt = 1; ; attempt++)
+        {
+            var (buffer, needed, error) = await rpc
+                .CallAsync(operation, request(Create(size), size), cancellationToken).ConfigureAwait(false);
+            if (!Grow(operation.Name, error, needed, attempt, ref size))
+            {
+                return buffer ?? [];
+            }
+        }
     }
 
     public static async Task<(byte[] Buffer, uint Count)> EnumerateAsync<TRequest>(

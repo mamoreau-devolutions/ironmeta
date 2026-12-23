@@ -4,6 +4,8 @@ using Devolutions.IronMeta.Security;
 using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.Interfaces;
 using Devolutions.IronMsrpc.Interfaces.EventLog;
+using Devolutions.IronMsrpc.Interfaces.GroupKeys;
+using Devolutions.IronMsrpc.Interfaces.Printing;
 using Devolutions.IronMsrpc.Interfaces.Registry;
 using Devolutions.IronMsrpc.Interfaces.RemoteShutdown;
 using Devolutions.IronMsrpc.Interfaces.Services;
@@ -27,6 +29,8 @@ public class InterfaceOperationsTests
         (ServerService.Operations, [typeof(ServerService)]),
         (EventLogService.Operations, [typeof(EventLogService)]),
         (WindowsEventService.Operations, [typeof(WindowsEventService)]),
+        (PrintSystem.Operations, [typeof(PrintSystem)]),
+        (GroupKeyDistribution.Operations, [typeof(GroupKeyDistribution)]),
     ];
 
     /// <summary>Each operation that is described here is either one that reads or one that acts.</summary>
@@ -63,7 +67,7 @@ public class InterfaceOperationsTests
         {
             var service = new Recorder(operations.Interface);
             await using var rpc = await ConnectAsync(service, operations, terminates);
-            for (ushort opnum = 0; opnum < 70; opnum++)
+            for (ushort opnum = 0; opnum < 130; opnum++)
             {
                 if (operations.Reading.Contains(opnum))
                 {

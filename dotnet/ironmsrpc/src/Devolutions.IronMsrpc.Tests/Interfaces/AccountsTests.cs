@@ -259,9 +259,10 @@ public class AccountsTests
             Sam.QueryInformationDomain2.Opnum,
             Sam.QueryInformationGroup.Opnum,
             Sam.QueryInformationAlias.Opnum,
+            Sam.QueryDisplayInformation3.Opnum,
         ];
         Assert.Equal(
-            [0, 1, 5, 6, 7, 11, 13, 15, 17, 18, 34, 39, 16, 19, 25, 27, 33, 47, 46, 20, 28],
+            [0, 1, 5, 6, 7, 11, 13, 15, 17, 18, 34, 39, 16, 19, 25, 27, 33, 47, 46, 20, 28, 51],
             reading.Select(o => (int)o));
         Assert.All(reading, o => Assert.Contains(o, Sam.ReadOnlyOpnums));
 

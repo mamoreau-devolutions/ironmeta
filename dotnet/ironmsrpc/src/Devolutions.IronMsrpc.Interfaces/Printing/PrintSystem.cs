@@ -74,6 +74,83 @@ public abstract record DocumentInfo
     }
 }
 
+/// <summary>A <see cref="PrintSystem.SetJob"/> that only gives a command, and changes no settings of the job.</summary>
+public sealed class SetJobRequest
+{
+    internal static readonly NdrParameters<SetJobRequest> Ndr = ParametersOf<SetJobRequest>()
+        .With(ContextHandle.Ndr, r => r.Printer, (r, v) => r.Printer = v)
+        .With(U32, r => r.JobId, (r, v) => r.JobId = v)
+        .With(PrinterSettings.NullPointer, _ => null, (_, _) => { })
+        .With(U32, r => (uint)r.Command, (r, v) => r.Command = (PrintJobCommand)v);
+
+    public ContextHandle Printer { get; set; }
+
+    public uint JobId { get; set; }
+
+    public PrintJobCommand Command { get; set; }
+}
+
+/// <summary>
+/// A <see cref="PrintSystem.SetPrinter"/> that only gives a command, and changes no settings of the printer.
+/// </summary>
+public sealed class SetPrinterRequest
+{
+    // SECURITY_CONTAINER, after DEVMODE_CONTAINER, has the same layout.
+    internal static readonly NdrParameters<SetPrinterRequest> Ndr = ParametersOf<SetPrinterRequest>()
+        .With(ContextHandle.Ndr, r => r.Printer, (r, v) => r.Printer = v)
+        .With(PrinterSettings.Ndr, _ => new PrinterSettings.Container(), (_, _) => { })
+        .With(DeviceModeContainer.Ndr, _ => new DeviceModeContainer(), (_, _) => { })
+        .With(DeviceModeContainer.Ndr, _ => new DeviceModeContainer(), (_, _) => { })
+        .With(U32, r => (uint)r.Command, (r, v) => r.Command = (PrinterCommand)v);
+
+    public ContextHandle Printer { get; set; }
+
+    public PrinterCommand Command { get; set; }
+}
+
+/// <summary>
+/// The union of <c>PRINTER_CONTAINER</c> (MS-RPRN 2.2.1.2.9), with the only level that a command goes with, 0, and no
+/// settings.
+/// </summary>
+internal abstract record PrinterSettings
+{
+    /// <summary>A pointer that is always null, to settings that are not described.</summary>
+    public static readonly NdrType<uint?> NullPointer = Map(
+        UniqueValue(U32),
+        (uint? _) => null,
+        v => v is null ? v : throw new WireFormatException("the settings of a job or of a printer are not described"));
+
+    private static readonly NdrUnion<PrinterSettings> Arms = Union<PrinterSettings>(NdrDiscriminant.UInt32)
+        .Arm<None, uint?>(0, NullPointer, _ => null, _ => new None());
+
+    /// <summary><c>PRINTER_CONTAINER</c>: the level, then the union that it selects.</summary>
+    public static readonly NdrType<Container> Ndr = Struct<Container>()
+        .Field(
+            U32,
+            _ => 0u,
+            (_, v) =>
+            {
+                if (v != 0)
+                {
+                    throw new WireFormatException($"PRINTER_CONTAINER: level {v} is not described");
+                }
+            })
+        .Field(Arms, c => c.Settings, (c, v) => c.Settings = v);
+
+    private PrinterSettings()
+    {
+    }
+
+    /// <summary>A null <c>PRINTER_INFO_STRESS</c>.</summary>
+    public sealed record None : PrinterSettings;
+
+    /// <summary>The structure around the union.</summary>
+    public sealed class Container
+    {
+        public PrinterSettings Settings { get; set; } = new None();
+    }
+}
+
 /// <summary>
 /// The operations of the print spooler, <c>winspool</c> (MS-RPRN 3.1.4). They return a Win32 error
 /// (<see cref="PrintError"/>).
@@ -121,7 +198,25 @@ public static class PrintSystem
             Parameters(Unique(WideString), Unique(WideString), DeviceModeContainer.Ndr, U32),
             Parameters(ContextHandle.Ndr, U32));
 
-    /// <summary><c>RpcEnumJobs</c>: a buffer for <see cref="PrintJob.DecodeAll"/> at level 1.</summary>
+    /// <summary><c>RpcSetJob</c>: gives a command about a job.</summary>
+    public static readonly RpcOperation<SetJobRequest, uint> SetJob =
+        new(Interface, 2, "RpcSetJob", SetJobRequest.Ndr, Parameters(U32));
+
+    /// <summary><c>RpcGetJob</c>: at level 4, a buffer for <see cref="PrintJobDetails.DecodeAll"/>.</summary>
+    public static readonly RpcOperation<
+        (ContextHandle Printer, uint JobId, uint Level, byte[]? Buffer, uint BufferSize),
+        (byte[]? Buffer, uint Needed, uint Error)> GetJob =
+        new(
+            Interface,
+            3,
+            "RpcGetJob",
+            Parameters(ContextHandle.Ndr, U32, U32, Unique(ConformantBytes), U32),
+            Parameters(Unique(ConformantBytes), U32, U32));
+
+    /// <summary>
+    /// <c>RpcEnumJobs</c>: a buffer for <see cref="PrintJob.DecodeAll"/> at level 1 and
+    /// <see cref="PrintJobDetails.DecodeAll"/> at level 4.
+    /// </summary>
     public static readonly RpcOperation<
         (ContextHandle Printer, uint First, uint Count, uint Level, byte[]? Buffer, uint BufferSize),
         (byte[]? Buffer, uint Needed, uint Count, uint Error)> EnumJobs =
@@ -131,6 +226,10 @@ public static class PrintSystem
             "RpcEnumJobs",
             Parameters(ContextHandle.Ndr, U32, U32, U32, Unique(ConformantBytes), U32),
             Parameters(Unique(ConformantBytes), U32, U32, U32));
+
+    /// <summary><c>RpcSetPrinter</c>: gives a command about a printer.</summary>
+    public static readonly RpcOperation<SetPrinterRequest, uint> SetPrinter =
+        new(Interface, 7, "RpcSetPrinter", SetPrinterRequest.Ndr, Parameters(U32));
 
     /// <summary><c>RpcGetPrinter</c>: at level 2, a buffer for <see cref="PrinterInfo.DecodeAll"/>.</summary>
     public static readonly RpcOperation<
@@ -144,7 +243,8 @@ public static class PrintSystem
             Parameters(Unique(ConformantBytes), U32, U32));
 
     /// <summary>
-    /// <c>RpcEnumPrinterDrivers</c>: a buffer for <see cref="PrinterDriver.DecodeAll"/> at level 2.
+    /// <c>RpcEnumPrinterDrivers</c>: a buffer for <see cref="PrinterDriver.DecodeAll"/> at level 2 and
+    /// <see cref="PrinterDriverDetails.DecodeAll"/> at level 6.
     /// </summary>
     public static readonly RpcOperation<
         (string? ServerName, string? Environment, uint Level, byte[]? Buffer, uint BufferSize),
@@ -173,7 +273,10 @@ public static class PrintSystem
     public static readonly RpcOperation<ContextHandle, (ContextHandle Printer, uint Error)> ClosePrinter =
         new(Interface, 29, "RpcClosePrinter", Parameters(ContextHandle.Ndr), Parameters(ContextHandle.Ndr, U32));
 
-    /// <summary><c>RpcEnumPorts</c>: at level 1, a buffer of names.</summary>
+    /// <summary>
+    /// <c>RpcEnumPorts</c>: a buffer for <see cref="DecodePorts"/> at level 1 and <see cref="PrinterPort.DecodeAll"/>
+    /// at level 2.
+    /// </summary>
     public static readonly RpcOperation<
         (string? ServerName, uint Level, byte[]? Buffer, uint BufferSize),
         (byte[]? Buffer, uint Needed, uint Count, uint Error)> EnumPorts =
@@ -183,6 +286,109 @@ public static class PrintSystem
             "RpcEnumPorts",
             Parameters(Unique(WideString), U32, Unique(ConformantBytes), U32),
             Parameters(Unique(ConformantBytes), U32, U32, U32));
+
+    /// <summary>
+    /// What reads and what acts, for the rules of a proxy. Those that this class does not describe are there by their
+    /// number.
+    /// </summary>
+    /// <remarks>
+    /// The change notifications act: they have the server connect to a computer that the client names, which can be
+    /// used to steal the authentication of the server.
+    /// </remarks>
+    public static InterfaceOperations Operations { get; } = new(
+        Interface,
+        [
+            EnumPrinters.Opnum,
+            OpenPrinter.Opnum,
+            GetJob.Opnum,
+            EnumJobs.Opnum,
+            GetPrinter.Opnum,
+            EnumPrinterDrivers.Opnum,
+            11, // RpcGetPrinterDriver
+            12, // RpcGetPrinterDriverDirectory
+            15, // RpcEnumPrintProcessors
+            16, // RpcGetPrintProcessorDirectory
+            26, // RpcGetPrinterData
+            28, // RpcWaitForPrinterChange
+            ClosePrinter.Opnum,
+            32, // RpcGetForm
+            34, // RpcEnumForms
+            EnumPorts.Opnum,
+            36, // RpcEnumMonitors
+            40, // RpcCreatePrinterIC
+            42, // RpcDeletePrinterIC
+            51, // RpcEnumPrintProcessorDatatypes
+            53, // RpcGetPrinterDriver2
+            69, // RpcOpenPrinterEx
+            72, // RpcEnumPrinterData
+            78, // RpcGetPrinterDataEx
+            79, // RpcEnumPrinterDataEx
+            80, // RpcEnumPrinterKey
+            87, // RpcEnumPerMachineConnections
+            102, // RpcGetCorePrinterDrivers
+            104, // RpcGetPrinterDriverPackagePath
+            110, // RpcGetJobNamedPropertyValue
+            113, // RpcEnumJobNamedProperties
+            120, // RpcIppGetJobAttributes
+            122, // RpcIppGetPrinterAttributes
+        ],
+        [
+            SetJob.Opnum,
+            5, // RpcAddPrinter
+            6, // RpcDeletePrinter
+            SetPrinter.Opnum,
+            9, // RpcAddPrinterDriver
+            13, // RpcDeletePrinterDriver
+            14, // RpcAddPrintProcessor
+            StartDocument.Opnum,
+            18, // RpcStartPagePrinter
+            19, // RpcWritePrinter
+            20, // RpcEndPagePrinter
+            AbortPrinter.Opnum,
+            22, // RpcReadPrinter, which gives the contents of the documents
+            23, // RpcEndDocPrinter
+            24, // RpcAddJob
+            25, // RpcScheduleJob
+            27, // RpcSetPrinterData
+            30, // RpcAddForm
+            31, // RpcDeleteForm
+            33, // RpcSetForm
+            39, // RpcDeletePort
+            41, // RpcPlayGdiScriptOnPrinterIC
+            46, // RpcAddMonitor
+            47, // RpcDeleteMonitor
+            48, // RpcDeletePrintProcessor
+            52, // RpcResetPrinter
+            56, // RpcFindClosePrinterChangeNotification
+            58, // RpcReplyOpenPrinter
+            59, // RpcRouterReplyPrinter
+            60, // RpcReplyClosePrinter
+            61, // RpcAddPortEx
+            62, // RpcRemoteFindFirstPrinterChangeNotification
+            65, // RpcRemoteFindFirstPrinterChangeNotificationEx
+            66, // RpcRouterReplyPrinterEx
+            67, // RpcRouterRefreshPrinterChangeNotification
+            70, // RpcAddPrinterEx
+            71, // RpcSetPort
+            73, // RpcDeletePrinterData
+            77, // RpcSetPrinterDataEx
+            81, // RpcDeletePrinterDataEx
+            82, // RpcDeletePrinterKey
+            84, // RpcDeletePrinterDriverEx
+            85, // RpcAddPerMachineConnection
+            86, // RpcDeletePerMachineConnection
+            88, // RpcXcvData
+            89, // RpcAddPrinterDriverEx
+            96, // RpcFlushPrinter
+            97, // RpcSendRecvBidiData
+            111, // RpcSetJobNamedProperty
+            112, // RpcDeleteJobNamedProperty
+            116, // RpcLogJobInfoForBranchOffice
+            117, // RpcRegeneratePrintDeviceCapabilities
+            119, // RpcIppCreateJobOnPrinter
+            121, // RpcIppSetJobAttributes
+            123, // RpcIppSetPrinterAttributes
+        ]);
 
     /// <summary>Decodes the buffer of <see cref="EnumPorts"/> at level 1 (<c>_PORT_INFO_1</c>).</summary>
     public static IReadOnlyList<string> DecodePorts(byte[] buffer, uint count) =>

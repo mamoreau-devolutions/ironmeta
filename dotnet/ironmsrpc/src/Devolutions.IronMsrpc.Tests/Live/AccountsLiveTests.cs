@@ -1,6 +1,8 @@
 using Devolutions.IronMeta.Security;
 using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.Interfaces.Accounts;
+using Devolutions.IronMsrpc.Interfaces.SecurityPolicy;
+using Devolutions.IronMsrpc.Pdu;
 
 namespace Devolutions.IronMsrpc.Tests.Live;
 
@@ -101,5 +103,61 @@ public class AccountsLiveTests
         // Disposing a handle does not say whether the server closed it.
         var (closed, status) = await rpc.CallAsync(SecurityAccountManager.CloseHandle, alias.Value);
         Assert.Equal((true, 0u), (closed.IsNull, status));
+    }
+
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Ntlm)]
+    [InlineData(SecurityPackage.Kerberos)]
+    public async Task FindsAccounts(SecurityPackage package)
+    {
+        await using var rpc = await LiveServer.ConnectPipeAsync(
+            SecurityAccountManager.Pipe, SecurityAccountManager.Interface, AuthLevel.PacketPrivacy, package);
+        var sam = new SamClient(rpc);
+        await using var server = await sam.OpenServerAsync();
+        var name = (await sam.GetDomainsAsync(server)).First(d => d != "Builtin");
+        var sid = await sam.LookupDomainAsync(server, name);
+        await using var domain = await sam.OpenDomainAsync(server, sid, DomainAccess.ListAccounts);
+
+        // The display information has the same users and groups as the enumerations, whatever the pages.
+        var users = new List<uint>();
+        await foreach (var user in sam.GetDisplayUsersAsync(domain))
+        {
+            Assert.True(user.AccountControl.HasFlag(UserAccountControl.NormalAccount));
+            users.Add(user.Rid);
+        }
+
+        var normal = await sam.GetUsersAsync(domain, UserAccountControl.NormalAccount);
+        Assert.Equal(normal.Select(u => u.Rid).Order(), users.Order());
+        var groups = new List<uint>();
+        await foreach (var group in sam.GetDisplayGroupsAsync(domain))
+        {
+            groups.Add(group.Rid);
+        }
+
+        Assert.Equal((await sam.GetGroupsAsync(domain)).Select(g => g.Rid).Order(), groups.Order());
+
+        // By SID, by a part of the name, and in Builtin.
+        var administratorSid = sid.WithRid(WellKnownRid.Administrator);
+        var bySid = await sam.FindAccountsAsync(administratorSid.ToString());
+        Assert.Empty(bySid.Failures);
+        var administrator = Assert.Single(bySid.Accounts);
+        Assert.Equal((administratorSid, SidNameUse.User), (administrator.Sid, administrator.Kind));
+        Assert.NotNull(administrator.IsDisabled);
+        var byName = await sam.FindAccountsAsync(
+            $@"{name}\{administrator.Name[1..].ToUpperInvariant()}", AccountKinds.Users);
+        Assert.Empty(byName.Failures);
+        Assert.Contains(administrator, byName.Accounts);
+        var aliases = await sam.FindAccountsAsync(@"BUILTIN\", AccountKinds.Aliases);
+        Assert.Empty(aliases.Failures);
+        Assert.Contains(aliases.Accounts, a => a.Sid.ToString() == "S-1-5-32-544" && a.Description is not null);
+        Assert.True((await sam.FindAccountsAsync("", limit: 1)).HasMore);
+
+        // Everyone is of no domain of the server: with MS-LSAT only.
+        Assert.Single((await sam.FindAccountsAsync("S-1-1-0")).Failures);
+        await using var lsa = await LiveServer.ConnectPipeAsync(
+            LocalSecurityAuthority.Pipe, LocalSecurityAuthority.Interface, AuthLevel.PacketPrivacy, package);
+        var everyone = await sam.FindAccountsAsync("S-1-1-0", policy: new LsaClient(lsa));
+        Assert.Empty(everyone.Failures);
+        Assert.Equal(SidNameUse.WellKnownGroup, Assert.Single(everyone.Accounts).Kind);
     }
 }

@@ -257,6 +257,21 @@ public static class SecurityAccountManager
             Parameters(ContextHandle.Ndr, UnicodeString, U32, U32),
             Parameters(ContextHandle.Ndr, U32, U32, U32));
 
+    /// <summary>
+    /// <c>SamrQueryDisplayInformation3</c>: accounts in the order of their names, after the one with that index. The
+    /// server estimates both totals, which are in bytes. The status is <see cref="SamStatus.MoreEntries"/> when others
+    /// follow.
+    /// </summary>
+    public static readonly RpcOperation<
+        (ContextHandle Domain, ushort Class, uint Index, uint EntryCount, uint PreferredLength),
+        (uint TotalAvailable, uint TotalReturned, DisplayInfoBuffer Buffer, uint Status)> QueryDisplayInformation3 =
+        new(
+            Interface,
+            51,
+            "SamrQueryDisplayInformation3",
+            Parameters(ContextHandle.Ndr, Enum16, U32, U32, U32),
+            Parameters(U32, U32, DisplayInfoBuffer.Ndr, U32));
+
     /// <summary><c>SamrSetInformationUser2</c>. The class is the discriminant of the buffer.</summary>
     public static readonly RpcOperation<
         (ContextHandle User, ushort Class, UserInfoBuffer Buffer), uint> SetInformationUser2 =

@@ -1,6 +1,8 @@
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMsrpc.Connector;
+using Devolutions.IronMsrpc.Interfaces.SecurityPolicy;
 using Devolutions.IronMsrpc.Ndr;
 using static Devolutions.IronMsrpc.Interfaces.Accounts.SecurityAccountManager;
 
@@ -17,6 +19,12 @@ public sealed class SamClient(RpcClient rpc)
 {
     /// <summary>How many bytes a page of an enumeration should have.</summary>
     private const uint PreferredLength = 0x1_0000;
+
+    /// <summary>How many accounts a page of display information may have.</summary>
+    private const uint DisplayPage = 1000;
+
+    /// <summary>Far more pages than a server has: one that sends more would never stop.</summary>
+    private const int MaxDisplayPages = 1 << 20;
 
     public RpcClient Rpc { get; } = rpc ?? throw new ArgumentNullException(nameof(rpc));
 
@@ -88,6 +96,67 @@ public sealed class SamClient(RpcClient rpc)
     public Task<IReadOnlyList<SamEntry>> GetAliasesAsync(
         SamHandle domain, CancellationToken cancellationToken = default) =>
         EnumerateAsync(EnumerateAliasesInDomain, domain, cancellationToken);
+
+    /// <summary>
+    /// The users of a domain with their full names and descriptions, by name and without the accounts of computers,
+    /// with <see cref="DomainAccess.ListAccounts"/>. The pages are read as the loop goes on.
+    /// </summary>
+    public IAsyncEnumerable<DisplayUser> GetDisplayUsersAsync(
+        SamHandle domain, CancellationToken cancellationToken = default) =>
+        EnumerateDisplayAsync(
+            domain,
+            DisplayInfoBuffer.UsersClass,
+            buffer => (buffer as DisplayInfoBuffer.Users)?.Entries,
+            user => user.Index,
+            cancellationToken);
+
+    /// <summary>
+    /// The (global) groups of a domain with their descriptions, by name, with
+    /// <see cref="DomainAccess.ListAccounts"/>. The pages are read as the loop goes on.
+    /// </summary>
+    public IAsyncEnumerable<DisplayGroup> GetDisplayGroupsAsync(
+        SamHandle domain, CancellationToken cancellationToken = default) =>
+        EnumerateDisplayAsync(
+            domain,
+            DisplayInfoBuffer.GroupsClass,
+            buffer => (buffer as DisplayInfoBuffer.Groups)?.Entries,
+            group => group.Index,
+            cancellationToken);
+
+    /// <summary>
+    /// Finds the accounts of the server, in its account domain and in <c>Builtin</c>, by a part of their names.
+    /// </summary>
+    /// <remarks>
+    /// This is for the accounts of one computer: it reads all the names. A domain with many accounts is for LDAP.
+    /// <para>
+    /// Accounts of computers are left out. What the server refuses to a caller is in
+    /// <see cref="AccountSearch.Failures"/>, next to what was found; only a server that does not even name its domains
+    /// is an error.
+    /// </para>
+    /// </remarks>
+    /// <param name="text">
+    /// A part of the name or of the full name, in any case; empty for every account. <c>DOMAIN\part</c> looks in that
+    /// domain of the server only. A SID, or <c>DOMAIN\name</c> with a domain that is not of the server, finds that
+    /// one account.
+    /// </param>
+    /// <param name="kinds">What to look for.</param>
+    /// <param name="limit">The most accounts to return.</param>
+    /// <param name="policy">
+    /// A client of MS-LSAT on the same server, on a connection of its own, for the SIDs and the names of other domains.
+    /// Without it they are a failure.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the calls.</param>
+    public Task<AccountSearch> FindAccountsAsync(
+        string text,
+        AccountKinds kinds = AccountKinds.All,
+        int limit = 100,
+        LsaClient? policy = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
+        return new AccountFinder(this, policy, kinds, limit).FindAsync(text.Trim(), cancellationToken);
+    }
 
     /// <summary>
     /// Finds accounts by name, with <see cref="DomainAccess.Lookup"/>: one result for each name, in order.
@@ -483,6 +552,57 @@ public sealed class SamClient(RpcClient rpc)
             }
 
             context = page.Context;
+        }
+    }
+
+    /// <summary>
+    /// All the accounts, page by page. Each page starts after the index of the last account of the one before.
+    /// </summary>
+    private async IAsyncEnumerable<T> EnumerateDisplayAsync<T>(
+        SamHandle domain,
+        ushort level,
+        Func<DisplayInfoBuffer, T[]?> getEntries,
+        Func<T, uint> getIndex,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(domain);
+        var index = 0u;
+        for (var count = 1; ; count++)
+        {
+            var (_, _, buffer, status) = await Rpc.CallAsync(
+                QueryDisplayInformation3,
+                (domain.Value, level, index, DisplayPage, PreferredLength),
+                cancellationToken).ConfigureAwait(false);
+            if (status == SamStatus.NoMoreEntries)
+            {
+                yield break;
+            }
+
+            if (status != SamStatus.MoreEntries)
+            {
+                RpcException.ThrowIfFailed(QueryDisplayInformation3.Name, status);
+            }
+
+            var entries = getEntries(buffer)
+                ?? throw new WireFormatException($"{QueryDisplayInformation3.Name} returned another kind of account");
+            foreach (var entry in entries)
+            {
+                yield return entry;
+            }
+
+            if (status == 0)
+            {
+                yield break;
+            }
+
+            // Without entries or a new index, the server would send the same page for ever.
+            var next = entries.Length > 0 ? getIndex(entries[^1]) : index;
+            if (next == index || count == MaxDisplayPages)
+            {
+                RpcException.ThrowIfFailed(QueryDisplayInformation3.Name, status);
+            }
+
+            index = next;
         }
     }
 

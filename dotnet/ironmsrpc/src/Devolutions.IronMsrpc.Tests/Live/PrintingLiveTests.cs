@@ -6,7 +6,7 @@ namespace Devolutions.IronMsrpc.Tests.Live;
 
 /// <summary>
 /// Over TCP, on a server whose spooler listens. They read; the one that starts a document does it only on the printer
-/// of the Rust test, <c>ironmsrpc-test</c>, and aborts it.
+/// of the Rust test, <c>ironmsrpc-test</c>, pauses and resumes that document only, and aborts it.
 /// </summary>
 public class PrintingLiveTests
 {
@@ -27,6 +27,12 @@ public class PrintingLiveTests
         var ports = await client.GetPortsAsync();
         Assert.All(drivers, d => Assert.NotNull(d.Environment));
         Assert.All(drivers, d => Assert.NotNull(d.DriverPath));
+        var details = await client.GetDriverDetailsAsync();
+        Assert.Equal(drivers.Select(d => (d.Name, d.Version)), details.Select(d => (d.Name, d.Version)));
+        Assert.Contains(details, d => d.Date is not null && d.DriverVersion.Major > 0 && d.Provider is not null);
+        var portDetails = await client.GetPortDetailsAsync();
+        Assert.Equal(ports, portDetails.Select(p => p.Name));
+        Assert.Contains(portDetails, p => p.MonitorName is not null);
         foreach (var printer in printers)
         {
             Assert.Contains(drivers, d => d.Name == printer.DriverName);
@@ -60,6 +66,15 @@ public class PrintingLiveTests
             var job = Assert.Single(await printer.GetJobsAsync(), j => j.Id == id);
             Assert.Equal((name, TestPrinter), (job.DocumentName, job.PrinterName));
             Assert.InRange(job.Submitted!.Value, DateTime.UtcNow.AddHours(-1), DateTime.UtcNow.AddHours(1));
+
+            // The same job at level 4, alone and in the list, then paused and resumed.
+            var details = await printer.GetJobAsync(id);
+            Assert.Equal((id, name, job.Submitted), (details.Id, details.DocumentName, details.Submitted));
+            Assert.Single(await printer.GetJobDetailsAsync(), j => j.Id == id && j.DocumentName == name);
+            await printer.ControlJobAsync(id, PrintJobCommand.Pause);
+            Assert.True((await printer.GetJobAsync(id)).Status.HasFlag(PrintJobStatus.Paused));
+            await printer.ControlJobAsync(id, PrintJobCommand.Resume);
+            Assert.False((await printer.GetJobAsync(id)).Status.HasFlag(PrintJobStatus.Paused));
         }
         finally
         {

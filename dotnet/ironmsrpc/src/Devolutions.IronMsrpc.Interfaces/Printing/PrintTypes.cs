@@ -134,6 +134,52 @@ public enum PrintJobStatus : uint
     Complete = 0x1000,
 }
 
+/// <summary>What to do with a job (<c>JOB_CONTROL_*</c>, MS-RPRN 2.2.4.6).</summary>
+public enum PrintJobCommand : uint
+{
+    Pause = 1,
+    Resume = 2,
+
+    /// <summary>The older name of <see cref="Delete"/>, which does the same.</summary>
+    Cancel = 3,
+
+    /// <summary>Print it again from the start.</summary>
+    Restart = 4,
+    Delete = 5,
+
+    /// <summary>Keep it in the queue once printed.</summary>
+    Retain = 8,
+
+    /// <summary>End what <see cref="Retain"/> did.</summary>
+    Release = 9,
+}
+
+/// <summary>What to do with a printer (<c>PRINTER_CONTROL_*</c>, MS-RPRN 3.1.4.2.5).</summary>
+public enum PrinterCommand : uint
+{
+    /// <summary>Print no more. The queue still takes jobs.</summary>
+    Pause = 1,
+    Resume = 2,
+
+    /// <summary>Delete all the jobs.</summary>
+    Purge = 3,
+}
+
+/// <summary><c>PORT_TYPE_*</c> (MS-RPRN 2.2.1.9.2).</summary>
+[Flags]
+public enum PrinterPortTypes : uint
+{
+    None = 0,
+    Write = 1,
+    Read = 2,
+
+    /// <summary>Redirected by a remote desktop session.</summary>
+    Redirected = 4,
+
+    /// <summary>A TCP/IP port.</summary>
+    NetworkAttached = 8,
+}
+
 /// <summary>Win32 errors that the operations return.</summary>
 public static class PrintError
 {
@@ -145,6 +191,9 @@ public static class PrintError
     /// client.
     /// </summary>
     public const uint NotSupported = 50;
+
+    /// <summary>Also for a job that is not in the queue.</summary>
+    public const uint InvalidParameter = 87;
     public const uint InsufficientBuffer = 122;
     public const uint InvalidName = 123;
     public const uint InvalidLevel = 124;
@@ -296,6 +345,101 @@ public sealed record PrinterDriver
         });
 }
 
+/// <summary>
+/// A printer driver with its version and its publisher (<c>_DRIVER_INFO_6</c>, MS-RPRN 2.2.2.4.6), without its other
+/// files and the names of those it replaces.
+/// </summary>
+public sealed record PrinterDriverDetails
+{
+    private const int Size = 80;
+
+    /// <summary>3 for a user-mode driver, 4 for a class driver.</summary>
+    public uint Version { get; init; }
+
+    public string? Name { get; init; }
+
+    /// <summary>The systems it is for, such as <see cref="PrintSystem.EnvironmentX64"/>.</summary>
+    public string? Environment { get; init; }
+
+    public string? DriverPath { get; init; }
+
+    public string? DataFile { get; init; }
+
+    public string? ConfigurationFile { get; init; }
+
+    public string? HelpFile { get; init; }
+
+    /// <summary>The language monitor.</summary>
+    public string? MonitorName { get; init; }
+
+    /// <summary>The default type of data of its jobs, such as <c>RAW</c>.</summary>
+    public string? DataType { get; init; }
+
+    /// <summary>When it was published; null if the server gives no valid date.</summary>
+    public DateTime? Date { get; init; }
+
+    /// <summary>The version of the driver itself, as in <c>DriverVer</c> of its INF file.</summary>
+    public Version DriverVersion { get; init; } = new(0, 0, 0, 0);
+
+    public string? Manufacturer { get; init; }
+
+    public string? ManufacturerUrl { get; init; }
+
+    public string? HardwareId { get; init; }
+
+    /// <summary>The publisher.</summary>
+    public string? Provider { get; init; }
+
+    /// <summary>Decodes the buffer of <see cref="PrintSystem.EnumPrinterDrivers"/> at level 6.</summary>
+    public static IReadOnlyList<PrinterDriverDetails> DecodeAll(byte[] buffer, uint count) =>
+        InfoBuffer.DecodeAll(buffer, count, Size, info => new PrinterDriverDetails
+        {
+            Version = info.UInt32(0),
+            Name = info.Text(4),
+            Environment = info.Text(8),
+            DriverPath = info.Text(12),
+            DataFile = info.Text(16),
+            ConfigurationFile = info.Text(20),
+            HelpFile = info.Text(24),
+            MonitorName = info.Text(32),
+            DataType = info.Text(36),
+            Date = WindowsTypes.ToFileTime((long)info.UInt64(44)),
+            DriverVersion = ToVersion(info.UInt64(56)),
+            Manufacturer = info.Text(64),
+            ManufacturerUrl = info.Text(68),
+            HardwareId = info.Text(72),
+            Provider = info.Text(76),
+        });
+
+    private static Version ToVersion(ulong value) =>
+        new((ushort)(value >> 48), (ushort)(value >> 32), (ushort)(value >> 16), (ushort)value);
+}
+
+/// <summary>A port, with the monitor that serves it (<c>_PORT_INFO_2</c>, MS-RPRN 2.2.2.8.2).</summary>
+public sealed record PrinterPort
+{
+    private const int Size = 20;
+
+    public string? Name { get; init; }
+
+    /// <summary>The port monitor, such as <c>Standard TCP/IP Port</c>.</summary>
+    public string? MonitorName { get; init; }
+
+    public string? Description { get; init; }
+
+    public PrinterPortTypes Types { get; init; }
+
+    /// <summary>Decodes the buffer of <see cref="PrintSystem.EnumPorts"/> at level 2.</summary>
+    public static IReadOnlyList<PrinterPort> DecodeAll(byte[] buffer, uint count) =>
+        InfoBuffer.DecodeAll(buffer, count, Size, info => new PrinterPort
+        {
+            Name = info.Text(0),
+            MonitorName = info.Text(4),
+            Description = info.Text(8),
+            Types = (PrinterPortTypes)info.UInt32(12),
+        });
+}
+
 /// <summary>A job of a printer (<c>_JOB_INFO_1</c>, MS-RPRN 2.2.2.6.1).</summary>
 public sealed record PrintJob
 {
@@ -352,6 +496,100 @@ public sealed record PrintJob
 }
 
 /// <summary>
+/// A job of a printer with its size and how it is printed (<c>_JOB_INFO_4</c>, MS-RPRN 2.2.2.6.4), without its device
+/// mode and its security descriptor.
+/// </summary>
+public sealed record PrintJobDetails
+{
+    /// <summary>The level of the structure, which Windows has since Windows Vista.</summary>
+    internal const uint Level = 4;
+
+    private const int StructureSize = 108;
+
+    public uint Id { get; init; }
+
+    public string? PrinterName { get; init; }
+
+    /// <summary>The computer that the job comes from.</summary>
+    public string? MachineName { get; init; }
+
+    public string? UserName { get; init; }
+
+    public string? DocumentName { get; init; }
+
+    /// <summary>The user to tell when the job is printed, or fails.</summary>
+    public string? NotifyName { get; init; }
+
+    public string? DataType { get; init; }
+
+    public string? PrintProcessor { get; init; }
+
+    /// <summary>The parameters of the print processor.</summary>
+    public string? Parameters { get; init; }
+
+    public string? DriverName { get; init; }
+
+    /// <summary>A status in text, to show instead of <see cref="Status"/> when there is one.</summary>
+    public string? StatusText { get; init; }
+
+    public PrintJobStatus Status { get; init; }
+
+    public uint Priority { get; init; }
+
+    /// <summary>The position in the queue, from 1.</summary>
+    public uint Position { get; init; }
+
+    /// <summary>When the job may start to print, in minutes after midnight UTC.</summary>
+    public uint StartTime { get; init; }
+
+    /// <summary>Until when the job may print, in minutes after midnight UTC.</summary>
+    public uint UntilTime { get; init; }
+
+    public uint TotalPages { get; init; }
+
+    /// <summary>In bytes.</summary>
+    public ulong Size { get; init; }
+
+    /// <summary>When the document was spooled, in UTC; null if the server gives no valid date.</summary>
+    public DateTime? Submitted { get; init; }
+
+    /// <summary>For how long it has been printing.</summary>
+    public TimeSpan PrintingTime { get; init; }
+
+    public uint PagesPrinted { get; init; }
+
+    /// <summary>
+    /// Decodes the buffer of <see cref="PrintSystem.EnumJobs"/> or, with a count of 1, of
+    /// <see cref="PrintSystem.GetJob"/>, at level 4.
+    /// </summary>
+    public static IReadOnlyList<PrintJobDetails> DecodeAll(byte[] buffer, uint count) =>
+        InfoBuffer.DecodeAll(buffer, count, StructureSize, info => new PrintJobDetails
+        {
+            Id = info.UInt32(0),
+            PrinterName = info.Text(4),
+            MachineName = info.Text(8),
+            UserName = info.Text(12),
+            DocumentName = info.Text(16),
+            NotifyName = info.Text(20),
+            DataType = info.Text(24),
+            PrintProcessor = info.Text(28),
+            Parameters = info.Text(32),
+            DriverName = info.Text(36),
+            StatusText = info.Text(44),
+            Status = (PrintJobStatus)info.UInt32(52),
+            Priority = info.UInt32(56),
+            Position = info.UInt32(60),
+            StartTime = info.UInt32(64),
+            UntilTime = info.UInt32(68),
+            TotalPages = info.UInt32(72),
+            Size = (ulong)info.UInt32(104) << 32 | info.UInt32(76),
+            Submitted = info.SystemTime(80),
+            PrintingTime = TimeSpan.FromMilliseconds(info.UInt32(96)),
+            PagesPrinted = info.UInt32(100),
+        });
+}
+
+/// <summary>
 /// A buffer of fixed structures and then the strings they point to, at offsets from the start of each structure
 /// (MS-RPRN 2.2.2.2).
 /// </summary>
@@ -390,6 +628,8 @@ internal sealed class InfoBuffer
     }
 
     public uint UInt32(int field) => BinaryPrimitives.ReadUInt32LittleEndian(_buffer.AsSpan(_structure + field));
+
+    public ulong UInt64(int field) => BinaryPrimitives.ReadUInt64LittleEndian(_buffer.AsSpan(_structure + field));
 
     /// <summary>
     /// The UTF-16 text whose offset is in a field, up to its NUL or to the end of the buffer; null for an offset of 0.

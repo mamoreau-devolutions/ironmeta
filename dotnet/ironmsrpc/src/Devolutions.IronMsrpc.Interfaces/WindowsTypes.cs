@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Globalization;
 using Devolutions.IronMsrpc.Ndr;
 using static Devolutions.IronMsrpc.Ndr.NdrType;
 
@@ -28,6 +29,40 @@ internal static class WindowsTypes
             IdentifierAuthority = bytes[2..8].ToArray(),
             SubAuthority = parts,
         };
+    }
+
+    /// <summary>A SID in its text form (MS-DTYP 2.4.2.1); null if that is none.</summary>
+    internal static RpcSid? ParseSid(string text)
+    {
+        var parts = text.Split('-');
+        if (parts.Length is < 4 or > 18 || parts[0] is not ("S" or "s") || parts[1] != "1")
+        {
+            return null;
+        }
+
+        // Authorities of more than 32 bits are in hexadecimal.
+        var isHex = parts[2].StartsWith("0x", StringComparison.OrdinalIgnoreCase);
+        if (!ulong.TryParse(
+                isHex ? parts[2].AsSpan(2) : parts[2],
+                isHex ? NumberStyles.AllowHexSpecifier : NumberStyles.None,
+                CultureInfo.InvariantCulture,
+                out var authority)
+            || authority >= 1ul << 48)
+        {
+            return null;
+        }
+
+        var subAuthorities = new uint[parts.Length - 3];
+        for (var i = 0; i < subAuthorities.Length; i++)
+        {
+            if (!uint.TryParse(
+                parts[i + 3], NumberStyles.None, CultureInfo.InvariantCulture, out subAuthorities[i]))
+            {
+                return null;
+            }
+        }
+
+        return new RpcSid(authority, subAuthorities);
     }
 
     /// <summary>
