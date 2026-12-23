@@ -96,7 +96,7 @@ pub enum AdalWorkflow {
 }
 
 /// FEDAUTH feature extension data.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum FedAuth {
     /// A pre-acquired access token (`bFedAuthLibrary = 0x01`), as UTF-16LE bytes.
     SecurityToken {
@@ -106,6 +106,24 @@ pub enum FedAuth {
     },
     /// Token acquired after the server sends FEDAUTHINFO (`bFedAuthLibrary = 0x02`).
     Adal { echo: bool, workflow: u8 },
+}
+
+impl core::fmt::Debug for FedAuth {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::SecurityToken { echo, token, nonce } => f
+                .debug_struct("SecurityToken")
+                .field("echo", echo)
+                .field("token_len", &token.len())
+                .field("nonce", nonce)
+                .finish(),
+            Self::Adal { echo, workflow } => f
+                .debug_struct("Adal")
+                .field("echo", echo)
+                .field("workflow", workflow)
+                .finish(),
+        }
+    }
 }
 
 impl FedAuth {
@@ -614,6 +632,17 @@ mod tests {
     use ironsql_core::{decode_exact, encode_vec};
 
     use super::*;
+
+    #[test]
+    fn debug_hides_the_access_token() {
+        let feature = FeatureExt::FedAuth(FedAuth::SecurityToken {
+            echo: true,
+            token: vec![211, 212, 213],
+            nonce: None,
+        });
+        let text = format!("{feature:?}");
+        assert!(text.contains("SecurityToken") && !text.contains("211"), "{text}");
+    }
 
     #[test]
     fn password_obfuscation() {

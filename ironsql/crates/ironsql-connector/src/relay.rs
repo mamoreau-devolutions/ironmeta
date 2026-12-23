@@ -67,13 +67,24 @@ pub enum Direction {
 }
 
 /// A whole TDS message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Message {
     pub ty: PacketType,
     /// Status of the first packet, without `END_OF_MESSAGE` (it carries `RESETCONNECTION`), and `IGNORE` when the
     /// last packet has it: the client abandoned the message ([MS-TDS] 2.2.1.6).
     pub status: PacketStatus,
     pub payload: Vec<u8>,
+}
+
+/// Without the payload: that of LOGIN7 has credentials.
+impl core::fmt::Debug for Message {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Message")
+            .field("ty", &self.ty)
+            .field("status", &self.status)
+            .field("payload_len", &self.payload.len())
+            .finish()
+    }
 }
 
 impl Message {
@@ -791,6 +802,13 @@ mod tests {
             ..PreLogin::default()
         };
         encode_vec(&prelogin).unwrap()
+    }
+
+    /// A filter may log what it gets, and anyone can read the password of a LOGIN7.
+    #[test]
+    fn debug_hides_the_payload() {
+        let text = format!("{:?}", Message::new(PacketType::Login7, vec![211, 212, 213]));
+        assert!(text.contains("Login7") && !text.contains("211"), "{text}");
     }
 
     fn concat(outputs: &[Output], server: bool) -> Vec<u8> {

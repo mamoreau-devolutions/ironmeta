@@ -150,8 +150,8 @@ pub struct SspiCredentials {
     pub channel_binding: bool,
 }
 
-/// A URL for logs: the path may hold a token, as that of Devolutions Gateway's KDC proxy does.
-fn without_path(url: &str) -> String {
+/// A URL for logs and errors: the path may hold a token, as that of Devolutions Gateway's KDC proxy does.
+pub fn without_path(url: &str) -> String {
     match url.split_once("://") {
         Some((scheme, rest)) => {
             let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();

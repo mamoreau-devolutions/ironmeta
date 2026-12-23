@@ -111,10 +111,20 @@ impl Default for AcceptorConfig {
 }
 
 /// A message received from, or to send to, the client.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Message {
     pub ty: PacketType,
     pub payload: Vec<u8>,
+}
+
+/// Without the payload: that of LOGIN7 has credentials.
+impl fmt::Debug for Message {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Message")
+            .field("ty", &self.ty)
+            .field("payload_len", &self.payload.len())
+            .finish()
+    }
 }
 
 /// What a client proves its identity with.

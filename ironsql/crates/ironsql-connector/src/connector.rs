@@ -20,7 +20,7 @@ use crate::sspi_auth::{KdcClient, SspiSession};
 use crate::{ConnectorError, ConnectorResult, WindowsUser};
 
 /// A message to send to the server.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OutgoingMessage {
     pub ty: PacketType,
     pub payload: Vec<u8>,
@@ -28,6 +28,17 @@ pub struct OutgoingMessage {
     /// the Login message MUST be encrypted", and "all other TDS packets sent or received MUST be in plaintext"
     /// ([MS-TDS] 3.2.5.3). SQL Server resets a connection that encrypts the others too.
     pub then_disable_tls: bool,
+}
+
+/// Without the payload: that of LOGIN7 has credentials.
+impl core::fmt::Debug for OutgoingMessage {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OutgoingMessage")
+            .field("ty", &self.ty)
+            .field("payload_len", &self.payload.len())
+            .field("then_disable_tls", &self.then_disable_tls)
+            .finish()
+    }
 }
 
 /// What the I/O driver must do next.

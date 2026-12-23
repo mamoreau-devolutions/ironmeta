@@ -2,6 +2,7 @@
 //!
 //! [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
 
+use ironsql_async::connector::config::without_path;
 use ironsql_async::connector::sspi::generator::NetworkRequest;
 use ironsql_async::connector::sspi::{self, NetworkProtocol};
 use ironsql_async::{AsyncNetworkClient, LocalBoxFuture};
@@ -29,7 +30,8 @@ impl AsyncNetworkClient for FetchNetworkClient {
                     )));
                 }
             }
-            tracing::debug!(url = %request.url, len = request.data.len(), "KDC proxy request");
+            let proxy = without_path(request.url.as_str());
+            tracing::debug!(url = %proxy, len = request.data.len(), "KDC proxy request");
             let body = js_sys::Uint8Array::from(request.data.as_slice());
             let response = gloo_net::http::Request::post(request.url.as_str())
                 .header("Content-Type", "application/kerberos")
@@ -37,11 +39,10 @@ impl AsyncNetworkClient for FetchNetworkClient {
                 .map_err(|e| error(format!("KDC proxy request: {e}")))?
                 .send()
                 .await
-                .map_err(|e| error(format!("KDC proxy {}: {e}", request.url)))?;
+                .map_err(|e| error(format!("KDC proxy {proxy}: {e}")))?;
             if !response.ok() {
                 return Err(error(format!(
-                    "KDC proxy {} answered {} {}",
-                    request.url,
+                    "KDC proxy {proxy} answered {} {}",
                     response.status(),
                     response.status_text()
                 )));

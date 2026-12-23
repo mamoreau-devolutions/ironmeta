@@ -8,6 +8,7 @@ use std::io;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use ironsql_connector::config::without_path;
 use ironsql_connector::sspi::generator::NetworkRequest;
 use ironsql_connector::sspi::network_client::{NetworkClient, NetworkProtocol};
 use ironsql_connector::sspi::{self, ErrorKind};
@@ -85,7 +86,7 @@ impl NetworkClient for KdcNetworkClient {
         });
         rx.recv()
             .map_err(|_| error(String::from("the KDC proxy request was dropped")))?
-            .map_err(|e| error(format!("KDC proxy {url}: {e}")))
+            .map_err(|e| error(format!("KDC proxy {}: {e}", without_path(url.as_str()))))
     }
 }
 
@@ -381,6 +382,24 @@ mod tests {
             assert!(request.contains("Content-Type: application/kerberos\r\n"));
             assert!(request.contains("Content-Length: 5\r\n"));
         }
+    }
+
+    /// The path of a gateway's KDC proxy holds a token: errors, which end up in logs, do not have it.
+    #[tokio::test]
+    async fn errors_hide_the_path() {
+        let (port, _server) = serve_once(b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
+        let client = KdcNetworkClient::new(None, false);
+        let request = NetworkRequest {
+            protocol: NetworkProtocol::Http,
+            url: format!("http://127.0.0.1:{port}/jet/KdcProxy/secret").parse().unwrap(),
+            data: b"hello".to_vec(),
+        };
+        let error = tokio::task::spawn_blocking(move || client.send(&request).unwrap_err())
+            .await
+            .unwrap()
+            .to_string();
+        assert!(error.contains("127.0.0.1") && error.contains("403"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
     }
 
     #[tokio::test]
