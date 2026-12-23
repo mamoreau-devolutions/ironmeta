@@ -33,24 +33,22 @@ public class TunnelTests
         Assert.InRange(tunnel.Tokens.Used, 1, connections);
     }
 
-    /// <summary>The application is asked for a token more, and not for one that was used.</summary>
+    /// <summary>The application is asked for another token, and not for one that was used.</summary>
     [Fact]
     public async Task Idle_connections_are_replaced()
     {
-        await using var server = new TestShellServer(() => new SimulatedPowerShell(Exercise.RunAsync))
-        {
-            IdleTimeout = TimeSpan.FromMilliseconds(100),
-        };
+        await using var server = new TestShellServer(() => new SimulatedPowerShell(Exercise.RunAsync)) { IdleTimeout = null };
         await using var tunnel = new Tunnel { Target = ("127.0.0.1", server.Listen()) };
-        await using var pool = await RunspacePool.OpenAsync(Through(tunnel, server, 4), new() { MaxRunspaces = 3 });
-        while (tunnel.Tokens.Given <= 4)
+        var options = server.Options(1, WinRmAuthentication.Ntlm);
+        var connector = new WatchedConnector(tunnel.Connector);
+        await using var pool = await RunspacePool.OpenAsync(
+            new WinRmShellTransport(options with { Connection = options.Connection with { Connector = connector } }));
+        for (var i = 1; i <= 3; i++)
         {
-            var results = await Task.WhenAll(Enumerable.Range(0, 6).Select(_ => pool.InvokeAsync(Exercise.Command("nap", 20))));
-            Assert.All(results, r => Assert.Equal("awake", r.Output[0].AsString()));
-            await Task.Delay(500);
+            Assert.Equal(i, (await pool.InvokeAsync(Exercise.Command("echo", i))).Output[0].AsInt32());
+            Assert.Equal((i, i), tunnel.Tokens);
+            await connector.EndIdleAsync(tunnel.Cut);
         }
-
-        Assert.Equal(tunnel.Tokens.Given, tunnel.Tokens.Used);
     }
 
     [Fact]

@@ -63,12 +63,15 @@ public class ShellServerTests
         await using var server = new TestShellServer(() => new SimulatedPowerShell(Exercise.RunAsync));
 
         // With one connection, nothing waits for output between the pipelines.
-        await using var pool = await OpenAsync(server, 1);
+        var options = server.Options(1);
+        var connector = new WatchedConnector(server);
+        await using var pool = await RunspacePool.OpenAsync(
+            new WinRmShellTransport(options with { Connection = options.Connection with { Connector = connector } }));
         Assert.Equal(1, (await pool.InvokeAsync(Exercise.Command("echo", 1))).Output[0].AsInt32());
-        server.Cut();
 
-        // A request that crosses the end of its connection is lost, as with any HTTP client.
-        await Task.Delay(500);
+        // A request that crosses the end of its connection is lost, as with any HTTP client: the server may have run it, or
+        // taken the output away that it asks for.
+        await connector.EndIdleAsync(server.Cut);
         Assert.Equal(2, (await pool.InvokeAsync(Exercise.Command("echo", 2))).Output[0].AsInt32());
         Assert.Equal(2, server.ConnectionCount);
     }

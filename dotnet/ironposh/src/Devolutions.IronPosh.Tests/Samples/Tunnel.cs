@@ -60,7 +60,8 @@ internal sealed class Tunnel : IAsyncDisposable
     {
         foreach (var target in _targets)
         {
-            target.Client.Close(0);
+            // Null once its connection is over.
+            target.Client?.Close(0);
         }
     }
 
