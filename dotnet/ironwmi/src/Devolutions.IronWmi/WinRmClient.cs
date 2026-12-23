@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using Devolutions.IronMeta.Security;
+using Devolutions.IronWmi.Pdu;
 using Devolutions.IronWmi.WinRm;
 using Devolutions.IronWmi.Wmio;
 using Devolutions.IronWmi.WsCim;
@@ -27,7 +28,7 @@ public sealed class WinRmClient : IAsyncDisposable, IDisposable
 
     private readonly WinRmTransport _transport;
     private readonly bool _ownsTransport;
-    private readonly ConcurrentDictionary<string, ClassSchema> _classes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, ClassSchema> _classes;
     private readonly Settings _settings;
 
     /// <summary>
@@ -62,6 +63,17 @@ public sealed class WinRmClient : IAsyncDisposable, IDisposable
             IsStandard = transport.Options.Authentication == WinRmAuthentication.Digest,
         };
         Namespace = ns;
+        _classes = new(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private WinRmClient(WinRmClient client, IReadOnlyList<WsOption> options)
+    {
+        _transport = client._transport;
+        _classes = client._classes;
+        _settings = client._settings.Clone();
+        Namespace = client.Namespace;
+        BatchSize = client.BatchSize;
+        ContextOptions = options;
     }
 
     /// <summary>The WMI namespace of the queries.</summary>
@@ -111,6 +123,47 @@ public sealed class WinRmClient : IAsyncDisposable, IDisposable
         get => _settings.Options;
         init => _settings.Options = [.. value];
     }
+
+    /// <summary>
+    /// The options that carry the properties of <paramref name="context"/> ([MS-WSMV] 3.1.4.1.10): <c>wmi:</c> for a value,
+    /// <c>wmiarray:</c> for each item of an array, with their types: untyped, the values reach the provider as strings. A
+    /// property that is <see cref="ContextValue.Null"/> has no option.
+    /// </summary>
+    public static IReadOnlyList<WsOption> OptionsOf(WbemContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        var options = new List<WsOption>();
+        foreach (var (name, value) in context.Properties)
+        {
+            var (prefix, items) = value is ContextValue.Array array ? ("wmiarray:", array.Items) : ("wmi:", [value]);
+            options.AddRange(items
+                .Where(item => item is not ContextValue.Null)
+                .Select(item => WsOption.Typed(prefix + name, item.ToText(), SchemaType(item))));
+        }
+
+        return options;
+    }
+
+    private static string SchemaType(ContextValue value) => value switch
+    {
+        ContextValue.Bool => "xs:boolean",
+        ContextValue.I1 => "xs:byte",
+        ContextValue.UI1 => "xs:unsignedByte",
+        ContextValue.I2 => "xs:short",
+        ContextValue.UI2 => "xs:unsignedShort",
+        ContextValue.I4 => "xs:int",
+        ContextValue.UI4 => "xs:unsignedInt",
+        ContextValue.R4 => "xs:float",
+        ContextValue.R8 => "xs:double",
+        _ => "xs:string",
+    };
+
+    /// <summary>
+    /// This client with another WMI context, or none, instead of <see cref="ContextOptions"/>: for one call, say, whose provider
+    /// takes options, as that of <c>MSFT_NetFirewallRule</c> the ports of a new rule. It shares this client's connections, and
+    /// ends with it: it need not be disposed.
+    /// </summary>
+    public WinRmClient WithContext(WbemContext? context) => new(this, context is null ? [] : OptionsOf((WbemContext)context));
 
     /// <summary>Connects and authenticates now rather than with the first request.</summary>
     public Task ConnectAsync(CancellationToken cancellationToken = default) => _transport.ConnectAsync(cancellationToken);

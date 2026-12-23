@@ -58,6 +58,19 @@ public class ArgumentsTests
             args.Context);
     }
 
+    [Fact]
+    public void ContextArrays()
+    {
+        var args = Parse(
+            "query", "h", "-u", "u", "-p", "p", "--context", "LocalPort=@('51433','51434')", "--context", "Ids=@(1, 2)");
+        Assert.Equal(
+            [
+                ("LocalPort", ContextValue.Strings("51433", "51434")),
+                ("Ids", new ContextValue.Array([new ContextValue.I4(1), new ContextValue.I4(2)])),
+            ],
+            args.Context);
+    }
+
     [Theory]
     [InlineData("no command")]
     [InlineData("no host", "query")]
@@ -74,6 +87,8 @@ public class ArgumentsTests
     [InlineData("--count needs a number", "watch", "h", "--count", "-1")]
     [InlineData("--arch is 32 or 64, not 16", "query", "h", "--arch", "16")]
     [InlineData("--context Big: 5000000000 does not fit in 32 bits", "query", "h", "--context", "Big=5000000000")]
+    [InlineData("--context A: an array holds one or more values of one type", "query", "h", "--context", "A=@()")]
+    [InlineData("--context A: an array holds one or more values of one type", "query", "h", "--context", "A=@(1,'x')")]
     [InlineData("expected name=value, got novalue", "query", "h", "--context", "novalue")]
     [InlineData("no-such-file: ", "query", "h", "--ca", "no-such-file")]
     [InlineData("no-such-file: ", "query", "h", "--kdc-ca", "no-such-file")]

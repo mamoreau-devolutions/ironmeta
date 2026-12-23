@@ -57,6 +57,10 @@ public abstract record ContextValue
         public override int GetHashCode() => Items.Count;
     }
 
+    /// <summary>An array of strings, such as the <c>LocalPort</c> of a new <c>MSFT_NetFirewallRule</c>.</summary>
+    public static ContextValue Strings(params IEnumerable<string> values) =>
+        new Array([.. values.Select(value => new Bstr(value))]);
+
     /// <summary>The value as text, an array as its items between commas; empty for <see cref="Null"/>.</summary>
     public string ToText() => this switch
     {

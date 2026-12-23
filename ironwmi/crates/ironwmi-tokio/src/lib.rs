@@ -11,6 +11,7 @@ mod jobs;
 mod object;
 mod refresher;
 mod row;
+mod scope;
 
 pub use admin::{Hive, Registry, RegistryValue, Shutdown};
 pub use backup::WmiBackupRestore;
@@ -26,6 +27,7 @@ pub use jobs::{JobStatus, Started};
 pub use object::Timeouts;
 pub use refresher::Refresher;
 pub use row::{Row, RowValue};
+pub use scope::{Contextual, WithContext, new_context};
 pub use {ironwmi_connector as connector, ironwmi_pdu as pdu, ironwmi_wmio as wmio};
 
 #[cfg(feature = "winrm-credssp")]

@@ -36,7 +36,7 @@ ones), over DCOM only, as WS-Management does not enumerate WMI classes. Over DCO
 endpoint mapper's port.
 
 `--context name=value` (repeatable) sends a WMI context property with every call, a provider's option:
-an `IWbemContext` over DCOM, a typed `wmi:` option over WinRM, which Windows turns into the same context.
+an `IWbemContext` over DCOM, a typed `wmi:` option over WinRM, which Windows turns into the same context. An array is `@('51433','51434')`, as the `LocalPort` of a new `MSFT_NetFirewallRule`.
 `--arch 32` (or `64`) sets `__ProviderArchitecture` and `__RequiredArchitecture`: `StdRegProv` then works in
 the 32-bit registry view (`SOFTWARE\WOW6432Node`), checked over both transports against a Windows 11 host.
 

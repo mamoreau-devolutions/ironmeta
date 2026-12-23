@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use ironwmi_tokio::wmio::{CimBaseType, CimValue};
-use ironwmi_tokio::wsman::Value;
+use ironwmi_tokio::wsman::{AssociationFilter, Value};
 use ironwmi_tokio::{AuthPackage, Credentials, WinRmClient};
 
 async fn connect() -> Option<WinRmClient> {
@@ -1070,6 +1070,55 @@ async fn options_select_provider_architecture_over_winrm() {
     assert_eq!(return_value(&deleted), Some(0));
     assert!(found, "{name} not in WOW6432Node");
     client.close().await.expect("close");
+}
+
+/// `New-NetFirewallRule -LocalPort 51433,51434`, disabled: the provider takes the ports as an array in the options.
+#[tokio::test]
+async fn firewall_rule_over_winrm() {
+    let (Ok(server), Ok(user), Ok(password)) = (
+        std::env::var("IRONWMI_WINRM_SERVER"),
+        std::env::var("IRONWMI_TEST_USER"),
+        std::env::var("IRONWMI_TEST_PASSWORD"),
+    ) else {
+        return;
+    };
+    let credentials = Credentials::new(user, password);
+    let client = WinRmClient::connect(&server, credentials, r"root\StandardCimv2").await;
+    let mut client = client.expect("connect");
+    let name = format!("ironwmi-winrm-{}", std::process::id());
+    let text = |text: &str| Value::Text(text.into());
+    let properties = [
+        ("InstanceID", text(&name)),
+        ("ElementName", text(&name)),
+        ("Enabled", text("2")),
+        ("Direction", text("1")),
+        ("Action", text("2")),
+        ("Profiles", text("0")),
+    ];
+    let context = ironwmi_tokio::new_context()
+        .with("Protocol", "TCP".into())
+        .with("LocalPort", vec!["51433", "51434"].into());
+    let created = client
+        .with_context(Some(&context))
+        .create("MSFT_NetFirewallRule", &properties)
+        .await
+        .expect("Create");
+    let keys: Vec<(&str, &str)> = created
+        .selectors
+        .iter()
+        .filter(|(n, _)| n != "__cimnamespace")
+        .map(|(n, v)| (n.as_str(), v.as_str()))
+        .collect();
+    let class = "MSFT_NetFirewallRule";
+    let filter = AssociationFilter {
+        association_class: Some("MSFT_NetFirewallRuleFilterByProtocolPort".into()),
+        ..AssociationFilter::default()
+    };
+    let filters = client.associators(class, &keys, &filter).await;
+    client.delete(class, &keys).await.expect("Delete");
+    let filters = filters.expect("the ports");
+    let ports = Value::Array(vec![text("51433"), text("51434")]);
+    assert_eq!(filters[0].get("LocalPort"), Some(&ports));
 }
 
 /// Line ends and tabs of a value reach Windows and come back as they are: it reads no character reference, and writes none.

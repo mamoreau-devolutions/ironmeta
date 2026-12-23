@@ -40,6 +40,42 @@ pub enum ContextValue {
     Array(Vec<ContextValue>),
 }
 
+impl From<bool> for ContextValue {
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
+    }
+}
+
+impl From<i32> for ContextValue {
+    fn from(value: i32) -> Self {
+        Self::I4(value)
+    }
+}
+
+impl From<u32> for ContextValue {
+    fn from(value: u32) -> Self {
+        Self::Ui4(value)
+    }
+}
+
+impl From<&str> for ContextValue {
+    fn from(value: &str) -> Self {
+        Self::Bstr(value.to_owned())
+    }
+}
+
+impl From<String> for ContextValue {
+    fn from(value: String) -> Self {
+        Self::Bstr(value)
+    }
+}
+
+impl<T: Into<Self>> From<Vec<T>> for ContextValue {
+    fn from(items: Vec<T>) -> Self {
+        Self::Array(items.into_iter().map(Into::into).collect())
+    }
+}
+
 impl ContextValue {
     fn vt(&self) -> EncodeResult<u16> {
         Ok(match self {

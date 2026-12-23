@@ -125,7 +125,8 @@ internal static class Connections
         : Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri
         : throw new ToolException("the value of --kdc is not a URL");
 
-    private static WbemContext? Context(Arguments args)
+    /// <summary>The WMI context of every call; null without <c>--context</c> and <c>--arch</c>.</summary>
+    public static WbemContext? Context(Arguments args)
     {
         if (args.Context.Count == 0)
         {

@@ -29,7 +29,8 @@ internal sealed class Arguments
           query <wql>                       run a WQL query and print the instances
           get <path>                        print the instance at an object path, such as Win32_Service.Name="WinRM"
           call <path> <method> [n=v ...]    call a method of a class (static) or an instance; values are integers,
-                                            true/false, or text ('quoted' to force text)
+                                            true/false, or text ('quoted' to force text), or an array of
+                                            them, such as @(1,2) or @('a','b')
           watch <wql>                       print the events of a WQL event query as they arrive
           create <class> [n=v ...]          create an instance of a class with these property values
           set <path> n=v [n=v ...]          change properties of the instance at a path
@@ -290,15 +291,28 @@ internal sealed class Arguments
             throw new UsageException(e.Message);
         }
 
-        SetContext(property.Name, property.Value switch
+        SetContext(property.Name, ContextValueOf(property.Name, property.Value));
+    }
+
+    private static ContextValue ContextValueOf(string name, CimValue value)
+    {
+        if (value is CimValue.Array array)
+        {
+            var items = array.Items.Select(item => ContextValueOf(name, item)).ToArray();
+            return items.Select(item => item.GetType()).Distinct().Count() == 1
+                ? new ContextValue.Array(items)
+                : throw new UsageException($"--context {name}: an array holds one or more values of one type");
+        }
+
+        return value switch
         {
             CimValue.Sint64 { Value: >= int.MinValue and <= int.MaxValue and var number } =>
                 new ContextValue.I4((int)number),
             CimValue.Boolean flag => new ContextValue.Bool(flag.Value),
             CimValue.String text => new ContextValue.Bstr(text.Value),
             var number => throw new UsageException(
-                $"--context {property.Name}: {Syntax.Show(number)} does not fit in 32 bits"),
-        });
+                $"--context {name}: {Syntax.Show(number)} does not fit in 32 bits"),
+        };
     }
 
     /// <summary>A property given again goes to the end, with its new value.</summary>

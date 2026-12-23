@@ -8,10 +8,9 @@ use std::sync::Arc;
 use ironwmi::connector::{Login, NotificationQuery, PutInstance};
 use ironwmi::pdu::flags;
 use ironwmi::wmio::{AssociationQuery, CimValue, InstanceType};
-use ironwmi::wsman::{AssociationFilter, ClassSchema, Instance, PropertySchema, Value, WsOption, cim_type_name};
+use ironwmi::wsman::{AssociationFilter, ClassSchema, Instance, PropertySchema, Value, cim_type_name};
 use ironwmi::{
-    AuthPackage, ContextValue, Credentials, DcomClient, KdcProxyConfig, WbemContext, WinRmClient, WinRmConnector,
-    WmiClient,
+    AuthPackage, ContextValue, Credentials, DcomClient, KdcProxyConfig, WinRmClient, WinRmConnector, WmiClient,
 };
 
 const USAGE: &str = "\
@@ -21,7 +20,8 @@ Commands:
   query <wql>                       run a WQL query and print the instances
   get <path>                        print the instance at an object path, such as Win32_Service.Name=\"WinRM\"
   call <path> <method> [n=v ...]    call a method of a class (static) or an instance; values are integers,
-                                    true/false, or text ('quoted' to force text)
+                                    true/false, or text ('quoted' to force text), or an array of
+                                    them, such as @(1,2) or @('a','b')
   watch <wql>                       print the events of a WQL event query as they arrive
   create <class> [n=v ...]          create an instance of a class with these property values
   set <path> n=v [n=v ...]          change properties of the instance at a path
@@ -225,7 +225,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     })
 }
 
-/// A `--context` value as a context property value: a 32-bit integer, a boolean or text.
+/// A `--context` value as a context property value: a 32-bit integer, a boolean, text or an array of one of them.
 fn context_value(name: &str, value: CimValue) -> Result<ContextValue, String> {
     Ok(match value {
         CimValue::Sint64(n) => {
@@ -234,38 +234,19 @@ fn context_value(name: &str, value: CimValue) -> Result<ContextValue, String> {
         CimValue::Uint64(n) => return Err(format!("--context {name}: {n} does not fit in 32 bits")),
         CimValue::Boolean(b) => ContextValue::Bool(b),
         CimValue::String(s) => ContextValue::Bstr(s),
+        CimValue::Array(items) => {
+            let items = items.into_iter().map(|item| context_value(name, item));
+            let items = items.collect::<Result<Vec<_>, _>>()?;
+            let kind = items.first().map(std::mem::discriminant);
+            if kind.is_none() || items.iter().any(|i| Some(std::mem::discriminant(i)) != kind) {
+                return Err(format!(
+                    "--context {name}: an array holds one or more values of one type"
+                ));
+            }
+            ContextValue::Array(items)
+        }
         other => return Err(format!("--context {name}: unexpected value {other:?}")),
     })
-}
-
-/// The context as typed `wmi:` options, which Windows puts in the call's `IWbemContext` (untyped, the values
-/// reach the provider as strings).
-fn context_options(context: &[(String, ContextValue)]) -> Vec<WsOption> {
-    context
-        .iter()
-        .filter_map(|(name, value)| match value {
-            ContextValue::I4(n) => Some(WsOption::wmi_int(name, *n)),
-            ContextValue::Bool(b) => Some(WsOption::wmi_bool(name, *b)),
-            ContextValue::Bstr(s) => Some(WsOption::wmi_string(name, s.clone())),
-            // --context makes no other kind.
-            _ => None,
-        })
-        .collect()
-}
-
-/// A GUID for the context buffer: unique enough per run (the process, the time).
-fn context_guid() -> ironwmi::pdu::Uuid {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let [a, b, c, d, e, f, g, h, rest @ ..] = nanos.to_le_bytes();
-    let pid = std::process::id().to_le_bytes();
-    ironwmi::pdu::Uuid::new(
-        u32::from_le_bytes([a, b, c, d]),
-        u16::from_le_bytes([e, f]),
-        u16::from_le_bytes([g, h]),
-        [rest[0], rest[1], rest[2], rest[3], pid[0], pid[1], pid[2], pid[3]],
-    )
 }
 
 /// `Class.Key="value",Other=5`, `Class=@` or `Class` → the class and the keys (as text).
@@ -319,15 +300,54 @@ fn parse_path(path: &str) -> Result<(String, Vec<(String, String)>), String> {
 }
 
 /// A method argument `name=value`: an integer, `true` / `false`, or text (`'quoted'` or `"quoted"` to force
-/// text). Integers and text are converted to the parameter type by the client.
+/// text), or an array of them, `@(1,2)`. Integers and text are converted to the parameter type by the client.
 fn parse_argument(argument: &str) -> Result<(String, CimValue), String> {
     let (name, value) = argument
         .split_once('=')
         .ok_or_else(|| format!("expected name=value, got {argument}"))?;
+    let items = value.strip_prefix("@(").and_then(|v| v.strip_suffix(')'));
+    let value = match items {
+        Some(items) => CimValue::Array(
+            split_items(items)
+                .iter()
+                .map(|item| parse_scalar(item.trim()))
+                .collect(),
+        ),
+        None => parse_scalar(value),
+    };
+    Ok((name.to_owned(), value))
+}
+
+/// The items between the parentheses of an array: a comma in quotes does not end an item.
+fn split_items(text: &str) -> Vec<String> {
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut items = Vec::new();
+    let mut item = String::new();
+    let mut quote = None;
+    for c in text.chars() {
+        if quote.is_none() && c == ',' {
+            items.push(std::mem::take(&mut item));
+            continue;
+        }
+        quote = match quote {
+            Some(q) if q == c => None,
+            None if matches!(c, '\'' | '"') && item.trim().is_empty() => Some(c),
+            other => other,
+        };
+        item.push(c);
+    }
+    items.push(item);
+    items
+}
+
+/// An integer, `true` / `false`, or text.
+fn parse_scalar(value: &str) -> CimValue {
     let quoted = ['\'', '"']
         .iter()
         .find_map(|q| value.strip_prefix(*q).and_then(|v| v.strip_suffix(*q)));
-    let value = if let Some(text) = quoted {
+    if let Some(text) = quoted {
         CimValue::String(text.to_owned())
     } else if let Ok(n) = value.parse::<i64>() {
         CimValue::Sint64(n)
@@ -337,8 +357,7 @@ fn parse_argument(argument: &str) -> Result<(String, CimValue), String> {
         CimValue::Boolean(value.eq_ignore_ascii_case("true"))
     } else {
         CimValue::String(value.to_owned())
-    };
-    Ok((name.to_owned(), value))
+    }
 }
 
 fn show_cim(value: Option<&CimValue>) -> String {
@@ -643,11 +662,12 @@ async fn connect(args: &Args) -> Result<Client, Box<dyn std::error::Error>> {
     }
     if !args.context.is_empty() {
         match &mut client {
-            Client::Dcom(client) => client.set_context(Some(WbemContext {
-                guid: context_guid(),
-                properties: args.context.clone(),
-            })),
-            Client::WinRm(client) => client.set_options(context_options(&args.context)),
+            Client::Dcom(client) => {
+                let mut context = ironwmi::new_context();
+                context.properties = args.context.clone();
+                client.set_context(Some(context));
+            }
+            Client::WinRm(client) => client.set_options(ironwmi::winrm::context_options(&args.context)),
         }
     }
     Ok(client)
@@ -1081,8 +1101,15 @@ mod tests {
                 ("__ProviderArchitecture".to_owned(), ContextValue::I4(32)),
             ]
         );
-        let options = context_options(&args.context);
-        assert_eq!(options[2], WsOption::wmi_int("__ProviderArchitecture", 32));
+        let ports = parse(&["--context", "LocalPort=@('51433','51434')", "--context", "Ids=@(1, 2)"]).unwrap();
+        let expected = [
+            ("LocalPort".to_owned(), vec!["51433", "51434"].into()),
+            ("Ids".to_owned(), vec![1, 2].into()),
+        ];
+        assert_eq!(ports.context, expected);
+        for bad in ["A=@()", "A=@(1,'x')", "A=@(5000000000)"] {
+            assert!(parse(&["--context", bad]).is_err(), "{bad}");
+        }
         assert!(parse(&["--arch", "16"]).is_err());
         assert!(parse(&["--context", "Big=5000000000"]).is_err());
         assert!(parse(&["--context", "novalue"]).is_err());

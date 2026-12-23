@@ -27,7 +27,7 @@ internal sealed class WinRmSession : Session
             OperationTimeout = args.Timeout is not { } seconds ? TimeSpan.FromMinutes(1)
                 : seconds < MaxOperationTimeout.TotalSeconds ? TimeSpan.FromSeconds((long)seconds)
                 : MaxOperationTimeout,
-            ContextOptions = [.. args.Context.Select(Option)],
+            ContextOptions = Connections.Context(args) is { } context ? WinRmClient.OptionsOf(context) : [],
         };
         try
         {
@@ -138,13 +138,6 @@ internal sealed class WinRmSession : Session
     /// A property of the context as a typed <c>wmi:</c> option, which Windows puts in the call's <c>IWbemContext</c>: without
     /// a type, the values reach the provider as strings.
     /// </summary>
-    private static WsOption Option((string Name, ContextValue Value) property) => property.Value switch
-    {
-        ContextValue.I4 number => WmiOption.Int(property.Name, number.Value),
-        ContextValue.Bool flag => WmiOption.Bool(property.Name, flag.Value),
-        var text => WmiOption.String(property.Name, text.ToText()),
-    };
-
     private static (string Class, List<(string Name, string Value)> Keys) Parse(string path)
     {
         try

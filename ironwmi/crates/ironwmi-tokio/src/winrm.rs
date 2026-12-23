@@ -22,8 +22,10 @@ use ironwmi_wsman::schema::{self, ClassSchema, TypedInstance};
 use crate::error::{Error, Result};
 use crate::kdc::{KdcNetwork, KdcProxyConfig};
 use crate::row::{self, Row, RowValue};
+use crate::scope::WithContext;
 use ironmsrpc_tokio::connector::sspi::network_client::NetworkClient;
-use ironwmi_pdu::hresult;
+use ironwmi_pdu::{WbemContext, hresult};
+pub use ironwmi_winrm::context_options;
 use ironwmi_winrm::digest::DigestClient;
 use ironwmi_winrm::http::{Reply, ReplyReader, base64_encode};
 use ironwmi_winrm::{HttpError, HttpSecurity};
@@ -617,6 +619,16 @@ impl WinRmClient {
     /// none.
     pub fn set_options(&mut self, options: Vec<WsOption>) {
         self.settings.options = options;
+    }
+
+    pub(crate) fn replace_options(&mut self, options: Vec<WsOption>) -> Vec<WsOption> {
+        std::mem::replace(&mut self.settings.options, options)
+    }
+
+    /// This client with another WMI context, or none, instead of [`WinRmClient::set_options`] until the value returned is
+    /// dropped: for one call, say, whose provider takes options, as that of `MSFT_NetFirewallRule` the ports of a new rule.
+    pub fn with_context(&mut self, context: Option<&WbemContext>) -> WithContext<'_, Self> {
+        WithContext::new(self, context.map_or_else(Vec::new, |c| context_options(&c.properties)))
     }
 
     /// Sets `w:MaxEnvelopeSize`, the largest response envelope the server may send, in octets (512 000 by

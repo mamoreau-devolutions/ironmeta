@@ -215,7 +215,7 @@ impl WinRmSession {
         let mut client = WinRmClient::connect(ws, &target, &credentials, &options.namespace, &mut FetchKdc)
             .await
             .map_err(error)?;
-        client.set_options(crate::context::options(&options.context));
+        client.set_options(ironwmi_winrm::context_options(&options.context));
         Ok(Self {
             client: Rc::new(RefCell::new(Some(client))),
         })

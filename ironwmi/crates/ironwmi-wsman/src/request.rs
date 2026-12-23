@@ -100,6 +100,15 @@ impl WsOption {
     pub fn wmi_string(name: &str, value: impl Into<String>) -> Self {
         Self::typed(format!("wmi:{name}"), value, "xs:string")
     }
+
+    /// The `wmiarray:` options, one for each item, for a WMI context property that is an array of strings, such as the
+    /// `LocalPort` of a new `MSFT_NetFirewallRule`.
+    pub fn wmi_strings<T: Into<String>>(name: &str, values: impl IntoIterator<Item = T>) -> Vec<Self> {
+        let values = values.into_iter();
+        values
+            .map(|value| Self::typed(format!("wmiarray:{name}"), value, "xs:string"))
+            .collect()
+    }
 }
 
 /// Settings shared by every request of a client.

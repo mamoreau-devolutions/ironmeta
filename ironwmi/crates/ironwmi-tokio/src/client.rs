@@ -21,6 +21,7 @@ use crate::KdcProxyConfig;
 use crate::error::{Error, Result};
 use crate::object::{Object, Timeouts};
 use crate::row::Row;
+use crate::scope::WithContext;
 
 /// A connection to one WMI namespace of a server: the `IWbemServices` object of a login.
 #[derive(Debug)]
@@ -129,6 +130,12 @@ impl WmiClient {
     /// The `IWbemContext` sent with the calls of this client whose request has none; `None` by default.
     pub fn set_context(&mut self, context: Option<WbemContext>) {
         self.context = context;
+    }
+
+    /// This client with another `IWbemContext`, or none, until the value returned is dropped: for one call, say, whose
+    /// provider takes options.
+    pub fn with_context(&mut self, context: Option<WbemContext>) -> WithContext<'_, Self> {
+        WithContext::new(self, context)
     }
 
     pub fn context(&self) -> Option<&WbemContext> {

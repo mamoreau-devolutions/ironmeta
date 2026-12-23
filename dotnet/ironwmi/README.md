@@ -78,6 +78,8 @@ values as CIM has them.
 `WinRmOptions` and `WmiClientOptions` have the rest: Kerberos and the KDC proxy, the current Windows user, the
 `IStreamConnector` of a tunnel or of Devolutions Gateway and timeouts; over WinRM, HTTPS with its certificate callback, and
 the number of connections. `WmiClient.WithContext(WbemContext.ForArchitecture(32))` asks for the 32-bit providers.
+`WithContext`, of either client, also gives the options that a provider takes for one call, such as the ports of a new
+`MSFT_NetFirewallRule`: `new WbemContext().Set("LocalPort", ContextValue.Strings("1433"))`.
 
 `ShutDownAsync` restarts the server or shuts it down, and `OpenRegistry` reads its registry, over DCOM:
 

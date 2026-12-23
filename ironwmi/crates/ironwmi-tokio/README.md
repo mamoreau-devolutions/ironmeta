@@ -72,7 +72,8 @@ FQDN). `connect_https` (feature `winrm-tls`) uses port 5986 with a `rustls::Clie
 `query`, the client does `get`, `put`, `create`, `delete` and `invoke`, `subscribe` / `next_events` / `unsubscribe` receive events, and `query_typed` / `invoke_typed`
 type values with the class definition (`class_schema`). `set_options` sends options with every request, such as
 the WMI context as `wmi:` options (`WsOption::wmi_int("__ProviderArchitecture", 32)` selects the 32-bit
-provider, as an `IWbemContext` does over DCOM):
+provider, as an `IWbemContext` does over DCOM). For one call, `with_context` of either client takes a `WbemContext`, with
+arrays as Windows sends them: `client.with_context(Some(&new_context().with("LocalPort", vec!["1433"].into()))).create(..)`.
 
 ```rust,ignore
 let mut client = WinRmClient::connect("server", Credentials::new(user, password), "root\\cimv2").await?;

@@ -116,6 +116,14 @@ public sealed class Settings
     /// with <c>msftwinrm:</c>. Leaves out <c>w:MaxEnvelopeSize</c> too, whose smallest value differs.
     /// </summary>
     public bool IsStandard { get; set; }
+
+    /// <summary>Settings with the same values, to change apart.</summary>
+    public Settings Clone()
+    {
+        var copy = (Settings)MemberwiseClone();
+        copy.Options = [.. Options];
+        return copy;
+    }
 }
 
 /// <summary>

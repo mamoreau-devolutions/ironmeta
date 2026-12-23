@@ -83,6 +83,11 @@ public static class WmiOption
 
     /// <summary>The <c>wmi:</c> option for a string WMI context property.</summary>
     public static WsOption String(string name, string value) => WsOption.Typed($"wmi:{name}", value, "xs:string");
+
+    /// <summary>The <c>wmiarray:</c> options, one for each item, for a WMI context property that is an array of strings, such
+    /// as the <c>LocalPort</c> of a new <c>MSFT_NetFirewallRule</c>.</summary>
+    public static IEnumerable<WsOption> Strings(string name, IEnumerable<string> values) =>
+        values.Select(value => WsOption.Typed($"wmiarray:{name}", value, "xs:string"));
 }
 
 /// <summary>The WS-Management requests on WMI classes, instances and events ([MS-WSMV] 3.1.4).</summary>

@@ -183,6 +183,53 @@ async fn environment_put_and_delete() {
     client.close().await.expect("close");
 }
 
+/// `New-NetFirewallRule -LocalPort 51433,51434`, disabled: the provider takes the ports as an array in the context.
+#[tokio::test]
+async fn firewall_rule() {
+    let Some((server, credentials)) = target() else { return };
+    let client = WmiClient::connect(&server, credentials, r"root\StandardCimv2").await;
+    let mut client = client.expect("connect");
+    let name = format!("ironwmi-test-{}", std::process::id());
+    let class = client.get_class("MSFT_NetFirewallRule").await.expect("class");
+    let mut rule = class.spawn_instance();
+    for (property, value) in [
+        ("InstanceID", CimValue::String(name.clone())),
+        ("ElementName", CimValue::String(name.clone())),
+        ("Enabled", CimValue::Uint16(2)),
+        ("Direction", CimValue::Uint16(1)),
+        ("Action", CimValue::Uint16(2)),
+        ("Profiles", CimValue::Uint16(0)),
+    ] {
+        rule.set(property, value).expect(property);
+    }
+    let context = ironwmi_tokio::new_context()
+        .with("Protocol", "TCP".into())
+        .with("LocalPort", vec!["51433", "51434"].into());
+    let mut put = ironwmi_tokio::connector::PutInstance::new(rule);
+    put.flags = ironwmi_tokio::pdu::flags::CREATE_ONLY;
+    let created = client.with_context(Some(context)).put_instance(&put).await;
+    created.expect("PutInstance");
+
+    let path = format!(
+        "MSFT_NetFirewallRule.CreationClassName=\"MSFT|FW|FirewallRule|{name}\",PolicyRuleName=\"\",\
+         SystemCreationClassName=\"\",SystemName=\"\""
+    );
+    let stored = client.get_instance(&path).await;
+    let filters = match &stored {
+        Ok(rule) => {
+            let class = Some("MSFT_NetFirewallRuleFilterByProtocolPort");
+            client.associators(rule, class, None).await
+        }
+        Err(_) => Ok(Vec::new()),
+    };
+    client.delete_instance(&path).await.expect("DeleteInstance");
+    let stored = stored.expect("the rule");
+    assert_eq!(stored.get("ElementName").and_then(CimValue::as_str), Some(&*name));
+    let filters = filters.expect("the ports");
+    let ports = ["51433", "51434"].map(|port| CimValue::String(port.into()));
+    assert_eq!(filters[0].get("LocalPort"), Some(&CimValue::Array(ports.to_vec())));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn instance_enumeration() {
     let Some(client) = connect().await else { return };

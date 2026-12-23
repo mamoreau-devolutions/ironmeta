@@ -82,8 +82,9 @@ internal static class Syntax
     }
 
     /// <summary>
-    /// A <c>name=value</c> argument: an integer, <c>true</c> or <c>false</c>, or text (in quotes to force text). The clients
-    /// convert integers and text to the type of the parameter.
+    /// A <c>name=value</c> argument: an integer, <c>true</c> or <c>false</c>, or text (in quotes to force text), or an array
+    /// of them, <c>@(1,2)</c>. The clients convert
+    /// integers and text to the type of the parameter.
     /// </summary>
     /// <exception cref="FormatException">There is no <c>=</c>.</exception>
     public static (string Name, CimValue Value) ParseValue(string argument)
@@ -93,20 +94,53 @@ internal static class Syntax
             throw new FormatException($"expected name=value, got {argument}");
         }
 
-        CimValue value = text switch
-        {
-            ['\'', .. var quoted, '\''] => new CimValue.String(quoted),
-            ['"', .. var quoted, '"'] => new CimValue.String(quoted),
-            _ when long.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var number) =>
-                new CimValue.Sint64(number),
-            _ when ulong.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var number) =>
-                new CimValue.Uint64(number),
-            _ when EqualsIgnoreCase(text, "true") => new CimValue.Boolean(true),
-            _ when EqualsIgnoreCase(text, "false") => new CimValue.Boolean(false),
-            _ => new CimValue.String(text),
-        };
-        return (name, value);
+        return (name, text.StartsWith("@(", StringComparison.Ordinal) && text.EndsWith(')')
+            ? new CimValue.Array([.. SplitItems(text[2..^1]).Select(ParseScalar)])
+            : ParseScalar(text));
     }
+
+    /// <summary>The items between the parentheses of an array: a comma in quotes does not end an item.</summary>
+    private static IEnumerable<string> SplitItems(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            yield break;
+        }
+
+        var (start, quote) = (0, '\0');
+        for (var i = 0; i < text.Length; i++)
+        {
+            var c = text[i];
+            if (quote != '\0')
+            {
+                quote = c == quote ? '\0' : quote;
+            }
+            else if (c is '\'' or '"' && string.IsNullOrWhiteSpace(text[start..i]))
+            {
+                quote = c;
+            }
+            else if (c == ',')
+            {
+                yield return text[start..i].Trim();
+                start = i + 1;
+            }
+        }
+
+        yield return text[start..].Trim();
+    }
+
+    private static CimValue ParseScalar(string text) => text switch
+    {
+        ['\'', .. var quoted, '\''] => new CimValue.String(quoted),
+        ['"', .. var quoted, '"'] => new CimValue.String(quoted),
+        _ when long.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var number) =>
+            new CimValue.Sint64(number),
+        _ when ulong.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var number) =>
+            new CimValue.Uint64(number),
+        _ when EqualsIgnoreCase(text, "true") => new CimValue.Boolean(true),
+        _ when EqualsIgnoreCase(text, "false") => new CimValue.Boolean(false),
+        _ => new CimValue.String(text),
+    };
 
     /// <summary>A value as the output has it.</summary>
     public static string Show(CimValue? value) => value switch

@@ -1369,6 +1369,10 @@ async fn context_reaches_methods() {
         (Some(CimValue::Uint32(3)), Some(CimValue::Uint32(32)))
     );
     client.set_context(None);
+    let context = ironwmi_tokio::new_context().with("Tags", vec!["a", "b"].into());
+    let output = create(&client.with_context(Some(context))).await;
+    assert_eq!(output, (Some(CimValue::Uint32(1)), Some(CimValue::Uint32(0))));
+    // Only that call had a context.
     assert_eq!(
         create(&client).await,
         (Some(CimValue::Uint32(0)), Some(CimValue::Uint32(0)))

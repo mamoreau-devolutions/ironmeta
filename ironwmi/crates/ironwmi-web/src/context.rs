@@ -2,7 +2,6 @@
 //! `IWbemContext` over DCOM, as `wmi:` options over WinRM.
 
 use ironwmi_async::pdu::ContextValue;
-use ironwmi_winrm::wsman::WsOption;
 use js_sys::{Array, Object};
 use wasm_bindgen::JsValue;
 
@@ -61,31 +60,4 @@ fn value(value: &JsValue, array: bool) -> Result<ContextValue, JsValue> {
         return Ok(ContextValue::Array(items));
     }
     Err(error("not a boolean, number, string or array of them"))
-}
-
-/// The context as WS-Management options ([MS-WSMV] 3.1.4.1.10): a `wmi:<name>` option per property and a
-/// `wmiarray:<name>` option per array item, typed (WMI providers refuse untyped values: Windows passes
-/// them on as strings).
-pub(crate) fn options(context: &[(String, ContextValue)]) -> Vec<WsOption> {
-    fn typed(prefix: &str, name: &str, value: &ContextValue) -> Option<WsOption> {
-        let (text, type_name) = match value {
-            ContextValue::Bool(v) => (v.to_string(), "xs:boolean"),
-            ContextValue::I4(v) => (v.to_string(), "xs:int"),
-            ContextValue::R8(v) => (v.to_string(), "xs:double"),
-            ContextValue::Bstr(v) => (v.clone(), "xs:string"),
-            // Not made from JavaScript values.
-            _ => return None,
-        };
-        Some(WsOption::typed(format!("{prefix}{name}"), text, type_name))
-    }
-    let mut options = Vec::new();
-    for (name, value) in context {
-        match value {
-            ContextValue::Array(items) => {
-                options.extend(items.iter().filter_map(|item| typed("wmiarray:", name, item)));
-            }
-            value => options.extend(typed("wmi:", name, value)),
-        }
-    }
-    options
 }
