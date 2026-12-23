@@ -53,6 +53,7 @@ internal sealed class RelaySession(
     private uint _unansweredKeepalives;
     private long _lastActivity;
     private Task? _keepaliveTimer;
+    private bool _hasClientLeft;
 
     /// <summary>Cancelled when the client may not take longer to log in, or when the caller ends the connection.</summary>
     private CancellationToken _login;
@@ -90,9 +91,8 @@ internal sealed class RelaySession(
         }
         finally
         {
-            await (hasEnded
-                ? FinishAsync(RelaySide.LongestFinish, cancellationToken)
-                : FinishAsync(RelaySide.TimeToFinish, CancellationToken.None)).ConfigureAwait(false);
+            // The message that says why goes out even after a cancellation.
+            await FinishAsync(hasEnded, hasEnded ? cancellationToken : CancellationToken.None).ConfigureAwait(false);
         }
     }
 
@@ -108,45 +108,71 @@ internal sealed class RelaySession(
     /// What is queued still goes out: the last data of the side that left, or the message that says why. The filter learns that
     /// the channels are closed.
     /// </summary>
-    /// <param name="longest">
-    /// How long this may take. It ends sooner when nothing goes through any more: after a side left, a slow one still gets it all.
-    /// </param>
+    /// <param name="hasEnded">Whether a side left, rather than an error: the other one still gets it all, even if it is slow.</param>
     /// <param name="cancellationToken">Ends it at once.</param>
-    private async Task FinishAsync(TimeSpan longest, CancellationToken cancellationToken)
+    private async Task FinishAsync(bool hasEnded, CancellationToken cancellationToken)
     {
         await _ending.CancelAsync().ConfigureAwait(false);
-        down.Send(server.TakeOutput());
-        var start = clock.GetTimestamp();
-        var lastMove = start;
-        void HasMoved() => Interlocked.Exchange(ref lastMove, clock.GetTimestamp());
-        var finishing = down.FinishAsync(HasMoved);
+        var lastWrites = new LastWrites(clock, hasEnded ? LastWrites.Longest : LastWrites.Patience);
+        down.LastWrites = lastWrites;
+        var finishing = Task.CompletedTask;
         if (_up is not null)
         {
+            down.Target = null;
+            _up.Side.LastWrites = lastWrites;
             _up.Side.Send(_up.Connector.TakeOutput());
-            finishing = Task.WhenAll(finishing, _up.Side.FinishAsync(HasMoved));
+            finishing = _up.Side.FinishAsync();
         }
 
-        while (!finishing.IsCompleted && !cancellationToken.IsCancellationRequested)
+        if (hasEnded && !_hasClientLeft)
         {
-            var idle = RelaySide.TimeToFinish - clock.GetElapsedTime(Interlocked.Read(ref lastMove));
-            var left = longest - clock.GetElapsedTime(start);
-            var wait = idle < left ? idle : left;
-            if (wait <= TimeSpan.Zero)
-            {
-                break;
-            }
-
-            // Rounded up, as the delay itself is not.
-            await Task.WhenAny(finishing, Task.Delay(wait + TimeSpan.FromMilliseconds(1), clock, cancellationToken))
-                .ConfigureAwait(false);
+            await SendWhatWaitsAsync(lastWrites, cancellationToken).ConfigureAwait(false);
         }
 
+        down.Send(server.TakeOutput());
+        await lastWrites.WaitAsync(Task.WhenAll(finishing, down.FinishAsync()), cancellationToken).ConfigureAwait(false);
         foreach (var link in _links)
         {
             filter.OnChannelClosed(link.Down);
         }
 
         _links.Clear();
+    }
+
+    /// <summary>
+    /// The output that waits for a window of the client goes out as the client opens it. What else the client sends has nowhere
+    /// to go.
+    /// </summary>
+    private async Task SendWhatWaitsAsync(LastWrites lastWrites, CancellationToken cancellationToken)
+    {
+        var tasks = new List<Task>();
+        try
+        {
+            while (server.AwaitsClient)
+            {
+                down.Send(server.TakeOutput());
+                tasks.Clear();
+                down.Start(tasks);
+                if (!await lastWrites.WaitAsync(Task.WhenAny(tasks), cancellationToken).ConfigureAwait(false))
+                {
+                    return;
+                }
+
+                await down.FinishWriteAsync().ConfigureAwait(false);
+                if (await ReceiveFromClientAsync().ConfigureAwait(false))
+                {
+                    return;
+                }
+
+                while (server.TryGetEvent(out _))
+                {
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // It is over, whatever the client or its stream did.
+        }
     }
 
     // ---- The loop ----
@@ -211,16 +237,19 @@ internal sealed class RelaySession(
 
         if (data.IsEmpty)
         {
+            _hasClientLeft = true;
             return true;
         }
 
         try
         {
+            down.LastWrites?.OnMoved();
             server.Receive(data.Span);
             return false;
         }
         catch (SshConnectionException e) when (e.Error == SshConnectionError.Disconnected)
         {
+            _hasClientLeft = true;
             return true;
         }
     }

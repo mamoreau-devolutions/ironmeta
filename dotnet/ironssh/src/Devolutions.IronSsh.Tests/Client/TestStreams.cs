@@ -132,14 +132,24 @@ internal sealed class SlowReadsAfter(Stream inner, Task end, ManualClock clock, 
 }
 
 /// <summary>A slow link: it takes a little, then nothing for a while of <paramref name="clock"/>.</summary>
-internal sealed class SlowWrites(Stream inner, ManualClock clock) : StubbornStream(inner)
+internal sealed class SlowWrites(Stream inner, ManualClock clock, int milliseconds = 20) : StubbornStream(inner)
 {
+    private volatile Task _start = Task.CompletedTask;
+
+    /// <summary>Nothing goes out before this.</summary>
+    public Task Start
+    {
+        get => _start;
+        set => _start = value;
+    }
+
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
+        await Start;
         for (; buffer.Length > 0; buffer = buffer[Math.Min(buffer.Length, 4096)..])
         {
             await base.WriteAsync(buffer[..Math.Min(buffer.Length, 4096)], cancellationToken);
-            await clock.AdvanceSlowlyAsync(TimeSpan.FromMilliseconds(20));
+            await clock.AdvanceSlowlyAsync(TimeSpan.FromMilliseconds(milliseconds));
             await Task.Yield();
         }
     }

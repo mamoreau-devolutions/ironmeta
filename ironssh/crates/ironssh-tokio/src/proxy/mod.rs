@@ -70,8 +70,6 @@ const MAX_UNANSWERED: usize = 1024;
 /// channel windows let through, so only a side that asks without reading the answers gets there. Nor from the client
 /// when it is the server's: what the client asks for waits there, and needs no window.
 const MAX_UNREAD: usize = 16 << 20;
-/// How long the last writes may take in all after a side left, when they go on slowly.
-const LONGEST_END: core::time::Duration = core::time::Duration::from_secs(120);
 const AGENT_REQUEST: &str = ironssh_connector::AUTH_AGENT_REQUEST;
 const AGENT_CHANNEL: &str = ironssh_connector::AUTH_AGENT_CHANNEL;
 
@@ -336,6 +334,8 @@ struct Relay<F> {
     x11_session: Option<ChannelId>,
     /// The output that waits for the client to read it, besides that of the connector.
     down_waiting: usize,
+    /// The client said goodbye: it takes nothing more.
+    client_left: bool,
 }
 
 /// Runs a proxy session on `downstream` (a client's connection) until either side ends. What is queued then
@@ -360,6 +360,7 @@ where
         agent_session: None,
         x11_session: None,
         down_waiting: 0,
+        client_left: false,
     };
     let (mut down_reader, mut down_writer) = tokio::io::split(downstream);
     let mut down_out = Vec::new();
@@ -368,34 +369,37 @@ where
         .await;
     // What is queued when the session ends still goes out: the last data of the side that left, or a
     // disconnect message. Best effort, as either side may be gone; a slow one gets it all, if it goes on.
-    let longest = if result.is_ok() && relay.server.is_authenticated() {
-        LONGEST_END
+    let ended = result.is_ok() && relay.server.is_authenticated();
+    let longest = if ended {
+        crate::driver::LONGEST_LAST_WRITES
     } else {
         crate::driver::LAST_WRITES
     };
     let moved = tokio::sync::Notify::new();
-    let stalled = async {
-        while tokio::time::timeout(crate::driver::LAST_WRITES, moved.notified())
-            .await
-            .is_ok()
-        {}
-    };
     let last_writes = async {
         down_out.extend(relay.server.take_output());
-        let down = crate::driver::write_last(&mut down_reader, &mut down_writer, &mut down_out, &moved);
+        // The output that waits for a window of the client's goes out as the client opens it. What else the client
+        // sends has nowhere to go. One that asks without reading the answers is not heard any more.
+        let server = &mut relay.server;
+        let mut listening = ended && !relay.client_left;
+        let receive = |data: &[u8], out: &mut Vec<u8>| {
+            listening = listening && out.len() < MAX_UNREAD && server.receive(data).is_ok();
+            if listening {
+                while server.poll_event().is_some() {}
+                out.extend(server.take_output());
+            }
+            listening && server.awaits_client()
+        };
+        let down = crate::driver::write_last(&mut down_reader, &mut down_writer, &mut down_out, &moved, receive);
         let up = async {
             if let Some(up) = &mut relay.up {
                 up.out.extend(up.connector.take_output());
-                crate::driver::write_last(&mut up.reader, &mut up.writer, &mut up.out, &moved).await;
+                crate::driver::write_last(&mut up.reader, &mut up.writer, &mut up.out, &moved, |_, _| false).await;
             }
         };
         tokio::join!(down, up);
     };
-    tokio::select! {
-        () = last_writes => {}
-        () = stalled => {}
-        () = tokio::time::sleep(longest) => {}
-    }
+    crate::driver::while_moving(last_writes, &moved, longest).await;
     relay.close_remaining();
     result
 }
@@ -565,7 +569,10 @@ impl<F: ProxyFilter> Relay<F> {
                     }
                     match self.server.receive(down_buf.get(..n).unwrap_or_default()) {
                         // The client said goodbye; what it sent before still goes through.
-                        Err(ConnectorError::Disconnected { .. }) => return self.step().await,
+                        Err(ConnectorError::Disconnected { .. }) => {
+                            self.client_left = true;
+                            return self.step().await;
+                        }
                         result => result?,
                     }
                 }

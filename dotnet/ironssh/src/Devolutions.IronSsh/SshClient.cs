@@ -191,13 +191,17 @@ public sealed class SshClient : IDisposable, IAsyncDisposable
         }
     }
 
-    /// <summary>Tells the server, and ends the connection. What is queued still goes out, for a few seconds at most.</summary>
-    public Task DisconnectAsync() => _connection.CloseAsync();
+    /// <summary>
+    /// Tells the server, and ends the connection. What is queued still goes out: it may take two minutes, but not five seconds
+    /// without any progress.
+    /// </summary>
+    /// <param name="cancellationToken">Ends the connection at once.</param>
+    public Task DisconnectAsync(CancellationToken cancellationToken = default) => _connection.CloseAsync(cancellationToken);
 
     /// <summary>Starts to end the connection as <see cref="DisconnectAsync"/> does, without waiting for it.</summary>
     public void Dispose() => _ = _connection.CloseAsync();
 
-    /// <inheritdoc cref="DisconnectAsync"/>
+    /// <summary>Ends the connection as <see cref="DisconnectAsync"/> does.</summary>
     public ValueTask DisposeAsync() => new(_connection.CloseAsync());
 
     // ---- Channels ----

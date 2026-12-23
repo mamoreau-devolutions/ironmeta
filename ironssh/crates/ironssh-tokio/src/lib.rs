@@ -527,7 +527,8 @@ impl Client {
         self.call(|reply| Command::Rekey { reply }).await
     }
 
-    /// Sends `SSH_MSG_DISCONNECT` and closes the connection.
+    /// Sends `SSH_MSG_DISCONNECT` and closes the connection, without waiting for the end: what is queued still goes out
+    /// meanwhile. That may take two minutes, but not five seconds without any progress.
     pub async fn disconnect(self) -> TokioResult<()> {
         self.call(|reply| Command::Disconnect { reply }).await
     }

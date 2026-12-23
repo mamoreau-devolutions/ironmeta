@@ -143,8 +143,10 @@ pub(crate) struct Incoming {
     pub(crate) originator_port: u32,
 }
 
-/// How long the end of a connection waits for the peer to take what is still queued.
+/// How long the end of a connection waits for the peer to take what is still queued, without any of it going through.
 pub(crate) const LAST_WRITES: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long that may take in all, when it goes on slowly.
+pub(crate) const LONGEST_LAST_WRITES: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The interval between keepalives. Zero means never, as it does for OpenSSH, and one past what the clock can count
 /// is cut to a year.
@@ -222,12 +224,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
 
     /// Writes the pending output at the end of the connection, and closes the stream. What still arrives is read
     /// and dropped, as the server may write before it reads again; one that does neither is left after
-    /// [`LAST_WRITES`].
+    /// [`LAST_WRITES`], and a slow one after [`LONGEST_LAST_WRITES`].
     async fn finish(&mut self) {
         self.collect_output();
         let moved = tokio::sync::Notify::new();
-        let last_writes = write_last(&mut self.reader, &mut self.writer, &mut self.out, &moved);
-        let _ = tokio::time::timeout(LAST_WRITES, last_writes).await;
+        let last_writes = write_last(&mut self.reader, &mut self.writer, &mut self.out, &moved, |_, _| false);
+        while_moving(last_writes, &moved, LONGEST_LAST_WRITES).await;
     }
 
     fn collect_output(&mut self) {
@@ -614,26 +616,49 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     }
 }
 
-/// Writes `out` at the end of a connection, and closes the stream. What still arrives is read and dropped, as the peer
-/// may write before it reads again. `moved` is told of each part written or dropped.
-pub(crate) async fn write_last<R, W>(reader: &mut R, writer: &mut W, out: &mut Vec<u8>, moved: &tokio::sync::Notify)
-where
+/// Gives `last_writes` the time they take, up to `longest`, but not [`LAST_WRITES`] in which `moved` is not told of anything.
+pub(crate) async fn while_moving(
+    last_writes: impl Future<Output = ()>,
+    moved: &tokio::sync::Notify,
+    longest: std::time::Duration,
+) {
+    let stalled = async { while tokio::time::timeout(LAST_WRITES, moved.notified()).await.is_ok() {} };
+    tokio::select! {
+        () = last_writes => {}
+        () = stalled => {}
+        () = tokio::time::sleep(longest) => {}
+    }
+}
+
+/// Writes `out` at the end of a connection, and closes the stream. What still arrives is read, as the peer may write
+/// before it reads again, and given to `receive`, which may add to the output, and returns whether there is more to come
+/// once the peer sends something else. It is called with nothing first. `moved` is told of each part written or read.
+pub(crate) async fn write_last<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    out: &mut Vec<u8>,
+    moved: &tokio::sync::Notify,
+    mut receive: impl FnMut(&[u8], &mut Vec<u8>) -> bool,
+) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut dropped = vec![0u8; 16 * 1024];
+    let mut buf = vec![0u8; 16 * 1024];
     let mut reading = true;
     let mut flush_due = true;
-    while !out.is_empty() || flush_due {
+    let mut more = receive(&[], out);
+    while more || !out.is_empty() || flush_due {
         tokio::select! {
-            written = write_some(writer, out, &mut flush_due) => {
+            written = write_some(writer, out, &mut flush_due), if !out.is_empty() || flush_due => {
                 if written.is_err() {
                     return;
                 }
                 moved.notify_one();
             }
-            read = reader.read(&mut dropped), if reading => {
-                reading = matches!(read, Ok(n) if n > 0);
+            read = reader.read(&mut buf), if reading => {
+                let n = read.unwrap_or(0);
+                reading = n > 0;
+                more = reading && receive(&buf[..n], out);
                 if reading {
                     moved.notify_one();
                 }

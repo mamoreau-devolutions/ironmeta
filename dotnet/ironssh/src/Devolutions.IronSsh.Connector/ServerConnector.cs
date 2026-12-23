@@ -1114,6 +1114,11 @@ public sealed class ServerConnector : IDisposable
     public int GetPendingLength(ChannelId id) =>
         _channels.TryGetValue(id.Number, out var channel) ? channel.Pending.Length + channel.PendingStderr.Length : 0;
 
+    /// <summary>Whether something is queued until the client does its part: opens a window, or ends a key exchange.</summary>
+    public bool AwaitsClient =>
+        _kex is not null
+        || _channels.Values.Any(channel => !channel.IsCloseSent && channel.Pending.Length + channel.PendingStderr.Length != 0);
+
     /// <summary>Whether the channel exists: the client did not close it.</summary>
     public bool IsOpen(ChannelId id) => _channels.ContainsKey(id.Number);
 

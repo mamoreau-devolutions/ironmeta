@@ -85,10 +85,7 @@ public sealed record SshClientOptions(ClientConfig Config)
     /// </summary>
     public ISshAgent? Agent { get; init; }
 
-    /// <summary>The time for the last writes, once the connection ends. Tests change it.</summary>
-    internal TimeSpan LastWrites { get; init; } = Connection.DefaultLastWrites;
-
-    /// <summary>The clock of the keepalives. Tests change it.</summary>
+    /// <summary>The clock of the keepalives and of the end. Tests change it.</summary>
     internal TimeProvider Clock { get; init; } = TimeProvider.System;
 
     /// <summary>These options for one connection, with the account and the KDC that its connector gave, each if it did.</summary>

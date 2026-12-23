@@ -2171,6 +2171,15 @@ impl ServerConnector {
             .map_or(0, |open| open.pending.len() + open.pending_stderr.len())
     }
 
+    /// Whether something is queued until the client does its part: opens a window, or ends a key exchange.
+    pub fn awaits_client(&self) -> bool {
+        self.kex_in_progress()
+            || self
+                .channels
+                .values()
+                .any(|open| !open.close_sent && !(open.pending.is_empty() && open.pending_stderr.is_empty()))
+    }
+
     /// Queues standard error data (`SSH_EXTENDED_DATA_STDERR`), sent after the queued standard output.
     pub fn send_stderr(&mut self, channel: ChannelId, data: &[u8]) -> ConnectorResult<()> {
         let open = self.user_channel(channel)?;

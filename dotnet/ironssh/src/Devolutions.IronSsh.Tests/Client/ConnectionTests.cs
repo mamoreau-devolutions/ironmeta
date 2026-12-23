@@ -259,8 +259,7 @@ public class ConnectionTests
                 return Task.FromResult(true);
             },
             capacity: 4096);
-        var client = await SshClient.ConnectAsync(
-            new SlowReads(stream), ClientFixture.Options() with { LastWrites = ClientFixture.Limit });
+        var client = await SshClient.ConnectAsync(new SlowReads(stream), ClientFixture.Options());
         var channel = await client.StartAsync("cat");
         var writing = channel.StandardInput.WriteAsync(new byte[1 << 19]).AsTask();
         await Task.Delay(100);
@@ -345,8 +344,8 @@ public class ConnectionTests
                 return true;
             },
             capacity: 4096);
-        var options = ClientFixture.Options() with { LastWrites = isInTime ? ClientFixture.Limit : TimeSpan.FromMilliseconds(500) };
-        var client = await SshClient.ConnectAsync(stream, options);
+        var clock = new ManualClock();
+        var client = await SshClient.ConnectAsync(stream, ClientFixture.Options() with { Clock = clock });
         using var channel = await client.OpenSessionAsync();
         var starting = channel.ExecuteAsync("cat");
         var writing = channel.StandardInput.WriteAsync(new byte[1 << 23]).AsTask();
@@ -358,12 +357,69 @@ public class ConnectionTests
         await Assert.ThrowsAsync<SshException>(() => starting.WaitAsync(ClientFixture.Limit / 2));
         if (isInTime)
         {
+            clock.Advance(TimeSpan.FromSeconds(4));
+            await Task.Delay(50);
             Assert.False(closing.IsCompleted);
             stuck.SetResult();
+            await closing.WaitAsync(ClientFixture.Limit / 2);
+            return;
         }
 
-        await closing.WaitAsync(ClientFixture.Limit / 2);
-        stuck.TrySetResult();
+        await clock.AdvanceUntilAsync(closing, TimeSpan.FromSeconds(1));
+        await closing;
+        stuck.SetResult();
+    }
+
+    /// <summary>
+    /// A server on a slow link gets the last data for as long as it goes on: it had five seconds in all. It cannot go on like
+    /// that for ever, though.
+    /// </summary>
+    [Theory]
+    [InlineData(100, true)]
+    [InlineData(600, false)]
+    public async Task ASlowServerGetsTheEnd(int milliseconds, bool isInTime)
+    {
+        const int Length = 1_000_000;
+        var received = 0;
+        var clock = new ManualClock();
+        var (stream, ended) = ScriptedServer.Start((_, happened) =>
+        {
+            received += happened is ServerEvent.ChannelData data ? data.Data.Length : 0;
+            return Task.FromResult(true);
+        });
+        var link = new SlowWrites(stream, clock, milliseconds);
+        var client = await SshClient.ConnectAsync(link, ClientFixture.Options() with { Clock = clock });
+        var channel = await client.StartAsync("cat");
+        var closing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        link.Start = closing.Task;
+        await channel.StandardInput.WriteAsync(new byte[Length]).AsTask().WaitAsync(ClientFixture.Limit);
+        var closed = client.DisconnectAsync();
+
+        // Whoever measures the time has begun to.
+        await clock.WaitForTimerAsync();
+        closing.SetResult();
+        await closed.WaitAsync(TimeSpan.FromSeconds(60));
+        await ended.WaitAsync(ClientFixture.Limit);
+        Assert.True(isInTime ? received == Length : received is > 0 and < Length, $"{received} bytes");
+    }
+
+    /// <summary>A caller that has no time for the last writes ends the connection at once.</summary>
+    [Fact]
+    public async Task ACancelledDisconnectEndsAtOnce()
+    {
+        var (stream, ended) = ScriptedServer.Start((_, _) => Task.FromResult(true));
+        var link = new SlowWrites(stream, new ManualClock());
+        var client = await SshClient.ConnectAsync(link, ClientFixture.Options() with { Clock = new ManualClock() });
+        var never = new TaskCompletionSource();
+        link.Start = never.Task;
+        using var cancellation = new CancellationTokenSource();
+        var closing = client.DisconnectAsync(cancellation.Token);
+        await Task.Delay(50);
+        Assert.False(closing.IsCompleted);
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => closing.WaitAsync(ClientFixture.Limit));
+        await ended.WaitAsync(ClientFixture.Limit);
+        never.SetResult();
     }
 
     /// <summary>

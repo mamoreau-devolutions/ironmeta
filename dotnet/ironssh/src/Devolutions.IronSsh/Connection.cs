@@ -16,9 +16,6 @@ namespace Devolutions.IronSsh;
 /// </remarks>
 internal sealed class Connection
 {
-    /// <summary>How long the end of the connection waits for the server to take what is still queued.</summary>
-    internal static readonly TimeSpan DefaultLastWrites = TimeSpan.FromSeconds(5);
-
     /// <summary>The bytes queued on a channel, for lack of window, above which writers wait.</summary>
     internal const int WriteHighWater = 256 * 1024;
 
@@ -49,6 +46,9 @@ internal sealed class Connection
     private readonly TaskCompletionSource<SshException?> _ended = CreateSource<SshException?>();
     private readonly TaskCompletionSource<IReadOnlyList<byte[]>?> _hostKeys = CreateSource<IReadOnlyList<byte[]>?>();
     private readonly CancellationTokenSource _stopping = new();
+
+    /// <summary>Cancelled when a caller gives up the last writes.</summary>
+    private readonly CancellationTokenSource _givingUp = new();
     private TaskCompletionSource _outputReady = CreateSource();
 
     /// <summary>Completes when what is being written is, or nothing is any more.</summary>
@@ -58,6 +58,9 @@ internal sealed class Connection
     private int _answersInFlight;
     private Task _finished = Task.CompletedTask;
     private Task _closing = Task.CompletedTask;
+
+    /// <summary>Not null once the connection ended.</summary>
+    private LastWrites? _lastWrites;
     private bool _isRunning;
     private bool _isWritingBroken;
     private bool _answered;
@@ -331,6 +334,7 @@ internal sealed class Connection
                     if (_error is not null)
                     {
                         // The end: what still arrives is dropped, as the server may write before it reads again.
+                        _lastWrites?.OnMoved();
                         continue;
                     }
 
@@ -422,6 +426,7 @@ internal sealed class Connection
                         lock (Gate)
                         {
                             _hasWritten = true;
+                            _lastWrites?.OnMoved();
                         }
                     }
 
@@ -446,7 +451,7 @@ internal sealed class Connection
             }
 
             // What the server sent before it left can still be read, and may say why.
-            await Task.WhenAny(_ended.Task, Task.Delay(_options.LastWrites)).ConfigureAwait(false);
+            await Task.WhenAny(_ended.Task, Task.Delay(LastWrites.Patience, _options.Clock)).ConfigureAwait(false);
             End(e);
         }
 
@@ -526,12 +531,18 @@ internal sealed class Connection
     }
 
     /// <summary>
-    /// Ends the connection for this side: everything that waits on it fails now, and what is queued still goes out for a while.
+    /// Ends the connection for this side: everything that waits on it fails now, and what is queued still goes out for as long as
+    /// it goes on, up to a limit, or until the caller cancels.
     /// </summary>
-    public Task CloseAsync()
+    public async Task CloseAsync(CancellationToken cancellationToken = default)
     {
         End(new SshException(SshError.Closed, "the connection was closed by this side"));
-        return _closing;
+        using (cancellationToken.UnsafeRegister(static state => ((CancellationTokenSource)state!).Cancel(), _givingUp))
+        {
+            await _closing.ConfigureAwait(false);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
     }
 
     /// <summary>Fails everything that waits, once, and lets the stream close.</summary>
@@ -580,18 +591,19 @@ internal sealed class Connection
             _outputReady.TrySetResult();
             _written.TrySetResult();
             _ended.TrySetResult(isOurs ? null : _error);
-            _closing = Task.Run(() => CloseStreamAsync(isOurs));
+            var lastWrites = _lastWrites = new LastWrites(_options.Clock, LastWrites.Longest);
+            _closing = Task.Run(() => CloseStreamAsync(isOurs ? lastWrites : null));
         }
 
         _stopping.Cancel();
     }
 
     /// <summary>A server that takes nothing any more does not hold the stream open.</summary>
-    private async Task CloseStreamAsync(bool hasLastWrites)
+    private async Task CloseStreamAsync(LastWrites? lastWrites)
     {
-        if (hasLastWrites)
+        if (lastWrites is not null)
         {
-            await Task.WhenAny(_finished, Task.Delay(_options.LastWrites)).ConfigureAwait(false);
+            await lastWrites.WaitAsync(_finished, _givingUp.Token).ConfigureAwait(false);
         }
 
         await DisposeStreamAsync().ConfigureAwait(false);

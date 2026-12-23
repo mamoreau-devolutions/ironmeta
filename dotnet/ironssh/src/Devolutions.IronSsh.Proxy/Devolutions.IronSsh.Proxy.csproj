@@ -7,6 +7,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="..\Devolutions.IronSsh\LastWrites.cs" Link="LastWrites.cs" />
     <InternalsVisibleTo Include="Devolutions.IronSsh.Tests" />
     <ProjectReference Include="..\Devolutions.IronSsh.Connector\Devolutions.IronSsh.Connector.csproj" />
     <ProjectReference Include="..\Devolutions.IronSsh.Sftp\Devolutions.IronSsh.Sftp.csproj" />

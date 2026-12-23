@@ -545,6 +545,68 @@ public class ScriptedProxyTests
     }
 
     /// <summary>
+    /// The server leaves while its last output waits for the window of the client: that got lost, as nothing that the client sent
+    /// counted any more. A client that never opens its window is left after a while.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TheEndWaitsForTheWindowOfTheClient(bool isOpened)
+    {
+        // Twice this is more than a window.
+        const int Length = 1_500_000;
+        var clock = new ManualClock();
+        var hasLeft = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var proxy = new ProxyFixture
+        {
+            Clock = clock,
+            Upstream = () => ProxyFixture.Inject(new EndReport(ScriptedServer.Start((server, received) =>
+            {
+                if (received is ServerEvent.ChannelRequest request)
+                {
+                    server.SendData(request.Channel, new byte[Length]);
+                }
+                else if (received is ServerEvent.ChannelData data)
+                {
+                    server.SendData(data.Channel, new byte[Length]);
+                    server.CloseChannel(data.Channel);
+                }
+
+                return Task.FromResult(received is not ServerEvent.ChannelData);
+            }).Client, hasLeft)),
+        };
+        using var client = await SlowClient.LogInAsync(proxy, ProxyFixture.Alice().Config with { AutoWindowAdjust = false });
+        var channel = await client.OpenSessionAsync();
+        var length = 0;
+        async Task ReadAsync(int end) => await client.WaitAsync<ClientEvent.ChannelData>(data => (length += data.Data.Length) >= end);
+        client.Connector.SendChannelRequest(channel, new ChannelRequestKind.Exec("leave"), true);
+        await ReadAsync(Length);
+        client.Connector.SendData(channel, "more"u8);
+        await ReadAsync(2 << 20);
+        await hasLeft.Task.WaitAsync(ClientFixture.Limit);
+
+        // The proxy is at its end once it measures the time.
+        await clock.WaitForTimerAsync();
+        var start = clock.GetTimestamp();
+        if (!isOpened)
+        {
+            await clock.AdvanceUntilAsync(proxy.Ended, TimeSpan.FromSeconds(1));
+            Assert.InRange(clock.GetElapsedTime(start).TotalSeconds, 5, 10);
+            return;
+        }
+
+        clock.Advance(TimeSpan.FromSeconds(3));
+        client.Connector.Consume(channel, length);
+        await client.WaitAsync<ClientEvent>(received =>
+        {
+            length += received is ClientEvent.ChannelData data ? data.Data.Length : 0;
+            return received is ClientEvent.ChannelClosed;
+        });
+        Assert.Equal(2 * Length, length);
+        await proxy.Ended.WaitAsync(ClientFixture.Limit);
+    }
+
+    /// <summary>
     /// A client that asks without reading the answers does not fill the memory: the proxy stops reading from it.
     /// </summary>
     [Fact]

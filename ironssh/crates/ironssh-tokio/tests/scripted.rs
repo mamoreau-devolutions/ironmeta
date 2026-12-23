@@ -8,7 +8,9 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::time::Duration;
 
-use ironssh_connector::{AuthAttempt, ChannelId, ClientConnector, Event, ServerConfig, ServerConnector, ServerEvent};
+use ironssh_connector::{
+    AuthAttempt, ChannelId, ClientConnector, ConnectorError, Event, ServerConfig, ServerConnector, ServerEvent,
+};
 use ironssh_pdu::{ChannelRequestKind, GlobalRequestKind};
 use ironssh_sftp::{Hello, PacketReader, Request, Response, StatusCode, packet_type};
 use ironssh_tokio::proxy::{ProxyFilter, Upstream, relay};
@@ -54,7 +56,16 @@ where
             }
             match stream.read(&mut buf).await {
                 Ok(0) | Err(_) => return,
-                Ok(n) => server.receive(&buf[..n]).expect("the client keeps to the protocol"),
+                Ok(n) => match server.receive(&buf[..n]) {
+                    Err(ConnectorError::Disconnected { .. }) => {
+                        // What came right before the goodbye.
+                        while let Some(event) = server.poll_event() {
+                            handler(&mut server, event);
+                        }
+                        return;
+                    }
+                    result => result.expect("the client keeps to the protocol"),
+                },
             }
         }
     });
@@ -993,12 +1004,14 @@ async fn requests_without_an_answer_have_a_limit() {
 struct SlowWrites {
     stream: DuplexStream,
     pause: Pin<Box<tokio::time::Sleep>>,
+    delay: Duration,
 }
 
 impl SlowWrites {
-    fn new(stream: DuplexStream) -> Self {
+    fn new(stream: DuplexStream, delay: Duration) -> Self {
         Self {
             stream,
+            delay,
             pause: Box::pin(tokio::time::sleep(Duration::ZERO)),
         }
     }
@@ -1014,9 +1027,8 @@ impl AsyncWrite for SlowWrites {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
         core::task::ready!(self.pause.as_mut().poll(cx));
         let written = core::task::ready!(Pin::new(&mut self.stream).poll_write(cx, &buf[..buf.len().min(4096)]));
-        self.pause
-            .as_mut()
-            .reset(tokio::time::Instant::now() + Duration::from_millis(20));
+        let until = tokio::time::Instant::now() + self.delay;
+        self.pause.as_mut().reset(until);
         Poll::Ready(written)
     }
 
@@ -1033,15 +1045,18 @@ impl AsyncWrite for SlowWrites {
 /// the paused time of the test, which goes on once every task waits.
 fn patient_server() -> SlowWrites {
     let mut received = 0;
-    SlowWrites::new(scripted(server_config(), move |server, event| {
-        if let ServerEvent::Data { channel, data } = event {
-            received += data.len();
-            if received == UPLOAD {
-                server.send_data(channel, b"done").unwrap();
+    SlowWrites::new(
+        scripted(server_config(), move |server, event| {
+            if let ServerEvent::Data { channel, data } = event {
+                received += data.len();
+                if received == UPLOAD {
+                    server.send_data(channel, b"done").unwrap();
+                }
             }
-        }
-        Duration::ZERO
-    }))
+            Duration::ZERO
+        }),
+        Duration::from_millis(20),
+    )
 }
 
 const UPLOAD: usize = 900_000;
@@ -1382,5 +1397,100 @@ async fn a_client_that_still_writes_gets_the_end() {
         }
         drop(client);
         proxy.await.unwrap().unwrap();
+    }
+}
+
+/// The server leaves while its last output waits for the window of the client: that got lost, as nothing that the client
+/// sent counted any more. A client that never opens its window is left after a while.
+#[tokio::test(start_paused = true)]
+async fn the_end_waits_for_the_window_of_the_client() {
+    // Twice this is more than a window.
+    const LENGTH: usize = 1_500_000;
+
+    for opened in [true, false] {
+        let filter = common::TestFilter {
+            log: std::sync::Arc::default(),
+            alice_key: None,
+            upstream: Box::new(|| {
+                let server = scripted(server_config(), |server, event| {
+                    match event {
+                        ServerEvent::Exec { channel, .. } => server.send_data(channel, &vec![b'x'; LENGTH]).unwrap(),
+                        ServerEvent::Data { channel, .. } => {
+                            server.send_data(channel, &vec![b'x'; LENGTH]).unwrap();
+                            server.close(channel).unwrap();
+                            server
+                                .disconnect(ironssh_pdu::DisconnectReason::BY_APPLICATION, "bye")
+                                .unwrap();
+                        }
+                        _ => {}
+                    }
+                    Duration::ZERO
+                });
+                Some(Upstream::new(Box::new(server), common::injected_config()))
+            }),
+            recorders: std::collections::HashMap::new(),
+        };
+        let (client_end, proxy_end) = tokio::io::duplex(256 * 1024);
+        let proxy = tokio::spawn(relay(proxy_end, common::proxy_config(), filter));
+        let mut config = alice();
+        config.auto_window_adjust = false;
+        let mut client = SlowClient::login(client_end, config).await;
+        let channel = client.open_session().await;
+        let mut length = 0;
+        let mut count = |event: &Event| {
+            if let Event::ChannelData { data, .. } = event {
+                length += data.len();
+            }
+            length
+        };
+        client.connector.exec(channel, "leave").unwrap();
+        client.wait(|event| count(event) >= LENGTH).await;
+        client.connector.send_data(channel, b"more").unwrap();
+        client.wait(|event| count(event) >= 2 << 20).await;
+        // The proxy is at its end by then.
+        let start = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        if opened {
+            client.connector.consume(channel, 2 << 20).unwrap();
+            client
+                .wait(|event| {
+                    count(event);
+                    matches!(event, Event::ChannelClosed(_))
+                })
+                .await;
+            assert_eq!(length, 2 * LENGTH);
+        }
+        proxy.await.unwrap().unwrap();
+        let seconds = start.elapsed().as_secs();
+        assert_eq!(seconds, if opened { 3 } else { 5 });
+    }
+}
+
+/// A server on a slow link gets the last data of a client for as long as it goes on: it had five seconds in all. It
+/// cannot go on like that for ever, though.
+#[tokio::test(start_paused = true)]
+async fn a_slow_server_gets_the_end() {
+    for (delay, in_time) in [(200, true), (1000, false)] {
+        let (report, mut reports) = mpsc::unbounded_channel();
+        let server = scripted(server_config(), move |_, event| {
+            if let ServerEvent::Data { data, .. } = event {
+                let _ = report.send(data.len());
+            }
+            Duration::ZERO
+        });
+        let link = SlowWrites::new(server, Duration::from_millis(delay));
+        let client = Client::connect_stream(link, common::injected_config()).await.unwrap();
+        let mut channel = client.open_session().await.unwrap();
+        channel.exec("cat").await.unwrap();
+        channel.write(&vec![b'x'; UPLOAD]).await.unwrap();
+        let start = tokio::time::Instant::now();
+        client.disconnect().await.unwrap();
+        let mut length = 0;
+        while let Some(received) = reports.recv().await {
+            length += received;
+        }
+        assert_eq!(length == UPLOAD, in_time, "{length}");
+        let seconds = start.elapsed().as_secs();
+        assert!(if in_time { seconds > 30 } else { seconds == 120 }, "{seconds}");
     }
 }

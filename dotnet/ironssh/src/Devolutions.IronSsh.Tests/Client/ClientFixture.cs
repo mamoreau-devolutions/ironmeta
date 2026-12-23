@@ -114,6 +114,12 @@ internal static class ScriptedServer
                     }
                     catch (Exception e) when (e is IOException or SshConnectionException)
                     {
+                        // What came right before the goodbye.
+                        while (server.TryGetEvent(out var received))
+                        {
+                            await handle(server, received);
+                        }
+
                         return e;
                     }
                 }
