@@ -18,14 +18,14 @@ namespace Devolutions.IronPosh.Tests.Live;
 /// </summary>
 public class WinRmLiveTests
 {
-    private static string Variable(string name)
+    internal static string Variable(string name)
     {
         var value = Environment.GetEnvironmentVariable(name);
         Skip.If(string.IsNullOrEmpty(value), $"{name} is not set");
         return value!;
     }
 
-    private static WinRmOptions Connection(int connections = 5, string server = "IRONPOSH_TEST_SERVER")
+    internal static WinRmOptions Connection(int connections = 5, string server = "IRONPOSH_TEST_SERVER")
     {
         var user = Variable("IRONPOSH_TEST_USER").Split('\\', 2);
         return new WinRmOptions
@@ -138,7 +138,7 @@ public class WinRmLiveTests
         {
             Authentication = authentication,
             KdcUrl = new Uri(Variable("IRONPOSH_TEST_KDC")),
-            SecurityContextFactory = new KdcAuthorities(Environment.GetEnvironmentVariable("IRONPOSH_TEST_KDC_CA")),
+            SecurityContextFactory = KdcAuthorities.OfVariable(),
         });
         var type = await pool.InvokeAsync("$PSSenderInfo.UserInfo.Identity.AuthenticationType");
         Assert.Equal("Kerberos", type.EnsureNoErrors().Output[0].AsString());
@@ -164,8 +164,10 @@ public class WinRmLiveTests
     }
 
     /// <summary>Trusts one more certificate for a KDC proxy.</summary>
-    private sealed class KdcAuthorities(string? file) : ISecurityContextFactory
+    internal sealed class KdcAuthorities(string? file) : ISecurityContextFactory
     {
+        public static KdcAuthorities OfVariable() => new(Environment.GetEnvironmentVariable("IRONPOSH_TEST_KDC_CA"));
+
         public ISecurityContext CreateClient(ClientSecurityOptions options) =>
             SspiSecurityContextFactory.Instance.CreateClient(new ClientSecurityOptions
             {

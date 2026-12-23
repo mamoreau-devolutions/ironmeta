@@ -75,6 +75,9 @@ public class ClixmlTests
     [InlineData("<Obj RefId=\"0\"><TNRef RefId=\"0\" /></Obj>")]
     [InlineData("<Obj RefId=\"0\"><DCT><En><I32 N=\"Key\">1</I32></En></DCT></Obj>")]
     [InlineData("<Obj RefId=\"0\"><MS><What N=\"a\" /></MS></Obj>")]
+    [InlineData("<Obj><Ref RefId=\"1\" /></Obj>")]
+    [InlineData("<Obj><LST /><Obj><DCT /></Obj></Obj>")]
+    [InlineData("<Obj><DCT /><Obj><LST /></Obj></Obj>")]
     [InlineData("<!DOCTYPE S [<!ENTITY a \"b\">]><S>&a;</S>")]
     public void What_is_not_CLIXML_is_an_error(string xml) =>
         Assert.Throws<PsrpException>(() => ClixmlReader.Read(xml));
@@ -135,6 +138,50 @@ public class ClixmlTests
         Assert.Same(read, read["Child"]!["Parent"]);
         Assert.True(PsValue.DeepEquals(parent, read));
         Assert.NotNull(read.ToString());
+    }
+
+    /// <summary>What <c>Get-ItemProperty</c> of Windows PowerShell gives for a key of the registry, shortened.</summary>
+    [Fact]
+    public void Wrapped_objects_are_one_object()
+    {
+        var value = Assert.IsType<PsObject>(ClixmlReader.Read(
+            """
+            <Obj RefId="0"><TN RefId="0"><T>System.Management.Automation.PSCustomObject</T><T>System.Object</T></TN><ToString>text</ToString>
+            <Obj RefId="1"><TNRef RefId="0" /><MS><Obj N="Lines" RefId="2"><LST><S>one</S></LST></Obj><I32 N="Number">1</I32><Ref N="Me" RefId="1" /></MS></Obj>
+            <MS><Ref N="Lines" RefId="2" /><I32 N="Number">2</I32><S N="More">x</S></MS></Obj>
+            """));
+        Assert.Equal(("text", 2, "x"), (value.ToString(), value["Number"]!.AsInt32(), value["More"]!.AsString()));
+        Assert.Equal("one", Assert.Single((PsCollection)value["Lines"]!).AsString());
+        Assert.Same(value, value["Me"]);
+        Assert.Equal("System.Management.Automation.PSCustomObject", value.TypeNames[0]);
+    }
+
+    /// <summary>PowerShell refers to an object that it already wrote when that is wrapped later.</summary>
+    [Fact]
+    public void Wrapped_references_are_read()
+    {
+        var list = (PsCollection)ClixmlReader.Read(
+            """
+            <Obj RefId="0"><LST><Obj RefId="1"><TN RefId="0"><T>A</T></TN><MS><I32 N="x">1</I32></MS></Obj><Obj RefId="2"><Ref RefId="1" /><MS><I32 N="y">2</I32></MS></Obj>
+            <Obj RefId="3"><DCT><En><S N="Key">k</S><S N="Value">v</S></En></DCT></Obj><Obj RefId="4"><Ref RefId="3" /></Obj>
+            <Obj RefId="5"><QUE><I32>5</I32></QUE></Obj><Obj RefId="6"><Obj RefId="7"><Ref RefId="5" /></Obj><MS><I32 N="note">3</I32></MS></Obj></LST></Obj>
+            """);
+        Assert.Null(list[0]["y"]);
+        Assert.Equal((1, 2, "A"), (list[1]["x"]!.AsInt32(), list[1]["y"]!.AsInt32(), ((PsObject)list[1]).TypeNames[0]));
+        Assert.Equal("v", Assert.IsType<PsDictionary>(list[3])["k"]!.AsString());
+        var queue = Assert.IsType<PsCollection>(list[5]);
+        Assert.Equal((PsCollectionKind.Queue, 5, 3), (queue.Kind, queue[0].AsInt32(), queue["note"]!.AsInt32()));
+    }
+
+    [Fact]
+    public void Wrapped_references_do_not_multiply_without_end()
+    {
+        var items = string.Concat(Enumerable.Repeat("<Nil />", 20_000));
+        var wrappers = string.Concat(Enumerable.Repeat("<Obj><Ref RefId=\"1\" /></Obj>", 20_000));
+        Assert.Throws<PsrpException>(() => ClixmlReader.Read($"<Obj><LST><Obj RefId=\"1\"><LST>{items}</LST></Obj>{wrappers}</LST></Obj>"));
+
+        // An object that wraps itself is only itself.
+        Assert.Empty(((PsCollection)ClixmlReader.Read("<Obj RefId=\"1\"><LST /><Ref RefId=\"1\" /></Obj>")));
     }
 
     [Fact]

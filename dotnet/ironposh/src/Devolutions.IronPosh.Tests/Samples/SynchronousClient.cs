@@ -59,12 +59,17 @@ internal sealed class SynchronousClient(Func<IPsrpTransport> connect) : IDisposa
             }
 
             Answer = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            client._commands.Values.Single().Events.Add(call, cancellationToken);
+            client._events!.Add(call, cancellationToken);
             return await Answer.Task.WaitAsync(cancellationToken);
         }
     }
 
     private Host? _host;
+
+    /// <summary>
+    /// What the last command says, and asks: a script may ask before <see cref="RunCommand"/> has the number of its command.
+    /// </summary>
+    private volatile BlockingCollection<object>? _events;
 
     /// <summary>Opens the session, and waits until it is ready.</summary>
     public void OpenShell()
@@ -83,13 +88,14 @@ internal sealed class SynchronousClient(Func<IPsrpTransport> connect) : IDisposa
         }
     }
 
-    /// <summary>Starts a script. The caller reads the output, and terminates the command.</summary>
+    /// <summary>Starts a command, when the text is the name of one, or a script. The caller reads the output, and terminates the command.</summary>
     /// <returns>The number of the command.</returns>
     public string RunCommand(string script, IReadOnlyDictionary<string, object?>? arguments = null)
     {
         // The values are what an application has: text, numbers, true and false, SecureString, NetworkCredential, or null.
-        var pipeline = PsPipeline.Script(script).AddParameters(arguments ?? new Dictionary<string, object?>());
-        var events = new BlockingCollection<object>();
+        var pipeline = (HyperVClient.IsCommand(script) ? new PsPipeline().AddCommand(script) : PsPipeline.Script(script))
+            .AddParameters(arguments ?? new Dictionary<string, object?>());
+        var events = _events = new BlockingCollection<object>();
         var running = Wait(_pool!.StartAsync(pipeline));
         var id = running.Id.ToString().ToUpperInvariant();
         _commands[id] = new RunningCommand(running, events, Task.Run(ReadAsync));

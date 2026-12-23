@@ -17,6 +17,9 @@ public static class ClixmlReader
     /// </summary>
     private const int MaxElementDepth = (MaxDepth * 3) + 3;
 
+    /// <summary>How many properties and items objects may take over, in all, from others that they wrap.</summary>
+    private const int MaxCopied = 1_000_000;
+
     private const NumberStyles Integer = NumberStyles.AllowLeadingSign;
 
     /// <summary>Reads the value of a message, in UTF-8.</summary>
@@ -94,6 +97,7 @@ public static class ClixmlReader
     {
         private readonly Dictionary<string, PsObject> _objects = new(StringComparer.Ordinal);
         private readonly Dictionary<string, string[]> _types = new(StringComparer.Ordinal);
+        private int _copied;
 
         public PsValue ReadValue(XElement element, int depth)
         {
@@ -103,10 +107,7 @@ public static class ClixmlReader
                 case "Obj":
                     return ReadObject(element, depth);
                 case "Ref":
-                    var number = Number(element);
-                    return _objects.TryGetValue(number, out var o)
-                        ? o
-                        : throw new PsrpException($"the CLIXML refers to an object {number} that is not there");
+                    return Referred(element);
                 default:
                     return TryReadPrimitive(element) ?? throw new PsrpException($"unknown CLIXML element {name}");
             }
@@ -114,17 +115,61 @@ public static class ClixmlReader
 
         private PsObject ReadObject(XElement element, int depth)
         {
+            // What the object is comes from its content, which may refer to the object itself.
+            var result = NewObject(element);
+            Fill(result, element, depth);
+            return result;
+        }
+
+        private static XElement? Content(XElement element) => element.Elements().FirstOrDefault(e =>
+            e.Name.LocalName == "DCT" || ClixmlElements.Collection(e.Name.LocalName) is not null);
+
+        /// <summary>An empty object of the kind of the element, or of the one it wraps.</summary>
+        private PsObject NewObject(XElement element)
+        {
+            var current = element;
+            while (current is not null)
+            {
+                if (Content(current) is { } content)
+                {
+                    return ClixmlElements.Collection(content.Name.LocalName) is { } kind
+                        ? new PsCollection { Kind = kind }
+                        : new PsDictionary();
+                }
+
+                var wrapped = current.Elements().FirstOrDefault(e => e.Name.LocalName is "Obj" or "Ref");
+                if (wrapped?.Name.LocalName == "Ref")
+                {
+                    return Referred(wrapped) switch
+                    {
+                        PsCollection c => new PsCollection { Kind = c.Kind },
+                        PsDictionary => new PsDictionary(),
+                        _ => new PsObject(),
+                    };
+                }
+
+                current = wrapped;
+            }
+
+            return new PsObject();
+        }
+
+        private PsObject Referred(XElement element)
+        {
+            var number = Number(element);
+            return _objects.TryGetValue(number, out var o)
+                ? o
+                : throw new PsrpException($"the CLIXML refers to an object {number} that is not there");
+        }
+
+        private void Fill(PsObject result, XElement element, int depth)
+        {
             if (depth >= MaxDepth)
             {
                 throw new PsrpException($"the CLIXML has more than {MaxDepth} objects inside one another");
             }
 
-            // What the object is comes from its content, which may refer to the object itself.
-            var content = element.Elements().FirstOrDefault(e =>
-                e.Name.LocalName == "DCT" || ClixmlElements.Collection(e.Name.LocalName) is not null);
-            var result = content is null ? new PsObject()
-                : ClixmlElements.Collection(content.Name.LocalName) is { } kind ? new PsCollection { Kind = kind }
-                : new PsDictionary();
+            var content = Content(element);
             if (element.Attribute("RefId") is { } id)
             {
                 _objects[id.Value] = result;
@@ -135,22 +180,29 @@ public static class ClixmlReader
                 switch (child.Name.LocalName)
                 {
                     case "TN":
-                        result.TypeNames = ReadTypeNames(child);
+                        SetTypes(result, ReadTypeNames(child));
                         break;
                     case "TNRef":
                         var number = Number(child);
-                        result.TypeNames = _types.TryGetValue(number, out var names)
+                        SetTypes(result, _types.TryGetValue(number, out var names)
                             ? names
-                            : throw new PsrpException($"the CLIXML refers to a type {number} that is not there");
+                            : throw new PsrpException($"the CLIXML refers to a type {number} that is not there"));
                         break;
                     case "ToString":
-                        result.DisplayText = ClixmlText.Decode(Text(child));
+                        result.DisplayText ??= ClixmlText.Decode(Text(child));
                         break;
                     case "Props":
                         ReadProperties(child, result, areAdapted: true, depth);
                         break;
                     case "MS":
                         ReadProperties(child, result, areAdapted: false, depth);
+                        break;
+                    case "Obj":
+                        // PowerShell wraps some objects in another one, which has its properties and more. They are one here.
+                        Fill(result, child, depth + 1);
+                        break;
+                    case "Ref":
+                        Copy(Referred(child), result);
                         break;
                     default:
                         if (child == content)
@@ -159,19 +211,70 @@ public static class ClixmlReader
                         }
                         else if (TryReadPrimitive(child) is { } value)
                         {
-                            result.BaseValue = value;
+                            result.BaseValue ??= value;
                         }
 
                         // An element that is not known is no reason to lose the rest.
                         break;
                 }
             }
+        }
 
-            return result;
+        /// <summary>What is outside comes first, and wins.</summary>
+        private static void SetTypes(PsObject result, IReadOnlyList<string> names)
+        {
+            if (result.TypeNames.Count == 0)
+            {
+                result.TypeNames = names;
+            }
+        }
+
+        /// <summary>Gives an object what the one that it wraps has.</summary>
+        private void Copy(PsObject from, PsObject to)
+        {
+            if (from == to)
+            {
+                return;
+            }
+
+            // A short element can stand for many values, and there can be many such elements.
+            _copied += from.Properties.Count + ((from as PsCollection)?.Count ?? 0) + ((from as PsDictionary)?.Count ?? 0);
+            if (_copied > MaxCopied)
+            {
+                throw new PsrpException("the CLIXML wraps the same objects too often");
+            }
+
+            SetTypes(to, from.TypeNames);
+            to.DisplayText ??= from.DisplayText;
+            to.BaseValue ??= from.BaseValue;
+            foreach (var property in from.Properties)
+            {
+                to.Properties.Set(property);
+            }
+
+            if (from is PsCollection items && to is PsCollection collection)
+            {
+                foreach (var item in items)
+                {
+                    collection.Add(item);
+                }
+            }
+            else if (from is PsDictionary entries && to is PsDictionary dictionary)
+            {
+                foreach (var (key, value) in entries)
+                {
+                    dictionary.Set(key, value);
+                }
+            }
         }
 
         private void ReadContent(XElement element, PsObject result, int depth)
         {
+            if (element.Name.LocalName == "DCT" != result is PsDictionary)
+            {
+                throw new PsrpException("an object of the CLIXML wraps one of another kind");
+            }
+
             if (result is PsCollection collection)
             {
                 foreach (var item in element.Elements())
