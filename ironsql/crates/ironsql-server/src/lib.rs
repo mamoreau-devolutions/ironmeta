@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 pub mod acceptor;
+mod close;
 mod error;
 mod framing;
 mod mars;
@@ -14,6 +15,7 @@ pub use acceptor::{
     AcceptorConfig, AuthMethod, Authenticator, ClientIdentity, LoginCredentials, LoginDecision, LoginInfo,
     LoginRequest, NegotiatedEncryption, ServerAcceptor, ServerEncryption,
 };
+pub use close::close;
 pub use error::{Error, Result};
 pub use ironsql_pdu as pdu;
 pub use ironsql_tls::server::ServerTlsConfig;

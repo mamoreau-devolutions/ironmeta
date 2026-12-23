@@ -33,6 +33,15 @@ internal sealed class TerminatedConnection : IAsyncDisposable
     private Established? _server;
     private bool _clientLeft;
 
+    /// <summary>The server takes no more requests. It may have said why.</summary>
+    private volatile bool _isRefused;
+
+    /// <summary>The server left in the middle of a response, whose rest does not come.</summary>
+    private volatile bool _isCut;
+
+    /// <summary>What the client still sends is only read so that it can leave.</summary>
+    private volatile bool _isEnding;
+
     public TerminatedConnection(
         SqlProxyOptions options,
         ServerCertificate? certificate,
@@ -66,6 +75,10 @@ internal sealed class TerminatedConnection : IAsyncDisposable
             {
                 _toClient.PacketSize = info.PacketSize;
                 await RelayAsync(_server!).ConfigureAwait(false);
+            }
+            else
+            {
+                await _transport.DrainAsync(_stop.Token).ConfigureAwait(false);
             }
         }
         catch (Exception e) when (_caller.IsCancellationRequested && e is not OperationCanceledException)
@@ -347,25 +360,51 @@ internal sealed class TerminatedConnection : IAsyncDisposable
         var ended = await Task.WhenAny(requests, responses).ConfigureAwait(false);
         try
         {
-            await ended.ConfigureAwait(false);
-            if (_responding.Wait(0, CancellationToken.None))
+            if (_isRefused)
             {
-                using var limit = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-                limit.CancelAfter(CloseTimeout);
-                try
-                {
-                    await _transport.CloseAsync(limit.Token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (!_stop.IsCancellationRequested)
-                {
-                    // The client does not read.
-                }
+                await ((Task)responses).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             }
+
+            // What was written last still gets there, also when the other side failed.
+            _isEnding = true;
+            var leavesServer = ended == requests && !_isRefused && server.Transport is StreamTransport transport
+                ? transport.EndAsync(_stop.Token)
+                : Task.CompletedTask;
+            await CloseClientAsync(requests).ConfigureAwait(false);
+            await leavesServer.ConfigureAwait(false);
+            await ended.ConfigureAwait(false);
         }
         finally
         {
             Abort();
             await Task.WhenAll(requests, responses).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
+
+    /// <summary>Gives the client the time to get what was written last, unless a response is still being written.</summary>
+    /// <param name="requests">What reads the client, one at a time: it goes first.</param>
+    private async Task CloseClientAsync(Task requests)
+    {
+        if (!_responding.Wait(0, CancellationToken.None) && !_isCut)
+        {
+            return;
+        }
+
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+        limit.CancelAfter(CloseTimeout);
+        try
+        {
+            await _transport.CloseAsync(limit.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!_stop.IsCancellationRequested)
+        {
+            // The client does not read.
+        }
+
+        if (_transport.HasEnded)
+        {
+            await requests.WaitAsync(limit.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await _transport.DrainAsync(limit.Token).ConfigureAwait(false);
         }
     }
 
@@ -376,12 +415,17 @@ internal sealed class TerminatedConnection : IAsyncDisposable
         var maxLength = _options.Messages.MaxMessageLength;
         while (await Framing.ReadMessageAsync(_fromClient, maxLength, null, _stop.Token).ConfigureAwait(false) is { } incoming)
         {
+            if (_isEnding)
+            {
+                continue;
+            }
+
             if (incoming.IsIgnored)
             {
                 pendingReset.Withheld(new TdsMessage(incoming.Type, [], incoming.Status));
 
                 // The client abandoned it ([MS-TDS] 2.2.1.6): so does the proxy, whatever it held, for it must not run.
-                await server.Send(async: true, incoming.Type, default, PacketStatus.Ignore).ConfigureAwait(false);
+                await SendToServerAsync(incoming.Type, default, PacketStatus.Ignore).ConfigureAwait(false);
                 continue;
             }
 
@@ -411,11 +455,23 @@ internal sealed class TerminatedConnection : IAsyncDisposable
             }
         }
 
-        ValueTask SendAsync(TdsMessage message) => server.Send(
-            async: true,
+        Task SendAsync(TdsMessage message) => SendToServerAsync(
             message.Type,
             message.Payload,
             pendingReset.Apply(message.Type, message.Status & ~PacketStatus.EndOfMessage));
+
+        async Task SendToServerAsync(PacketType type, ReadOnlyMemory<byte> payload, PacketStatus status)
+        {
+            try
+            {
+                await server.Send(async: true, type, payload, status).ConfigureAwait(false);
+            }
+            catch (IOException)
+            {
+                _isRefused = true;
+                throw;
+            }
+        }
     }
 
     /// <summary>
@@ -466,7 +522,7 @@ internal sealed class TerminatedConnection : IAsyncDisposable
         {
             // Nothing goes among the packets of a response.
             await _responding.WaitAsync(_stop.Token).ConfigureAwait(false);
-            for (var header = first; ; header = await server.ReadPacket(async: true, received).ConfigureAwait(false))
+            for (var header = first; ; header = await ReadNextAsync().ConfigureAwait(false))
             {
                 await _toClient
                     .WriteAsync(header.Type, received.Take(received.Length), header.IsEndOfMessage, _stop.Token)
@@ -478,6 +534,19 @@ internal sealed class TerminatedConnection : IAsyncDisposable
             }
 
             _responding.Release();
+        }
+
+        async ValueTask<PacketHeader> ReadNextAsync()
+        {
+            try
+            {
+                return await server.ReadPacket(async: true, received).ConfigureAwait(false);
+            }
+            catch
+            {
+                _isCut = true;
+                throw;
+            }
         }
     }
 

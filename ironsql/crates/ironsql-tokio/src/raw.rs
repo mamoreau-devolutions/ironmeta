@@ -139,4 +139,15 @@ impl RawConnection {
         self.io.transport.shutdown().await?;
         Ok(())
     }
+
+    /// Closes the connection after requests whose responses nobody waits for: tells the server that nothing more comes, then
+    /// reads and drops what it still sends, until it closes too, for five seconds at most. A connection that is dropped before
+    /// it read everything is reset, and the server may not get those requests.
+    pub async fn close(mut self) {
+        let _ = tokio::time::timeout(core::time::Duration::from_secs(5), async {
+            let _ = self.shutdown().await;
+            while self.read_packet().await.is_ok() {}
+        })
+        .await;
+    }
 }

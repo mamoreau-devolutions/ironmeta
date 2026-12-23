@@ -20,7 +20,7 @@ use ironsql_server::{
     AcceptorConfig, ClientIdentity, LoginDecision, LoginRequest, ServerAcceptor, ServerEncryption, ServerTlsConfig,
 };
 use ironsql_tokio::{EntraAuthenticator, RawConnection, Stream};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Instant;
 
 use crate::framing::{Conn, MessageReader, PacketWriter, Prefixed};
@@ -352,7 +352,7 @@ where
                 acceptor.decide(decision)?;
             }
             Step::Close => {
-                let _ = conn.shutdown().await;
+                ironsql_server::close(&mut conn).await;
                 return Ok(filter);
             }
             Step::Accepted(info) => break info,
@@ -368,10 +368,13 @@ where
 
     let mut response: Option<Vec<u8>> = None;
     let mut pending_reset = PendingReset::default();
-    loop {
+    // A server that takes no more may have said why: that is still to be read.
+    let mut refused: Option<Error> = None;
+    let ended: Result<()> = Box::pin(async {
+      loop {
         tokio::select! {
-            message = reader.read(&mut conn) => {
-                let Some(message) = message? else { break };
+            message = reader.read(&mut conn), if refused.is_none() => {
+                let Some(message) = message? else { return Ok(()) };
                 if message.status.contains(PacketStatus::IGNORE) {
                     // Abandoned by the client: the server discards it and answers with a DONE_ERROR ([MS-TDS] 2.2.1.6).
                     // Passed on as such (IGNORE on its only packet), whatever it held: it must not run.
@@ -380,7 +383,7 @@ where
                         status: message.status,
                         payload: Vec::new(),
                     });
-                    upstream.send(message.ty, PacketStatus::IGNORE, &[]).await?;
+                    refused = upstream.send(message.ty, PacketStatus::IGNORE, &[]).await.err().map(Error::from);
                     continue;
                 }
                 let message = Message {
@@ -392,11 +395,11 @@ where
                 match filter.filter(Direction::ClientToServer, &message, &content) {
                     Verdict::Forward => {
                         let status = pending_reset.apply(message.ty, message.status);
-                        upstream.send(message.ty, status, &message.payload).await?;
+                        refused = upstream.send(message.ty, status, &message.payload).await.err().map(Error::from);
                     }
                     Verdict::Rewrite(rewritten) => {
                         let status = pending_reset.apply(rewritten.ty, rewritten.status);
-                        upstream.send(rewritten.ty, status, &rewritten.payload).await?;
+                        refused = upstream.send(rewritten.ty, status, &rewritten.payload).await.err().map(Error::from);
                     }
                     Verdict::Deny(error) => {
                         pending_reset.withheld(&message);
@@ -406,11 +409,11 @@ where
                         }
                     }
                     Verdict::Drop => pending_reset.withheld(&message),
-                    Verdict::Disconnect => break,
+                    Verdict::Disconnect => return Ok(()),
                 }
             }
             packet = upstream.read_packet() => {
-                let (header, payload) = packet?;
+                let (header, payload) = packet.map_err(|error| refused.take().unwrap_or_else(|| error.into()))?;
                 let last = header.is_end_of_message();
                 if !config.filter_responses {
                     writer.send_part(&mut conn, header.ty, &payload, last).await?;
@@ -434,17 +437,19 @@ where
                     Verdict::Rewrite(rewritten) => Some(rewritten),
                     Verdict::Deny(error) => Some(Message::error_response(&error)?),
                     Verdict::Drop => None,
-                    Verdict::Disconnect => break,
+                    Verdict::Disconnect => return Ok(()),
                 };
                 if let Some(out) = out {
                     writer.send(&mut conn, out.ty, &out.payload).await?;
                 }
             }
         }
-    }
-    let _ = conn.shutdown().await;
-    let _ = upstream.shutdown().await;
-    Ok(filter)
+      }
+    })
+    .await;
+    // What was written last still gets there, also when the other side failed.
+    tokio::join!(ironsql_server::close(&mut conn), upstream.close());
+    ended.map(|()| filter)
 }
 
 /// What the login asks for that the server would not get, and the client would not know.

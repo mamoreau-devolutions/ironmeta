@@ -43,47 +43,103 @@ where
     let mut relay = Relay::new(filter, options);
     let mut from_client = vec![0u8; BUFFER_SIZE];
     let mut from_server = vec![0u8; BUFFER_SIZE];
+    let ended = run(
+        &mut client,
+        &mut upstream,
+        &mut relay,
+        &mut from_client,
+        &mut from_server,
+    )
+    .await;
+    // What was written last still gets there, also when the other side failed.
+    tokio::join!(ironsql_server::close(&mut client), ironsql_server::close(&mut upstream));
+    ended.map(|()| relay.into_filter())
+}
+
+/// Relays until either side closes, or the filter disconnects.
+async fn run<C, U, F>(
+    client: &mut C,
+    upstream: &mut U,
+    relay: &mut Relay<F>,
+    from_client: &mut [u8],
+    from_server: &mut [u8],
+) -> Result<()>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+    F: MessageFilter,
+{
+    // A server that takes no more may have said why: that is still to be read.
+    let mut refused: Option<std::io::Error> = None;
+    // A client that takes no more may have left after a request, which is still to be read. Its own end comes then.
+    let mut client_left = false;
     loop {
         // Reads are cancel safe: the branch that loses keeps nothing.
         let outputs = tokio::select! {
-            read = client.read(&mut from_client) => match read? {
-                0 => break,
+            read = client.read(from_client), if refused.is_none() => match read? {
+                0 => return Ok(()),
                 n => relay.from_client(&from_client[..n])?,
             },
-            read = upstream.read(&mut from_server) => match read? {
-                0 => break,
-                n => relay.from_server(&from_server[..n])?,
+            read = upstream.read(from_server) => match read {
+                Ok(0) => return refused.map_or(Ok(()), |error| Err(error.into())),
+                Err(error) => return Err(refused.unwrap_or(error).into()),
+                Ok(n) => relay.from_server(&from_server[..n])?,
             },
         };
         let mut opaque = false;
         for output in outputs {
             match output {
-                Output::ToServer(bytes) => upstream.write_all(&bytes).await?,
-                Output::ToClient(bytes) => client.write_all(&bytes).await?,
+                Output::ToServer(bytes) => {
+                    if refused.is_none() {
+                        refused = upstream.write_all(&bytes).await.err();
+                    }
+                }
+                Output::ToClient(bytes) => client_left = client_left || client.write_all(&bytes).await.is_err(),
                 Output::Opaque => {
                     tracing::debug!("the traffic is opaque from here on: copying bytes");
                     opaque = true;
                 }
-                Output::Close => {
-                    client.flush().await?;
-                    upstream.flush().await?;
-                    let _ = client.shutdown().await;
-                    let _ = upstream.shutdown().await;
-                    return Ok(relay.into_filter());
-                }
+                // Closing flushes.
+                Output::Close => return Ok(()),
             }
         }
-        client.flush().await?;
-        upstream.flush().await?;
+        client_left = client_left || client.flush().await.is_err();
+        if refused.is_none() {
+            refused = upstream.flush().await.err();
+        }
         if opaque {
-            // Either side closing ends the copy, with or without an error (a reset after the TLS close).
-            if let Err(error) = tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
-                tracing::debug!(%error, "opaque relay ended");
-            }
-            return Ok(relay.into_filter());
+            copy(client, upstream).await;
+            return Ok(());
         }
     }
-    let _ = client.shutdown().await;
-    let _ = upstream.shutdown().await;
-    Ok(relay.into_filter())
+}
+
+/// Copies both ways. The end of one way, with or without an error (a reset after the TLS close), leaves the other one to
+/// get to its own: a server that takes no more may have said why, and a client that takes no more may have left after a
+/// request.
+async fn copy<C, U>(client: &mut C, upstream: &mut U)
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let (mut upstream_read, mut upstream_write) = tokio::io::split(upstream);
+    let requests = async {
+        if let Err(error) = tokio::io::copy(&mut client_read, &mut upstream_write).await {
+            tracing::debug!(%error, "the requests ended");
+        }
+        let _ = upstream_write.shutdown().await;
+    };
+    let mut responses = core::pin::pin!(async {
+        if let Err(error) = tokio::io::copy(&mut upstream_read, &mut client_write).await {
+            tracing::debug!(%error, "the responses ended");
+            // Fails at once if it is the server that failed.
+            let _ = tokio::io::copy(&mut upstream_read, &mut tokio::io::sink()).await;
+        }
+    });
+    tokio::select! {
+        () = requests => responses.await,
+        // The client has no more to wait for: `close` gives it the time to leave.
+        () = &mut responses => {}
+    }
 }

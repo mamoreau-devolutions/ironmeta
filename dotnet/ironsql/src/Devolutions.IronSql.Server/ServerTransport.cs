@@ -40,6 +40,9 @@ internal sealed class ServerTransport(Stream stream, SqlServerOptions options) :
     private int _recordStart;
     private int _recordEnd;
 
+    /// <summary>Whether the client knows that nothing more comes. Not every stream can tell, short of closing.</summary>
+    public bool HasEnded { get; private set; }
+
     public ValueTask<byte?> PeekAsync(CancellationToken cancellationToken) => _raw.PeekAsync(cancellationToken);
 
     /// <param name="certificate">Null when the server has none: it refuses the client.</param>
@@ -140,7 +143,16 @@ internal sealed class ServerTransport(Stream stream, SqlServerOptions options) :
                 // The client is gone.
             }
         }
+
+        HasEnded = await LastWrites.EndWritingAsync(stream, cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// After <see cref="CloseAsync"/>, when nobody reads any more: gives the client the time to get what was written last, and to
+    /// close.
+    /// </summary>
+    public Task DrainAsync(CancellationToken cancellationToken) =>
+        HasEnded ? LastWrites.DrainAsync(stream, cancellationToken) : Task.CompletedTask;
 
     public void Dispose()
     {

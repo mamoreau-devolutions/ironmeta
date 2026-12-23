@@ -161,6 +161,7 @@ public sealed class SqlServer : IAsyncDisposable
 
         if (login is not { } info)
         {
+            await transport.DrainAsync(stop.Token).ConfigureAwait(false);
             return;
         }
 
@@ -172,12 +173,14 @@ public sealed class SqlServer : IAsyncDisposable
             await new MarsServer(transport, exception => _options.OnConnectionError?.Invoke(exception))
                 .RunAsync(ServeSessionAsync, stop.Token)
                 .ConfigureAwait(false);
+            await transport.DrainAsync(stop.Token).ConfigureAwait(false);
             return;
         }
 
         await new RequestLoop(_handler, session, transport, writer, _options.MaxMessageLength)
             .RunAsync(stop.Token)
             .ConfigureAwait(false);
+        await transport.DrainAsync(stop.Token).ConfigureAwait(false);
 
         Task ServeSessionAsync(IPacketStream packets, CancellationToken token)
         {

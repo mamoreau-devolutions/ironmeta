@@ -650,7 +650,7 @@ where
                 acceptor.decide(decision)?;
             }
             Step::Close => {
-                let _ = conn.shutdown().await;
+                crate::close(&mut conn).await;
                 return Ok(None);
             }
             Step::Accepted(info) => return Ok(Some((conn, info, writer))),
@@ -672,7 +672,7 @@ where
     W: AsyncWrite + Unpin,
 {
     let (tx, mut rx) = mpsc::channel(4);
-    let reader = tokio::spawn(read_loop(read, tx));
+    let mut reader = tokio::spawn(read_loop(read, tx));
     let _reader = AbortOnDrop(reader.abort_handle());
     let mut output = Output {
         writer,
@@ -685,6 +685,11 @@ where
         }
     }
     let _ = write.shutdown().await;
+    // As `close` does, once the reader stops reading messages.
+    drop(rx);
+    if let Ok(mut read) = (&mut reader).await {
+        crate::close::drain(&mut read).await;
+    }
     Ok(())
 }
 
@@ -696,17 +701,21 @@ impl Drop for AbortOnDrop {
     }
 }
 
-async fn read_loop<R: AsyncRead + Unpin>(mut reader: R, tx: mpsc::Sender<Result<Incoming>>) {
+/// Reads messages until the end, an error, or until nobody takes them any more. Returns the reader.
+async fn read_loop<R: AsyncRead + Unpin>(mut reader: R, tx: mpsc::Sender<Result<Incoming>>) -> R {
     loop {
-        let message = read_message(&mut reader, MAX_MESSAGE_SIZE).await;
+        let message = tokio::select! {
+            message = read_message(&mut reader, MAX_MESSAGE_SIZE) => message,
+            () = tx.closed() => return reader,
+        };
         let end = !matches!(message, Ok(Some(_)));
         let sent = match message {
             Ok(Some(message)) => tx.send(Ok(message)).await,
-            Ok(None) => return,
+            Ok(None) => return reader,
             Err(error) => tx.send(Err(error)).await,
         };
         if end || sent.is_err() {
-            return;
+            return reader;
         }
     }
 }

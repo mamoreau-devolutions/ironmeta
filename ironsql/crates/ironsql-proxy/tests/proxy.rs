@@ -1301,6 +1301,8 @@ async fn terminate_reoriginates_to_a_real_server() {
                 user.clone()
             },
             password: password.clone(),
+            // Without one, the KDC is found from the realm.
+            kdc_url: env("IRONSQL_LAB_KDC_PROXY"),
             ..SspiCredentials::default()
         });
         if upstream_mode == EncryptionMode::Strict {
