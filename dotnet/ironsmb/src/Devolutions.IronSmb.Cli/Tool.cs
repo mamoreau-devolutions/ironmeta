@@ -22,6 +22,9 @@ internal sealed class Tool
     /// <summary>Reads an environment variable.</summary>
     public required Func<string, string?> Variable { get; init; }
 
+    /// <summary>Opens the connections; null for TCP.</summary>
+    public IStreamConnector? Connector { get; init; }
+
     /// <summary>Runs a command line; returns the exit code.</summary>
     public async Task<int> RunAsync(IReadOnlyList<string> args, CancellationToken cancellationToken = default)
     {
@@ -60,17 +63,18 @@ internal sealed class Tool
         }
     }
 
-    private static async Task ConnectAsync(
+    private async Task ConnectAsync(
         Arguments args, Func<SmbSession, Task> action, CancellationToken cancellationToken)
     {
-        await using var client = await SmbClient.ConnectAsync(args.Path.Server, args.Options, cancellationToken);
+        await using var client = await SmbClient.ConnectAsync(
+            args.Path.Server, args.Options with { Connector = Connector }, cancellationToken);
         await using var session = await client.AuthenticateAsync(args.Credential, cancellationToken: cancellationToken);
         await action(session);
     }
 
     private async Task ResolveAsync(Arguments args, CancellationToken cancellationToken)
     {
-        await using var resolver = new DfsResolver(args.Credential, args.Options);
+        await using var resolver = new DfsResolver(args.Credential, args.Options with { Connector = Connector });
         await PrintAsync((await resolver.ResolveAsync(args.Path, cancellationToken)).Unc);
     }
 

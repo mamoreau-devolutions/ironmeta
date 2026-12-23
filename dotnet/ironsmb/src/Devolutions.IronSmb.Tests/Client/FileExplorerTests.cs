@@ -20,7 +20,7 @@ public class FileExplorerTests
     {
         await using var server = LocalServer.Start();
         await using var client = await SmbClient.ConnectAsync(
-            "localhost", new SmbClientOptions { Port = server.Address.Port });
+            "localhost", new SmbClientOptions { Port = server.Address.Port, Connector = TestNetwork.Instance });
         Assert.Equal(TimeSpan.FromMinutes(1), client.RequestTimeout);
         var session = await client.AuthenticateAsync(
             new SmbCredential(new NetworkCredential(TestServer.User, TestServer.Password, "ANYWHERE")));
@@ -247,7 +247,7 @@ public class FileExplorerTests
             string host, int port, CancellationToken cancellationToken = default)
         {
             Count++;
-            return SmbTcpConnector.Instance.ConnectAsync(host, port, cancellationToken);
+            return TestNetwork.Instance.ConnectAsync(host, port, cancellationToken);
         }
     }
 

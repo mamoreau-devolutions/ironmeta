@@ -385,7 +385,12 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
         bool transportSecurity,
         CancellationToken cancellationToken)
     {
-        var peer = (connected.Stream as NetworkStream)?.Socket.RemoteEndPoint as IPEndPoint;
+        var peer = connected.Stream switch
+        {
+            NetworkStream { Socket: var socket } => socket.RemoteEndPoint as IPEndPoint,
+            IPeerStream stream => stream.Peer,
+            _ => null,
+        };
         var connection = Connection.Start(connected.Stream);
         try
         {

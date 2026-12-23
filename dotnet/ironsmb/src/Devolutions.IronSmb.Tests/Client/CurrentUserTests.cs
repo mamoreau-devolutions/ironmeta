@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Principal;
@@ -16,6 +17,26 @@ namespace Devolutions.IronSmb.Tests.Client;
 [SupportedOSPlatform("windows")]
 public class CurrentUserTests
 {
+    /// <summary>
+    /// Loads all assemblies first. The runtime loads them when code first needs them, as the user of the thread: the
+    /// anonymous user may not read them, and the runtime keeps that failure for the rest of the process.
+    /// </summary>
+    static CurrentUserTests()
+    {
+        var names = new HashSet<string>();
+        var assemblies = new Stack<Assembly>([typeof(CurrentUserTests).Assembly]);
+        while (assemblies.TryPop(out var assembly))
+        {
+            foreach (var name in assembly.GetReferencedAssemblies())
+            {
+                if (names.Add(name.FullName))
+                {
+                    assemblies.Push(Assembly.Load(name));
+                }
+            }
+        }
+    }
+
     [SkippableFact]
     public async Task ASessionStaysWithItsUser()
     {
@@ -138,9 +159,8 @@ public class CurrentUserTests
 
         public List<string> Seen { get; } = [];
 
-        /// <summary>Over TCP: a server in memory would run as the user who connects.</summary>
         public SmbClientOptions Record(SmbClientOptions options) =>
-            options with { SecurityContextFactory = this, Connector = null };
+            options with { SecurityContextFactory = this };
 
         public ISecurityContext CreateClient(ClientSecurityOptions options)
         {

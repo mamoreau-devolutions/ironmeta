@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.IO.Pipelines;
+using System.Net;
 using Devolutions.IronMeta.Core;
 
 namespace Devolutions.IronSmb.Tests.Client;
@@ -33,17 +34,22 @@ internal abstract class TestStream : Stream
 }
 
 /// <summary>One end of a connection in memory.</summary>
-internal sealed class DuplexStream(PipeReader reader, PipeWriter writer) : TestStream
+internal sealed class DuplexStream(PipeReader reader, PipeWriter writer) : TestStream, IPeerStream
 {
     private int _isClosed;
 
+    /// <summary>The address that the test connected to.</summary>
+    public IPEndPoint? Peer { get; init; }
+
     /// <param name="window">How much an end may write before the other one reads.</param>
-    public static (DuplexStream Client, DuplexStream Server) CreatePair(int window = 1 << 20)
+    /// <param name="address">That of the server.</param>
+    public static (DuplexStream Client, DuplexStream Server) CreatePair(
+        int window = 1 << 20, IPEndPoint? address = null)
     {
         var options = new PipeOptions(
             pauseWriterThreshold: window, resumeWriterThreshold: window / 2, useSynchronizationContext: false);
         var (up, down) = (new Pipe(options), new Pipe(options));
-        return (new DuplexStream(down.Reader, up.Writer), new DuplexStream(up.Reader, down.Writer));
+        return (new DuplexStream(down.Reader, up.Writer) { Peer = address }, new DuplexStream(up.Reader, down.Writer));
     }
 
     public override async ValueTask<int> ReadAsync(

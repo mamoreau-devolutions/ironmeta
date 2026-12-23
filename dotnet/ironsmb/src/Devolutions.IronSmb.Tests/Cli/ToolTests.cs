@@ -84,7 +84,13 @@ public abstract class ToolTests
         using var interrupted = new CancellationTokenSource();
         using var output = new MemoryStream();
         var error = new SignalWriter("watching");
-        var tool = new Tool { Output = output, Error = error, Variable = _ => null };
+        var tool = new Tool
+        {
+            Output = output,
+            Error = error,
+            Variable = _ => null,
+            Connector = TestNetwork.Instance,
+        };
         var watching = tool.RunAsync(CommandLine(server, "watch", ""), interrupted.Token);
         await error.Seen.WaitAsync(TestServer.Patience);
         await SucceedsAsync(server, "mkdir", @"\new");
@@ -118,7 +124,13 @@ public abstract class ToolTests
     {
         using var output = new MemoryStream();
         var error = new StringWriter();
-        var tool = new Tool { Output = output, Error = error, Variable = _ => null };
+        var tool = new Tool
+        {
+            Output = output,
+            Error = error,
+            Variable = _ => null,
+            Connector = TestNetwork.Instance,
+        };
         var code = await tool.RunAsync(args).WaitAsync(TestServer.Patience);
         return (code, Encoding.UTF8.GetString(output.ToArray()), error.ToString());
     }

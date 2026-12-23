@@ -171,7 +171,14 @@ internal sealed class LocalServer : TestServer
         _listener = listener;
         Server = server;
         _serving = server.ListenAsync(listener, _stop.Token);
-        TestNetwork.Listen(Address, stream => _inMemory.Enqueue(ServeAsync(stream)));
+        TestNetwork.Listen(Address, stream =>
+        {
+            // Not as the Windows user whom the client may impersonate.
+            using (ExecutionContext.SuppressFlow())
+            {
+                _inMemory.Enqueue(Task.Run(() => ServeAsync(stream)));
+            }
+        });
     }
 
     public SmbServer Server { get; }
@@ -208,7 +215,6 @@ internal sealed class LocalServer : TestServer
     /// <summary>Serves a connection as the listener does those over TCP: an error of one ends that one only.</summary>
     private async Task ServeAsync(Stream stream)
     {
-        await Task.Yield();
         await Server.ServeAsync(stream, Address, cancellationToken: _stop.Token)
             .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }

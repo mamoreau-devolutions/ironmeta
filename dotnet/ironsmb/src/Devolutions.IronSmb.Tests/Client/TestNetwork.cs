@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Net.Sockets;
 using Devolutions.IronMeta.Core;
 
 namespace Devolutions.IronSmb.Tests.Client;
@@ -28,13 +29,22 @@ internal sealed class TestNetwork : IStreamConnector
     public ValueTask<ConnectedStream> ConnectAsync(
         string host, int port, CancellationToken cancellationToken = default)
     {
-        if (!IPAddress.TryParse(host, out var address)
-            || !s_listeners.TryGetValue(new IPEndPoint(address, port), out var accept))
+        var endpoint = host == "localhost" ? new IPEndPoint(IPAddress.Loopback, port)
+            : IPAddress.TryParse(host, out var address) ? new IPEndPoint(address, port)
+            : null;
+        if (endpoint is null || !s_listeners.TryGetValue(endpoint, out var accept))
         {
+            if (endpoint is not null && IPAddress.IsLoopback(endpoint.Address)
+                && !endpoint.Address.Equals(IPAddress.Loopback))
+            {
+                // No server of the tests has another address, and Windows takes seconds to say so.
+                throw new SocketException((int)SocketError.ConnectionRefused);
+            }
+
             return SmbTcpConnector.Instance.ConnectAsync(host, port, cancellationToken);
         }
 
-        var (client, server) = DuplexStream.CreatePair();
+        var (client, server) = DuplexStream.CreatePair(address: endpoint);
         accept(server);
         return new ValueTask<ConnectedStream>(new ConnectedStream(client));
     }
