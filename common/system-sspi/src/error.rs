@@ -21,6 +21,10 @@ pub enum Error {
     UnknownPackage(String),
     /// The login ended without this, which [`Options`](crate::Options) asked for.
     NotGranted(&'static str),
+    /// The message is only signed, where [`Options`](crate::Options) asked for encryption.
+    NotEncrypted,
+    /// The thread impersonates a user whom it may only identify, not log in as.
+    IdentificationOnly,
 }
 
 impl Error {
@@ -55,6 +59,8 @@ impl fmt::Display for Error {
             Self::UnexpectedStatus(status) => write!(f, "unexpected SSPI status 0x{status:08X}"),
             Self::UnknownPackage(name) => write!(f, "Negotiate chose the unknown package `{name}`"),
             Self::NotGranted(missing) => write!(f, "the login did not give what was asked for: {missing}"),
+            Self::NotEncrypted => f.write_str("the message is not encrypted"),
+            Self::IdentificationOnly => f.write_str("the thread may only identify the user it impersonates"),
         }
     }
 }

@@ -6,6 +6,10 @@ mod buffer;
 mod context;
 mod credentials;
 mod error;
+#[cfg(test)]
+#[path = "../tests/server/mod.rs"]
+#[expect(dead_code, reason = "the tests of the public interface use the rest")]
+mod server;
 mod user;
 
 pub use buffer::{Buffer, Lengths};

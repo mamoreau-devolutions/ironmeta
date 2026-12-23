@@ -12,8 +12,8 @@ use windows_sys::Win32::Security::Authentication::Identity::{
     LsaFreeReturnBuffer, LsaGetLogonSessionData, SECURITY_LOGON_SESSION_DATA,
 };
 use windows_sys::Win32::Security::{
-    GetLengthSid, GetTokenInformation, TOKEN_IMPERSONATE, TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER, TokenStatistics,
-    TokenUser,
+    GetLengthSid, GetTokenInformation, SecurityIdentification, TOKEN_IMPERSONATE, TOKEN_QUERY, TOKEN_STATISTICS,
+    TOKEN_USER, TokenStatistics, TokenUser,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken, SetThreadToken,
@@ -25,16 +25,20 @@ use crate::buffer::{to_u32, to_usize};
 /// The user that a thread runs as: the one it impersonates, or that of the process.
 ///
 /// Two of them are equal when they are of the same logon session: one user may have several, with other credentials for the
-/// network. Windows does not give the identifier of a session again before it restarts.
+/// network. One whom a thread may only identify is not equal to the one it may act as. Windows does not give the identifier of
+/// a session again before it restarts.
 #[derive(Clone)]
 pub struct CurrentUser {
     token: ThreadToken,
     sid: Vec<u8>,
     logon: u64,
+    /// The thread may only tell who the user is.
+    pub(crate) is_identification: bool,
 }
 
 impl CurrentUser {
-    /// The user of the calling thread.
+    /// The user of the calling thread. One whom the thread may only identify cannot log in: that fails with
+    /// [`Error::IdentificationOnly`].
     pub fn new() -> Result<Self, Error> {
         let thread_token = ThreadToken::current()?;
         let token = match &thread_token.0 {
@@ -91,8 +95,11 @@ impl CurrentUser {
         let sid = unsafe { core::slice::from_raw_parts(sid.cast::<u8>(), sid_len) }.to_vec();
 
         let id = statistics.AuthenticationId;
+        // The level has a meaning for the token of a thread only.
+        let is_identification = thread_token.0.is_some() && statistics.ImpersonationLevel <= SecurityIdentification;
         Ok(Self {
             token: thread_token,
+            is_identification,
             sid,
             logon: u64::from(id.HighPart.cast_unsigned()) << 32 | u64::from(id.LowPart),
         })
@@ -146,7 +153,7 @@ impl CurrentUser {
 
 impl PartialEq for CurrentUser {
     fn eq(&self, other: &Self) -> bool {
-        self.logon == other.logon && self.sid == other.sid
+        self.logon == other.logon && self.sid == other.sid && self.is_identification == other.is_identification
     }
 }
 
@@ -172,6 +179,21 @@ pub struct Impersonation {
     before: Option<ThreadToken>,
     /// It belongs to a thread.
     thread: PhantomData<*const ()>,
+}
+
+impl Impersonation {
+    /// Makes the calling thread run as the process does.
+    pub(crate) fn of_process() -> Result<Self, Error> {
+        let before = ThreadToken::current()?;
+        let is_other = before.0.is_some();
+        if is_other {
+            ThreadToken(None).set()?;
+        }
+        Ok(Self {
+            before: is_other.then_some(before),
+            thread: PhantomData,
+        })
+    }
 }
 
 impl Drop for Impersonation {

@@ -7,14 +7,15 @@ use std::hash::{BuildHasher as _, RandomState};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard, Weak};
 
 use windows_sys::Win32::Security::Authentication::Identity::{
-    AcquireCredentialsHandleW, FreeCredentialsHandle, SECPKG_CRED_OUTBOUND,
+    AcquireCredentialsHandleW, FreeCredentialsHandle, SEC_WINNT_AUTH_IDENTITY_EXW, SEC_WINNT_AUTH_IDENTITY_VERSION,
+    SECPKG_CRED_OUTBOUND,
 };
 use windows_sys::Win32::Security::Credentials::SecHandle;
-use windows_sys::Win32::System::Rpc::{SEC_WINNT_AUTH_IDENTITY_UNICODE, SEC_WINNT_AUTH_IDENTITY_W};
+use windows_sys::Win32::System::Rpc::SEC_WINNT_AUTH_IDENTITY_UNICODE;
 
 use crate::buffer::to_u32;
 use crate::context::check;
-use crate::{CurrentUser, Error};
+use crate::{CurrentUser, Error, Impersonation};
 
 /// Who logs in.
 #[derive(Clone, Copy)]
@@ -71,6 +72,11 @@ impl Package {
             Self::Ntlm => "NTLM",
         }
     }
+
+    /// The packages that this one may choose. Windows would also offer NEGOEX.
+    fn list(self) -> Option<&'static str> {
+        (self == Self::Negotiate).then_some("kerberos,ntlm")
+    }
 }
 
 /// What a handle was acquired for. A keyed hash of the password is part of it, so that a changed password gets new
@@ -85,12 +91,18 @@ struct Key {
     logon: Option<u64>,
 }
 
-struct Entry {
-    handle: SecHandle,
-    users: usize,
+/// A handle, freed with its last user.
+pub(crate) struct Handle(SecHandle);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from AcquireCredentialsHandleW and no context uses it anymore.
+        let _ = unsafe { FreeCredentialsHandle(&self.0) };
+    }
 }
 
-static HANDLES: Mutex<Option<HashMap<Key, Entry>>> = Mutex::new(None);
+/// The handles that a new context may use.
+static HANDLES: Mutex<Option<HashMap<Key, Weak<Handle>>>> = Mutex::new(None);
 
 /// Keeps the acquisition of an account's credentials away from the first steps of its contexts.
 ///
@@ -119,7 +131,7 @@ fn gate(user: &str, domain: &str) -> Gate {
 /// A reference to the handle of one identity, which is freed with the last one.
 pub(crate) struct SharedCredentials {
     key: Key,
-    pub(crate) handle: SecHandle,
+    pub(crate) handle: Arc<Handle>,
     /// None for a current user, whom this does not concern.
     gate: Option<Gate>,
 }
@@ -142,9 +154,17 @@ impl SharedCredentials {
                     logon: None,
                 };
                 let gate = gate(user, domain);
-                return Self::share(key, Some(gate), |key| acquire_handle(key, Some(password)));
+                return Self::share(key, Some(gate), |key| {
+                    // An account does not depend on whom the thread impersonates.
+                    let _process = Impersonation::of_process()?;
+                    acquire_handle(key, Some(password))
+                });
             }
         };
+        // Not left to Windows, which has nothing to say when the credentials are shared.
+        if user.is_identification {
+            return Err(Error::IdentificationOnly);
+        }
         let key = Key {
             package,
             user: Vec::new(),
@@ -165,12 +185,38 @@ impl SharedCredentials {
             .map(|gate| gate.read().unwrap_or_else(PoisonError::into_inner))
     }
 
+    pub(crate) fn handle(&self) -> &SecHandle {
+        &self.handle.0
+    }
+
+    /// Leaves the handle to the contexts that have it: the next one acquires another.
+    ///
+    /// Those who acquire credentials of the account without its [`Gate`], elsewhere in the process, can break a handle for as
+    /// long as it is open, and every login with it then fails.
+    pub(crate) fn stop_sharing(&self) {
+        let mut handles = HANDLES.lock().unwrap_or_else(PoisonError::into_inner);
+        self.forget(handles.as_mut());
+    }
+
+    /// The handle of the key may be another one by now, which stays.
+    fn forget(&self, handles: Option<&mut HashMap<Key, Weak<Handle>>>) {
+        let Some(handles) = handles else { return };
+        let is_own = |shared: &Weak<Handle>| ptr::eq(shared.as_ptr(), Arc::as_ptr(&self.handle));
+        if handles.get(&self.key).is_some_and(is_own) {
+            handles.remove(&self.key);
+        }
+    }
+
     fn share(
         key: Key,
         gate: Option<Gate>,
         acquire: impl FnOnce(&Key) -> Result<SecHandle, Error>,
     ) -> Result<Self, Error> {
-        if let Some(handle) = Self::reuse(&key) {
+        let shared = {
+            let handles = HANDLES.lock().unwrap_or_else(PoisonError::into_inner);
+            handles.as_ref().and_then(|handles| handles.get(&key)?.upgrade())
+        };
+        if let Some(handle) = shared {
             return Ok(Self { key, handle, gate });
         }
         // Before the table, which everyone needs: a first step may wait for a domain controller.
@@ -179,39 +225,26 @@ impl SharedCredentials {
             .map(|gate| gate.write().unwrap_or_else(PoisonError::into_inner));
         let mut handles = HANDLES.lock().unwrap_or_else(PoisonError::into_inner);
         let handles = handles.get_or_insert_with(HashMap::new);
-        let handle = if let Some(entry) = handles.get_mut(&key) {
-            // Acquired by another thread in the meantime.
-            entry.users += 1;
-            entry.handle
-        } else {
-            let handle = acquire(&key)?;
-            handles.insert(key.clone(), Entry { handle, users: 1 });
-            handle
+        // Perhaps acquired by another thread in the meantime.
+        let handle = match handles.get(&key).and_then(Weak::upgrade) {
+            Some(handle) => handle,
+            None => {
+                let handle = Arc::new(Handle(acquire(&key)?));
+                handles.insert(key.clone(), Arc::downgrade(&handle));
+                handle
+            }
         };
         drop(alone);
         Ok(Self { key, handle, gate })
-    }
-
-    fn reuse(key: &Key) -> Option<SecHandle> {
-        let mut handles = HANDLES.lock().unwrap_or_else(PoisonError::into_inner);
-        let entry = handles.as_mut()?.get_mut(key)?;
-        entry.users += 1;
-        Some(entry.handle)
     }
 }
 
 impl Drop for SharedCredentials {
     fn drop(&mut self) {
         let mut handles = HANDLES.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(handles) = handles.as_mut() else { return };
-        let Some(entry) = handles.get_mut(&self.key) else {
-            return;
-        };
-        entry.users -= 1;
-        if entry.users == 0 {
-            handles.remove(&self.key);
-            // SAFETY: the handle came from AcquireCredentialsHandleW and no context uses it anymore.
-            let _ = unsafe { FreeCredentialsHandle(&self.handle) };
+        // The last one: only the table, which is locked, makes others.
+        if Arc::strong_count(&self.handle) == 1 {
+            self.forget(handles.as_mut());
         }
     }
 }
@@ -221,22 +254,53 @@ fn password_hash(password: &str) -> u64 {
     KEYS.get_or_init(RandomState::new).hash_one(password)
 }
 
+/// A password in UTF-16, wiped when dropped.
+struct Secret(Vec<u16>);
+
+impl Secret {
+    fn new(password: &str) -> Self {
+        // Never moved, which would leave a part of it behind: UTF-16 has no more units than UTF-8 has bytes.
+        let mut units = Vec::with_capacity(password.len());
+        units.extend(password.encode_utf16());
+        Self(units)
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        // Read, so that the compiler does not leave the zeros out.
+        core::hint::black_box(&self.0);
+    }
+}
+
 /// Acquires credentials for the account of `key`, or for the user of the calling thread without a password.
 fn acquire_handle(key: &Key, password: Option<&str>) -> Result<SecHandle, Error> {
     // SSPI takes mutable pointers to the identity strings but copies them; these copies keep that sound.
     let mut user = key.user.clone();
     let mut domain = key.domain.clone();
-    let mut wide_password: Vec<u16> = password.unwrap_or_default().encode_utf16().collect();
-    let identity = SEC_WINNT_AUTH_IDENTITY_W {
-        User: user.as_mut_ptr(),
-        UserLength: to_u32(user.len())?,
-        Domain: domain.as_mut_ptr(),
-        DomainLength: to_u32(domain.len())?,
-        Password: wide_password.as_mut_ptr(),
-        PasswordLength: to_u32(wide_password.len())?,
+    let mut secret = password.map(Secret::new);
+    let mut packages: Vec<u16> = key.package.list().unwrap_or_default().encode_utf16().collect();
+    let mut identity = SEC_WINNT_AUTH_IDENTITY_EXW {
+        Version: SEC_WINNT_AUTH_IDENTITY_VERSION,
+        Length: to_u32(size_of::<SEC_WINNT_AUTH_IDENTITY_EXW>())?,
         Flags: SEC_WINNT_AUTH_IDENTITY_UNICODE,
+        ..SEC_WINNT_AUTH_IDENTITY_EXW::default()
     };
-    let auth_data = if password.is_some() {
+    // Without them, it is the user of the thread.
+    if let Some(Secret(password)) = &mut secret {
+        identity.User = user.as_mut_ptr();
+        identity.UserLength = to_u32(user.len())?;
+        identity.Domain = domain.as_mut_ptr();
+        identity.DomainLength = to_u32(domain.len())?;
+        identity.Password = password.as_mut_ptr();
+        identity.PasswordLength = to_u32(password.len())?;
+    }
+    if !packages.is_empty() {
+        identity.PackageList = packages.as_mut_ptr();
+        identity.PackageListLength = to_u32(packages.len())?;
+    }
+    let auth_data = if password.is_some() || !packages.is_empty() {
         ptr::from_ref(&identity).cast()
     } else {
         ptr::null()
@@ -260,9 +324,6 @@ fn acquire_handle(key: &Key, password: Option<&str>) -> Result<SecHandle, Error>
             &mut expiry,
         )
     };
-    wide_password.fill(0);
-    // Read, so that the compiler does not leave the zeros out.
-    core::hint::black_box(&wide_password);
     check("AcquireCredentialsHandleW", status)?;
     Ok(handle)
 }
@@ -295,7 +356,7 @@ mod tests {
     }
 
     fn is_shared(a: &SharedCredentials, b: &SharedCredentials) -> bool {
-        (a.handle.dwLower, a.handle.dwUpper) == (b.handle.dwLower, b.handle.dwUpper)
+        Arc::ptr_eq(&a.handle, &b.handle)
     }
 
     #[test]

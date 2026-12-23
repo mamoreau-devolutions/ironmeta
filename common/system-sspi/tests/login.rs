@@ -3,188 +3,26 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 #![expect(unsafe_code, reason = "calls into secur32.dll")]
 
+mod server;
+
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
+use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 
+use server::Server;
 use system_sspi::{Buffer, Context, CurrentUser, Error, Identity, Options, Package, Protection};
 use tracing as _;
-use windows_sys::Win32::Foundation::{SEC_E_INVALID_TOKEN, SEC_E_OK, SEC_I_CONTINUE_NEEDED};
+use windows_sys::Win32::Foundation::{HANDLE, SEC_E_INVALID_TOKEN, SEC_E_OK};
 use windows_sys::Win32::Security::Authentication::Identity::{
-    ASC_REQ_ALLOCATE_MEMORY, ASC_REQ_CONFIDENTIALITY, ASC_REQ_INTEGRITY, ASC_REQ_REPLAY_DETECT,
-    ASC_REQ_SEQUENCE_DETECT, ASC_REQ_USE_DCE_STYLE, AcceptSecurityContext, AcquireCredentialsHandleW, DecryptMessage,
-    DeleteSecurityContext, EncryptMessage, FreeContextBuffer, FreeCredentialsHandle, MakeSignature,
-    QueryContextAttributesW, SECBUFFER_DATA, SECBUFFER_READONLY_WITH_CHECKSUM, SECBUFFER_TOKEN, SECBUFFER_VERSION,
-    SECPKG_ATTR_SESSION_KEY, SECPKG_CRED_INBOUND, SECURITY_NATIVE_DREP, SecBuffer, SecBufferDesc,
-    SecPkgContext_SessionKey, VerifySignature,
+    AcquireCredentialsHandleW, FreeCredentialsHandle, SECPKG_CRED_OUTBOUND,
 };
 use windows_sys::Win32::Security::Credentials::SecHandle;
-
-fn describe(buffers: &mut [SecBuffer]) -> SecBufferDesc {
-    SecBufferDesc {
-        ulVersion: SECBUFFER_VERSION,
-        cBuffers: u32::try_from(buffers.len()).unwrap(),
-        pBuffers: buffers.as_mut_ptr(),
-    }
-}
-
-fn buffer(ty: u32, bytes: &mut [u8]) -> SecBuffer {
-    SecBuffer {
-        cbBuffer: u32::try_from(bytes.len()).unwrap(),
-        BufferType: ty,
-        pvBuffer: bytes.as_mut_ptr().cast(),
-    }
-}
-
-/// The server, as the user of the process.
-struct Server {
-    credentials: SecHandle,
-    context: Option<SecHandle>,
-    dce_style: bool,
-}
-
-impl Server {
-    fn new(package: &str, dce_style: bool) -> Self {
-        let package: Vec<u16> = package.encode_utf16().chain([0]).collect();
-        let mut credentials = SecHandle::default();
-        let mut expiry = 0;
-        // SAFETY: a NUL-terminated package, and valid out pointers.
-        let status = unsafe {
-            AcquireCredentialsHandleW(
-                ptr::null(),
-                package.as_ptr(),
-                SECPKG_CRED_INBOUND,
-                ptr::null(),
-                ptr::null(),
-                None,
-                ptr::null(),
-                &mut credentials,
-                &mut expiry,
-            )
-        };
-        assert_eq!(status, SEC_E_OK, "{status:#x}");
-        Self {
-            credentials,
-            context: None,
-            dce_style,
-        }
-    }
-
-    /// The answer, and whether the client is logged in; or the status.
-    fn accept(&mut self, token: &[u8]) -> Result<(Vec<u8>, bool), i32> {
-        let mut token = token.to_vec();
-        let mut input = [buffer(SECBUFFER_TOKEN, &mut token)];
-        let input = describe(&mut input);
-        let mut output = [buffer(SECBUFFER_TOKEN, &mut [])];
-        output[0].pvBuffer = ptr::null_mut();
-        let mut output_desc = describe(&mut output);
-        let mut handle = self.context.unwrap_or_default();
-        let (mut attributes, mut expiry) = (0, 0);
-        let mut flags = ASC_REQ_ALLOCATE_MEMORY
-            | ASC_REQ_INTEGRITY
-            | ASC_REQ_CONFIDENTIALITY
-            | ASC_REQ_SEQUENCE_DETECT
-            | ASC_REQ_REPLAY_DETECT;
-        if self.dce_style {
-            flags |= ASC_REQ_USE_DCE_STYLE;
-        }
-        // SAFETY: valid handles, and buffers alive for the call.
-        let status = unsafe {
-            AcceptSecurityContext(
-                &self.credentials,
-                self.context.as_ref().map_or(ptr::null(), ptr::from_ref),
-                &input,
-                flags,
-                SECURITY_NATIVE_DREP,
-                &mut handle,
-                &mut output_desc,
-                &mut attributes,
-                &mut expiry,
-            )
-        };
-        if status < 0 {
-            return Err(status);
-        }
-        self.context = Some(handle);
-        let answer = if output[0].pvBuffer.is_null() {
-            Vec::new()
-        } else {
-            let len = usize::try_from(output[0].cbBuffer).unwrap();
-            // SAFETY: SSPI allocated that many bytes.
-            let answer = unsafe { core::slice::from_raw_parts(output[0].pvBuffer.cast::<u8>(), len) }.to_vec();
-            // SAFETY: freed once.
-            unsafe { FreeContextBuffer(output[0].pvBuffer) };
-            answer
-        };
-        assert!(status == SEC_E_OK || status == SEC_I_CONTINUE_NEEDED, "{status:#x}");
-        Ok((answer, status == SEC_E_OK))
-    }
-
-    fn session_key(&self) -> Vec<u8> {
-        let mut key = SecPkgContext_SessionKey {
-            SessionKeyLength: 0,
-            SessionKey: ptr::null_mut(),
-        };
-        let context = self.context.unwrap();
-        // SAFETY: the structure of this attribute.
-        let status =
-            unsafe { QueryContextAttributesW(&context, SECPKG_ATTR_SESSION_KEY, ptr::from_mut(&mut key).cast()) };
-        assert_eq!(status, SEC_E_OK, "{status:#x}");
-        let len = usize::try_from(key.SessionKeyLength).unwrap();
-        // SAFETY: SSPI allocated that many bytes.
-        let bytes = unsafe { core::slice::from_raw_parts(key.SessionKey, len) }.to_vec();
-        // SAFETY: freed once.
-        unsafe { FreeContextBuffer(key.SessionKey.cast()) };
-        bytes
-    }
-
-    /// Verifies a message of a header and a body, and decrypts the body.
-    fn receive(&self, header: &mut [u8], body: &mut [u8], token: &mut [u8], seal: bool) -> i32 {
-        let context = self.context.unwrap();
-        let mut buffers = [
-            buffer(SECBUFFER_DATA | SECBUFFER_READONLY_WITH_CHECKSUM, header),
-            buffer(SECBUFFER_DATA, body),
-            buffer(SECBUFFER_TOKEN, token),
-        ];
-        let message = describe(&mut buffers);
-        let mut qop = 0;
-        if seal {
-            // SAFETY: a valid context and buffers.
-            unsafe { DecryptMessage(&context, &message, 0, &mut qop) }
-        } else {
-            // SAFETY: a valid context and buffers.
-            unsafe { VerifySignature(&context, &message, 0, &mut qop) }
-        }
-    }
-
-    fn send(&self, header: &mut [u8], body: &mut [u8], token: &mut [u8], seal: bool) {
-        let context = self.context.unwrap();
-        let mut buffers = [
-            buffer(SECBUFFER_DATA | SECBUFFER_READONLY_WITH_CHECKSUM, header),
-            buffer(SECBUFFER_DATA, body),
-            buffer(SECBUFFER_TOKEN, token),
-        ];
-        let message = describe(&mut buffers);
-        let status = if seal {
-            // SAFETY: a valid context and buffers.
-            unsafe { EncryptMessage(&context, 0, &message, 0) }
-        } else {
-            // SAFETY: a valid context and buffers.
-            unsafe { MakeSignature(&context, 0, &message, 0) }
-        };
-        assert_eq!(status, SEC_E_OK, "{status:#x}");
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        if let Some(context) = self.context {
-            // SAFETY: deleted once.
-            unsafe { DeleteSecurityContext(&context) };
-        }
-        // SAFETY: freed once, after its context.
-        unsafe { FreeCredentialsHandle(&self.credentials) };
-    }
-}
+use windows_sys::Win32::Security::{
+    DuplicateTokenEx, ImpersonateAnonymousToken, RevertToSelf, SecurityIdentification, TOKEN_DUPLICATE,
+    TOKEN_IMPERSONATE, TOKEN_QUERY, TokenImpersonation,
+};
+use windows_sys::Win32::System::Rpc::{SEC_WINNT_AUTH_IDENTITY_UNICODE, SEC_WINNT_AUTH_IDENTITY_W};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, SetThreadToken};
 
 /// Exchanges the tokens to the end.
 fn log_in(client: &mut Context, server: &mut Server) {
@@ -462,5 +300,213 @@ fn an_account_logs_in_while_its_credentials_are_acquired() {
             failures.len(),
             failures.first()
         );
+    }
+}
+
+/// Runs `f` as the anonymous user, whom any process may impersonate.
+fn as_anonymous<T>(f: impl FnOnce() -> T) -> T {
+    // SAFETY: no arguments.
+    let thread = unsafe { GetCurrentThread() };
+    // SAFETY: the pseudo handle of this thread.
+    assert_ne!(unsafe { ImpersonateAnonymousToken(thread) }, 0);
+    let result = f();
+    // SAFETY: no arguments.
+    assert_ne!(unsafe { RevertToSelf() }, 0);
+    result
+}
+
+/// Runs `f` as the user of the process, whom the thread may only identify.
+fn as_identified<T>(f: impl FnOnce() -> T) -> T {
+    let (mut process, mut token): (HANDLE, HANDLE) = (ptr::null_mut(), ptr::null_mut());
+    // SAFETY: no arguments; a pseudo handle, which needs no closing.
+    let this = unsafe { GetCurrentProcess() };
+    // SAFETY: a pseudo handle, and a valid out pointer.
+    let opened = unsafe { OpenProcessToken(this, TOKEN_DUPLICATE | TOKEN_QUERY, &mut process) };
+    assert_ne!(opened, 0);
+    // SAFETY: the call succeeded: nobody else has the handle.
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    // SAFETY: an open token, and a valid out pointer.
+    let duplicated = unsafe {
+        DuplicateTokenEx(
+            process.as_raw_handle(),
+            TOKEN_QUERY | TOKEN_IMPERSONATE,
+            ptr::null(),
+            SecurityIdentification,
+            TokenImpersonation,
+            &mut token,
+        )
+    };
+    assert_ne!(duplicated, 0);
+    // SAFETY: the call succeeded: nobody else has the handle.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    // SAFETY: a null thread is the calling one, and the token is open.
+    assert_ne!(unsafe { SetThreadToken(ptr::null(), token.as_raw_handle()) }, 0);
+    let result = f();
+    // SAFETY: no arguments.
+    assert_ne!(unsafe { RevertToSelf() }, 0);
+    result
+}
+
+#[test]
+fn an_account_does_not_depend_on_whom_the_thread_impersonates() {
+    for (package, name) in [(Package::Ntlm, "NTLM"), (Package::Negotiate, "Negotiate")] {
+        let mut server = Server::new(name, false);
+        // Nobody shares the credentials: they are acquired under the impersonation.
+        let first = |user| {
+            let identity = Identity::account(user, Some("."), "not a password");
+            let mut client = Context::new(identity, package, "host/localhost", Options::default())?;
+            client.step(None).map(|step| (client, step.token))
+        };
+        let anonymous = as_anonymous(|| first("nobody-of-the-anonymous"));
+        let identified = as_identified(|| first("nobody-of-the-identified"));
+        for (what, result) in [("anonymous", anonymous), ("identified", identified)] {
+            let (mut client, token) = result.unwrap_or_else(|e| panic!("{name}, {what}: {e}"));
+            let (challenge, _) = server.accept(&token).unwrap();
+            let step = || client.step(Some(&challenge));
+            let step = if what == "anonymous" {
+                as_anonymous(step)
+            } else {
+                as_identified(step)
+            };
+            assert!(step.unwrap().complete, "{name}, {what}");
+            server = Server::new(name, false);
+        }
+    }
+}
+
+/// Whether or not others share the credentials of the user.
+#[test]
+fn a_thread_that_may_only_identify_its_user_is_refused() {
+    let user = CurrentUser::new().unwrap();
+    for package in [Package::Ntlm, Package::Negotiate] {
+        let start = |identity: Identity<'_>| Context::new(identity, package, "host/localhost", Options::default());
+        let refused = || {
+            as_identified(|| {
+                let identified = CurrentUser::new().unwrap();
+                assert_ne!(identified, user);
+                for identity in [Identity::CurrentUser, Identity::User(&identified)] {
+                    assert_eq!(start(identity).unwrap_err(), Error::IdentificationOnly);
+                }
+            });
+        };
+        refused();
+        let _shared = start(Identity::CurrentUser).unwrap();
+        refused();
+    }
+
+    // It may still log in as a user whom another thread gave it.
+    as_identified(|| {
+        drop(
+            Context::new(
+                Identity::User(&user),
+                Package::Ntlm,
+                "host/localhost",
+                Options::default(),
+            )
+            .unwrap(),
+        );
+        {
+            let _impersonation = user.impersonate().unwrap();
+            assert_eq!(CurrentUser::new().unwrap(), user);
+        }
+        assert_ne!(CurrentUser::new().unwrap(), user);
+    });
+    assert_eq!(CurrentUser::new().unwrap(), user);
+}
+
+#[test]
+fn negotiate_offers_kerberos_and_ntlm_only() {
+    // 1.3.6.1.4.1.311.2.2.30, in DER.
+    const NEGOEX: &[u8] = b"\x2B\x06\x01\x04\x01\x82\x37\x02\x02\x1E";
+    for identity in [
+        Identity::CurrentUser,
+        Identity::account("nobody-of-this-machine", Some("."), "not a password"),
+        Identity::account("nobody@example.com", None, "not a password"),
+    ] {
+        let mut client = Context::new(identity, Package::Negotiate, "host/localhost", Options::default()).unwrap();
+        let token = client.step(None).unwrap().token;
+        assert!(!token.windows(NEGOEX.len()).any(|w| w == NEGOEX), "{identity:?}");
+    }
+}
+
+/// Acquires NTLM credentials of an account, as others in the process do: without waiting for the logins of this crate.
+fn acquire_elsewhere(user: &str) {
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let len = |s: &[u16]| u32::try_from(s.len() - 1).unwrap();
+    let (package, mut user, mut domain, mut password) = (wide("NTLM"), wide(user), wide("."), wide("another"));
+    let identity = SEC_WINNT_AUTH_IDENTITY_W {
+        User: user.as_mut_ptr(),
+        UserLength: len(&user),
+        Domain: domain.as_mut_ptr(),
+        DomainLength: len(&domain),
+        Password: password.as_mut_ptr(),
+        PasswordLength: len(&password),
+        Flags: SEC_WINNT_AUTH_IDENTITY_UNICODE,
+    };
+    let (mut handle, mut expiry) = (SecHandle::default(), 0);
+    // SAFETY: NUL-terminated strings of the lengths given, and valid out pointers.
+    let status = unsafe {
+        AcquireCredentialsHandleW(
+            ptr::null(),
+            package.as_ptr(),
+            SECPKG_CRED_OUTBOUND,
+            ptr::null(),
+            ptr::from_ref(&identity).cast(),
+            None,
+            ptr::null(),
+            &mut handle,
+            &mut expiry,
+        )
+    };
+    assert_eq!(status, SEC_E_OK, "{status:#x}");
+    // SAFETY: freed once.
+    unsafe { FreeCredentialsHandle(&handle) };
+}
+
+/// Such acquisitions make logins fail, and break the shared handle for as long as it is open. Once they end, so do the failures.
+#[test]
+fn an_account_recovers_from_acquisitions_elsewhere() {
+    const USER: &str = "nobody-who-recovers";
+    let start = || {
+        let identity = Identity::account(USER, Some("."), "one");
+        let mut client = Context::new(identity, Package::Ntlm, "host/localhost", Options::default()).unwrap();
+        client.step(None).unwrap();
+        client
+    };
+    let (challenge, _) = {
+        let identity = Identity::account("nobody-of-this-machine", Some("."), "one");
+        let mut client = Context::new(identity, Package::Ntlm, "host/localhost", Options::default()).unwrap();
+        Server::new("NTLM", false)
+            .accept(&client.step(None).unwrap().token)
+            .unwrap()
+    };
+    let log_in = || start().step(Some(&challenge)).is_ok();
+    for round in 0..3 {
+        let open = start();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..20_000 {
+                        if done.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        acquire_elsewhere(USER);
+                    }
+                });
+            }
+            let logins: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| (0..150).filter(|_| !log_in()).count()))
+                .collect();
+            for login in logins {
+                login.join().unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        // The first one may still have the broken handle, and gives it up.
+        log_in();
+        let failures = (0..20).filter(|_| !log_in()).count();
+        assert_eq!(failures, 0, "of 20, round {round}");
+        drop(open);
     }
 }

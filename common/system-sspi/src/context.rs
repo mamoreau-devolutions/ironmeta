@@ -10,8 +10,9 @@ use windows_sys::Win32::Security::Authentication::Identity::{
     ISC_REQ_NO_INTEGRITY, ISC_REQ_REPLAY_DETECT, ISC_REQ_SEQUENCE_DETECT, ISC_REQ_USE_DCE_STYLE,
     ISC_RET_CONFIDENTIALITY, ISC_RET_DELEGATE, ISC_RET_INTEGRITY, ISC_RET_MUTUAL_AUTH, InitializeSecurityContextW,
     MakeSignature, QueryContextAttributesW, SECBUFFER_DATA, SECBUFFER_STREAM, SECBUFFER_TOKEN, SECPKG_ATTR,
-    SECPKG_ATTR_NEGOTIATION_INFO, SECPKG_ATTR_SESSION_KEY, SECPKG_ATTR_SIZES, SECURITY_NATIVE_DREP,
-    SecPkgContext_NegotiationInfoW, SecPkgContext_SessionKey, SecPkgContext_Sizes, VerifySignature,
+    SECPKG_ATTR_NEGOTIATION_INFO, SECPKG_ATTR_SESSION_KEY, SECPKG_ATTR_SIZES, SECQOP_WRAP_NO_ENCRYPT,
+    SECURITY_NATIVE_DREP, SecPkgContext_NegotiationInfoW, SecPkgContext_SessionKey, SecPkgContext_Sizes,
+    VerifySignature,
 };
 use windows_sys::Win32::Security::Credentials::SecHandle;
 
@@ -160,6 +161,9 @@ pub struct Context {
     /// What Windows is made not to grant.
     #[cfg(test)]
     withheld: u32,
+    /// Every message that is decrypted counts as signed only: only Kerberos makes such ones, and it needs a domain.
+    #[cfg(test)]
+    is_signed_only: bool,
 }
 
 impl fmt::Debug for Context {
@@ -174,6 +178,8 @@ impl fmt::Debug for Context {
 
 impl Context {
     /// A login to `target_name`, the service principal name of the server (`ldap/server.example.com`).
+    ///
+    /// May block: with an account, it may wait for a running [`step`](Self::step) of another login of that account.
     pub fn new(identity: Identity<'_>, package: Package, target_name: &str, options: Options) -> Result<Self, Error> {
         Ok(Self {
             credentials: SharedCredentials::acquire(identity, package)?,
@@ -185,6 +191,8 @@ impl Context {
             is_complete: false,
             #[cfg(test)]
             withheld: 0,
+            #[cfg(test)]
+            is_signed_only: false,
         })
     }
 
@@ -193,11 +201,21 @@ impl Context {
         self.options.channel_bindings = channel_bindings;
     }
 
-    /// Runs one step with the token of the server, none for the first. Blocks: Windows may ask a domain controller.
+    /// Runs one step with the token of the server, none for the first. Blocks, with NTLM too: Windows may ask a domain
+    /// controller, and the logins of one account wait for one another.
     ///
     /// The last step fails, without a token for the server, if Windows did not grant what the [`Options`] ask for.
     pub fn step(&mut self, server_token: Option<&[u8]>) -> Result<Step, Error> {
         self.is_complete = false;
+        let step = self.run_step(server_token);
+        if step.is_err() {
+            // The credentials may be what failed, and then every login with them would: no status tells for certain.
+            self.credentials.stop_sharing();
+        }
+        step
+    }
+
+    fn run_step(&mut self, server_token: Option<&[u8]>) -> Result<Step, Error> {
         let mut input = Input::new(server_token, self.options.channel_bindings.as_deref());
         let mut input_buffers = input.raw()?;
         let input = describe(&mut input_buffers)?;
@@ -212,7 +230,7 @@ impl Context {
         // to vectors alive for the call, and SSPI allocates the output token (ISC_REQ_ALLOCATE_MEMORY).
         let status = unsafe {
             InitializeSecurityContextW(
-                &self.credentials.handle,
+                self.credentials.handle(),
                 self.handle.as_ref().map_or(ptr::null(), ptr::from_ref),
                 self.target.as_ptr(),
                 self.options.requirements(),
@@ -387,7 +405,8 @@ impl Context {
         Ok(Lengths::of(&buffers))
     }
 
-    /// Verifies and decrypts what [`encrypt`](Self::encrypt) of the server did, in place (`DecryptMessage`).
+    /// Verifies and decrypts what [`encrypt`](Self::encrypt) of the server did, in place (`DecryptMessage`). A message that is
+    /// only signed fails with [`Error::NotEncrypted`] after [`Protection::IntegrityAndPrivacy`].
     pub fn decrypt(&mut self, buffers: &mut [Buffer<'_>]) -> Result<(), Error> {
         let handle = self.established()?;
         let mut buffers = raw_buffers(buffers)?;
@@ -395,7 +414,8 @@ impl Context {
         let mut qop = 0u32;
         // SAFETY: the context is valid, and the buffers are those borrowed, of the lengths given.
         let status = unsafe { DecryptMessage(&handle, &message, 0, &mut qop) };
-        check("DecryptMessage", status)
+        check("DecryptMessage", status)?;
+        self.check_encrypted(qop)
     }
 
     /// Signs and encrypts `plaintext` into one token: the signature, the data and the padding.
@@ -415,8 +435,21 @@ impl Context {
         Ok(token)
     }
 
-    /// Verifies and decrypts what [`wrap`](Self::wrap) of the server did.
+    /// Verifies and decrypts what [`wrap`](Self::wrap) of the server did. A message that is only signed fails with
+    /// [`Error::NotEncrypted`] after [`Protection::IntegrityAndPrivacy`].
     pub fn unwrap(&mut self, token: &[u8]) -> Result<Vec<u8>, Error> {
+        let (data, qop) = self.unwrap_any(token)?;
+        self.check_encrypted(qop)?;
+        Ok(data)
+    }
+
+    /// The same as [`unwrap`](Self::unwrap) for a message that the protocol does not encrypt, as the offer of the security
+    /// layers of SASL's `GSSAPI` (RFC 4752): it may be only signed.
+    pub fn unwrap_signed(&mut self, token: &[u8]) -> Result<Vec<u8>, Error> {
+        self.unwrap_any(token).map(|(data, _)| data)
+    }
+
+    fn unwrap_any(&mut self, token: &[u8]) -> Result<(Vec<u8>, u32), Error> {
         let handle = self.established()?;
         let mut stream = token.to_vec();
         let mut buffers = [raw(SECBUFFER_STREAM, &mut stream)?, empty(SECBUFFER_DATA)];
@@ -428,13 +461,26 @@ impl Context {
         check("DecryptMessage", status)?;
         let [_, data] = buffers;
         if data.pvBuffer.is_null() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), qop));
         }
         let start = data.pvBuffer.addr().wrapping_sub(stream.as_ptr().addr());
         stream
             .get(start..start.saturating_add(to_usize(data.cbBuffer)))
-            .map(<[u8]>::to_vec)
+            .map(|data| (data.to_vec(), qop))
             .ok_or(Error::TooLarge)
+    }
+
+    fn check_encrypted(&self, qop: u32) -> Result<(), Error> {
+        #[cfg(test)]
+        let qop = if self.is_signed_only {
+            SECQOP_WRAP_NO_ENCRYPT
+        } else {
+            qop
+        };
+        if qop == SECQOP_WRAP_NO_ENCRYPT && self.options.protection == Protection::IntegrityAndPrivacy {
+            return Err(Error::NotEncrypted);
+        }
+        Ok(())
     }
 
     fn established(&self) -> Result<SecHandle, Error> {
@@ -490,9 +536,12 @@ pub(crate) fn check(function: &'static str, status: i32) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use windows_sys::Win32::Security::Authentication::Identity::{ISC_RET_REPLAY_DETECT, ISC_RET_SEQUENCE_DETECT};
 
     use super::*;
+    use crate::server::Server;
 
     /// A CHALLENGE_MESSAGE ([MS-NLMP] 2.2.1.2) of the server `S`, which does everything.
     fn challenge() -> Vec<u8> {
@@ -547,6 +596,75 @@ mod tests {
                     assert_eq!(step.unwrap_err(), Error::NotGranted(missing), "{case}");
                     assert_eq!(client.session_key().unwrap_err(), Error::NotEstablished, "{case}");
                 }
+            }
+        }
+    }
+
+    /// Others in the process can break a handle for as long as it is open, which a context of a long connection may keep it.
+    #[test]
+    fn a_failed_step_ends_the_sharing_of_the_credentials() {
+        let start = || {
+            let identity = Identity::account("nobody-with-a-handle", Some("."), "not a password");
+            let mut client = Context::new(identity, Package::Ntlm, "host/localhost", Options::default()).unwrap();
+            client.step(None).unwrap();
+            client
+        };
+        // Windows gives the same handle for the same credentials, unless it is broken: compare ours.
+        let share = |a: &Context, b: &Context| Arc::ptr_eq(&a.credentials.handle, &b.credentials.handle);
+        // Cut, and without EXTENDED_SESSIONSECURITY, which Windows does not accept: one status or another.
+        let mut other = challenge();
+        other[22] &= 0xF7;
+        for bad in [&challenge()[..8], &other] {
+            let open = start();
+            let mut failed = start();
+            assert!(share(&failed, &open));
+            failed.step(Some(bad)).unwrap_err();
+
+            let mut next = start();
+            assert!(!share(&next, &open));
+            // Neither the end of those with the old handle nor a second failure takes anything from the next ones.
+            failed.step(Some(bad)).unwrap_err();
+            drop(failed);
+            drop(open);
+            assert!(share(&start(), &next));
+            assert!(next.step(Some(&challenge())).unwrap().complete);
+        }
+    }
+
+    /// The server encrypts here, and Windows is made to say that it did not.
+    #[test]
+    fn signed_only_is_not_taken_for_encrypted() {
+        let options = Options::new(Protection::IntegrityAndPrivacy);
+        let mut client = Context::new(Identity::CurrentUser, Package::Ntlm, "host/localhost", options).unwrap();
+        let mut server = Server::new("NTLM", false);
+        let (challenge, _) = server.accept(&client.step(None).unwrap().token).unwrap();
+        assert!(server.accept(&client.step(Some(&challenge)).unwrap().token).unwrap().1);
+        let trailer = client.sizes().unwrap().security_trailer;
+        let send = || {
+            let (mut data, mut token) = (b"a message".to_vec(), vec![0; trailer]);
+            server.send(&mut [], &mut data, &mut token, true);
+            (token, data)
+        };
+
+        let whole = |(token, data): (Vec<u8>, Vec<u8>)| [token, data].concat();
+        for protection in [Protection::IntegrityAndPrivacy, Protection::Integrity] {
+            client.options.protection = protection;
+            for is_signed_only in [false, true] {
+                client.is_signed_only = is_signed_only;
+                let is_refused = is_signed_only && protection == Protection::IntegrityAndPrivacy;
+                let expected = |data: &[u8]| {
+                    if is_refused {
+                        Err(Error::NotEncrypted)
+                    } else {
+                        Ok(data.to_vec())
+                    }
+                };
+
+                let (mut token, mut data) = send();
+                let decrypted = client.decrypt(&mut [Buffer::Data(&mut data), Buffer::Token(&mut token)]);
+                assert_eq!(decrypted.map(|()| data), expected(b"a message"));
+                assert_eq!(client.unwrap(&whole(send())), expected(b"a message"));
+                assert_eq!(client.unwrap_signed(&whole(send())).unwrap(), b"a message");
             }
         }
     }
