@@ -19,7 +19,7 @@ async fn session(fixture: &Fixture, config: ClientConfig) -> Session {
 }
 
 /// Waits until the client noticed the channels it lost.
-async fn wait_for_channels(session: &Session, count: usize) {
+pub(crate) async fn wait_for_channels(session: &Session, count: usize) {
     let deadline = Instant::now() + crate::common::PATIENCE;
     while session.channel_count() != count {
         assert!(
@@ -570,7 +570,10 @@ async fn refused_replays_go_again() {
 }
 
 /// A connection that is lost with the next request on it, once `lose` is notified.
-fn fragile(mut server: tokio::io::DuplexStream, lose: std::sync::Arc<tokio::sync::Notify>) -> tokio::io::DuplexStream {
+pub(crate) fn fragile(
+    mut server: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    lose: std::sync::Arc<tokio::sync::Notify>,
+) -> tokio::io::DuplexStream {
     use tokio::io::AsyncReadExt as _;
     let (client, mut relay) = tokio::io::duplex(1 << 20);
     tokio::spawn(async move {

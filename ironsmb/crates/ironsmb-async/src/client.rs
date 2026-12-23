@@ -354,6 +354,7 @@ impl Session {
 
     /// Logs the session off.
     pub async fn logoff(self) -> Result<()> {
+        self.client.connection.begin_logoff(self.info.session_id);
         let result = self.send(&RequestBody::Logoff, 0, false, 0, HeaderFlags::empty()).await;
         self.client.connection.unregister_session(self.info.session_id);
         result?.check(Command::Logoff)?;

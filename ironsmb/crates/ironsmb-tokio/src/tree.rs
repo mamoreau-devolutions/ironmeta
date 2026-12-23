@@ -504,8 +504,13 @@ impl Tree {
 
     /// Deletes an empty directory.
     pub async fn remove_directory(&self, path: &str) -> Result<()> {
-        let options = OpenOptions::new().directory(true).delete_on_close(true);
-        self.open(path, &options).await?.close().await
+        // With the delete-on-close option, Windows says nothing of a directory that is not empty, and keeps it.
+        let file = self
+            .open(path, &OpenOptions::new().directory(true).delete(true))
+            .await?;
+        let result = file.set_delete_on_close(true).await;
+        let closed = file.close().await;
+        result.and(closed)
     }
 
     /// Renames or moves a file or directory within the share.

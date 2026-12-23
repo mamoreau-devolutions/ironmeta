@@ -417,6 +417,45 @@ async fn short_reads_are_continued() {
     assert!(read == data, "the same bytes");
 }
 
+/// The chunks of a file said to end at the largest offset do not go beyond it.
+#[tokio::test]
+async fn reads_near_the_largest_offset() {
+    let fixture = Fixture::with_config(|mut config| {
+        config.require_signing = false;
+        config
+    })
+    .await;
+    std::fs::write(fixture.path("small.bin"), [1; 10]).expect("write");
+    // The EndOfFile of a FileNetworkOpenInformation.
+    let (relay, altering) = altering_relay(fixture.connect(), |frame| {
+        const END_OF_FILE: usize = HEADER_SIZE + 8 + 40;
+        if frame[12] == 16 && frame.len() >= END_OF_FILE + 8 {
+            frame[END_OF_FILE..END_OF_FILE + 8].fill(0xFF);
+        }
+    });
+    let config = ClientConfig {
+        require_signing: false,
+        always_sign: false,
+        ..patient(ClientConfig::default())
+    };
+    let client = Client::connect_stream(relay, "localhost", config)
+        .await
+        .expect("connect");
+    let session = client.authenticate(&credentials()).await.expect("authenticate");
+    let tree = session.tree_connect(SHARE).await.expect("tree");
+    let file = tree
+        .open("small.bin", &OpenOptions::new().read(true))
+        .await
+        .expect("open");
+    altering.store(true, Ordering::SeqCst);
+    assert_eq!(file.metadata().await.expect("metadata").len(), u64::MAX);
+    // The server has nothing there, or refuses the offset.
+    if let Ok(read) = file.read_to_end_from(u64::MAX - 100).await {
+        assert!(read.is_empty());
+    }
+    assert_eq!(file.read_at(0, 100).await.expect("read"), [1; 10]);
+}
+
 /// Data that would end beyond the largest offset is refused, not wrapped to the start of the file.
 #[tokio::test]
 async fn writes_do_not_wrap_around() {

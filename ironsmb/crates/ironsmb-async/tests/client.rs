@@ -547,3 +547,39 @@ async fn few_credits_make_small_requests() {
     assert_eq!(ended.unwrap_err().status(), Some(NtStatus::USER_SESSION_DELETED));
     fixture.shutdown().await;
 }
+
+/// Nothing is sent in a session once its logoff is: the other sessions of the connection go on.
+#[tokio::test]
+async fn nothing_goes_after_the_logoff() {
+    let fixture = Fixture::start().await;
+    let config = ClientConfig {
+        encryption: EncryptionMode::Required,
+        ..ClientConfig::default()
+    };
+    let tree = fixture.tree(config).await;
+    let options = OpenOptions::new().read(true).write(true).create(true);
+    let held = tree.open("held.txt", &options).await.unwrap();
+    let ending = tree
+        .session()
+        .client()
+        .authenticate(&credentials(), &NoNetwork)
+        .await
+        .unwrap();
+    let other = ending.tree_connect(SHARE).await.unwrap();
+    let dropped = other.open("held.txt", &options).await.unwrap();
+    let file = other.open("held.txt", &options).await.unwrap();
+    let directory = other.open("", &OpenOptions::new().read(true)).await.unwrap();
+    let filter = ironsmb_async::pdu::CompletionFilter::ATTRIBUTES;
+    let mut watching = Box::pin(directory.change_notify(filter, false));
+    let moment = std::time::Duration::from_millis(100);
+    assert!(tokio::time::timeout(moment, &mut watching).await.is_err());
+    ending.logoff().await.unwrap();
+    drop(watching);
+    drop(dropped);
+    let error = file.read_at(0, 1).await.unwrap_err();
+    assert_eq!(error.status(), Some(NtStatus::USER_SESSION_DELETED));
+    drop(file);
+    tokio::time::sleep(moment).await;
+    held.write_at(0, b"still here").await.unwrap();
+    fixture.shutdown().await;
+}

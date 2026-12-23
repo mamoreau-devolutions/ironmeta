@@ -2,7 +2,7 @@
 //! message id ([MS-SMB2] 3.2.4.1, 3.2.5.1).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -222,12 +222,24 @@ struct State {
     most_credits: u32,
     pending: HashMap<u64, Pending>,
     sessions: HashMap<u64, Arc<SessionCrypto>>,
+    /// The sessions being logged off.
+    ending: HashSet<u64>,
     closed: Option<String>,
     /// CANCELs of dropped requests, written before the next request.
     cancels: Vec<QueuedCancel>,
     /// Those of the requests under way, by a number of their own.
     deadlines: HashMap<u64, Deadline>,
     next_deadline: u64,
+}
+
+impl State {
+    /// Whether a request may still go in a session. After its logoff, or its failed reauthentication, a server ends
+    /// the connection, which has other sessions to serve, with an encrypted message for a session it does not know.
+    fn accepts(&self, session_id: u64, command: Command) -> bool {
+        session_id == 0
+            || matches!(command, Command::SessionSetup | Command::Logoff)
+            || (self.sessions.contains_key(&session_id) && !self.ending.contains(&session_id))
+    }
 }
 
 /// The opens that hold an oplock or a lease, and their break events. The channels of a session share it: a
@@ -312,6 +324,7 @@ impl Connection {
                 most_credits: 1,
                 pending: HashMap::new(),
                 sessions: HashMap::new(),
+                ending: HashSet::new(),
                 closed: None,
                 cancels: Vec::new(),
                 deadlines: HashMap::new(),
@@ -620,11 +633,17 @@ impl Connection {
         self.inner.lock_state().sessions.insert(session_id, crypto);
     }
 
+    /// Tells that a LOGOFF is about to be sent: nothing more goes in the session.
+    pub(crate) fn begin_logoff(&self, session_id: u64) {
+        self.inner.lock_state().ending.insert(session_id);
+    }
+
     /// Forgets a session that ended. The server may never answer what waits in it (a watch, a lock): that ends too.
     pub(crate) fn unregister_session(&self, session_id: u64) {
         let waiting: Vec<_> = {
             let mut state = self.inner.lock_state();
             state.sessions.remove(&session_id);
+            state.ending.remove(&session_id);
             // They stay pending, with their keys, for the responses that may still come.
             state
                 .pending
@@ -702,6 +721,11 @@ impl Connection {
                 let mut state = self.inner.lock_state();
                 if let Some(reason) = &state.closed {
                     return Err(Error::Closed(reason.clone()));
+                }
+                let command = request.body.command();
+                if !state.accepts(request.session_id, command) {
+                    let status = NtStatus::USER_SESSION_DELETED;
+                    return Err(Error::Status { command, status });
                 }
                 if state.credits >= u32::from(charge) {
                     state.credits -= u32::from(charge);
@@ -850,6 +874,10 @@ impl Connection {
                 // Already answered.
                 return Ok(None);
             };
+            if pending.command == Command::Logoff || !state.accepts(session_id, pending.command) {
+                // It ended with its session.
+                return Ok(None);
+            }
             (pending.async_id, state.sessions.get(&session_id).cloned())
         };
         let mut header = Header::new(Command::Cancel);

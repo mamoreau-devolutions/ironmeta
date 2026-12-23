@@ -1264,7 +1264,11 @@ impl Session {
 
     /// Forgets the session on each of its connections.
     fn unregister_everywhere(&self) {
-        self.client.connection.unregister_session(self.info.session_id);
+        self.on_every_connection(|connection| connection.unregister_session(self.info.session_id));
+    }
+
+    fn on_every_connection(&self, action: impl Fn(&Connection)) {
+        action(&self.client.connection);
         for channel in self
             .shared
             .channels
@@ -1272,7 +1276,7 @@ impl Session {
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
         {
-            channel.client.connection.unregister_session(self.info.session_id);
+            action(&channel.client.connection);
         }
     }
 
@@ -1416,6 +1420,7 @@ impl Session {
 
     /// Logs the session off.
     pub async fn logoff(self) -> Result<()> {
+        self.on_every_connection(|connection| connection.begin_logoff(self.info.session_id));
         let channel = self.next_channel();
         let request = self.request(&channel.crypto, Cow::Owned(RequestBody::Logoff), 0, false, 0);
         let result = channel.client.connection.send(request).await;

@@ -5,7 +5,7 @@
 use core::future::Future;
 use core::pin::{Pin, pin};
 use core::task::{Context, Poll};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
@@ -121,10 +121,22 @@ struct State {
     compression: Option<Arc<CompressionContext>>,
     pending: HashMap<u64, Pending>,
     sessions: HashMap<u64, Arc<SessionCrypto>>,
+    /// The sessions being logged off.
+    ending: HashSet<u64>,
     closed: Option<String>,
     /// Requests waiting for credits.
     credit_waiters: Vec<oneshot::Sender<()>>,
     outgoing: mpsc::UnboundedSender<Outgoing>,
+}
+
+impl State {
+    /// Whether a request may still go in a session. After its logoff, or its failed reauthentication, a server ends
+    /// the connection, which has other sessions to serve, with an encrypted message for a session it does not know.
+    fn accepts(&self, session_id: u64, command: Command) -> bool {
+        session_id == 0
+            || matches!(command, Command::SessionSetup | Command::Logoff)
+            || (self.sessions.contains_key(&session_id) && !self.ending.contains(&session_id))
+    }
 }
 
 struct Shared {
@@ -159,7 +171,7 @@ impl Shared {
         };
         let mut state = self.lock();
         // Nothing is left of a session that ended.
-        let ended = session_id != 0 && !state.sessions.contains_key(&session_id);
+        let ended = !state.accepts(session_id, body.command());
         if state.closed.is_some() || state.credits == 0 || ended {
             tracing::debug!("an abandoned request cannot be undone");
             return;
@@ -447,6 +459,7 @@ impl Connection {
                 compression: None,
                 pending: HashMap::new(),
                 sessions: HashMap::new(),
+                ending: HashSet::new(),
                 closed: None,
                 credit_waiters: Vec::new(),
                 outgoing: tx,
@@ -526,11 +539,17 @@ impl Connection {
         self.shared.lock().sessions.insert(session_id, crypto);
     }
 
+    /// Tells that a LOGOFF is about to be sent: nothing more goes in the session.
+    pub(crate) fn begin_logoff(&self, session_id: u64) {
+        self.shared.lock().ending.insert(session_id);
+    }
+
     /// Forgets a session that ended. The server may never answer what waits in it (a watch, a lock): that ends too.
     pub(crate) fn unregister_session(&self, session_id: u64) {
         let waiting: Vec<_> = {
             let mut state = self.shared.lock();
             state.sessions.remove(&session_id);
+            state.ending.remove(&session_id);
             // They stay pending, with their keys, for the responses that may still come.
             state
                 .pending
@@ -653,6 +672,11 @@ impl Connection {
         sent: impl FnOnce(&[u8]),
         wait: bool,
     ) -> Result<(u64, Option<oneshot::Receiver<Result<Response>>>)> {
+        let command = request.body.command();
+        if !state.accepts(request.session_id, command) {
+            let status = NtStatus::USER_SESSION_DELETED;
+            return Err(Error::Status { command, status });
+        }
         let message_id = state.next_message_id;
         let wanted = u32::from(charge) + TARGET_CREDITS.saturating_sub(state.credits).max(EXTRA_CREDITS);
         let mut header = Header::new(request.body.command());
@@ -723,7 +747,11 @@ impl Connection {
         };
         // Its response, if it comes, is no longer awaited.
         pending.tx = None;
-        let async_id = pending.async_id;
+        let (async_id, command) = (pending.async_id, pending.command);
+        if command == Command::Logoff || !state.accepts(session_id, command) {
+            // It ended with its session.
+            return;
+        }
         let mut header = Header::new(Command::Cancel);
         header.session_id = session_id;
         header.message_id = message_id;

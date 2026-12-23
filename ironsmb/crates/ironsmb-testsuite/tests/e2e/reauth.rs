@@ -3,9 +3,10 @@
 use std::time::Duration;
 
 use ironsmb_server::{Dialect, User};
+use ironsmb_tokio::pdu::NtStatus;
 use ironsmb_tokio::{ClientConfig, EncryptionMode, OpenOptions};
 
-use crate::common::{Fixture, PASSWORD, USER, credentials_for, pattern};
+use crate::common::{Fixture, PASSWORD, SHARE, USER, credentials_for, pattern};
 
 /// Long enough for a session setup, a tree connect and a transfer to fit in it on a loaded machine.
 /// The server expires the sessions when the test says so, rather than after a lifetime, which would make the tests
@@ -174,6 +175,47 @@ async fn a_waiting_request_does_not_block_reauthentication() {
     tree.write_file(r"watched\new.txt", b"").await.expect("write");
     let changes = waiting.await.expect("task").expect("changes");
     assert!(!changes.changes.is_empty());
+}
+
+/// Nothing is sent in a session once its logoff is: the other sessions of the connection go on.
+#[tokio::test]
+async fn nothing_goes_after_the_logoff() {
+    // A server ends a connection with an encrypted message for a session it does not know.
+    let fixture = Fixture::start().await;
+    let config = ClientConfig {
+        encryption: EncryptionMode::Required,
+        ..ClientConfig::default()
+    };
+    let tree = fixture.tree(config).await;
+    let options = OpenOptions::new().read(true).write(true).create(true);
+    let held = tree.open("held.txt", &options).await.expect("open");
+    held.lock(0, 1, true).await.expect("lock");
+    let ending = tree
+        .session()
+        .client()
+        .authenticate(&credentials_for(USER, PASSWORD))
+        .await
+        .expect("a second session");
+    let other = ending.tree_connect(SHARE).await.expect("tree connect");
+    let before = other.open("held.txt", &options).await.expect("open");
+    let after = other.open("held.txt", &options).await.expect("open");
+    let file = other.open("held.txt", &options).await.expect("open");
+    let mut locking = Box::pin(file.lock(0, 1, true));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut locking)
+            .await
+            .is_err()
+    );
+    // What is dropped just before the logoff is closed in the background, perhaps after it.
+    drop(before);
+    ending.logoff().await.expect("logoff");
+    drop(locking);
+    drop(file);
+    let error = after.read_at(0, 1).await.expect_err("the session is gone");
+    assert_eq!(error.status(), Some(NtStatus::USER_SESSION_DELETED));
+    drop(after);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    held.write_all_at(0, b"still here").await.expect("write");
 }
 
 /// The server answers nothing more in a session that ended: what waits there (a watch, a lock) ends with it.

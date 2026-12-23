@@ -50,6 +50,8 @@ async fn round_trip(session: &Session, share: &str, tag: &str) {
     tree.write_file(&path, &data).await.unwrap();
     assert!(tree.read_file(&path).await.unwrap() == data);
     assert!(tree.list_directory(&dir).await.unwrap().len() == 1);
+    let error = tree.remove_directory(&dir).await.unwrap_err();
+    assert_eq!(error.status(), Some(ironsmb_async::pdu::NtStatus::DIRECTORY_NOT_EMPTY));
     tree.remove_file(&path).await.unwrap();
     tree.remove_directory(&dir).await.unwrap();
 }
@@ -83,6 +85,18 @@ async fn live_ntlm_files_and_pipes() {
         stream.read_exact(&mut rest).await.unwrap();
         stream.close().await.unwrap();
     }
+
+    // What is still open in a session that ended does not end the connection, nor its other session.
+    let ending = session.client().authenticate(&credentials, &NoNetwork).await.unwrap();
+    let tree = ending.tree_connect(&var("IRONSMB_TEST_SHARE").unwrap()).await.unwrap();
+    let directory = tree
+        .open("", &ironsmb_async::OpenOptions::new().read(true))
+        .await
+        .unwrap();
+    ending.logoff().await.unwrap();
+    drop(directory);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    session.tree_connect("IPC$").await.unwrap();
     session.logoff().await.unwrap();
 }
 

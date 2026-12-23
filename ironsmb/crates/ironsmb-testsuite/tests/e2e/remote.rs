@@ -110,6 +110,8 @@ async fn exercise(tree: &Tree, tag: &str) {
         .map(|e| e.file_name)
         .collect();
     assert_eq!(names, ["renamed.bin"]);
+    let error = tree.remove_directory(&dir).await.expect_err("not empty");
+    assert_eq!(error.status(), Some(NtStatus::DIRECTORY_NOT_EMPTY));
     tree.remove_file(&renamed).await.expect("rm");
     tree.remove_directory(&dir).await.expect("rmdir");
 }
@@ -612,6 +614,143 @@ async fn remote_multichannel() {
     session.logoff().await.expect("logoff");
 }
 
+/// Large transfers while requests wait at the server, which grants credits as it likes.
+#[tokio::test]
+async fn remote_transfers_while_watching() {
+    use ironsmb_tokio::pdu::CompletionFilter;
+
+    let Some(target) = target() else { return };
+    let mut tested = 0;
+    for dialect in Dialect::ALL {
+        let config = ClientConfig::default().with_dialect_range(dialect, dialect);
+        let Some(tree) = connect(&target, config).await else {
+            continue;
+        };
+        let dir = unique_dir("watching");
+        tree.create_directory(&dir).await.expect("mkdir");
+        let mut watchers = Vec::new();
+        for _ in 0..3 {
+            let watcher = tree.watch(&dir, CompletionFilter::SECURITY, false).await;
+            watchers.push(watcher.expect("watch"));
+        }
+        let data = pattern(20_000_000, 3);
+        let transfers = async |name: &str| {
+            let path = format!(r"{dir}\{name}");
+            tree.write_file(&path, &data).await.expect("write");
+            assert!(tree.read_file(&path).await.expect("read") == data);
+            tree.remove_file(&path).await.expect("remove");
+        };
+        tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(transfers("a.bin"), transfers("b.bin"));
+        })
+        .await
+        .expect("no wait for the watches");
+        for watcher in watchers {
+            watcher.close().await.expect("close");
+        }
+        tree.remove_directory(&dir).await.expect("rmdir");
+        tested += 1;
+    }
+    assert!(tested > 0, "the server accepted no dialect");
+}
+
+/// Reauthentications over two channels, one of which is then lost with the reauthentication on it.
+#[tokio::test]
+async fn remote_reauthentication_over_channels() {
+    let Some(target) = target() else { return };
+    let lose = std::sync::Arc::new(tokio::sync::Notify::new());
+    let stream = crate::multichannel::fragile(tcp(&target.address).await, std::sync::Arc::clone(&lose));
+    let client = Client::connect_stream(stream, &target.host, crate::common::patient(ClientConfig::default()))
+        .await
+        .expect("connect");
+    if !client.connection_info().supports_multichannel() {
+        return;
+    }
+    let session = client
+        .authenticate(&credentials_for(&target.user, &target.password))
+        .await
+        .expect("authenticate");
+    let address = tokio::net::lookup_host(target.address.as_str())
+        .await
+        .expect("resolve")
+        .next()
+        .expect("an address");
+    session.add_channel(address).await.expect("add a channel");
+    let tree = session.tree_connect(&target.share).await.expect("tree connect");
+    let dir = unique_dir("reauthenticated");
+    tree.create_directory(&dir).await.expect("mkdir");
+    let path = format!(r"{dir}\file.bin");
+    let data = pattern(3_000_000, 4);
+    for lost in [false, true] {
+        if lost {
+            lose.notify_one();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // The channels take turns: one of the two meets the loss.
+        for _ in 0..2 {
+            session.reauthenticate().await.expect("reauthenticate");
+        }
+        crate::multichannel::wait_for_channels(&session, if lost { 1 } else { 2 }).await;
+        tree.write_file(&path, &data).await.expect("write");
+        assert!(tree.read_file(&path).await.expect("read") == data);
+    }
+    tree.remove_file(&path).await.expect("remove");
+    tree.remove_directory(&dir).await.expect("rmdir");
+    session.logoff().await.expect("logoff");
+}
+
+/// A watch and a lock that wait in a session end with it, and the other session of the connection goes on.
+#[tokio::test]
+async fn remote_logoff_while_requests_wait() {
+    use ironsmb_tokio::pdu::CompletionFilter;
+
+    let Some(target) = target() else { return };
+    for encryption in [EncryptionMode::Disabled, EncryptionMode::Required] {
+        let config = ClientConfig {
+            encryption,
+            ..crate::common::patient(ClientConfig::default())
+        };
+        let Some(tree) = connect(&target, config).await else {
+            continue;
+        };
+        let dir = unique_dir("logoff");
+        tree.create_directory(&dir).await.expect("mkdir");
+        let path = format!(r"{dir}\locked.bin");
+        let options = OpenOptions::new().read(true).write(true).create(true);
+        let held = tree.open(&path, &options).await.expect("open");
+        held.lock(0, 1, true).await.expect("lock");
+
+        let ending = tree
+            .session()
+            .client()
+            .authenticate(&credentials_for(&target.user, &target.password))
+            .await
+            .expect("a second session");
+        let other = ending.tree_connect(&target.share).await.expect("tree connect");
+        let watcher = other
+            .watch(&dir, CompletionFilter::FILE_NAME, false)
+            .await
+            .expect("watch");
+        let file = other.open(&path, &options).await.expect("open");
+        let watching = tokio::spawn(async move { watcher.next().await });
+        let locking = tokio::spawn(async move { file.lock(0, 1, true).await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!watching.is_finished() && !locking.is_finished(), "they wait");
+        ending.logoff().await.expect("logoff");
+        let ended = tokio::time::timeout(Duration::from_secs(20), async { (watching.await, locking.await) });
+        let (watching, locking) = ended.await.expect("they end");
+        assert!(watching.expect("task").is_err(), "{encryption:?}");
+        assert!(locking.expect("task").is_err(), "{encryption:?}");
+
+        // Whatever the server still sends for them comes by now.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        held.write_all_at(0, b"still here").await.expect("write");
+        held.close().await.expect("close");
+        tree.remove_file(&path).await.expect("remove");
+        tree.remove_directory(&dir).await.expect("rmdir");
+    }
+}
+
 /// Channels on the interfaces the server reports (those reachable from here), then requests lost with a
 /// severed channel replayed on another one, which the server accepts with the new ChannelSequence.
 #[tokio::test]
@@ -676,7 +815,8 @@ async fn remote_interfaces_and_replay() {
     }
     assert!(file.read_to_end().await.expect("read") == data);
     assert_eq!(session.channel_sequence(), 1);
-    drop(file);
+    let file = std::sync::Arc::into_inner(file).expect("the writes ended");
+    file.close().await.expect("close");
     tree.remove_file(&path).await.expect("rm");
     tree.remove_directory(&dir).await.expect("rmdir");
 }
