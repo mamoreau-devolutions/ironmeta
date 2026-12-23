@@ -11,8 +11,8 @@ public static class SmbProxy
 {
     /// <summary>
     /// Relays a connection as it is, but for what the filter denies or rewrites, until either side closes it or a
-    /// refused request ends it (see <see cref="SmbRelay"/>). The other side then gets five seconds for its last answers, or to
-    /// read those. Closes both streams.
+    /// refused request ends it (see <see cref="SmbRelay"/>). The other side then may give its last answers, or read those, as
+    /// long as it goes on (see <see cref="SmbEnding"/>). Closes both streams.
     /// </summary>
     /// <remarks>
     /// The client authenticates to the server itself. The filter sees requests that are signed, though it cannot answer
@@ -30,17 +30,17 @@ public static class SmbProxy
         ArgumentNullException.ThrowIfNull(server);
         var relay = new SmbRelay(filter);
         var gate = new object();
-        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var ending = new SmbEnding(cancellationToken);
         await using (client.ConfigureAwait(false))
         await using (server.ConfigureAwait(false))
         {
             // Each direction on its own: a side that does not read holds up nothing but what it is sent.
             var requests = PumpAsync(client, server, relay.FromClient);
             var responses = PumpAsync(server, client, relay.FromServer);
-            var ending = Task.WhenAll(EndAsync(requests, client, server), EndAsync(responses, server, client));
+            var ended = Task.WhenAll(EndAsync(requests, client, server), EndAsync(responses, server, client));
             var first = await Task.WhenAny(requests, responses).ConfigureAwait(false);
-            stop.CancelAfter(SmbTransport.EndingTimeout);
-            await ending.ConfigureAwait(false);
+            ending.Begin();
+            await ended.ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             await first.ConfigureAwait(false);
         }
@@ -51,14 +51,14 @@ public static class SmbProxy
             await pumping.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             try
             {
-                if (await SmbTransport.EndWritingAsync(to, stop.Token).ConfigureAwait(false))
+                if (await SmbTransport.EndWritingAsync(to, ending.Token).ConfigureAwait(false))
                 {
-                    await SmbTransport.DrainAsync(from, stop.Token).ConfigureAwait(false);
+                    await SmbTransport.DrainAsync(from, ending, ending.Token).ConfigureAwait(false);
                 }
                 else
                 {
                     // Only its end tells that side.
-                    await stop.CancelAsync().ConfigureAwait(false);
+                    await ending.CancelAsync().ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException)
@@ -68,7 +68,7 @@ public static class SmbProxy
 
         async Task PumpAsync(Stream from, Stream to, Func<byte[], byte[]?> step)
         {
-            while (await ReadFrameAsync(from, stop.Token).ConfigureAwait(false) is { } frame)
+            while (await ReadFrameAsync(from, ending, ending.Token).ConfigureAwait(false) is { } frame)
             {
                 byte[]? forwarded;
                 lock (gate)
@@ -77,7 +77,7 @@ public static class SmbProxy
                 }
 
                 if (forwarded is null
-                    || !await TryWriteFrameAsync(to, forwarded, stop.Token).ConfigureAwait(false))
+                    || !await TryWriteFrameAsync(to, forwarded, ending, ending.Token).ConfigureAwait(false))
                 {
                     return;
                 }
@@ -144,11 +144,12 @@ public static class SmbProxy
     /// Reads a frame; null when the peer left. However it does, that is the end of a connection and no error: whether a
     /// read or a write finds out first, and how, is chance.
     /// </summary>
-    internal static async ValueTask<byte[]?> ReadFrameAsync(Stream stream, CancellationToken cancellationToken)
+    internal static async ValueTask<byte[]?> ReadFrameAsync(
+        Stream stream, SmbEnding ending, CancellationToken cancellationToken)
     {
         try
         {
-            return await SmbTransport.ReadFrameAsync(stream, cancellationToken).ConfigureAwait(false);
+            return await SmbTransport.ReadFrameAsync(stream, ending, cancellationToken).ConfigureAwait(false);
         }
         catch (IOException)
         {
@@ -158,11 +159,11 @@ public static class SmbProxy
 
     /// <summary>Writes a frame; false when the peer left (see <see cref="ReadFrameAsync"/>).</summary>
     internal static async ValueTask<bool> TryWriteFrameAsync(
-        Stream stream, byte[] frame, CancellationToken cancellationToken)
+        Stream stream, byte[] frame, SmbEnding ending, CancellationToken cancellationToken)
     {
         try
         {
-            await SmbTransport.WriteFrameAsync(stream, frame, cancellationToken).ConfigureAwait(false);
+            await SmbTransport.WriteFrameAsync(stream, frame, ending, cancellationToken).ConfigureAwait(false);
             return true;
         }
         catch (IOException)

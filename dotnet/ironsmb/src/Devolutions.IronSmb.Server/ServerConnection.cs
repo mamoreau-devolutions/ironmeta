@@ -134,6 +134,7 @@ internal sealed partial class ServerConnection
         new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropWrite });
 
     private readonly CancellationTokenSource _closing;
+    private readonly SmbEnding _ending;
     private ulong _nextAsyncId = 1;
 
     /// <summary>Somebody authenticated on this connection. Under the gate.</summary>
@@ -152,6 +153,7 @@ internal sealed partial class ServerConnection
         _localEndPoint = localEndPoint;
         _isSecureTransport = isSecureTransport;
         _closing = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _ending = new SmbEnding(_closing.Token);
     }
 
     /// <summary>
@@ -193,6 +195,7 @@ internal sealed partial class ServerConnection
             await EndAsync(reading).ConfigureAwait(false);
             await _closing.CancelAsync().ConfigureAwait(false);
             await reading.ConfigureAwait(false);
+            _ending.Dispose();
             _closing.Dispose();
         }
     }
@@ -203,14 +206,13 @@ internal sealed partial class ServerConnection
     /// </summary>
     private async Task EndAsync(Task reading)
     {
-        using var limit = CancellationTokenSource.CreateLinkedTokenSource(_closing.Token);
-        limit.CancelAfter(SmbTransport.EndingTimeout);
+        _ending.Begin();
         try
         {
             if (!_closing.IsCancellationRequested
-                && await SmbTransport.EndWritingAsync(_stream, limit.Token).ConfigureAwait(false))
+                && await SmbTransport.EndWritingAsync(_stream, _ending.Token).ConfigureAwait(false))
             {
-                await reading.WaitAsync(limit.Token).ConfigureAwait(false);
+                await reading.WaitAsync(_ending.Token).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
@@ -275,7 +277,7 @@ internal sealed partial class ServerConnection
             frames.TryComplete(e);
         }
 
-        await SmbTransport.DrainAsync(_stream, _closing.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        await SmbTransport.DrainAsync(_stream, _ending, _closing.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 
     private async Task ServeAsync(ChannelReader<byte[]> frames)

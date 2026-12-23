@@ -166,6 +166,7 @@ internal sealed class Connection
     /// <summary>Completed, and replaced, when credits, a CANCEL or the end of the connection come.</summary>
     private TaskCompletionSource _change = NewSignal();
 
+    private readonly SmbEnding _limit = new();
     private Task _reading = Task.CompletedTask;
 
     private Connection(Stream stream) => _stream = stream;
@@ -286,13 +287,13 @@ internal sealed class Connection
             return;
         }
 
-        using var limit = new CancellationTokenSource(SmbTransport.EndingTimeout);
+        _limit.Begin();
         try
         {
-            await _writer.WaitAsync(limit.Token).ConfigureAwait(false);
-            if (await SmbTransport.EndWritingAsync(_stream, limit.Token).ConfigureAwait(false))
+            await _writer.WaitAsync(_limit.Token).ConfigureAwait(false);
+            if (await SmbTransport.EndWritingAsync(_stream, _limit.Token).ConfigureAwait(false))
             {
-                await _reading.WaitAsync(limit.Token).ConfigureAwait(false);
+                await _reading.WaitAsync(_limit.Token).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
@@ -301,6 +302,7 @@ internal sealed class Connection
         finally
         {
             _stream.Dispose();
+            _limit.Dispose();
         }
     }
 
@@ -643,7 +645,7 @@ internal sealed class Connection
         {
             foreach (var frame in frames)
             {
-                await SmbTransport.WriteFrameAsync(_stream, frame).ConfigureAwait(false);
+                await SmbTransport.WriteFrameAsync(_stream, frame, _limit).ConfigureAwait(false);
             }
         }
         catch (Exception e)
@@ -755,7 +757,7 @@ internal sealed class Connection
     {
         try
         {
-            while (await SmbTransport.ReadFrameAsync(_stream).ConfigureAwait(false) is { } frame)
+            while (await SmbTransport.ReadFrameAsync(_stream, _limit).ConfigureAwait(false) is { } frame)
             {
                 // Once closed, the server only has to be heard out.
                 if (!IsClosed)

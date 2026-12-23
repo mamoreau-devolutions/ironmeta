@@ -39,6 +39,13 @@ internal sealed class TerminatedSession : IDisposable
     private readonly TimeSpan _loginTimeout;
     private readonly Terminator _terminator;
     private readonly CancellationTokenSource _stop;
+
+    /// <summary>For the last answers of the server.</summary>
+    private readonly SmbEnding _settling;
+
+    /// <summary>For the client to read them.</summary>
+    private readonly SmbEnding _ending;
+
     private readonly Channel<byte[]> _answers = Channel.CreateUnbounded<byte[]>(new() { SingleReader = true });
 
     /// <summary>For the fields below. The filter has its own, as it is not ours.</summary>
@@ -82,6 +89,8 @@ internal sealed class TerminatedSession : IDisposable
         var maxIO = (int)Math.Min((uint)options.MaxIOSize, upstream.MaxIOSize);
         _terminator = new Terminator(options with { MaxIOSize = maxIO });
         _stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _settling = new SmbEnding(_stop.Token);
+        _ending = new SmbEnding(_stop.Token);
     }
 
     /// <summary>
@@ -95,7 +104,7 @@ internal sealed class TerminatedSession : IDisposable
         Exception? error = null;
         try
         {
-            while (await SmbProxy.ReadFrameAsync(_client, _stop.Token).ConfigureAwait(false) is { } frame)
+            while (await SmbProxy.ReadFrameAsync(_client, _ending, _stop.Token).ConfigureAwait(false) is { } frame)
             {
                 foreach (var item in await _terminator.ReceiveAsync(frame, _stop.Token).ConfigureAwait(false))
                 {
@@ -119,7 +128,7 @@ internal sealed class TerminatedSession : IDisposable
         }
 
         // What it still sends is read, or it might not read its answers.
-        var draining = SmbTransport.DrainAsync(_client, _stop.Token);
+        var draining = SmbTransport.DrainAsync(_client, _ending, _stop.Token);
         await SettleAsync().ConfigureAwait(false);
 
         // The filter must hear nothing more once this ends.
@@ -151,6 +160,8 @@ internal sealed class TerminatedSession : IDisposable
     public void Dispose()
     {
         _terminator.Dispose();
+        _settling.Dispose();
+        _ending.Dispose();
         _stop.Dispose();
         _written.Dispose();
     }
@@ -175,7 +186,8 @@ internal sealed class TerminatedSession : IDisposable
         }
 
         // Tasks do not fail.
-        await Task.WhenAll(tasks).WaitAsync(s_cleanupTimeout, _stop.Token)
+        _settling.Begin();
+        await Task.WhenAll(tasks).WaitAsync(_settling.Token)
             .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 
@@ -199,14 +211,13 @@ internal sealed class TerminatedSession : IDisposable
     /// </summary>
     private async Task EndClientAsync(Task writing, Task draining)
     {
-        using var limit = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-        limit.CancelAfter(SmbTransport.EndingTimeout);
+        _ending.Begin();
         try
         {
-            await writing.WaitAsync(limit.Token).ConfigureAwait(false);
-            if (await SmbTransport.EndWritingAsync(_client, limit.Token).ConfigureAwait(false))
+            await writing.WaitAsync(_ending.Token).ConfigureAwait(false);
+            if (await SmbTransport.EndWritingAsync(_client, _ending.Token).ConfigureAwait(false))
             {
-                await draining.WaitAsync(limit.Token).ConfigureAwait(false);
+                await draining.WaitAsync(_ending.Token).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
@@ -223,7 +234,7 @@ internal sealed class TerminatedSession : IDisposable
         {
             await foreach (var answer in _answers.Reader.ReadAllAsync(_stop.Token).ConfigureAwait(false))
             {
-                if (!await SmbProxy.TryWriteFrameAsync(_client, answer, _stop.Token).ConfigureAwait(false))
+                if (!await SmbProxy.TryWriteFrameAsync(_client, answer, _ending, _stop.Token).ConfigureAwait(false))
                 {
                     End(null);
                     return;
@@ -245,6 +256,7 @@ internal sealed class TerminatedSession : IDisposable
 
     private void Send(byte[] frame)
     {
+        _settling.Progress();
         Interlocked.Add(ref _queued, frame.Length);
         _answers.Writer.TryWrite(frame);
     }

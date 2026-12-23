@@ -189,13 +189,14 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
     }
 
     /// <summary>
-    /// Closes the connection. The server has the requests that were written before, unless it does not take them within five
-    /// seconds: that goes on in the background.
+    /// Closes the connection. The server gets the requests that were written before, in the background: it may take them slowly,
+    /// but not pause for five seconds, nor take more than thirty.
     /// </summary>
     public void Dispose() => _ = CloseAsync();
 
     /// <summary>
-    /// Closes the connection, once the server has the requests that were written before, or after five seconds.
+    /// Closes the connection, once the server has the requests that were written before, or took too long (see
+    /// <see cref="Dispose"/>).
     /// </summary>
     public ValueTask DisposeAsync() => new(CloseAsync());
 

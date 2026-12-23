@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
@@ -59,7 +60,11 @@ public class SocketEndingTests
     [InlineData(Answering.Termination, Transport.Tcp, true)]
     [InlineData(Answering.Termination, Transport.Tls, false)]
     [InlineData(Answering.Termination, Transport.Tls, true)]
-    public async Task TheLastAnswersGetToASlowClient(Answering answering, Transport transport, bool isViolation)
+    public Task TheLastAnswersGetToASlowClient(Answering answering, Transport transport, bool isViolation) =>
+        LastAnswersAsync(answering, transport, isViolation, TimeSpan.FromMilliseconds(10));
+
+    private static async Task LastAnswersAsync(
+        Answering answering, Transport transport, bool isViolation, TimeSpan pause)
     {
         await using var server = LocalServer.Start();
         await File.WriteAllBytesAsync(server.PathOf("large.bin"), TestData.Pattern(Reads * ReadLength, 3));
@@ -84,7 +89,7 @@ public class SocketEndingTests
             while (await client.TryReceiveAsync() is { } responses)
             {
                 received += responses.Count(response => response.Body is ReadResponse { Data.Length: ReadLength });
-                await Task.Delay(10);
+                await Task.Delay(pause);
             }
 
             client.Dispose();
@@ -105,7 +110,19 @@ public class SocketEndingTests
     }
 
     /// <summary>
-    /// What a client wrote gets to a slow server when the client is closed without waiting for the answers.
+    /// A client that takes longer for its answers than a peer may do nothing, but goes on reading.
+    /// </summary>
+    [Fact]
+    public async Task TheLastAnswersGetToAVerySlowClient()
+    {
+        var pause = SmbEnding.Patience * 1.4 / Reads;
+        await Task.WhenAll(Enum.GetValues<Answering>().Select(
+            answering => LastAnswersAsync(answering, Transport.Tcp, false, pause)));
+    }
+
+    /// <summary>
+    /// What a client wrote gets to a slow server when the client is closed without waiting for the answers. Where the
+    /// socket takes them all, as on Linux, the server takes longer than a peer may do nothing.
     /// </summary>
     [Fact]
     public async Task TheLastRequestsGetToASlowServer()
@@ -116,6 +133,7 @@ public class SocketEndingTests
             await using var connection = await PairAsync(Transport.Tcp);
             var near = new Counting(((NetworkStream)connection.Near).Socket);
             var received = 0L;
+            var clock = Stopwatch.StartNew();
             var relaying = Task.Run(async () =>
             {
                 var upstream = await TestNetwork.Instance.ConnectAsync(server.Address);
@@ -127,7 +145,9 @@ public class SocketEndingTests
                     await upstream.WriteAsync(buffer.AsMemory(0, count));
                     if (received > 100_000)
                     {
-                        await Task.Delay(10);
+                        // Some systems are slow enough by themselves with such a buffer.
+                        var due = SmbEnding.Patience * 1.4 * received / (Reads * ReadLength);
+                        await Task.Delay(due > clock.Elapsed ? due - clock.Elapsed : TimeSpan.FromMilliseconds(1));
                     }
                 }
 

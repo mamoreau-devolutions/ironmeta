@@ -17,14 +17,16 @@ public static class SmbTransport
     /// <summary>The first buffer for a frame, which grows as its bytes come.</summary>
     private const int FirstRead = 64 * 1024;
 
-    /// <summary>
-    /// How long the end of a connection may take after the last write: see <see cref="EndWritingAsync"/>.
-    /// </summary>
-    public static TimeSpan EndingTimeout { get; } = TimeSpan.FromSeconds(5);
+    /// <summary>The most that is written at once where it is told how far a write is.</summary>
+    private const int Piece = 256 * 1024;
 
     /// <summary>Reads one frame and returns its payload; null at a clean end of the stream.</summary>
+    public static ValueTask<byte[]?> ReadFrameAsync(Stream stream, CancellationToken cancellationToken = default) =>
+        ReadFrameAsync(stream, null, cancellationToken);
+
+    /// <summary>The same, telling <paramref name="ending"/> about whatever comes.</summary>
     public static async ValueTask<byte[]?> ReadFrameAsync(
-        Stream stream, CancellationToken cancellationToken = default)
+        Stream stream, SmbEnding? ending, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
         var header = new byte[Framing.TransportHeaderSize];
@@ -38,12 +40,12 @@ public static class SmbTransport
         // At most 16 MiB. A peer that announces them and sends nothing costs little.
         var length = Framing.TransportFrameLength(header);
         var payload = new byte[Math.Min(length, FirstRead)];
-        await stream.ReadExactlyAsync(payload, cancellationToken).ConfigureAwait(false);
+        await FillAsync(stream, payload, ending, cancellationToken).ConfigureAwait(false);
         while (payload.Length < length)
         {
             var filled = payload.Length;
             Array.Resize(ref payload, (int)Math.Min(length, 8L * filled));
-            await stream.ReadExactlyAsync(payload.AsMemory(filled), cancellationToken).ConfigureAwait(false);
+            await FillAsync(stream, payload.AsMemory(filled), ending, cancellationToken).ConfigureAwait(false);
         }
 
         return payload;
@@ -56,7 +58,8 @@ public static class SmbTransport
     /// <remarks>
     /// A socket that is closed before everything was read, or that gets something afterwards, resets the connection, and
     /// what was just written may not get there. So whoever wrote something that nobody answers calls this, then
-    /// <see cref="DrainAsync"/>, for <see cref="EndingTimeout"/> at most, before closing the stream.
+    /// <see cref="DrainAsync(Stream, SmbEnding, CancellationToken)"/>, before closing the stream, for as long as a
+    /// <see cref="SmbEnding"/> gives.
     /// </remarks>
     public static async Task<bool> EndWritingAsync(Stream stream, CancellationToken cancellationToken = default)
     {
@@ -87,7 +90,12 @@ public static class SmbTransport
     /// <summary>
     /// Reads what still comes, and drops it, until the peer closes the connection. Does not fail when it does so badly.
     /// </summary>
-    public static async Task DrainAsync(Stream stream, CancellationToken cancellationToken = default)
+    public static Task DrainAsync(Stream stream, CancellationToken cancellationToken = default) =>
+        DrainAsync(stream, null, cancellationToken);
+
+    /// <summary>The same, telling <paramref name="ending"/> about whatever comes.</summary>
+    public static async Task DrainAsync(
+        Stream stream, SmbEnding? ending, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
         var buffer = ArrayPool<byte>.Shared.Rent(CoalescedFrame);
@@ -95,6 +103,7 @@ public static class SmbTransport
         {
             while (await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false) != 0)
             {
+                ending?.Progress();
             }
 
             if (stream is IEndingStream other)
@@ -112,8 +121,16 @@ public static class SmbTransport
     }
 
     /// <summary>Writes one frame.</summary>
+    public static ValueTask WriteFrameAsync(
+        Stream stream, ReadOnlyMemory<byte> payload, CancellationToken cancellationToken = default) =>
+        WriteFrameAsync(stream, payload, null, cancellationToken);
+
+    /// <summary>The same, telling <paramref name="ending"/> about whatever the peer takes.</summary>
     public static async ValueTask WriteFrameAsync(
-        Stream stream, ReadOnlyMemory<byte> payload, CancellationToken cancellationToken = default)
+        Stream stream,
+        ReadOnlyMemory<byte> payload,
+        SmbEnding? ending,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
         var small = payload.Length <= CoalescedFrame;
@@ -129,9 +146,19 @@ public static class SmbTransport
             }
 
             await stream.WriteAsync(buffer.AsMemory(0, first), cancellationToken).ConfigureAwait(false);
+            ending?.Progress();
             if (!small)
             {
-                await stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
+                var rest = payload;
+                while (ending is not null && rest.Length > Piece)
+                {
+                    await stream.WriteAsync(rest[..Piece], cancellationToken).ConfigureAwait(false);
+                    ending.Progress();
+                    rest = rest[Piece..];
+                }
+
+                await stream.WriteAsync(rest, cancellationToken).ConfigureAwait(false);
+                ending?.Progress();
             }
 
             await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
@@ -139,6 +166,22 @@ public static class SmbTransport
         finally
         {
             ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private static async ValueTask FillAsync(
+        Stream stream, Memory<byte> buffer, SmbEnding? ending, CancellationToken cancellationToken)
+    {
+        while (!buffer.IsEmpty)
+        {
+            var read = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (read == 0)
+            {
+                throw new EndOfStreamException();
+            }
+
+            ending?.Progress();
+            buffer = buffer[read..];
         }
     }
 
