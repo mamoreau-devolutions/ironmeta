@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronSsh.Crypto;
 using Devolutions.IronSsh.Sftp;
 
@@ -238,7 +239,7 @@ internal sealed partial class Tool
     {
         var addresses = forwarding.Address == "*"
             ? [IPAddress.Any]
-            : await Dns.GetHostAddressesAsync(forwarding.Address, cancellationToken);
+            : await ProcessUser.RunAsync(() => Dns.GetHostAddressesAsync(forwarding.Address, cancellationToken));
         return new IPEndPoint(addresses[0], forwarding.Port);
     }
 

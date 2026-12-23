@@ -54,6 +54,21 @@ internal static class WindowsUser
         }
     }
 
+    /// <summary>A token for <c>RunImpersonated</c>, of the anonymous user too: that of a thread which is it.</summary>
+    public static SafeAccessTokenHandle GetFlowingToken(WindowsUserKind kind)
+    {
+        var token = GetToken(kind);
+        if (token is null)
+        {
+            Run(kind, () =>
+            {
+                Check(OpenThreadToken(GetCurrentThread(), 0xe, true, out token));
+            });
+        }
+
+        return token!;
+    }
+
     /// <summary>Has the thread run as a user, for the rest of its life.</summary>
     public static void Impersonate(WindowsUserKind kind)
     {
@@ -119,6 +134,10 @@ internal static class WindowsUser
     [DllImport("advapi32.dll", SetLastError = true, ExactSpelling = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static extern bool ImpersonateAnonymousToken(nint thread);
+
+    [DllImport("advapi32.dll", SetLastError = true, ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern bool OpenThreadToken(nint thread, uint access, bool openAsSelf, out SafeAccessTokenHandle token);
 
     [DllImport("kernel32.dll", ExactSpelling = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
