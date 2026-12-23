@@ -38,10 +38,15 @@ internal sealed class LineReader(Stream stream)
             _end = await stream.ReadAsync(_buffer, cancellationToken).ConfigureAwait(false);
             if (_end == 0)
             {
-                return _line.WrittenCount > 0 ? Text() : null;
+                // A packet that was cut is only the end. Other text may tell why there are no more packets.
+                return Text() is { Length: > 0 } text && !IsCutPacket(text) ? text : null;
             }
         }
     }
+
+    private static bool IsCutPacket(string text) => text.StartsWith('<')
+        && !text.EndsWith("/>", StringComparison.Ordinal)
+        && !(text.EndsWith('>') && text.Contains("</", StringComparison.Ordinal));
 
     private string Text()
     {

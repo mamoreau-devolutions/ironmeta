@@ -17,7 +17,7 @@ public class LocalPowerShellTests
         ? new() { LocalPowerShellOptions.PowerShell, LocalPowerShellOptions.WindowsPowerShell }
         : new() { LocalPowerShellOptions.PowerShell };
 
-    private static async Task<RunspacePool> OpenAsync(string executable, RunspacePoolOptions? options = null)
+    private static LocalPowerShell Start(string executable)
     {
         LocalPowerShell? transport = null;
         try
@@ -29,8 +29,11 @@ public class LocalPowerShellTests
             Skip.If(true, $"there is no {executable}");
         }
 
-        return await RunspacePool.OpenAsync(transport!, options);
+        return transport!;
     }
+
+    private static Task<RunspacePool> OpenAsync(string executable, RunspacePoolOptions? options = null) =>
+        RunspacePool.OpenAsync(Start(executable), options);
 
     [SkippableTheory]
     [MemberData(nameof(Executables))]
@@ -228,6 +231,42 @@ public class LocalPowerShellTests
         }
 
         Assert.Equal(1, (await pool.InvokeAsync("1")).Output[0].AsInt32());
+    }
+
+    /// <summary>PowerShell says nothing about a pipeline that is stopped before it came whole. A proxy gets there.</summary>
+    [SkippableTheory]
+    [MemberData(nameof(Executables))]
+    public async Task Pipelines_that_are_stopped_at_once_end(string executable)
+    {
+        await using var transport = Start(executable);
+        var (poolId, id) = (Guid.NewGuid(), Guid.NewGuid());
+        var fragmenter = new Fragmenter(transport.MaxFragmentSize);
+        await transport.OpenAsync(poolId, Block(
+            (PsrpMessageType.SessionCapability, Guid.Empty, SessionCapability.Default),
+            (PsrpMessageType.InitRunspacePool, Guid.Empty, new InitRunspacePool(1, 1, PsHostInfo.None))), default);
+        await UntilAsync(m => m.Type == PsrpMessageType.RunspacePoolState);
+
+        var command = new CreatePipeline([[new PsCommand("Start-Sleep 100", IsScript: true)]]);
+        var creating = transport.CreatePipelineAsync(id, Block((PsrpMessageType.CreatePipeline, id, command)), default);
+        await Task.WhenAll(creating, transport.SignalAsync(id, default)).WaitAsync(RealPowerShell.Limit);
+        var state = await UntilAsync(m => m.Type == PsrpMessageType.PipelineState);
+        Assert.Equal(PsPipelineState.Stopped, PipelineStateMessage.Read(state.ReadValue()).State);
+
+        byte[] Block(params (PsrpMessageType Type, Guid Pipeline, IPsrpBody Body)[] messages) => Assert.Single(fragmenter.Fragment(
+            [.. messages.Select(m => PsrpMessage.Create(PsrpDestination.Server, m.Type, poolId, m.Pipeline, m.Body.ToValue()))]));
+
+        async Task<PsrpMessage> UntilAsync(Func<PsrpMessage, bool> isIt)
+        {
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            while (true)
+            {
+                var block = await transport.ReceiveAsync(limit.Token);
+                if (new Defragmenter().Add(block!.Value.Data).FirstOrDefault(isIt) is { } message)
+                {
+                    return message;
+                }
+            }
+        }
     }
 
     [SkippableTheory]

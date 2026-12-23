@@ -28,6 +28,9 @@ public class OutOfProcessTransport : IPsrpTransport
     /// <summary>For the session and for each pipeline that is not closed: what lets one packet of data through.</summary>
     private readonly ConcurrentDictionary<Guid, SemaphoreSlim> _dataLocks = new();
 
+    /// <summary>The pipelines of which PowerShell does not have the first data yet, until it does.</summary>
+    private readonly ConcurrentDictionary<Guid, Task> _creating = new();
+
     /// <summary>Bounded: PowerShell waits when nobody takes its output.</summary>
     private readonly Channel<PsrpBlock> _received = Channel.CreateBounded<PsrpBlock>(new BoundedChannelOptions(256) { SingleWriter = true });
 
@@ -87,17 +90,36 @@ public class OutOfProcessTransport : IPsrpTransport
 
     public async Task CreatePipelineAsync(Guid pipelineId, ReadOnlyMemory<byte> block, CancellationToken cancellationToken)
     {
-        await RequestAsync(
-            new OutOfProcessPacket(OutOfProcessPacketKind.Command, pipelineId),
-            OutOfProcessPacketKind.CommandAck,
-            cancellationToken).ConfigureAwait(false);
-        await SendAsync(pipelineId, PsrpStream.Default, block, cancellationToken).ConfigureAwait(false);
+        var created = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _creating[pipelineId] = created.Task;
+        try
+        {
+            await RequestAsync(
+                new OutOfProcessPacket(OutOfProcessPacketKind.Command, pipelineId),
+                OutOfProcessPacketKind.CommandAck,
+                cancellationToken).ConfigureAwait(false);
+            await SendAsync(pipelineId, PsrpStream.Default, block, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _creating.TryRemove(pipelineId, out _);
+            created.TrySetResult();
+        }
     }
 
-    public Task SignalAsync(Guid pipelineId, CancellationToken cancellationToken) => RequestAsync(
-        new OutOfProcessPacket(OutOfProcessPacketKind.Signal, pipelineId),
-        OutOfProcessPacketKind.SignalAck,
-        cancellationToken);
+    public async Task SignalAsync(Guid pipelineId, CancellationToken cancellationToken)
+    {
+        // PowerShell forgets a pipeline that is stopped before it has its first data, and never says that it ended.
+        if (_creating.TryGetValue(pipelineId, out var created))
+        {
+            await created.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        await RequestAsync(
+            new OutOfProcessPacket(OutOfProcessPacketKind.Signal, pipelineId),
+            OutOfProcessPacketKind.SignalAck,
+            cancellationToken).ConfigureAwait(false);
+    }
 
     public async Task ClosePipelineAsync(Guid pipelineId, CancellationToken cancellationToken)
     {

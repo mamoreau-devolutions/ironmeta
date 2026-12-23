@@ -90,6 +90,9 @@ public sealed class FilteredTransport : IPsrpTransport
         public bool IsClosed { get; set; }
 
         public bool IsSignaled { get; set; }
+
+        /// <summary>Whether the server has all of the message that creates it.</summary>
+        public bool IsSent { get; set; }
     }
 
     public async Task OpenAsync(Guid poolId, ReadOnlyMemory<byte> block, CancellationToken cancellationToken)
@@ -208,9 +211,11 @@ public sealed class FilteredTransport : IPsrpTransport
         }
 
         PipelineState state;
+        bool isSent;
         lock (pipeline)
         {
             pipeline.IsSignaled = true;
+            isSent = pipeline.IsSent;
             state = pipeline.State;
             if (state == PipelineState.New)
             {
@@ -220,7 +225,12 @@ public sealed class FilteredTransport : IPsrpTransport
 
         if (state == PipelineState.Created)
         {
-            await _server.SignalAsync(pipelineId, cancellationToken).ConfigureAwait(false);
+            // One that the server does not have whole is stopped when it does: PowerShell would only forget it, and not say that
+            // it ended.
+            if (isSent)
+            {
+                await _server.SignalAsync(pipelineId, cancellationToken).ConfigureAwait(false);
+            }
         }
         else if (state == PipelineState.New)
         {
@@ -389,10 +399,10 @@ public sealed class FilteredTransport : IPsrpTransport
 
         var blocks = _fragmenter.Fragment(message);
         await _server.CreatePipelineAsync(pipelineId, blocks[0], cancellationToken).ConfigureAwait(false);
-        bool isClosed, isSignaled;
+        bool isClosed;
         lock (pipeline)
         {
-            (isClosed, isSignaled) = (pipeline.IsClosed, pipeline.IsSignaled);
+            isClosed = pipeline.IsClosed;
         }
 
         // The server may have been told before it knew the pipeline, which would run on. Telling it twice does no harm.
@@ -402,14 +412,21 @@ public sealed class FilteredTransport : IPsrpTransport
             return;
         }
 
-        if (isSignaled)
-        {
-            await _server.SignalAsync(pipelineId, cancellationToken).ConfigureAwait(false);
-        }
-
         foreach (var block in blocks.Skip(1))
         {
             await _server.SendAsync(pipelineId, PsrpStream.Default, block, cancellationToken).ConfigureAwait(false);
+        }
+
+        bool isSignaled;
+        lock (pipeline)
+        {
+            pipeline.IsSent = true;
+            isSignaled = pipeline.IsSignaled;
+        }
+
+        if (isSignaled)
+        {
+            await _server.SignalAsync(pipelineId, cancellationToken).ConfigureAwait(false);
         }
     }
 

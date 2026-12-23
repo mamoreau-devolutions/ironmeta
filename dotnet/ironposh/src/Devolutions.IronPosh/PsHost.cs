@@ -49,7 +49,8 @@ public sealed record PsChoice(string Label, string? HelpMessage)
 /// <remarks>
 /// <para>Override what the application can do. The rest answers with an error, which the script gets as an exception.</para>
 /// <para>The calls of one pipeline come one at a time. The pipeline waits for the answer of those that return something, for
-/// as long as it takes.</para>
+/// as long as it takes. When it ends before, the call is canceled; one that goes on all the same is left behind after two
+/// seconds, and its answer is not used.</para>
 /// </remarks>
 public abstract class PsHost
 {

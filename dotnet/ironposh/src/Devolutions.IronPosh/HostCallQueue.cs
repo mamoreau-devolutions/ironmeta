@@ -83,9 +83,10 @@ internal sealed class HostCallQueue
         PsHostResponse response;
         try
         {
-            var result = _pool.Options.Host is { } host
-                ? await host.InvokeAsync(call, cancellationToken).ConfigureAwait(false)
-                : throw new NotSupportedException($"there is no host for {call.Method}");
+            var host = _pool.Options.Host ?? throw new NotSupportedException($"there is no host for {call.Method}");
+            var result = call.NeedsResponse
+                ? await AskAsync(host, call, cancellationToken).ConfigureAwait(false)
+                : await host.InvokeAsync(call, cancellationToken).ConfigureAwait(false);
             response = new PsHostResponse(call.CallId, call.Method, result);
         }
         catch (Exception e) when (!cancellationToken.IsCancellationRequested)
@@ -133,6 +134,26 @@ internal sealed class HostCallQueue
             {
                 _pool.FailPipeline(_pipelineId, e);
             }
+        }
+    }
+
+    /// <summary>
+    /// Has the host ask the user. Some ways to ask cannot be canceled, and block the thread as well: such a host is left behind
+    /// once nobody waits for its answer.
+    /// </summary>
+    private static async Task<PsValue?> AskAsync(PsHost host, PsHostCall call, CancellationToken cancellationToken)
+    {
+        var asking = Task.Run(async () => await host.InvokeAsync(call, cancellationToken).ConfigureAwait(false), CancellationToken.None);
+        try
+        {
+            return await asking.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!asking.IsCompleted)
+        {
+            // The others need a moment to take the question back.
+            await ((Task)asking).WaitAsync(RunspacePool.CloseWait, CancellationToken.None)
+                .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            throw;
         }
     }
 

@@ -299,7 +299,12 @@ public sealed class WinRmShellTransport : IPsrpTransport
         {
             try
             {
-                await IgnoreGoneAsync(RequestAsync(new Request("", Actions.Delete), cancellationToken)).ConfigureAwait(false);
+                await RequestAsync(new Request("", Actions.Delete), cancellationToken, isClosing: true).ConfigureAwait(false);
+                _isShellGone = true;
+            }
+            catch (WinRmFaultException e) when (!Shell.IsQuota(e.Fault))
+            {
+                // It is gone already.
                 _isShellGone = true;
             }
             catch (IOException e)
@@ -371,7 +376,8 @@ public sealed class WinRmShellTransport : IPsrpTransport
     /// Sends a request for the shell. Canceling only stops waiting for it: canceled for real, it would take a connection
     /// with it.
     /// </summary>
-    private Task<Element> RequestAsync(Request request, CancellationToken cancellationToken, TimeSpan? timeout = null)
+    private Task<Element> RequestAsync(
+        Request request, CancellationToken cancellationToken, TimeSpan? timeout = null, bool isClosing = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         request.ResourceUri = _options.ResourceUri;
@@ -383,7 +389,8 @@ public sealed class WinRmShellTransport : IPsrpTransport
             Interlocked.Increment(ref _requests);
             try
             {
-                return await ExchangeAsync(request, timeout ?? _options.OperationTimeout, CancellationToken.None).ConfigureAwait(false);
+                return await ExchangeAsync(request, timeout ?? _options.OperationTimeout, CancellationToken.None, isClosing)
+                    .ConfigureAwait(false);
             }
             finally
             {
@@ -395,21 +402,24 @@ public sealed class WinRmShellTransport : IPsrpTransport
 
     /// <summary>
     /// Sends a request, again after a while if the server has too much to do for this user: what it counts, such as shells
-    /// and requests at the same time, is often free again soon, and the refused request has done nothing.
+    /// and requests at the same time, is often free again soon, and the refused request has done nothing. When the session
+    /// closes, only the request that closes it (<paramref name="isClosing"/>) goes on.
     /// </summary>
     /// <exception cref="WinRmFaultException">The server refused it.</exception>
-    private async Task<Element> ExchangeAsync(Request request, TimeSpan timeout, CancellationToken cancellationToken)
+    private async Task<Element> ExchangeAsync(
+        Request request, TimeSpan timeout, CancellationToken cancellationToken, bool isClosing = false)
     {
+        var giveUp = isClosing ? CancellationToken.None : _closing.Token;
         for (var retry = 0; ; retry++)
         {
             try
             {
                 return await ExchangeOnceAsync(request, timeout, cancellationToken).ConfigureAwait(false);
             }
-            catch (WinRmFaultException e) when (retry < QuotaRetries && Shell.IsQuota(e.Fault) && !_closing.IsCancellationRequested)
+            catch (WinRmFaultException e) when (retry < QuotaRetries && Shell.IsQuota(e.Fault) && !giveUp.IsCancellationRequested)
             {
-                await Task.Delay(TimeSpan.FromSeconds(1 << retry), _closing.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                if (_closing.IsCancellationRequested)
+                await Task.Delay(TimeSpan.FromSeconds(1 << retry), giveUp).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                if (giveUp.IsCancellationRequested)
                 {
                     throw;
                 }

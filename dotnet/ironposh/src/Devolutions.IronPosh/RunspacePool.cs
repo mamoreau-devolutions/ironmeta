@@ -174,7 +174,9 @@ public sealed class RunspacePool : IAsyncDisposable
     /// <exception cref="PipelineStoppedException">The server stopped it.</exception>
     /// <exception cref="RunspacePoolException">The session is lost or closed.</exception>
     /// <remarks>
-    /// Errors that did not end the pipeline are in <see cref="PipelineResult.Errors"/>, and are not thrown.
+    /// Errors that did not end the pipeline are in <see cref="PipelineResult.Errors"/>, and are not thrown. The input is
+    /// enumerated on another thread, and may wait for its next item for as long as it wants: when the pipeline ends before, or is
+    /// canceled, that item is not used.
     /// </remarks>
     public async Task<PipelineResult> InvokeAsync(
         PsPipeline pipeline, IEnumerable<object?>? input = null, CancellationToken cancellationToken = default)
@@ -183,7 +185,10 @@ public sealed class RunspacePool : IAsyncDisposable
 
         // The pipeline may end before it has read its input, and the output must not wait for it.
         using var inputCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var sending = input is null ? Task.CompletedTask : SendInputAsync(running, input, inputCancellation.Token);
+        var inputToken = inputCancellation.Token;
+        var sending = input is null
+            ? Task.CompletedTask
+            : Task.Run(() => SendInputAsync(running, input, inputToken), CancellationToken.None);
         try
         {
             await using (running.ConfigureAwait(false))
@@ -200,7 +205,9 @@ public sealed class RunspacePool : IAsyncDisposable
         finally
         {
             await inputCancellation.CancelAsync().ConfigureAwait(false);
-            await sending.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+
+            // Nothing cancels an enumerator that waits.
+            await sending.WaitAsync(CloseWait, CancellationToken.None).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
     }
 
