@@ -204,6 +204,7 @@ impl Tree {
                 ));
             }
         }
+        let breaks = self.session.client().connection().break_position();
         let body = self.create(&name, options, requested_oplock_level, contexts).await?;
         let durable = granted_durability(&body).map(|(timeout, persistent)| DurableHandle {
             path: name.clone(),
@@ -213,7 +214,7 @@ impl Tree {
             timeout,
             persistent,
         });
-        Ok(self.finish_open(&name, body, durable))
+        Ok(self.finish_open(&name, body, durable, breaks))
     }
 
     /// Reopens a durable handle after its connection was lost ([MS-SMB2] 3.2.4.4), on this tree: a tree of the
@@ -239,6 +240,7 @@ impl Tree {
                 durable_reconnect_v1(handle.file_id),
             )),
         }
+        let breaks = self.session.client().connection().break_position();
         let body = self
             .create(&handle.path, &handle.options, requested_oplock_level, contexts)
             .await?;
@@ -247,7 +249,7 @@ impl Tree {
             ..handle.clone()
         };
         let path = handle.path.clone();
-        Ok(self.finish_open(&path, body, Some(durable)))
+        Ok(self.finish_open(&path, body, Some(durable), breaks))
     }
 
     /// The oplock level and the lease context to ask for.
@@ -330,7 +332,9 @@ impl Tree {
         Ok(body)
     }
 
-    fn finish_open(&self, name: &str, body: CreateResponse, durable: Option<DurableHandle>) -> File {
+    /// `breaks` is the [`Connection::break_position`](crate::connection::Connection::break_position) before the
+    /// CREATE.
+    fn finish_open(&self, name: &str, body: CreateResponse, durable: Option<DurableHandle>, breaks: u64) -> File {
         let caching = granted_caching(&body);
         let directory = body.file_attributes.contains(FileAttributes::DIRECTORY);
         let mut record = None;
@@ -343,7 +347,7 @@ impl Tree {
                 self.is_encrypted(),
                 caching,
             );
-            self.session.client().connection().register_open(&open);
+            self.session.client().connection().register_open(&open, breaks);
             if let (true, Caching::Lease { key, .. }) = (directory, caching) {
                 self.inner
                     .directory_leases

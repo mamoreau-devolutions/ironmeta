@@ -237,13 +237,8 @@ impl Handle {
             file_id: binding.file_id,
         };
         let response = binding.tree.send(RequestBody::Close(request), 0).await;
-        if binding.record.is_some() {
-            binding
-                .tree
-                .session()
-                .client()
-                .connection()
-                .unregister_open(binding.file_id);
+        if let Some(record) = &binding.record {
+            binding.tree.session().client().connection().unregister_open(record);
         }
         response?.check(Command::Close)?;
         Ok(())

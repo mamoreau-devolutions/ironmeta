@@ -577,3 +577,67 @@ async fn late_lease_breaks_are_ignored() {
     assert_eq!(lease_state(&cached), LeaseState::READ);
     assert!(breaks.try_recv().is_err());
 }
+
+/// A break that crosses the close of its open is not one of the next open with the same lease key.
+#[tokio::test]
+async fn a_break_of_a_closed_lease_is_not_for_the_next_open() {
+    use ironsmb_tokio::pdu::oplock::{LeaseBreakNotification, OplockBreakResponse};
+    use ironsmb_tokio::pdu::{Command, Header, HeaderFlags, Message, ResponseBody, transport_frame};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let fixture = Fixture::start().await;
+    let (mut server_read, mut server_write) = tokio::io::split(fixture.connect());
+    let (client_end, relay) = tokio::io::duplex(1 << 20);
+    let (mut relay_read, mut relay_write) = tokio::io::split(relay);
+    let (inject, mut injected) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    tokio::spawn(async move { tokio::io::copy(&mut relay_read, &mut server_write).await });
+    tokio::spawn(async move {
+        let mut buf = vec![0; 1 << 16];
+        loop {
+            tokio::select! {
+                biased;
+                Some(frame) = injected.recv() => relay_write.write_all(&frame).await.expect("inject"),
+                read = server_read.read(&mut buf) => match read {
+                    Ok(n @ 1..) if relay_write.write_all(&buf[..n]).await.is_ok() => {}
+                    _ => break,
+                },
+            }
+        }
+    });
+    let config = crate::common::patient(ClientConfig::default());
+    let client = Client::connect_stream(client_end, "localhost", config)
+        .await
+        .expect("connect");
+    let session = client.authenticate(&credentials()).await.expect("authenticate");
+    let tree = session.tree_connect(SHARE).await.expect("tree connect");
+    let key = [9; 16];
+    let options = rw().create(true).lease_with_key(key, LeaseState::RWH);
+    let file = tree.open("again.txt", &options).await.expect("open");
+    let Caching::Lease { epoch, .. } = file.caching() else {
+        panic!("no lease")
+    };
+    file.close().await.expect("close");
+
+    let mut header = Header::new(Command::OplockBreak);
+    header.flags |= HeaderFlags::SERVER_TO_REDIR;
+    header.message_id = u64::MAX;
+    let notice = OplockBreakResponse::LeaseNotification(LeaseBreakNotification {
+        new_epoch: epoch + 1,
+        ack_required: true,
+        lease_key: key,
+        current_state: LeaseState::RWH,
+        new_state: LeaseState::empty(),
+    });
+    let message = Message::response(header, ResponseBody::OplockBreak(notice))
+        .encode()
+        .expect("encode");
+    inject
+        .send(transport_frame(&message).expect("frame"))
+        .expect("the relay runs");
+    // Its answer comes after the notification.
+    tree.write_file("other.txt", b"other").await.expect("write");
+
+    let next = tree.open("again.txt", &options).await.expect("open again");
+    assert_eq!(lease_state(&next), LeaseState::RWH);
+    next.close().await.expect("close");
+}

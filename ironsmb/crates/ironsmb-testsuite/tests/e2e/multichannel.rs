@@ -613,3 +613,102 @@ async fn a_channel_lost_while_reauthenticating() {
     wait_for_channels(&session, 1).await;
     tree.write_file("after.txt", b"still here").await.expect("write");
 }
+
+/// What waits on a channel that the session drops, its connection being open, goes again on another one.
+#[tokio::test]
+async fn requests_on_a_dropped_channel_go_again() {
+    use ironsmb_tokio::pdu::CompletionFilter;
+    use ironsmb_tokio::pdu::network::{InterfaceCapability, NetworkInterfaceInfo};
+
+    let interface = |address: &str| NetworkInterfaceInfo {
+        if_index: 1,
+        capability: InterfaceCapability::RSS_CAPABLE,
+        link_speed: 10_000_000_000,
+        address: address.parse().expect("address"),
+    };
+    let fixture = Fixture::with_config(|mut config: ServerConfig| {
+        config.network_interfaces = vec![interface("127.0.0.1:0")];
+        config
+    })
+    .await;
+    let client = fixture.tcp_client(ClientConfig::default()).await;
+    let session = client.authenticate(&credentials()).await.expect("authenticate");
+    let tree = session.tree_connect(SHARE).await.expect("tree connect");
+    assert_eq!(session.connect_interfaces(2).await.expect("connect").len(), 1);
+
+    // One watch waits on each channel, each going on the one with fewer requests.
+    let mut watches = Vec::new();
+    for _ in 0..2 {
+        let watcher = tree.watch("", CompletionFilter::FILE_NAME, false).await.expect("watch");
+        watches.push(tokio::spawn(async move { watcher.next().await }));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    fixture.set_network_interfaces(vec![interface("127.0.0.2:0")]);
+    assert_eq!(session.refresh_channels(2).await.expect("refresh").removed, 1);
+    for watch in watches {
+        // Until the server has the one that goes again.
+        for change in 0.. {
+            if watch.is_finished() {
+                break;
+            }
+            let name = format!("seen{change}.txt");
+            tree.write_file(&name, b"seen").await.expect("write");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        watch.await.expect("task").expect("the change");
+    }
+    assert_eq!(session.channel_sequence(), 1);
+}
+
+/// The channel is lost when a request goes again after the session expired and was reauthenticated.
+#[tokio::test]
+async fn a_channel_lost_after_reauthenticating() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    const WRITE: u16 = 9;
+    let fixture = Fixture::start().await;
+    let writes = Arc::new(AtomicUsize::new(0));
+    // Loses the connection that carries the second WRITE of the session.
+    let losing = || {
+        let (mut server_read, mut server_write) = tokio::io::split(fixture.connect());
+        let (client, relay) = tokio::io::duplex(1 << 20);
+        let (mut relay_read, mut relay_write) = tokio::io::split(relay);
+        let writes = Arc::clone(&writes);
+        tokio::spawn(async move {
+            let requests = async {
+                while let Ok(length) = relay_read.read_u32().await {
+                    let mut message = vec![0; length as usize];
+                    relay_read.read_exact(&mut message).await.expect("a frame");
+                    if u16::from_le_bytes([message[12], message[13]]) == WRITE
+                        && writes.fetch_add(1, Ordering::SeqCst) == 1
+                    {
+                        return;
+                    }
+                    server_write.write_u32(length).await.expect("forward");
+                    server_write.write_all(&message).await.expect("forward");
+                }
+            };
+            tokio::select! {
+                () = requests => {}
+                _ = tokio::io::copy(&mut server_read, &mut relay_write) => {}
+            }
+        });
+        client
+    };
+    let config = crate::common::patient(ClientConfig::default());
+    let client = Client::connect_stream(losing(), "localhost", config)
+        .await
+        .expect("connect");
+    let session = client.authenticate(&credentials()).await.expect("authenticate");
+    session.add_channel_stream(losing()).await.expect("add a channel");
+    let tree = session.tree_connect(SHARE).await.expect("tree connect");
+    let options = OpenOptions::new().read(true).write(true).create(true);
+    let file = tree.open("expired.txt", &options).await.expect("open");
+    fixture.expire_sessions();
+    file.write_all_at(0, b"written").await.expect("write");
+    assert_eq!(writes.load(Ordering::SeqCst), 3);
+    assert_eq!(session.channel_count(), 1);
+}

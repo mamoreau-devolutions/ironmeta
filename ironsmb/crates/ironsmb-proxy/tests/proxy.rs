@@ -2737,3 +2737,76 @@ async fn expect_the_last_answers(tls: Option<&Tls>) {
     }
     assert!(failed.is_empty(), "{failed:?} instead of {LAST_READS}");
 }
+
+/// Holds the answer of a CREATE at the filter until it is told to go on.
+struct HoldCreate {
+    answered: std::sync::mpsc::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
+impl Filter for HoldCreate {
+    fn on_response(&mut self, request: &RequestInfo, _status: NtStatus) {
+        if request.command == Command::Create {
+            let _ = self.answered.send(());
+            let _ = self.resume.recv_timeout(PATIENCE);
+        }
+    }
+}
+
+/// A CANCEL that comes when the server just opened the file: the client gets the handle, or the file is closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_that_crosses_its_answer_leaves_nothing_open() {
+    let backend = backend(|c| c).await;
+    let (answered, created) = std::sync::mpsc::channel();
+    let (go_on, resume) = std::sync::mpsc::channel();
+    let (proxy, task) = terminating_proxy(backend.connect(), inbound(), HoldCreate { answered, resume });
+    let (mut client, tree) = raw_client(proxy).await;
+    let RequestBody::Create(mut exclusive) = create(r"docs\real.txt") else {
+        unreachable!()
+    };
+    exclusive.share_access = ShareAccess::empty();
+    let opening = on_tree(&mut client, tree, Command::Create, false);
+    let mut cancel = Header::new(Command::Cancel);
+    cancel.message_id = opening.message_id;
+    cancel.session_id = opening.session_id;
+    client
+        .send_encrypted(vec![(opening, RequestBody::Create(exclusive))])
+        .await;
+    tokio::task::spawn_blocking(move || created.recv_timeout(PATIENCE).unwrap())
+        .await
+        .unwrap();
+    client.send_encrypted(vec![(cancel, RequestBody::Cancel)]).await;
+    // The proxy reads the frames in order: once this one is answered, it saw the CANCEL.
+    let echo = client.header(Command::Echo);
+    client.send_encrypted(vec![(echo, RequestBody::Echo)]).await;
+    let mut answers = finals(&mut client, 1).await;
+    if answers[0].header.command != Command::Echo as u16 {
+        answers.extend(finals(&mut client, 1).await);
+    }
+    go_on.send(()).unwrap();
+    if answers.len() == 1 {
+        answers.extend(finals(&mut client, 1).await);
+    }
+    let opened = answers.iter().find_map(|answer| match &answer.body {
+        ResponseBody::Create(created) => Some(created.file_id),
+        _ => None,
+    });
+    if let Some(file_id) = opened {
+        let header = on_tree(&mut client, tree, Command::Close, false);
+        client.send_encrypted(vec![(header, close(file_id))]).await;
+        assert_eq!(statuses(&finals(&mut client, 1).await), [NtStatus::SUCCESS]);
+    }
+    let direct = open_session(
+        backend.connect(),
+        patient(ClientConfig::default()),
+        SERVER_USER,
+        SERVER_PASSWORD,
+    )
+    .await
+    .unwrap();
+    let share = direct.tree_connect("data").await.unwrap();
+    assert_eq!(share.read_file(r"docs\real.txt").await.unwrap(), b"the real file");
+    drop(client);
+    finish(task).await;
+    backend.handle.shutdown().await;
+}

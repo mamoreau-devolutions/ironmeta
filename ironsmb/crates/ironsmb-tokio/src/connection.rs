@@ -226,6 +226,8 @@ struct State {
     sessions: HashMap<u64, Arc<SessionCrypto>>,
     /// The sessions being logged off.
     ending: HashSet<u64>,
+    /// The sessions that go on without this connection.
+    moved: HashSet<u64>,
     closed: Option<String>,
     /// CANCELs of dropped requests, written before the next request.
     cancels: Vec<QueuedCancel>,
@@ -256,7 +258,26 @@ pub(crate) struct BreakRegistry {
 struct BreakState {
     opens: HashMap<FileId, Weak<OpenRecord>>,
     /// Breaks for opens not registered yet: their CREATE response may still be on its way to its caller.
-    early_breaks: VecDeque<(Instant, OplockBreakResponse)>,
+    early_breaks: VecDeque<EarlyBreak>,
+    /// The position of the last one kept.
+    last_early_break: u64,
+}
+
+#[derive(Debug)]
+struct EarlyBreak {
+    position: u64,
+    received: Instant,
+    notice: OplockBreakResponse,
+}
+
+impl EarlyBreak {
+    fn is_for(&self, record: &OpenRecord) -> bool {
+        match &self.notice {
+            OplockBreakResponse::Oplock(notification) => notification.file_id == record.file_id,
+            OplockBreakResponse::LeaseNotification(notification) => record.lease_key() == Some(notification.lease_key),
+            OplockBreakResponse::Lease(_) => false,
+        }
+    }
 }
 
 impl BreakRegistry {
@@ -329,6 +350,7 @@ impl Connection {
                 pending: HashMap::new(),
                 sessions: HashMap::new(),
                 ending: HashSet::new(),
+                moved: HashSet::new(),
                 closed: None,
                 cancels: Vec::new(),
                 deadlines: HashMap::new(),
@@ -416,8 +438,15 @@ impl Connection {
         self.registry().events.subscribe()
     }
 
-    /// Registers an open that holds an oplock or a lease, to process its breaks.
-    pub(crate) fn register_open(&self, record: &Arc<OpenRecord>) {
+    /// Where the breaks are, for [`Connection::register_open`]: to take before the CREATE is sent.
+    pub(crate) fn break_position(&self) -> u64 {
+        self.registry().lock().last_early_break
+    }
+
+    /// Registers an open that holds an oplock or a lease, to process its breaks. `since` is the
+    /// [`Connection::break_position`] before its CREATE: an earlier break is one of another open, closed since, that
+    /// had the same lease key or the same id.
+    pub(crate) fn register_open(&self, record: &Arc<OpenRecord>, since: u64) {
         let early = {
             let registry = self.registry();
             let mut state = registry.lock();
@@ -442,15 +471,27 @@ impl Connection {
                 }
             }
             state.opens.insert(record.file_id, Arc::downgrade(record));
-            std::mem::take(&mut state.early_breaks)
+            let (early, others): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut state.early_breaks)
+                .into_iter()
+                .partition(|kept| kept.is_for(record));
+            state.early_breaks = others;
+            early
         };
-        for (_, notice) in early {
-            self.handle_break(notice);
+        for kept in early {
+            if kept.position > since {
+                self.handle_break(kept.notice);
+            }
         }
     }
 
-    pub(crate) fn unregister_open(&self, file_id: FileId) {
-        self.registry().lock().opens.remove(&file_id);
+    /// Forgets a closed open. The server may have given its id to another one already, which stays.
+    pub(crate) fn unregister_open(&self, record: &Arc<OpenRecord>) {
+        let registry = self.registry();
+        let mut state = registry.lock();
+        let registered = state.opens.get(&record.file_id);
+        if registered.is_some_and(|open| core::ptr::eq(open.as_ptr(), Arc::as_ptr(record))) {
+            state.opens.remove(&record.file_id);
+        }
     }
 
     /// Ends the connection: its requests, those waiting and those to come, fail with `reason`.
@@ -574,11 +615,17 @@ impl Connection {
         let now = Instant::now();
         state
             .early_breaks
-            .retain(|(received, _)| now.duration_since(*received) < EARLY_BREAK_LIFETIME);
+            .retain(|kept| now.duration_since(kept.received) < EARLY_BREAK_LIFETIME);
         if state.early_breaks.len() >= MAX_EARLY_BREAKS {
             state.early_breaks.pop_front();
         }
-        state.early_breaks.push_back((now, notice));
+        state.last_early_break += 1;
+        let position = state.last_early_break;
+        state.early_breaks.push_back(EarlyBreak {
+            position,
+            received: now,
+            notice,
+        });
     }
 
     /// Sends an OPLOCK_BREAK acknowledgment on the open's session and tree ([MS-SMB2] 3.2.4.25 and 3.2.4.26).
@@ -642,7 +689,9 @@ impl Connection {
     }
 
     pub(crate) fn register_session(&self, session_id: u64, crypto: Arc<SessionCrypto>) {
-        self.inner.lock_state().sessions.insert(session_id, crypto);
+        let mut state = self.inner.lock_state();
+        state.sessions.insert(session_id, crypto);
+        state.moved.remove(&session_id);
     }
 
     /// Tells that a LOGOFF is about to be sent: nothing more goes in the session.
@@ -652,10 +701,22 @@ impl Connection {
 
     /// Forgets a session that ended. The server may never answer what waits in it (a watch, a lock): that ends too.
     pub(crate) fn unregister_session(&self, session_id: u64) {
+        self.forget_session(session_id, false);
+    }
+
+    /// Forgets a session that goes on over other connections: its requests here fail as if this one was lost.
+    pub(crate) fn leave_session(&self, session_id: u64) {
+        self.forget_session(session_id, true);
+    }
+
+    fn forget_session(&self, session_id: u64, goes_on: bool) {
         let waiting: Vec<_> = {
             let mut state = self.inner.lock_state();
             state.sessions.remove(&session_id);
             state.ending.remove(&session_id);
+            if goes_on {
+                state.moved.insert(session_id);
+            }
             // They stay pending, with their keys, for the responses that may still come.
             state
                 .pending
@@ -665,8 +726,12 @@ impl Connection {
                 .collect()
         };
         for (tx, command) in waiting {
-            let status = NtStatus::USER_SESSION_DELETED;
-            let _ = tx.send(Err(Error::Status { command, status }));
+            let _ = tx.send(Err(if goes_on {
+                moved()
+            } else {
+                let status = NtStatus::USER_SESSION_DELETED;
+                Error::Status { command, status }
+            }));
         }
     }
 
@@ -736,6 +801,9 @@ impl Connection {
                 }
                 let command = request.body.command();
                 if !state.accepts(request.session_id, command) {
+                    if state.moved.contains(&request.session_id) {
+                        return Err(moved());
+                    }
                     let status = NtStatus::USER_SESSION_DELETED;
                     return Err(Error::Status { command, status });
                 }
@@ -1212,6 +1280,10 @@ impl Inner {
     }
 }
 
+fn moved() -> Error {
+    Error::Closed(String::from("the session left this connection"))
+}
+
 /// Whether a lease epoch comes after another; epochs wrap around ([MS-SMB2] 3.2.5.19.2).
 fn newer_epoch(new: u16, old: u16) -> bool {
     new != old && new.wrapping_sub(old) <= 32767
@@ -1509,7 +1581,7 @@ mod tests {
                 epoch: 0,
             },
         );
-        connection.register_open(&record);
+        connection.register_open(&record, 0);
         connection.register_session(
             1,
             Arc::new(SessionCrypto {
@@ -1547,6 +1619,54 @@ mod tests {
             .expect("the client closes the connection")
             .unwrap();
         assert!(connection.is_closed());
+    }
+
+    fn leased(key: [u8; 16], volatile: u64) -> Arc<OpenRecord> {
+        let file_id = FileId {
+            persistent: 1,
+            volatile,
+        };
+        let state = LeaseState::RWH;
+        OpenRecord::new(file_id, 1, 1, false, Caching::Lease { key, state, epoch: 1 })
+    }
+
+    fn lease_break(key: [u8; 16]) -> OplockBreakResponse {
+        OplockBreakResponse::LeaseNotification(LeaseBreakNotification {
+            new_epoch: 2,
+            ack_required: false,
+            lease_key: key,
+            current_state: LeaseState::RWH,
+            new_state: LeaseState::READ,
+        })
+    }
+
+    /// A break may come before the caller of its CREATE has the answer; one that came before the CREATE is another's.
+    #[tokio::test]
+    async fn early_breaks_go_to_their_open() {
+        let connection = Connection::start(tokio::io::duplex(1024).0);
+        connection.handle_break(lease_break([1; 16]));
+        let since = connection.break_position();
+        connection.handle_break(lease_break([2; 16]));
+        let first = leased([1; 16], 1);
+        connection.register_open(&first, since);
+        assert_eq!(first.caching().lease_state(), LeaseState::RWH);
+        let second = leased([2; 16], 2);
+        connection.register_open(&second, since);
+        assert_eq!(second.caching().lease_state(), LeaseState::READ);
+    }
+
+    /// The server may give the id of a file that it just closed to the next one, before the caller of the CLOSE runs.
+    #[tokio::test]
+    async fn a_late_close_leaves_the_next_open_of_the_same_id() {
+        let connection = Connection::start(tokio::io::duplex(1024).0);
+        let (closed, next) = (leased([1; 16], 1), leased([2; 16], 1));
+        connection.register_open(&closed, 0);
+        connection.register_open(&next, 0);
+        connection.unregister_open(&closed);
+        connection.handle_break(lease_break([2; 16]));
+        assert_eq!(next.caching().lease_state(), LeaseState::READ);
+        connection.unregister_open(&next);
+        assert!(connection.registry().lock().opens.is_empty());
     }
 
     /// The request timeout covers the wait for credits.

@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ironsmb_pdu::{
-    Command, CreateContext, FileId, Header, HeaderFlags, LockFlags, NtStatus, RequestBody, ResponseBody, ShareFlags,
-    ShareType, TreeConnectResponse,
+    CloseFlags, CloseRequest, Command, CreateContext, FileId, Header, HeaderFlags, LockFlags, LockRequest, NtStatus,
+    RequestBody, ResponseBody, ShareFlags, ShareType, TreeConnectResponse,
     fscc::{OplockLevel, fsctl},
 };
 use ironsmb_tokio::Session;
@@ -42,6 +42,8 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 struct Tree {
+    /// Tells it from another one with its id.
+    serial: u64,
     /// The client's session, the only one that may use the tree: they all share the proxy's session.
     session_id: u64,
     share: String,
@@ -53,6 +55,8 @@ struct Tree {
 
 #[derive(Debug)]
 struct Open {
+    /// Tells it from another one with its id.
+    serial: u64,
     session_id: u64,
     tree_id: u32,
     share: Option<String>,
@@ -71,9 +75,48 @@ impl Open {
 struct Tracker {
     trees: HashMap<u32, Tree>,
     opens: HashMap<FileId, Open>,
+    last_serial: u64,
+}
+
+/// The tree and the open that a request named when it was made: the server may give their ids to others before its
+/// answer is seen.
+#[derive(Debug, Clone, Copy)]
+struct Named {
+    tree: Option<u64>,
+    open: Option<u64>,
 }
 
 impl Tracker {
+    fn next_serial(&mut self) -> u64 {
+        self.last_serial += 1;
+        self.last_serial
+    }
+
+    fn named(&self, tree_id: u32, file_id: Option<FileId>) -> Named {
+        Named {
+            tree: self.trees.get(&tree_id).map(|tree| tree.serial),
+            open: file_id.and_then(|id| self.opens.get(&id)).map(|open| open.serial),
+        }
+    }
+
+    /// Follows the answer to a TREE_DISCONNECT.
+    fn disconnected(&mut self, tree_id: u32, named: Named) {
+        if self.named(tree_id, None).tree == named.tree {
+            self.forget_tree(tree_id);
+        }
+    }
+
+    /// Follows the answer to a CLOSE.
+    fn closed(&mut self, file_id: FileId, named: Named) {
+        if self.opens.get(&file_id).map(|open| open.serial) != named.open {
+            return;
+        }
+        let open = self.opens.remove(&file_id);
+        if let Some(service) = open.as_ref().and_then(Open::service) {
+            service.abandon();
+        }
+    }
+
     /// Forgets a tree and its opens, which the server closes with it.
     fn forget_tree(&mut self, tree_id: u32) {
         self.trees.remove(&tree_id);
@@ -110,6 +153,29 @@ impl Tracker {
     }
 }
 
+/// The request that undoes what a cancelled one made, and its tree: nobody would close the handle, disconnect the tree
+/// or unlock the range. `unlock` gives back what a LOCK took.
+fn undo_of(
+    unlock: Option<LockRequest>,
+    tree_id: u32,
+    header: &Header,
+    body: &ResponseBody,
+) -> Option<(RequestBody, u32)> {
+    match body {
+        _ if !header.status.is_success() => None,
+        ResponseBody::Create(created) => {
+            let close = CloseRequest {
+                flags: CloseFlags::empty(),
+                file_id: created.file_id,
+            };
+            Some((RequestBody::Close(close), tree_id))
+        }
+        ResponseBody::TreeConnect(_) => Some((RequestBody::TreeDisconnect, header.tree_id)),
+        ResponseBody::Lock => unlock.map(|unlock| (RequestBody::Lock(unlock), tree_id)),
+        _ => None,
+    }
+}
+
 /// Disconnects trees on the server, which closes what is open on them.
 async fn disconnect_trees(outbound: &Session, trees: Vec<(u32, bool)>) {
     let disconnect = async {
@@ -130,7 +196,7 @@ struct InFlight {
     /// Ends this call, not the others of its compound.
     cancel: Arc<Notify>,
     async_id: Arc<Mutex<Option<u64>>>,
-    /// It has a message of a pipe that nobody else gets: too late to cancel it.
+    /// The server made it, or it has a message of a pipe that nobody else gets: too late to cancel it.
     committed: bool,
 }
 
@@ -540,7 +606,7 @@ impl<F: Filter> CallContext<F> {
         }
     }
 
-    fn describe(&self, call: &Call) -> RequestInfo {
+    fn describe(&self, call: &Call) -> (RequestInfo, Named) {
         let tracker = lock(&self.tracker);
         let file_id = request_file_id(&call.body);
         let open = file_id.and_then(|id| tracker.opens.get(&id));
@@ -555,7 +621,8 @@ impl<F: Filter> CallContext<F> {
             RequestBody::Create(create) => Some(create.name.clone()),
             _ => open.map(|o| o.path.clone()),
         };
-        RequestInfo {
+        let named = tracker.named(call.header.tree_id, file_id);
+        let info = RequestInfo {
             command: call.body.command(),
             message_id: call.header.message_id,
             session_id: call.header.session_id,
@@ -567,7 +634,8 @@ impl<F: Filter> CallContext<F> {
             file_id,
             visibility: Visibility::Terminated,
             body: Some(call.body.clone()),
-        }
+        };
+        (info, named)
     }
 
     /// Fails a call on a tree or a handle of another session of the client ([MS-SMB2] 3.3.5.2.11, 3.3.5.10): the
@@ -597,7 +665,7 @@ impl<F: Filter> CallContext<F> {
 
     async fn call(&self, call: &Call, async_id: &Mutex<Option<u64>>) -> Result<(Header, ResponseBody), NtStatus> {
         self.check_owner(call)?;
-        let info = self.describe(call);
+        let (info, named) = self.describe(call);
         let verdict = lock(&self.filter).on_request(&info);
         let mut body = match verdict {
             Verdict::Allow => call.body.clone(),
@@ -610,6 +678,10 @@ impl<F: Filter> CallContext<F> {
                 .contexts
                 .retain(|c: &CreateContext| !DROPPED_CONTEXTS.contains(&c.name.as_slice()));
         }
+        let unlock = match &body {
+            RequestBody::Lock(request) => request.undo(),
+            _ => None,
+        };
         let request = self.answer(call, body);
         tokio::pin!(request);
         let response = tokio::select! {
@@ -629,8 +701,37 @@ impl<F: Filter> CallContext<F> {
             }
             Err(Failure::Outbound) => return Err(NtStatus::UNEXPECTED_NETWORK_ERROR),
         };
-        self.learn(&info, &header, &body);
+        // From here on it is too late to cancel the call. When it was, the client knows nothing of what it made.
+        let undo = {
+            let mut in_flight = lock(&self.in_flight);
+            let undo = match in_flight.get_mut(&call.header.message_id) {
+                Some(flight) => {
+                    flight.committed = true;
+                    None
+                }
+                None => undo_of(unlock, call.header.tree_id, &header, &body),
+            };
+            if undo.is_none() {
+                self.learn(&info, named, &header, &body);
+            }
+            undo
+        };
         lock(&self.filter).on_response(&info, header.status);
+        if let Some((undo, tree_id)) = undo {
+            let encrypt = match &body {
+                ResponseBody::TreeConnect(connected) => connected.share_flags.contains(ShareFlags::ENCRYPT_DATA),
+                _ => lock(&self.tracker).trees.get(&tree_id).is_some_and(|tree| tree.encrypt),
+            };
+            let outbound = self.outbound.clone();
+            // On its own: the cancelled call ends here.
+            tokio::spawn(async move {
+                let request = outbound.request_raw(undo, tree_id, encrypt, HeaderFlags::empty());
+                if !matches!(tokio::time::timeout(CLEANUP_TIMEOUT, request).await, Ok(Ok(_))) {
+                    tracing::debug!(tree_id, "cannot undo a cancelled request");
+                }
+            });
+            return Err(NtStatus::CANCELLED);
+        }
         Ok((header, body))
     }
 
@@ -771,14 +872,18 @@ impl<F: Filter> CallContext<F> {
         }
     }
 
-    fn learn(&self, request: &RequestInfo, header: &Header, body: &ResponseBody) {
+    fn learn(&self, request: &RequestInfo, named: Named, header: &Header, body: &ResponseBody) {
         let mut tracker = lock(&self.tracker);
         match (request.command, body) {
             (Command::TreeConnect, ResponseBody::TreeConnect(tc)) => {
                 let encrypt = tc.share_flags.contains(ShareFlags::ENCRYPT_DATA);
+                // The answer to the TREE_DISCONNECT of the one that had this id may come later.
+                tracker.forget_tree(header.tree_id);
+                let serial = tracker.next_serial();
                 tracker.trees.insert(
                     header.tree_id,
                     Tree {
+                        serial,
                         session_id: request.session_id,
                         share: request.share.clone().unwrap_or_default(),
                         encrypt,
@@ -788,7 +893,7 @@ impl<F: Filter> CallContext<F> {
                 );
             }
             (Command::TreeDisconnect, _) => {
-                tracker.forget_tree(request.tree_id);
+                tracker.disconnected(request.tree_id, named);
             }
             (Command::Create, ResponseBody::Create(create)) => {
                 let tree = tracker.trees.get(&request.tree_id);
@@ -810,9 +915,11 @@ impl<F: Filter> CallContext<F> {
                             Arc::clone(pipes),
                         ))
                     });
+                let serial = tracker.next_serial();
                 tracker.opens.insert(
                     create.file_id,
                     Open {
+                        serial,
                         session_id: request.session_id,
                         tree_id: request.tree_id,
                         share: request.share.clone(),
@@ -823,10 +930,7 @@ impl<F: Filter> CallContext<F> {
             }
             (Command::Close, _) => {
                 if let Some(file_id) = request.file_id {
-                    let open = tracker.opens.remove(&file_id);
-                    if let Some(service) = open.as_ref().and_then(Open::service) {
-                        service.abandon();
-                    }
+                    tracker.closed(file_id, named);
                 }
             }
             _ => {}
@@ -844,5 +948,93 @@ enum Failure {
 impl From<NtStatus> for Failure {
     fn from(status: NtStatus) -> Self {
         Self::Pipe(status)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ironsmb_pdu::{CreateResponse, LockElement};
+
+    use super::*;
+
+    const FILE: FileId = FileId {
+        persistent: 1,
+        volatile: 2,
+    };
+
+    fn insert(tracker: &mut Tracker) {
+        let serial = tracker.next_serial();
+        let tree = Tree {
+            serial,
+            session_id: 1,
+            share: String::new(),
+            encrypt: false,
+            dfs: false,
+            response: TreeConnectResponse::default(),
+        };
+        tracker.trees.insert(5, tree);
+        let open = Open {
+            serial,
+            session_id: 1,
+            tree_id: 5,
+            share: None,
+            path: String::new(),
+            pipe: None,
+        };
+        tracker.opens.insert(FILE, open);
+    }
+
+    /// The server may give the id of what it just closed to another client request, whose answer is seen first.
+    #[test]
+    fn a_late_answer_to_a_closing_leaves_what_took_its_id() {
+        let mut tracker = Tracker::default();
+        insert(&mut tracker);
+        let before = tracker.named(5, Some(FILE));
+        insert(&mut tracker);
+        tracker.closed(FILE, before);
+        tracker.disconnected(5, before);
+        assert_eq!((tracker.trees.len(), tracker.opens.len()), (1, 1));
+
+        let now = tracker.named(5, Some(FILE));
+        tracker.closed(FILE, now);
+        assert_eq!((tracker.trees.len(), tracker.opens.len()), (1, 0));
+        tracker.disconnected(5, now);
+        assert!(tracker.trees.is_empty());
+    }
+
+    #[test]
+    fn what_a_cancelled_call_made_is_undone() {
+        let mut header = Header {
+            tree_id: 7,
+            ..Header::default()
+        };
+        let created = ResponseBody::Create(CreateResponse {
+            file_id: FILE,
+            ..CreateResponse::default()
+        });
+        assert!(matches!(
+            undo_of(None, 5, &header, &created),
+            Some((RequestBody::Close(close), 5)) if close.file_id == FILE
+        ));
+        let connected = ResponseBody::TreeConnect(TreeConnectResponse::default());
+        assert!(matches!(
+            undo_of(None, 5, &header, &connected),
+            Some((RequestBody::TreeDisconnect, 7))
+        ));
+        let locking = LockRequest {
+            lock_sequence: 0,
+            file_id: FILE,
+            locks: vec![LockElement {
+                offset: 1,
+                length: 2,
+                flags: LockFlags::EXCLUSIVE_LOCK,
+            }],
+        };
+        assert!(matches!(
+            undo_of(locking.undo(), 5, &header, &ResponseBody::Lock),
+            Some((RequestBody::Lock(_), 5))
+        ));
+        header.status = NtStatus::ACCESS_DENIED;
+        assert!(undo_of(None, 5, &header, &created).is_none());
     }
 }

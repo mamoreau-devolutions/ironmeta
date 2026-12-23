@@ -452,6 +452,7 @@ struct Replays {
     /// The caller marked the request as a replay: it sees to the rest itself.
     by_caller: bool,
     losses: u32,
+    expired: bool,
     refusals: u32,
     /// When the server first refused the request.
     refused_since: Option<tokio::time::Instant>,
@@ -462,6 +463,7 @@ impl Replays {
         Self {
             by_caller: flags.contains(HeaderFlags::REPLAY_OPERATION),
             losses: 0,
+            expired: false,
             refusals: 0,
             refused_since: None,
         }
@@ -471,6 +473,11 @@ impl Replays {
     fn after_loss(&mut self) -> bool {
         self.losses += 1;
         !self.by_caller && self.losses <= MAX_LOSSES
+    }
+
+    /// Whether the request goes again after `STATUS_NETWORK_SESSION_EXPIRED`: once.
+    fn after_expiry(&mut self) -> bool {
+        !core::mem::replace(&mut self.expired, true)
     }
 
     /// Whether the request goes again after `STATUS_FILE_NOT_AVAILABLE`: at once the first time (the sequence was
@@ -533,6 +540,8 @@ struct ChannelState {
     in_flight: AtomicUsize,
     /// The loss of the channel was counted in the session's `ChannelSequence`.
     lost: AtomicBool,
+    /// The session does without it, though its connection may be open.
+    dropped: AtomicBool,
 }
 
 /// Link speed assumed for a channel whose interface the server did not report.
@@ -804,7 +813,7 @@ impl Session {
     ) -> Result<Response> {
         let mut replays = Replays::new(flags);
         let mut flags = flags;
-        let (response, generation) = loop {
+        loop {
             let gate = self.shared.gate.read().await;
             let generation = self.reauthentications();
             let channel = self.next_channel();
@@ -840,23 +849,15 @@ impl Session {
                     response.header.status = NtStatus::SUCCESS;
                     return Ok(response);
                 }
-                result => break (result?, generation),
+                Ok(response)
+                    if response.header.status == NtStatus::NETWORK_SESSION_EXPIRED && replays.after_expiry() =>
+                {
+                    tracing::debug!(session_id = self.info.session_id, "session expired, reauthenticating");
+                    self.reauthenticate_after(generation, false, None).await?;
+                }
+                result => return result,
             }
-        };
-        if response.header.status != NtStatus::NETWORK_SESSION_EXPIRED {
-            return Ok(response);
         }
-        tracing::debug!(session_id = self.info.session_id, "session expired, reauthenticating");
-        self.reauthenticate_after(generation, false, None).await?;
-        let gate = self.shared.gate.read().await;
-        let channel = self.next_channel();
-        let mut request = self.request(&channel.crypto, Cow::Owned(body), tree_id, encrypt, payload_size);
-        request.flags = flags;
-        request.compress = compress;
-        request.waits = waits;
-        request.gate = Some(gate);
-        let _in_flight = InFlight::new(&channel.state);
-        channel.client.connection.send(request).await
     }
 
     /// `true` when a request that failed with `error` on `channel` goes again on another channel: the channel
@@ -865,7 +866,7 @@ impl Session {
     /// do too). Counts the loss in `ChannelSequence`.
     fn replays(&self, channel: &Channel, body: &RequestBody, waits: bool, error: &Error) -> bool {
         if !matches!(error, Error::Closed(_) | Error::Io(_))
-            || !channel.client.connection.is_closed()
+            || !(channel.client.connection.is_closed() || channel.state.dropped.load(Ordering::Relaxed))
             || !self.client.info.dialect.is_smb3()
         {
             return false;
@@ -1121,7 +1122,9 @@ impl Session {
                     .is_none_or(|peer| interfaces.iter().any(|i| i.address.ip() == peer.ip()));
                 let keep = reported && !channel.client.connection.is_closed();
                 if !keep {
-                    channel.client.connection.unregister_session(self.info.session_id);
+                    // The session goes on: what waits there goes again on another channel, if it may.
+                    channel.state.dropped.store(true, Ordering::Relaxed);
+                    channel.client.connection.leave_session(self.info.session_id);
                 }
                 keep
             });
