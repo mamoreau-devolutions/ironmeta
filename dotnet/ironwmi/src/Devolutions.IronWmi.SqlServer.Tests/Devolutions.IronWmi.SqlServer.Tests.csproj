@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+    <PackageReference Include="Xunit.SkippableFact" Version="1.5.85" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Devolutions.IronWmi.SqlServer\Devolutions.IronWmi.SqlServer.csproj" />
+    <ProjectReference Include="..\Devolutions.IronWmi.Server\Devolutions.IronWmi.Server.csproj" />
+  </ItemGroup>
+
+  <!-- The test servers of WMI, and a thread that acts as another user. -->
+  <ItemGroup>
+    <Compile Include="..\Devolutions.IronWmi.Tests\Server\DcomHost.cs" LinkBase="Server" />
+    <Compile Include="..\Devolutions.IronWmi.Tests\Server\Duplex.cs" LinkBase="Server" />
+    <Compile Include="..\Devolutions.IronWmi.Tests\Server\TestServer.cs" LinkBase="Server" />
+    <Compile Include="..\..\..\common\src\Devolutions.IronMeta.Common.Tests\WindowsUser.cs" LinkBase="Server" />
+  </ItemGroup>
+
+</Project>

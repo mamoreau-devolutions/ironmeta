@@ -13,7 +13,9 @@
     <Project Path="src/Devolutions.IronWmi.WinRm.Server/Devolutions.IronWmi.WinRm.Server.csproj" />
     <Project Path="src/Devolutions.IronWmi.Server/Devolutions.IronWmi.Server.csproj" />
     <Project Path="src/Devolutions.IronWmi.Proxy/Devolutions.IronWmi.Proxy.csproj" />
+    <Project Path="src/Devolutions.IronWmi.SqlServer/Devolutions.IronWmi.SqlServer.csproj" />
     <Project Path="src/Devolutions.IronWmi.Cli/Devolutions.IronWmi.Cli.csproj" />
     <Project Path="src/Devolutions.IronWmi.Tests/Devolutions.IronWmi.Tests.csproj" />
+    <Project Path="src/Devolutions.IronWmi.SqlServer.Tests/Devolutions.IronWmi.SqlServer.Tests.csproj" />
   </Folder>
 </Solution>
