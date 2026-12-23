@@ -5,6 +5,7 @@ mod backup;
 mod callback;
 mod client;
 mod error;
+mod object;
 mod refresher;
 
 pub use backup::WmiBackupRestore;
@@ -15,6 +16,7 @@ pub use error::{Error, Result};
 pub use ironmsrpc_tokio::connector::{AuthPackage, Credentials};
 pub use ironmsrpc_tokio::dcom::DcomClient;
 pub use ironwmi_pdu::{ContextValue, WbemContext};
+pub use object::Timeouts;
 pub use refresher::Refresher;
 pub use {ironwmi_connector as connector, ironwmi_pdu as pdu, ironwmi_wmio as wmio};
 

@@ -1,7 +1,7 @@
 //! A WMI client over DCOM.
 
 use ironmsrpc_tokio::connector::Credentials;
-use ironmsrpc_tokio::dcom::{ComObject, DcomClient, new_cid, orpc_this};
+use ironmsrpc_tokio::dcom::{DcomClient, new_cid, orpc_this};
 use ironmsrpc_tokio::dcom_pdu::ObjRef;
 use ironwmi_connector::{
     CallResult, DeleteInstance, ExecMethod, GetObject, InstanceEnum, Login, Page, Poll, PutInstance, Query,
@@ -15,15 +15,17 @@ use ironwmi_wmio::{AssociationQuery, CimValue, ClassType, Encoding, EncodingUnit
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use crate::KdcProxyConfig;
 use crate::error::{Error, Result};
+use crate::object::{Object, Timeouts};
 
 /// A connection to one WMI namespace of a server: the `IWbemServices` object of a login.
 #[derive(Debug)]
 pub struct WmiClient {
     dcom: DcomClient,
-    services: ComObject,
+    services: Object,
     namespace: String,
     smart_enum: bool,
     context: Option<WbemContext>,
@@ -66,7 +68,20 @@ impl WmiClient {
     /// Logs in with `login` through `dcom`: activates `WbemLevel1Login`, calls `SetClientInfo` when the login
     /// has client information (its failure is only logged), `NTLMLogin`, and releases the login object.
     pub async fn connect_with(dcom: DcomClient, login: Login) -> Result<Self> {
+        Self::connect_with_timeouts(dcom, login, Timeouts::default()).await
+    }
+
+    /// [`WmiClient::connect_with`] with other time limits. The client, its results and its subscriptions keep that of the
+    /// requests.
+    pub async fn connect_with_timeouts(dcom: DcomClient, login: Login, timeouts: Timeouts) -> Result<Self> {
+        timeouts
+            .connecting(Box::pin(Self::log_in(dcom, login, timeouts.request)))
+            .await
+    }
+
+    async fn log_in(dcom: DcomClient, login: Login, limit: Option<Duration>) -> Result<Self> {
         let level1 = dcom.activate(CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_LEVEL1_LOGIN).await?;
+        let level1 = Object::new(level1, limit);
         if let Some(stub) = login.client_info_request(&orpc_this()) {
             match set_client_info(&level1, stub?).await {
                 Ok(status) if !status.is_error() => {}
@@ -77,7 +92,7 @@ impl WmiClient {
         let result = async {
             let response = level1.call(Login::OPNUM, &login.request(&orpc_this())?).await?;
             let objref = Login::response(&response)?;
-            Ok::<_, Error>(level1.unmarshal(&objref).await?)
+            level1.unmarshal(&objref).await
         }
         .await;
         if let Err(error) = level1.release().await {
@@ -103,6 +118,11 @@ impl WmiClient {
     /// offers it, which sends each class once per enumeration; on by default.
     pub fn set_smart_enum(&mut self, enabled: bool) {
         self.smart_enum = enabled;
+    }
+
+    /// The time that each call may take from now on: see [`Timeouts::request`].
+    pub fn set_request_timeout(&mut self, timeout: Option<Duration>) {
+        self.services.set_limit(timeout);
     }
 
     /// The `IWbemContext` sent with the calls of this client whose request has none; `None` by default.
@@ -159,7 +179,7 @@ impl WmiClient {
         self.callbacks.get()
     }
 
-    pub(crate) fn services(&self) -> &ComObject {
+    pub(crate) fn services(&self) -> &Object {
         &self.services
     }
 
@@ -262,7 +282,7 @@ impl WmiClient {
     /// A client of another namespace on the same DCOM connection.
     fn child(
         dcom: &DcomClient,
-        services: ComObject,
+        services: Object,
         namespace: String,
         smart_enum: bool,
         context: Option<WbemContext>,
@@ -317,6 +337,7 @@ impl WmiClient {
         let smart = if self.smart_enum {
             match smart_enum(&enumerator).await {
                 Ok(smart) => Some(smart),
+                Err(error @ Error::Timeout(_)) => return Err(error),
                 Err(error) => {
                     tracing::debug!(%error, "no IWbemWCOSmartEnum, using IEnumWbemClassObject");
                     None
@@ -601,7 +622,7 @@ impl WmiClient {
 
     /// Releases `IWbemServices`.
     pub async fn close(self) -> Result<()> {
-        Ok(self.services.release().await?)
+        self.services.release().await
     }
 }
 
@@ -619,9 +640,9 @@ fn protocol(message: &str) -> Error {
 /// The results of a query: an `IEnumWbemClassObject`, released once the last page is read.
 #[derive(Debug)]
 pub struct QueryResults {
-    pub(crate) enumerator: Option<ComObject>,
+    pub(crate) enumerator: Option<Object>,
     /// The `IWbemWCOSmartEnum` of the enumerator, when used.
-    smart: Option<ComObject>,
+    smart: Option<Object>,
     paging: Paging,
 }
 
@@ -632,7 +653,7 @@ enum Paging {
 }
 
 /// `IWbemFetchSmartEnum::GetSmartEnum` on the `IWbemFetchSmartEnum` of `enumerator`.
-async fn smart_enum(enumerator: &ComObject) -> Result<ComObject> {
+async fn smart_enum(enumerator: &Object) -> Result<Object> {
     let fetch = enumerator.query_interface(IID_IWBEM_FETCH_SMART_ENUM).await?;
     let result = async {
         let response = fetch
@@ -642,7 +663,7 @@ async fn smart_enum(enumerator: &ComObject) -> Result<ComObject> {
             )
             .await?;
         let objref = SmartEnumeration::fetch_response(&response)?;
-        Ok::<_, Error>(fetch.unmarshal(&objref).await?)
+        fetch.unmarshal(&objref).await
     }
     .await;
     if let Err(error) = fetch.release().await {
@@ -687,14 +708,20 @@ impl QueryResults {
             Paging::Standard(paging) => paging.is_done(),
             Paging::Smart(paging) => paging.is_done(),
         };
-        if result.is_err() || done {
+        if let Err(error) = result {
+            if let Err(error) = self.close().await {
+                tracing::debug!(%error, "releasing the enumerator");
+            }
+            return Err(error);
+        }
+        if done {
             self.close().await?;
         }
         result.map(Some)
     }
 
     /// The `IEnumWbemClassObject`, until the results end or are closed.
-    fn enumerator(&self) -> Result<&ComObject> {
+    fn enumerator(&self) -> Result<&Object> {
         self.enumerator
             .as_ref()
             .ok_or_else(|| Error::Wmi(ironwmi_connector::Error::Protocol("the enumeration is over".into())))
@@ -723,9 +750,10 @@ impl QueryResults {
     pub async fn skip(&mut self, count: u32, timeout: i32) -> Result<WbemStatus> {
         let response = self
             .enumerator()?
-            .call(
+            .call_waiting(
                 EnumeratorControl::SKIP_OPNUM,
                 &EnumeratorControl::skip_request(&orpc_this(), timeout, count)?,
+                timeout,
             )
             .await?;
         Ok(EnumeratorControl::skip_response(&response)?)
@@ -784,7 +812,7 @@ impl QueryResults {
 /// error of the synchronous call.
 #[derive(Debug)]
 pub struct PendingCall {
-    call_result: ComObject,
+    call_result: Object,
 }
 
 impl PendingCall {
@@ -792,7 +820,11 @@ impl PendingCall {
     pub async fn object(&self, timeout: i32) -> Result<Poll<Option<EncodingUnit>>> {
         let response = self
             .call_result
-            .call(CallResult::OBJECT_OPNUM, &CallResult::request(&orpc_this(), timeout)?)
+            .call_waiting(
+                CallResult::OBJECT_OPNUM,
+                &CallResult::request(&orpc_this(), timeout)?,
+                timeout,
+            )
             .await?;
         Ok(CallResult::object_response(&response)?)
     }
@@ -801,7 +833,11 @@ impl PendingCall {
     pub async fn string(&self, timeout: i32) -> Result<Poll<String>> {
         let response = self
             .call_result
-            .call(CallResult::STRING_OPNUM, &CallResult::request(&orpc_this(), timeout)?)
+            .call_waiting(
+                CallResult::STRING_OPNUM,
+                &CallResult::request(&orpc_this(), timeout)?,
+                timeout,
+            )
             .await?;
         Ok(CallResult::string_response(&response)?)
     }
@@ -810,14 +846,18 @@ impl PendingCall {
     pub async fn status(&self, timeout: i32) -> Result<Poll<WbemStatus>> {
         let response = self
             .call_result
-            .call(CallResult::STATUS_OPNUM, &CallResult::request(&orpc_this(), timeout)?)
+            .call_waiting(
+                CallResult::STATUS_OPNUM,
+                &CallResult::request(&orpc_this(), timeout)?,
+                timeout,
+            )
             .await?;
         Ok(CallResult::status_response(&response)?)
     }
 
     /// Releases the `IWbemCallResult`.
     pub async fn release(self) -> Result<()> {
-        Ok(self.call_result.release().await?)
+        self.call_result.release().await
     }
 }
 
@@ -837,7 +877,11 @@ impl PendingNamespace {
     pub async fn client(&self, timeout: i32) -> Result<Poll<WmiClient>> {
         let call_result = &self.call.call_result;
         let response = call_result
-            .call(CallResult::SERVICES_OPNUM, &CallResult::request(&orpc_this(), timeout)?)
+            .call_waiting(
+                CallResult::SERVICES_OPNUM,
+                &CallResult::request(&orpc_this(), timeout)?,
+                timeout,
+            )
             .await?;
         Ok(match CallResult::services_response(&response)? {
             Poll::Ready(objref) => Poll::Ready(WmiClient::child(
@@ -866,7 +910,7 @@ impl PendingNamespace {
 /// until [`EventSubscription::close`].
 #[derive(Debug)]
 pub struct EventSubscription {
-    pub(crate) enumerator: Option<ComObject>,
+    pub(crate) enumerator: Option<Object>,
 }
 
 impl EventSubscription {
@@ -880,7 +924,9 @@ impl EventSubscription {
         let Some(request) = paging.request(&orpc_this())? else {
             return Ok(Vec::new());
         };
-        let response = enumerator.call(QueryEnumeration::OPNUM, &request).await?;
+        let response = enumerator
+            .call_waiting(QueryEnumeration::OPNUM, &request, timeout)
+            .await?;
         Ok(paging.response(&response)?.objects)
     }
 
@@ -894,7 +940,7 @@ impl EventSubscription {
 }
 
 /// `IWbemLoginClientID::SetClientInfo` on the login object: its status.
-async fn set_client_info(level1: &ComObject, stub: Vec<u8>) -> Result<WbemStatus> {
+async fn set_client_info(level1: &Object, stub: Vec<u8>) -> Result<WbemStatus> {
     let client_id = level1.query_interface(ironwmi_pdu::IID_IWBEM_LOGIN_CLIENT_ID).await?;
     let response = client_id.call(ironwmi_pdu::OPNUM_SET_CLIENT_INFO, &stub).await;
     if let Err(error) = client_id.release().await {
@@ -923,7 +969,7 @@ impl WmiClient {
 /// An `IWbemObjectSink` of the server ([`WmiClient::query_object_sink`]).
 #[derive(Debug)]
 pub struct ObjectSink {
-    sink: ComObject,
+    sink: Object,
 }
 
 impl ObjectSink {
@@ -953,7 +999,7 @@ impl ObjectSink {
 
     /// Releases the sink.
     pub async fn release(self) -> Result<()> {
-        Ok(self.sink.release().await?)
+        self.sink.release().await
     }
 }
 

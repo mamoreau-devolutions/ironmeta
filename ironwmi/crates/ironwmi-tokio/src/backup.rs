@@ -4,21 +4,24 @@
 //! [MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/
 
 use ironmsrpc_tokio::connector::Credentials;
-use ironmsrpc_tokio::dcom::{ComObject, DcomClient, orpc_this};
+use ironmsrpc_tokio::dcom::{DcomClient, orpc_this};
 use ironwmi_pdu::{
     CLSID_WBEM_BACKUP_RESTORE, IID_IWBEM_BACKUP_RESTORE, IID_IWBEM_BACKUP_RESTORE_EX, OPNUM_BACKUP, OPNUM_PAUSE,
     OPNUM_RESTORE, OPNUM_RESUME, WbemStatus, flags,
 };
 
+use std::time::Duration;
+
 use crate::error::{Error, Result};
+use crate::object::{Object, Timeouts};
 
 /// The `WbemBackupRestore` object of a server. Its calls need an administrator; paths are the server's.
 #[derive(Debug)]
 pub struct WmiBackupRestore {
     dcom: DcomClient,
-    object: ComObject,
+    object: Object,
     /// `IWbemBackupRestoreEx`, when the server implements it.
-    ex: Option<ComObject>,
+    ex: Option<Object>,
 }
 
 impl WmiBackupRestore {
@@ -29,9 +32,22 @@ impl WmiBackupRestore {
 
     /// Activates `WbemBackupRestore` through `dcom`.
     pub async fn connect_with(dcom: DcomClient) -> Result<Self> {
+        Self::connect_with_timeouts(dcom, Timeouts::default()).await
+    }
+
+    /// [`WmiBackupRestore::connect_with`] with other time limits: a large repository needs a longer
+    /// [`Timeouts::request`].
+    pub async fn connect_with_timeouts(dcom: DcomClient, timeouts: Timeouts) -> Result<Self> {
+        timeouts
+            .connecting(Box::pin(Self::activate(dcom, timeouts.request)))
+            .await
+    }
+
+    async fn activate(dcom: DcomClient, limit: Option<Duration>) -> Result<Self> {
         let object = dcom
             .activate(CLSID_WBEM_BACKUP_RESTORE, IID_IWBEM_BACKUP_RESTORE)
             .await?;
+        let object = Object::new(object, limit);
         let ex = match object.query_interface(IID_IWBEM_BACKUP_RESTORE_EX).await {
             Ok(ex) => Some(ex),
             Err(error) => {
@@ -99,7 +115,7 @@ impl WmiBackupRestore {
     }
 }
 
-async fn call(object: &ComObject, operation: &'static str, opnum: u16, stub: &[u8]) -> Result<()> {
+async fn call(object: &Object, operation: &'static str, opnum: u16, stub: &[u8]) -> Result<()> {
     let response = object.call(opnum, stub).await?;
     let status = ironwmi_pdu::decode_status(&response).map_err(wmi)?;
     if status.is_error() {

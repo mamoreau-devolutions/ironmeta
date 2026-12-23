@@ -145,8 +145,8 @@ WinRM:
 
 DCOM:
 
-- Calls have a time limit, 60 s by default; Rust waits without one. After a page that timed out or was canceled,
-  `WmiQueryResults` refuses to go on, since results may be lost. So it does after one that it could not read.
+- After a page that timed out, was canceled or could not be read, `WmiQueryResults` refuses to go on, since results may be
+  lost; in Rust, the results end after the error.
 - `WmiSubscription.NextAsync` asks for one event, then takes the others without waiting: Windows answers only once it has as
   many as asked for.
 - The context belongs to a client: `WithContext` gives a copy with another one.

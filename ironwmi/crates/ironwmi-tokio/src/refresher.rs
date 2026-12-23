@@ -1,12 +1,13 @@
 //! A WMI refresher over DCOM: objects and enumerations read again with one call.
 
-use ironmsrpc_tokio::dcom::{ComObject, new_cid, orpc_this};
+use ironmsrpc_tokio::dcom::{new_cid, orpc_this};
 use ironwmi_connector::{RefreshMode, RefreshTarget, Refreshed, RefresherState};
 use ironwmi_pdu::{IID_IWBEM_REFRESHING_SERVICES, WbemStatus};
 use ironwmi_wmio::EncodingUnit;
 
 use crate::client::WmiClient;
 use crate::error::{Error, Result};
+use crate::object::Object;
 
 /// A refresher on the namespace of a [`WmiClient`] ([MS-WMI] 3.2.4.5), from [`WmiClient::refresher`].
 ///
@@ -19,8 +20,8 @@ use crate::error::{Error, Result};
 #[derive(Debug)]
 pub struct Refresher<'a> {
     client: &'a WmiClient,
-    refreshing: ComObject,
-    remote: Option<ComObject>,
+    refreshing: Object,
+    remote: Option<Object>,
     state: RefresherState,
 }
 
@@ -166,7 +167,7 @@ impl Refresher<'_> {
         Ok(self.state.reconnect_response(&response)?)
     }
 
-    fn remote(&self) -> Result<&ComObject> {
+    fn remote(&self) -> Result<&Object> {
         self.remote
             .as_ref()
             .ok_or_else(|| Error::Wmi(ironwmi_connector::Error::Protocol("no remote refresher".into())))

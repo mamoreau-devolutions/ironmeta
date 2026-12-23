@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use ironmsrpc_server::dcom::{ComObject as HostedObject, DcomServer};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Services};
-use ironmsrpc_tokio::dcom::{ComObject, orpc_this};
+use ironmsrpc_tokio::dcom::orpc_this;
 use ironmsrpc_tokio::dcom_pdu::{DualStringArray, ObjRef, ObjRefKind, StringBinding, tower_id};
 use ironmsrpc_tokio::ndr::{NdrDecoder, NdrEncoder};
 use ironmsrpc_tokio::pdu::status;
@@ -34,6 +34,7 @@ use tokio::task::JoinHandle;
 
 use crate::client::WmiClient;
 use crate::error::{Error, Result};
+use crate::object::Object;
 
 /// What the server delivers to a sink.
 #[derive(Debug, Clone, PartialEq)]
@@ -282,11 +283,7 @@ impl crate::EventSubscription {
     }
 }
 
-async fn next_async<'a>(
-    enumerator: Option<&ComObject>,
-    client: &'a WmiClient,
-    count: u32,
-) -> Result<AsyncOperation<'a>> {
+async fn next_async<'a>(enumerator: Option<&Object>, client: &'a WmiClient, count: u32) -> Result<AsyncOperation<'a>> {
     {
         let enumerator =
             enumerator.ok_or_else(|| wmi(ironwmi_connector::Error::Protocol("the enumeration is closed".into())))?;

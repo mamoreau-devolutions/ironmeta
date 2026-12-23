@@ -97,6 +97,9 @@ let client = WinRmConnector::http("server.example.com", credentials)
 
 [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
 
+Connecting takes at most 30 s and each DCOM call 60 s: `connect_with_timeouts` and `set_request_timeout` change that.
+`Error::hresult` gives the Windows error code of any failure, such as `0x800706BA` for a server that cannot be reached.
+
 Its live test runs with `--features winrm` when `IRONWMI_WINRM_SERVER`, `IRONWMI_TEST_USER` and
 `IRONWMI_TEST_PASSWORD` are set; the Kerberos test also needs `IRONWMI_TEST_KDC` (`tcp://kdc:88`) and an FQDN (it also goes through an in-test KDC proxy relaying to that
 KDC, over HTTP and HTTPS; a real KDC proxy such as KPSSVC with `IRONWMI_TEST_KDC_PROXY`

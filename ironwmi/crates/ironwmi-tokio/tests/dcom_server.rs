@@ -1,6 +1,8 @@
 //! WmiClient (WMI over DCOM) against ironwmi-server's DCOM side on a local port: login, queries, objects,
 //! classes, methods, instances, namespaces, semisynchronous calls and events, with no Windows machine.
 
+use std::time::Duration;
+
 use ironwmi_tokio::connector::Poll;
 
 use ironwmi_server::wsman::{Instance, Reference, Value};
@@ -8,7 +10,7 @@ use ironwmi_server::{Repository, ServerConfig, WmiDcomServer};
 use ironwmi_tokio::connector::{ClassEnum, InstanceEnum, Login, NotificationQuery, PutClass, PutInstance, Query};
 use ironwmi_tokio::pdu::{WbemStatus, flags};
 use ironwmi_tokio::wmio::{AssociationQuery, CimBaseType, CimType, CimValue, ClassType, InstanceType, ObjectBlock};
-use ironwmi_tokio::{AuthPackage, Credentials, DcomClient, WmiClient};
+use ironwmi_tokio::{AuthPackage, Credentials, DcomClient, Error, Timeouts, WmiClient};
 
 const NAMESPACE: &str = "root\\cimv2";
 
@@ -496,6 +498,53 @@ async fn wrong_password() {
         .await
         .expect_err("refused");
     assert_eq!(error.hresult(), 0x8007_0005, "{error}");
+}
+
+/// A server that does not answer fails the call, not the connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn timeouts() {
+    let mut repository = repository();
+    repository.on_method(
+        NAMESPACE,
+        "Win32_Process",
+        "GetOwner",
+        Box::new(|_, _| {
+            std::thread::sleep(Duration::from_secs(1));
+            Ok(vec![("ReturnValue".into(), Value::Text("0".into()))])
+        }),
+    );
+    let server = WmiDcomServer::start(ServerConfig::with_user("alice", "s3cret!"), repository)
+        .await
+        .expect("server");
+    let mut client = connect(&server, NAMESPACE).await.expect("connect");
+    client.set_request_timeout(Some(Duration::from_millis(200)));
+    let path = r#"Win32_Process.Handle="1000""#;
+    let error = client.exec_method(path, "GetOwner", None).await.expect_err("too slow");
+    assert!(matches!(error, Error::Timeout(_)), "{error}");
+    assert_eq!(error.hresult(), 0x8007_05B4);
+
+    client.set_request_timeout(Some(Duration::from_secs(30)));
+    client.exec_method(path, "GetOwner", None).await.expect("in time");
+    assert!(client.get_instance(path).await.is_ok());
+
+    // The time that the server is asked to wait is not counted.
+    client.set_request_timeout(Some(Duration::from_millis(500)));
+    let mut events = client
+        .exec_notification_query(&NotificationQuery::new(
+            "SELECT * FROM __InstanceCreationEvent WITHIN 1 WHERE TargetInstance ISA 'Win32_Process'",
+        ))
+        .await
+        .expect("subscribe");
+    assert!(events.next_events(1, 1000).await.expect("no event yet").is_empty());
+
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dcom =
+        DcomClient::new("127.0.0.1", credentials("s3cret!")).with_resolver_port(silent.local_addr().unwrap().port());
+    let timeouts = Timeouts::new(Some(Duration::from_millis(200)), None);
+    let error = WmiClient::connect_with_timeouts(dcom, Login::new(NAMESPACE), timeouts)
+        .await
+        .expect_err("nobody answers");
+    assert_eq!(error.hresult(), 0x8007_06BA, "{error}");
 }
 
 /// Failures have the codes that Windows' own client gives.

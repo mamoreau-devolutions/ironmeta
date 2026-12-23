@@ -38,7 +38,7 @@ Live tests run against a Windows server when `IRONWMI_TEST_SERVER`, `IRONWMI_TES
 
 Next:
 
-- Connection and call timeouts over DCOM, and dates and intervals as native types
+- Dates and intervals as native types
 - Signing in as the current Windows user
 - The same query over WinRM, then over DCOM when WinRM does not answer, with the same results
 - Null elements in arrays
