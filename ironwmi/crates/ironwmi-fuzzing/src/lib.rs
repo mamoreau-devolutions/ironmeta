@@ -165,6 +165,7 @@ fn use_instance(instance: &Instance, class: Option<&ClassSchema>) {
         {
             let _ = ironwmi_wsman::cim::dmtf_to_datetime(&dmtf);
         }
+        let _ = value.as_date_time();
     }
 }
 

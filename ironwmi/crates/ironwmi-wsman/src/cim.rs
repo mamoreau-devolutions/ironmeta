@@ -4,7 +4,7 @@
 use core::fmt::Write as _;
 use std::collections::HashMap;
 
-use ironwmi_wmio::{CimBaseType, CimType, CimValue};
+use ironwmi_wmio::{CimBaseType, CimDateTime, CimType, CimValue};
 
 use crate::xml::{Element, escape};
 
@@ -151,6 +151,15 @@ impl Instance {
 }
 
 impl Value {
+    /// The date or interval; `None` for another value, or one that is not valid.
+    pub fn as_date_time(&self) -> Option<CimDateTime> {
+        match self {
+            Self::DateTime(s) => CimDateTime::parse(&datetime_to_dmtf(s)?),
+            Self::Interval(s) => CimDateTime::parse(s),
+            _ => None,
+        }
+    }
+
     fn from_element(element: &Element) -> Self {
         if element.is_nil() {
             return Self::Null;
@@ -523,6 +532,22 @@ mod tests {
             "2026-12-20T08:45:29.557429-05:00"
         );
         assert_eq!(dmtf_to_datetime("00000001000000.000000:000"), None);
+    }
+
+    #[test]
+    fn native_dates() {
+        let same = [
+            Value::DateTime("2026-12-20T08:45:29.557429-05:00".into()).as_date_time(),
+            CimValue::DateTime("20261220084529.557429-300".into()).as_date_time(),
+        ];
+        assert!(same[0].is_some());
+        assert_eq!(same[0], same[1]);
+        assert_eq!(
+            Value::Interval("P1DT2H".into()).as_date_time(),
+            CimValue::DateTime("00000001020000.000000:000".into()).as_date_time(),
+        );
+        assert_eq!(Value::DateTime("yesterday".into()).as_date_time(), None);
+        assert_eq!(Value::Text("P1D".into()).as_date_time(), None);
     }
 
     #[test]

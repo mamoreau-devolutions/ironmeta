@@ -17,7 +17,7 @@ in the object arrays of [MS-WMI], with qualifiers, properties, methods and CIM v
 - `ObjectPath` builds relative object paths (`Class.Key="value"`, `Class=@`) with WMI escaping, and
   `InstanceType::relative_path` derives the `__RELPATH` of an instance from its `key` properties.
 - `CimType` / `CimValue`: every CIM base type and arrays of them, date-times, references and embedded
-  objects; `Qualifier` with `QualifierFlavor`.
+  objects; `CimValue::as_date_time` gives a date-time as a `SystemTime` with its UTC offset, or a `Duration`; `Qualifier` with `QualifierFlavor`.
 
 Heap references are resolved on decoding (string dictionary references included) and laid out again on
 encoding, items in the order Windows uses, so the examples of [MS-WMIO] 3 re-encode byte for byte apart

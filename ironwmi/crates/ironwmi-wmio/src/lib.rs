@@ -4,6 +4,7 @@ mod association;
 mod budget;
 mod cim;
 mod class;
+mod datetime;
 mod heap;
 mod instance;
 mod object;
@@ -15,6 +16,7 @@ pub use association::AssociationQuery;
 pub use budget::{MAX_DECODED_BYTES, PageBudget};
 pub use cim::{CimBaseType, CimType, CimValue};
 pub use class::{ClassAndMethods, ClassPart, EncodedClassPart, Method, MethodFlags, NdFlags, Property, nd_table_len};
+pub use datetime::{CimDateTime, Timestamp};
 pub use heap::{HIGH_BIT, NULL_REF};
 pub use instance::{INST_PROP_QUAL_SET_NONE, INST_PROP_QUAL_SET_PRESENT, InstancePart, InstanceProperty};
 pub use ironwmi_core::{

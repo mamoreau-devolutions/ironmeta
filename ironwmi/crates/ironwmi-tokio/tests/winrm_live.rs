@@ -44,6 +44,7 @@ async fn operating_system_over_winrm() {
         os.get("LastBootUpTime").and_then(Value::to_cim_untyped),
         Some(CimValue::DateTime(_))
     ));
+    assert!(os.get("LastBootUpTime").and_then(Value::as_date_time).is_some());
     assert!(
         os.get("NumberOfProcesses")
             .and_then(|v| v.to_cim(CimBaseType::Uint32.into()))

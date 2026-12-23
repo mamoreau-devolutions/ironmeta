@@ -2,6 +2,7 @@
 
 use ironwmi_core::{DecodeError, DecodeResult, EncodeError, EncodeResult, ReadCursor, WriteBuf};
 
+use crate::datetime::CimDateTime;
 use crate::heap::{HeapBuilder, HeapReader, NULL_REF};
 use crate::object::ObjectBlock;
 
@@ -244,6 +245,14 @@ impl CimValue {
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) | Self::DateTime(s) | Self::Reference(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Returns the date or interval of a `DateTime` value; `None` when it is incomplete (with asterisks) or invalid.
+    pub fn as_date_time(&self) -> Option<CimDateTime> {
+        match self {
+            Self::DateTime(s) => CimDateTime::parse(s),
             _ => None,
         }
     }

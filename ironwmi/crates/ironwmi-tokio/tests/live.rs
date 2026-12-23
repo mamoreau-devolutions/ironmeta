@@ -37,7 +37,16 @@ async fn operating_system_query() {
     let caption = os.get("Caption").and_then(CimValue::as_str).expect("Caption");
     assert!(caption.contains("Windows"), "{caption}");
     assert!(matches!(os.get("Version"), Some(CimValue::String(_))));
-    assert!(matches!(os.get("LastBootUpTime"), Some(CimValue::DateTime(_))));
+    let time = |name| {
+        let value = os.get(name).and_then(CimValue::as_date_time);
+        let time = value.and_then(|v| v.timestamp()?.to_system_time());
+        time.unwrap_or_else(|| panic!("{name} is a date"))
+    };
+    let (boot, now) = (time("LastBootUpTime"), time("LocalDateTime"));
+    assert!(boot < now);
+    let day = std::time::Duration::from_secs(86_400);
+    let here = std::time::SystemTime::now();
+    assert!(here - day < now && now < here + day);
 
     // Paging: more services than one page holds.
     let mut results = client
