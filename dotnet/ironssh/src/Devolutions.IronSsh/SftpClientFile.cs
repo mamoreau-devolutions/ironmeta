@@ -93,6 +93,11 @@ public sealed class SftpClientFile : IDisposable
                 }
             }
         }
+        catch (OperationCanceledException e) when (cancellationToken.IsCancellationRequested)
+        {
+            // The caller knows its own token, not the one of the reads.
+            throw new OperationCanceledException(e.Message, e, cancellationToken);
+        }
         finally
         {
             // The reads left are past the end, or not needed any more.
@@ -139,9 +144,25 @@ public sealed class SftpClientFile : IDisposable
         SftpStatVfs.Decode);
 
     /// <summary>Closes the file, and waits for the answer of the server. Again, it does nothing.</summary>
-    public Task CloseAsync(CancellationToken cancellationToken = default) => Interlocked.Exchange(ref _isClosed, 1) == 0
-        ? _client.DoAsync(new SftpRequest.Close(_handle), cancellationToken)
-        : Task.CompletedTask;
+    /// <param name="cancellationToken">Ends the wait; the file is closed all the same.</param>
+    public async Task CloseAsync(CancellationToken cancellationToken = default)
+    {
+        if (Interlocked.Exchange(ref _isClosed, 1) != 0)
+        {
+            return;
+        }
+
+        var closing = _client.DoAsync(new SftpRequest.Close(_handle), CancellationToken.None);
+        try
+        {
+            await closing.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            Observe(closing);
+            throw;
+        }
+    }
 
     public void Dispose()
     {

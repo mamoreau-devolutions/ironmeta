@@ -462,6 +462,114 @@ public class SftpClientTests
         });
     }
 
+    /// <summary>
+    /// A file whose closing was cancelled before it began stayed open on the server: disposing of it did nothing more either. A
+    /// transfer cancelled by its last progress report ended like that.
+    /// </summary>
+    [Fact]
+    public async Task ACancelledCloseClosesTheFileAllTheSame()
+    {
+        var (stream, requests) = Script(request => request is SftpRequest.Open ? new SftpResponse.Handle("f"u8.ToArray()) : Ok);
+        await using var client = await SftpClient.ConnectAsync(stream);
+        using (var file = await client.OpenAsync("/f", SftpOpenFlags.Read))
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => file.CloseAsync(new CancellationToken(true)));
+        }
+
+        await Task.Run(() =>
+        {
+            Assert.IsType<SftpRequest.Open>(requests.Take());
+            Assert.True(requests.TryTake(out var next, ClientFixture.Limit), "nothing closes the file");
+            Assert.Equal("f"u8.ToArray(), Assert.IsType<SftpRequest.Close>(next).Handle);
+        });
+    }
+
+    /// <summary>A copy that the caller cancelled failed with a token of the copy, which the caller does not know.</summary>
+    [Fact]
+    public async Task ACancelledCopyFailsWithTheTokenOfTheCaller()
+    {
+        using var answering = new ManualResetEventSlim();
+        var (stream, _) = Script(request =>
+        {
+            if (request is SftpRequest.Read)
+            {
+                answering.Wait(ClientFixture.Limit);
+            }
+
+            return request is SftpRequest.Open ? new SftpResponse.Handle("f"u8.ToArray()) : Ok;
+        });
+        await using var client = await SftpClient.ConnectAsync(stream);
+        using var file = await client.OpenAsync("/f", SftpOpenFlags.Read);
+        using var source = new CancellationTokenSource();
+        var copying = file.CopyToAsync(Stream.Null, null, source.Token);
+        await source.CancelAsync();
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => copying);
+        answering.Set();
+        Assert.Equal(source.Token, error.CancellationToken);
+    }
+
+    /// <summary>A stream that fails to close failed tasks that no one waits for, which .NET reports to the application.</summary>
+    [Fact]
+    public async Task AStreamThatFailsToCloseIsNobodysError()
+    {
+        var unobserved = 0;
+        void OnUnobserved(object? sender, UnobservedTaskExceptionEventArgs e) =>
+            unobserved += e.Exception.InnerExceptions.Any(error => error.Message == FailsToClose.Reason) ? 1 : 0;
+
+        TaskScheduler.UnobservedTaskException += OnUnobserved;
+        try
+        {
+            await CloseAsync();
+            for (var i = 0; i < 10; i++)
+            {
+                await Task.Delay(10);
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= OnUnobserved;
+        }
+
+        Assert.Equal(0, unobserved);
+
+        // Of its own, so that nothing keeps the tasks.
+        static async Task CloseAsync()
+        {
+            var (stream, _) = Script(_ => Ok);
+            var closing = new FailsToClose(stream);
+            await using (await SftpClient.ConnectAsync(closing))
+            {
+            }
+
+            await closing.Closed.WaitAsync(ClientFixture.Limit);
+        }
+    }
+
+    private sealed class FailsToClose(Stream inner) : StubbornStream(inner)
+    {
+        public const string Reason = "it does not close";
+
+        private readonly Stream _inner = inner;
+        private readonly TaskCompletionSource _closed = Connection.CreateSource();
+        private int _calls;
+
+        /// <summary>Completes once both the reader's end and the writer closed the stream.</summary>
+        public Task Closed => _closed.Task;
+
+        public override async ValueTask DisposeAsync()
+        {
+            await _inner.DisposeAsync();
+            if (Interlocked.Increment(ref _calls) == 2)
+            {
+                _closed.SetResult();
+            }
+
+            throw new IOException(Reason);
+        }
+    }
+
     /// <summary>Rust, round 5: after a write failed, as with a full disk, the rest was still sent.</summary>
     [Fact]
     public async Task AFailedWriteStopsTheOthers()

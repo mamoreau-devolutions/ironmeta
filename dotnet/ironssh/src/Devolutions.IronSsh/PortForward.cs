@@ -10,7 +10,11 @@ namespace Devolutions.IronSsh;
 /// </summary>
 public sealed class PortForward : IDisposable
 {
+    /// <summary>Ends the listening only: a connection whose channel is still being opened goes on.</summary>
     private readonly CancellationTokenSource _stopping = new();
+
+    /// <summary>The connection to the server ended, and with it whatever is still being set up.</summary>
+    private readonly CancellationTokenSource _disconnected = new();
     private readonly IDisposable _listener;
 
     private PortForward(IDisposable listener) => _listener = listener;
@@ -55,7 +59,7 @@ public sealed class PortForward : IDisposable
             while (true)
             {
                 var client = await AcceptAsync(socket.AcceptAsync, token).ConfigureAwait(false);
-                _ = Task.Run(() => ServeAsync(client, () => serve(client, token)), CancellationToken.None);
+                _ = Task.Run(() => ServeAsync(client, () => serve(client, forward._disconnected.Token)), CancellationToken.None);
             }
         });
         return forward;
@@ -96,7 +100,7 @@ public sealed class PortForward : IDisposable
                 _ = Task.Run(
                     () => ServeAsync(accepted.Channel, async () =>
                     {
-                        var stream = await connect(token).ConfigureAwait(false);
+                        var stream = await connect(forward._disconnected.Token).ConfigureAwait(false);
                         await Relay.JoinAsync(accepted.Channel, stream).ConfigureAwait(false);
                     }),
                     CancellationToken.None);
@@ -109,7 +113,12 @@ public sealed class PortForward : IDisposable
     {
         Completion = Task.Run(() => RunAsync(run));
         _ = connection.Ended.ContinueWith(
-            static (_, state) => ((PortForward)state!).Dispose(),
+            static (_, state) =>
+            {
+                var forward = (PortForward)state!;
+                forward.Dispose();
+                forward._disconnected.Cancel();
+            },
             this,
             CancellationToken.None,
             TaskContinuationOptions.None,

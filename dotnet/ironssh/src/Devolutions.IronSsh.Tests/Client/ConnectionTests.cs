@@ -241,6 +241,42 @@ public class ConnectionTests
     }
 
     /// <summary>
+    /// The end of a forwarding cut the connections whose channel the server had not opened yet, though those made before it go on.
+    /// </summary>
+    [Fact]
+    public async Task AConnectionBeingOpenedOutlivesItsForward()
+    {
+        var (asked, answering) = (Connection.CreateSource(), Connection.CreateSource());
+        var (stream, _) = ScriptedServer.Start(
+            async (server, received) =>
+            {
+                if (received is ServerEvent.AuthRequest)
+                {
+                    server.AcceptAuth();
+                }
+                else if (received is ServerEvent.ChannelOpenRequest request)
+                {
+                    asked.SetResult();
+                    await answering.Task;
+                    server.AcceptChannel(request.Channel);
+                    server.SendData(request.Channel, "hi"u8);
+                    server.CloseChannel(request.Channel);
+                }
+
+                return true;
+            },
+            ClientFixture.ServerConfig() with { Delegate = true });
+        await using var client = await SshClient.ConnectAsync(stream, ClientFixture.Options());
+        var forward = client.ForwardLocal(new IPEndPoint(IPAddress.Loopback, 0), "slow", 80);
+        await using var program = await LocalSocket.ConnectAsync(forward.LocalEndPoint!, CancellationToken.None);
+        await asked.Task.WaitAsync(ClientFixture.Limit);
+        forward.Dispose();
+        await forward.Completion.WaitAsync(ClientFixture.Limit);
+        answering.SetResult();
+        Assert.Equal("hi", await program.ReadToEndAsync());
+    }
+
+    /// <summary>
     /// Rust, round 14: the client wrote its last output without reading, so with a server that writes before it reads again,
     /// each waited for the other.
     /// </summary>
@@ -401,6 +437,96 @@ public class ConnectionTests
         await closed.WaitAsync(TimeSpan.FromSeconds(60));
         await ended.WaitAsync(ClientFixture.Limit);
         Assert.True(isInTime ? received == Length : received is > 0 and < Length, $"{received} bytes");
+    }
+
+    /// <summary>
+    /// What was written during a key exchange goes out once it ends: a client that disconnected meanwhile dropped it.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ADisconnectDuringAKeyExchangeKeepsWhatWasWritten(bool isGraceful)
+    {
+        var (reading, silence) = (Connection.CreateSource(), Connection.CreateSource());
+        var received = new List<byte>();
+        var (stream, ended) = ScriptedServer.Start(async (_, happened) =>
+        {
+            if (happened is ServerEvent.ChannelData data)
+            {
+                received.AddRange(data.Data.ToArray());
+                reading.TrySetResult();
+                await silence.Task;
+            }
+
+            return true;
+        });
+        var client = await SshClient.ConnectAsync(stream, ClientFixture.Options());
+        var channel = await client.StartAsync("cat");
+        await channel.StandardInput.WriteAsync("first "u8.ToArray());
+        await reading.Task.WaitAsync(ClientFixture.Limit);
+
+        // The server answers nothing until the client is done.
+        client.Rekey();
+        await channel.StandardInput.WriteAsync("last"u8.ToArray());
+        var closing = isGraceful ? client.DisconnectAsync() : client.DisposeAsync().AsTask();
+        await Assert.ThrowsAsync<SshException>(() => channel.StandardInput.WriteAsync("late"u8.ToArray()).AsTask());
+        silence.SetResult();
+        await closing.WaitAsync(ClientFixture.Limit);
+        await ended.WaitAsync(ClientFixture.Limit);
+        Assert.Equal("first last", Encoding.UTF8.GetString([.. received]));
+        Assert.Null(await client.Closed);
+    }
+
+    /// <summary>The same for what waits for the window of the server, for as long as it goes on.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ADisconnectWaitsForTheWindowOfTheServer(bool isOpened)
+    {
+        // More than a window, though not so much that the writer waits.
+        const int Length = 1_200_000;
+        const int Window = 1 << 20;
+        var (full, opening) = (Connection.CreateSource(), Connection.CreateSource());
+        var received = 0;
+        var (stream, ended) = ScriptedServer.Start(
+            async (server, happened) =>
+            {
+                if (happened is ServerEvent.ChannelData data)
+                {
+                    received += data.Data.Length;
+                    if (received == Window)
+                    {
+                        full.SetResult();
+                        if (isOpened)
+                        {
+                            await opening.Task;
+                            server.Consume(data.Channel, received);
+                        }
+                    }
+                }
+
+                return true;
+            },
+            ClientFixture.ServerConfig() with { AutoWindowAdjust = false });
+        var clock = new ManualClock();
+        var client = await SshClient.ConnectAsync(stream, ClientFixture.Options() with { Clock = clock });
+        var channel = await client.StartAsync("cat");
+        await channel.StandardInput.WriteAsync(new byte[Length]).AsTask().WaitAsync(ClientFixture.Limit);
+        await full.Task.WaitAsync(ClientFixture.Limit);
+        var closing = client.DisconnectAsync();
+        if (isOpened)
+        {
+            clock.Advance(TimeSpan.FromSeconds(4));
+            opening.SetResult();
+            await closing.WaitAsync(ClientFixture.Limit);
+        }
+        else
+        {
+            await clock.AdvanceUntilAsync(closing, TimeSpan.FromSeconds(1));
+        }
+
+        await ended.WaitAsync(ClientFixture.Limit);
+        Assert.Equal(isOpened ? Length : Window, received);
     }
 
     /// <summary>A caller that has no time for the last writes ends the connection at once.</summary>

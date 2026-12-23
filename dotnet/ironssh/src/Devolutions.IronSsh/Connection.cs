@@ -63,6 +63,12 @@ internal sealed class Connection
     /// <summary>Not null once the connection ended.</summary>
     private LastWrites? _lastWrites;
 
+    /// <summary>
+    /// This side ended the connection, and the goodbye waits: the server has to end a key exchange, or to open a window, before
+    /// all that is queued can go out. The connector still runs, and its output goes to <see cref="_lastOutput"/>.
+    /// </summary>
+    private bool _isDraining;
+
     /// <summary>After the goodbye; what the server sends then does not hold the connection open.</summary>
     private bool _isAllWritten;
     private bool _isRunning;
@@ -343,6 +349,11 @@ internal sealed class Connection
                             _lastWrites?.OnMoved();
                         }
 
+                        if (_isDraining)
+                        {
+                            Drain(buffer.AsSpan(0, count));
+                        }
+
                         continue;
                     }
 
@@ -370,6 +381,10 @@ internal sealed class Connection
             lock (Gate)
             {
                 isAllWritten = _isAllWritten;
+                if (_isDraining)
+                {
+                    SayGoodbye();
+                }
             }
 
             if (isAllWritten && _stream is TlsStream && e is not SshException)
@@ -424,10 +439,11 @@ internal sealed class Connection
                 bool isLast;
                 lock (Gate)
                 {
-                    isLast = _error is not null;
-                    _answersInFlight = isLast ? 0 : _connector.ControlOutputLength;
+                    var isEnded = _error is not null;
+                    isLast = isEnded && !_isDraining;
+                    _answersInFlight = isEnded ? 0 : _connector.ControlOutputLength;
                     _written.TrySetResult();
-                    output = isLast ? Interlocked.Exchange(ref _lastOutput, null) ?? [] : _connector.TakeOutput();
+                    output = isEnded ? Interlocked.Exchange(ref _lastOutput, null) ?? [] : _connector.TakeOutput();
                     if (_outputReady.Task.IsCompleted)
                     {
                         _outputReady = CreateSource();
@@ -602,8 +618,8 @@ internal sealed class Connection
             var isOurs = _error.Error == SshError.Closed;
             if (isOurs)
             {
-                _connector.Disconnect("disconnected by the client");
                 _lastOutput = _connector.TakeOutput();
+                _isDraining = _connector.AwaitsServer;
             }
 
             foreach (var pending in _opening.Values)
@@ -629,7 +645,15 @@ internal sealed class Connection
             _opening.Clear();
             _channels.Clear();
             _globalRequests.Clear();
-            _connector.Dispose();
+            if (isOurs && !_isDraining)
+            {
+                SayGoodbye();
+            }
+            else if (!isOurs)
+            {
+                _connector.Dispose();
+            }
+
             _hostKeys.TrySetResult(null);
             _outputReady.TrySetResult();
             _written.TrySetResult();
@@ -639,6 +663,58 @@ internal sealed class Connection
         }
 
         _stopping.Cancel();
+    }
+
+    /// <summary>
+    /// Takes what the server sends while the goodbye waits. Its data goes nowhere, but opens its window again: one that waits to
+    /// write may not read.
+    /// </summary>
+    private void Drain(ReadOnlySpan<byte> received)
+    {
+        try
+        {
+            _connector.Receive(received);
+            while (_connector.TryGetEvent(out var happened))
+            {
+                switch (happened)
+                {
+                    case ClientEvent.ChannelData data:
+                        _connector.Consume(data.Channel, data.Data.Length);
+                        break;
+                    case ClientEvent.ChannelExtendedData data:
+                        _connector.Consume(data.Channel, data.Data.Length);
+                        break;
+                }
+            }
+        }
+        catch (WireFormatException)
+        {
+            SayGoodbye();
+            return;
+        }
+
+        _answersInFlight += _connector.ControlOutputLength;
+        _lastOutput = [.. _lastOutput ?? [], .. _connector.TakeOutput()];
+
+        // One that asks without reading the answers is not heard any more.
+        if (!_connector.AwaitsServer || _answersInFlight >= MaxUnreadAnswers)
+        {
+            SayGoodbye();
+        }
+        else if (_lastOutput.Length != 0)
+        {
+            _outputReady.TrySetResult();
+        }
+    }
+
+    /// <summary>Adds the goodbye to the last output: nothing goes out after it.</summary>
+    private void SayGoodbye()
+    {
+        _isDraining = false;
+        _connector.Disconnect("disconnected by the client");
+        _lastOutput = [.. _lastOutput ?? [], .. _connector.TakeOutput()];
+        _connector.Dispose();
+        _outputReady.TrySetResult();
     }
 
     /// <summary>A server that takes nothing any more does not hold the stream open.</summary>

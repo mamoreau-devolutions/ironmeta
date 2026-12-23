@@ -437,7 +437,20 @@ public sealed class SftpClient : IDisposable, IAsyncDisposable
             End(SshException.From(e));
         }
 
-        await _stream.DisposeAsync().ConfigureAwait(false);
+        await CloseStreamAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>Closes the stream. Does not fail: no one waits for this, and the session is over all the same.</summary>
+    private async Task CloseStreamAsync()
+    {
+        try
+        {
+            await _stream.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // The calls failed with the reason of the end, if there was one.
+        }
     }
 
     private async Task ReadAsync()
@@ -506,6 +519,6 @@ public sealed class SftpClient : IDisposable, IAsyncDisposable
 
         // The writer closes the stream, which ends the reader; it may be stuck in a write itself.
         _packets.Writer.TryComplete();
-        _ = Task.Run(async () => await _stream.DisposeAsync().ConfigureAwait(false));
+        _ = Task.Run(CloseStreamAsync);
     }
 }
