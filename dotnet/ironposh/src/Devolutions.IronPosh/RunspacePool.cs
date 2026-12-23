@@ -133,23 +133,28 @@ public sealed class RunspacePool : IAsyncDisposable
 
         ExpectSessionData(1);
         _receiving = ReceiveAsync();
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (_transport is OutOfProcessTransport)
+        {
+            // It is connected already, and has no limits of its own: a server that says nothing is one that does not open.
+            limit.CancelAfter(_options.OpenTimeout);
+        }
+
         try
         {
-            await _transport.OpenAsync(Id, blocks[0], cancellationToken).ConfigureAwait(false);
+            await _transport.OpenAsync(Id, blocks[0], limit.Token).ConfigureAwait(false);
             foreach (var block in blocks.Skip(1))
             {
-                await _transport.SendAsync(Guid.Empty, PsrpStream.Default, block, cancellationToken).ConfigureAwait(false);
+                await _transport.SendAsync(Guid.Empty, PsrpStream.Default, block, limit.Token).ConfigureAwait(false);
             }
 
-            try
-            {
-                await _opened.Task.WaitAsync(_options.OpenTimeout, cancellationToken).ConfigureAwait(false);
-            }
-            catch (TimeoutException e) when (!_opened.Task.IsCompleted)
-            {
-                throw new RunspacePoolException(
-                    $"the server did not open the session within {_options.OpenTimeout.TotalSeconds} seconds", e);
-            }
+            limit.CancelAfter(_options.OpenTimeout);
+            await _opened.Task.WaitAsync(limit.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException e) when (limit.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new RunspacePoolException(
+                $"the server did not open the session within {_options.OpenTimeout.TotalSeconds} seconds", e);
         }
         catch (Exception e) when (e is IOException or PsrpException)
         {

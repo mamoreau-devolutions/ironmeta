@@ -45,17 +45,31 @@ internal sealed class SessionTransportManager : BaseClientSessionTransportManage
 
     private async Task OpenAsync()
     {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(_ending.Token);
+        if (_transport is OutOfProcessTransport && _info.OpenTimeout > 0)
+        {
+            // A stream has no limits of its own, and PowerShell would wait for ever for a server that says nothing.
+            limit.CancelAfter(_info.OpenTimeout);
+        }
+
         try
         {
             var block = ReadDataToSend(registerCallbackIfNoDataAvailable: false, out _)
                 ?? throw new InvalidOperationException("PowerShell has no message to open the session with");
             _answers.Sending(block);
-            var opening = _transport.OpenAsync(RunspacePoolInstanceId, block, _ending.Token);
+            var opening = _transport.OpenAsync(RunspacePoolInstanceId, block, limit.Token);
             _ = Task.Run(ReceiveAsync);
             await opening.ConfigureAwait(false);
             CompleteOpen(_info);
             _opened.TrySetResult();
             _outbox.Continue();
+        }
+        catch (OperationCanceledException e) when (limit.IsCancellationRequested && !_ending.IsCancellationRequested)
+        {
+            _opened.TrySetCanceled();
+            Report(
+                new TimeoutException($"the server did not open the session within {_info.OpenTimeout} milliseconds", e),
+                TransportMethodEnum.CreateShellEx);
         }
         catch (Exception e)
         {

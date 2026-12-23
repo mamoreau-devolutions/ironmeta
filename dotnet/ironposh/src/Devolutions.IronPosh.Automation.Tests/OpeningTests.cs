@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Pipelines;
 using System.Management.Automation;
 using System.Management.Automation.Runspaces;
 using System.Reflection;
@@ -133,5 +134,16 @@ public class OpeningTests
         await opening.WaitAsync(Limit);
         Assert.Equal("text", (await ServerTests.InvokeAsync(pool, p => p.AddCommand("echo").AddArgument("text")))[0].BaseObject);
         Assert.Equal(RunspacePoolState.Opened, pool.RunspacePoolStateInfo.State);
+    }
+
+    [Fact]
+    public async Task Silent_server_does_not_open_a_session()
+    {
+        var info = new TransportConnectionInfo(
+            "here", () => new OutOfProcessTransport(new Pipe().Reader.AsStream(), Stream.Null))
+        { OpenTimeout = 1000 };
+        using var pool = RunspaceFactory.CreateRunspacePool(1, 1, info);
+        var e = await Assert.ThrowsAnyAsync<RuntimeException>(() => pool.OpenAsync().WaitAsync(TimeSpan.FromSeconds(20)));
+        Assert.Contains("within 1000 milliseconds", e.ToString(), StringComparison.Ordinal);
     }
 }

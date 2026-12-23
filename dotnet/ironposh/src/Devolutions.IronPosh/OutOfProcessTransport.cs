@@ -204,9 +204,17 @@ public class OutOfProcessTransport : IPsrpTransport
     {
         var line = Encoding.UTF8.GetBytes(packet.Encode() + "\n");
         await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+        // A line that is cut would spoil the next one: once started it is written, or the transport is over. The server may
+        // take nothing any more, though, and whoever gives up must not wait for that.
+        await WriteLineAsync(line).WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Called with the lock, which it releases.</summary>
+    private async Task WriteLineAsync(byte[] line)
+    {
         try
         {
-            // A line that is cut would spoil the next one: once started it is written, or the transport is over.
             await _output.WriteAsync(line, _disposing.Token).ConfigureAwait(false);
             await _output.FlushAsync(_disposing.Token).ConfigureAwait(false);
         }
