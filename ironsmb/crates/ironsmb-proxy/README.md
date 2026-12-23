@@ -70,6 +70,12 @@ session the proxy set up with its own credentials (an ironsmb-tokio `Session`, `
 - Opens are made without oplocks, leases or durable handles, which belong to the proxy's connection and could
   not be broken or reconnected through it. Multichannel, session binding and reauthentication are not offered.
 
+- `reoriginate_with_pipes` takes a `PipeInterceptor`, asked at the client's first write on each named pipe: it
+  declines, and the pipe is relayed, or returns a service that gets both ends, the client's as messages with
+  backpressure (`ClientPipe`) and the server's pipe that the client's CREATE opened, as an ironsmb-tokio `File`. That
+  is how a proxy ends an RPC association whose own authentication the server would refuse. The filter still sees
+  every request, and a service ends with its client.
+
 The outbound session may use any credentials and any sspi network client, Kerberos through a KDC proxy included
 (`ironsmb_tokio::KdcNetworkClient`).
 

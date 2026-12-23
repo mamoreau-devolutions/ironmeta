@@ -8,12 +8,13 @@ mod raw;
 #[path = "../../ironsmb-testsuite/tests/e2e/kdc.rs"]
 mod kdc;
 
-use std::sync::Arc;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use ironsmb_proxy::{
-    Filter, InboundConfig, Policy, Relay, RequestInfo, Verdict, Visibility, kerberos_users, ntlm_users, relay_streams,
-    reoriginate,
+    AllowAll, ClientPipe, Filter, InboundConfig, PipeInterceptor, PipeOpen, PipeService, Policy, Relay, RequestInfo,
+    Verdict, Visibility, kerberos_users, ntlm_users, relay_streams, reoriginate, reoriginate_with_pipes,
 };
 use ironsmb_server::{KerberosService, Server, ServerConfig, ServerHandle, Share, User};
 use ironsmb_tokio::connector::SspiPackage;
@@ -24,7 +25,7 @@ use ironsmb_tokio::pdu::{
     ReadRequest, RequestBody, ResponseBody, TreeConnectRequest, TreeConnectResponse, ValidateNegotiateInfoRequest,
     chain_compound,
 };
-use ironsmb_tokio::{Client, ClientConfig, Credentials, Error, Session};
+use ironsmb_tokio::{Client, ClientConfig, Credentials, Error, File, OpenOptions, Session};
 use raw::RawClient;
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream};
@@ -1569,5 +1570,480 @@ async fn reoriginate_ends_clients_whose_negotiation_was_changed() {
         drop(client);
         finish(task).await;
     }
+    backend.handle.shutdown().await;
+}
+
+/// What the pipe of the server got, and how many of its opens go on.
+#[derive(Clone, Default)]
+struct ServerPipe {
+    written: Arc<Mutex<Vec<Vec<u8>>>>,
+    open: Arc<AtomicUsize>,
+}
+
+/// Counts what goes on.
+struct Counted(Arc<AtomicUsize>);
+
+impl Counted {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Waits until `done`.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    tokio::time::timeout(PATIENCE, async {
+        while !done() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+/// A server whose pipe `rpc` answers each write with `re:` and the write.
+async fn pipe_backend() -> (Backend, ServerPipe) {
+    let pipe = ServerPipe::default();
+    let seen = pipe.clone();
+    let factory = ironsmb_server::async_pipe(move |mut end| {
+        let seen = seen.clone();
+        async move {
+            let _open = Counted::new(&seen.open);
+            while let Some(data) = end.incoming.recv().await {
+                seen.written.lock().unwrap().push(data.clone());
+                end.outgoing.send([b"re:", data.as_slice()].concat());
+            }
+        }
+    });
+    (backend(|c| c.with_pipe("rpc", factory)).await, pipe)
+}
+
+type Serve = Arc<dyn Fn(ClientPipe, File) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// Takes the pipes whose first write starts with `auth`.
+struct TakeAuth {
+    asked: Mutex<Vec<(PipeOpen, Vec<u8>)>>,
+    /// The services that go on.
+    running: Arc<AtomicUsize>,
+    serve: Serve,
+}
+
+impl TakeAuth {
+    fn new<Fut: Future<Output = ()> + Send + 'static>(
+        serve: impl Fn(ClientPipe, File) -> Fut + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            asked: Mutex::default(),
+            running: Arc::default(),
+            serve: Arc::new(move |client, server| Box::pin(serve(client, server))),
+        })
+    }
+
+    fn running(&self) -> usize {
+        self.running.load(Ordering::SeqCst)
+    }
+}
+
+impl PipeInterceptor for TakeAuth {
+    fn intercept(&self, open: &PipeOpen, first: &[u8]) -> Option<PipeService> {
+        self.asked.lock().unwrap().push((open.clone(), first.to_vec()));
+        if !first.starts_with(b"auth") {
+            return None;
+        }
+        let (serve, running) = (Arc::clone(&self.serve), Counted::new(&self.running));
+        Some(Box::new(move |client, server| {
+            Box::pin(async move {
+                let _running = running;
+                serve(client, server).await;
+            })
+        }))
+    }
+}
+
+/// Relays between both ends, with `<` before what goes to the server and `>` before what comes back.
+async fn mark(mut client: ClientPipe, server: File) {
+    let to_server = async {
+        while let Some(data) = client.reader.receive().await {
+            server.write_all_at(0, &[b"<", data.as_slice()].concat()).await.unwrap();
+        }
+    };
+    let to_client = async {
+        while let Ok(data) = server.read_at(0, 65536).await {
+            if !client.writer.send([b">", data.as_slice()].concat()).await {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        () = to_server => {}
+        () = to_client => {}
+    }
+}
+
+/// A service that does nothing, for ever.
+async fn stuck(client: ClientPipe, server: File) {
+    std::future::pending::<()>().await;
+    drop((client, server));
+}
+
+fn pipe_proxy<F: Filter + 'static>(
+    server: DuplexStream,
+    filter: F,
+    pipes: Arc<TakeAuth>,
+) -> (DuplexStream, tokio::task::JoinHandle<F>) {
+    let (end, client) = tokio::io::duplex(1 << 20);
+    let task = tokio::spawn(async move {
+        let config = patient(ClientConfig::default());
+        let outbound = open_session(server, config, SERVER_USER, SERVER_PASSWORD)
+            .await
+            .unwrap();
+        reoriginate_with_pipes(client, outbound, Arc::new(inbound()), filter, pipes)
+            .await
+            .unwrap()
+    });
+    (end, task)
+}
+
+async fn pipe_client(proxy: DuplexStream) -> ironsmb_tokio::Tree {
+    let session = open_session(proxy, patient(ClientConfig::default()), PROXY_USER, PROXY_PASSWORD)
+        .await
+        .unwrap();
+    session.tree_connect("IPC$").await.unwrap()
+}
+
+async fn open_pipe(tree: &ironsmb_tokio::Tree) -> File {
+    tree.open("rpc", &OpenOptions::new().read(true).write(true))
+        .await
+        .unwrap()
+}
+
+/// Longer than an interim response takes.
+const A_WHILE: std::time::Duration = std::time::Duration::from_millis(700);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pipes_are_taken_at_their_first_write() {
+    let (backend, server) = pipe_backend().await;
+    let pipes = TakeAuth::new(mark);
+    let (proxy, task) = pipe_proxy(
+        backend.connect(),
+        Policy::new().allow_share("IPC$").allow_pipe("rpc"),
+        Arc::clone(&pipes),
+    );
+    let tree = pipe_client(proxy).await;
+
+    let (taken, relayed) = (open_pipe(&tree).await, open_pipe(&tree).await);
+    assert!(pipes.asked.lock().unwrap().is_empty());
+    taken.write_all_at(0, b"auth").await.unwrap();
+    relayed.write_all_at(0, b"plain").await.unwrap();
+    assert_eq!(taken.read_at(0, 100).await.unwrap(), b">re:<auth");
+    assert_eq!(relayed.read_at(0, 100).await.unwrap(), b"re:plain");
+    // What was decided stays.
+    relayed.write_all_at(0, b"auth").await.unwrap();
+    assert_eq!(relayed.read_at(0, 100).await.unwrap(), b"re:auth");
+    // READs and WRITEs at the same time.
+    for _ in 0..20 {
+        let (read, write) = tokio::join!(taken.read_at(0, 100), taken.write_all_at(0, b"x"));
+        write.unwrap();
+        assert_eq!(read.unwrap(), b">re:<x");
+    }
+    let open = |first: &[u8]| {
+        let (name, user) = ("rpc".to_owned(), PROXY_USER.to_owned());
+        (PipeOpen { name, user }, first.to_vec())
+    };
+    assert_eq!(*pipes.asked.lock().unwrap(), [open(b"auth"), open(b"plain")]);
+
+    // The CLOSE of the client ends the service and closes the pipe of the server, once.
+    assert_eq!((pipes.running(), server.open.load(Ordering::SeqCst)), (1, 2));
+    taken.close().await.unwrap();
+    assert_eq!(pipes.running(), 0);
+    until("the pipe is closed", || server.open.load(Ordering::SeqCst) == 1).await;
+    relayed.close().await.unwrap();
+    tree.session().clone().logoff().await.unwrap();
+    drop(tree);
+    finish(task).await;
+    backend.handle.shutdown().await;
+}
+
+/// A READ that waits at the server when the pipe is taken gets its message from the service.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_that_waits_moves_to_the_service() {
+    let (backend, _) = pipe_backend().await;
+    let pipes = TakeAuth::new(mark);
+    let (proxy, task) = pipe_proxy(backend.connect(), AllowAll, pipes);
+    let tree = pipe_client(proxy).await;
+    for wait in [0, 0, 0, 0, 20, 700] {
+        let pipe = open_pipe(&tree).await;
+        let (read, ()) = tokio::join!(pipe.read_at(0, 100), async {
+            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            pipe.write_all_at(0, b"auth").await.unwrap();
+        });
+        assert_eq!(read.unwrap(), b">re:<auth");
+        // Nothing of the server got lost in the READ it no longer waits for.
+        pipe.write_all_at(0, b"more").await.unwrap();
+        assert_eq!(pipe.read_at(0, 100).await.unwrap(), b">re:<more");
+        pipe.close().await.unwrap();
+        // The other way: the pipe is not taken, and the READ goes on.
+        let pipe = open_pipe(&tree).await;
+        let (read, ()) = tokio::join!(pipe.read_at(0, 100), async {
+            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            pipe.write_all_at(0, b"plain").await.unwrap();
+        });
+        assert_eq!(read.unwrap(), b"re:plain");
+        pipe.close().await.unwrap();
+    }
+    drop(tree);
+    finish(task).await;
+    backend.handle.shutdown().await;
+}
+
+/// Messages come in parts to small reads and transceives; a peek leaves them; a cancelled read loses none.
+#[tokio::test]
+async fn messages_of_a_taken_pipe() {
+    let (backend, server) = pipe_backend().await;
+    let pipes = TakeAuth::new(async |mut client: ClientPipe, _server: File| {
+        while let Some(data) = client.reader.receive().await {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            client.writer.send(data).await;
+        }
+    });
+    let (proxy, task) = pipe_proxy(backend.connect(), AllowAll, pipes);
+    let mut client = RawClient::connect(proxy, patient(ClientConfig::default())).await;
+    client.authenticate(&credentials(PROXY_USER, PROXY_PASSWORD)).await;
+    let header = client.header(Command::TreeConnect);
+    let path = r"\\localhost\IPC$".to_owned();
+    let body = RequestBody::TreeConnect(TreeConnectRequest { flags: 0, path });
+    client.send_encrypted(vec![(header, body)]).await;
+    let tree = finals(&mut client, 1).await[0].header.tree_id;
+    let ioctl = |ctl_code, file_id, input: &[u8], size| {
+        RequestBody::Ioctl(IoctlRequest {
+            ctl_code,
+            file_id,
+            input: input.to_vec(),
+            max_input_response: 0,
+            max_output_response: size,
+            flags: IoctlFlags::IS_FSCTL,
+        })
+    };
+    let output = |message: &Message<ResponseBody>| match &message.body {
+        ResponseBody::Ioctl(body) => (message.header.status, body.output.clone()),
+        ResponseBody::Read(body) => (message.header.status, body.data.clone()),
+        _ => (message.header.status, Vec::new()),
+    };
+
+    let header = on_tree(&mut client, tree, Command::Create, false);
+    client.send_encrypted(vec![(header, create("rpc"))]).await;
+    let ResponseBody::Create(opened) = &finals(&mut client, 1).await[0].body else {
+        panic!("the pipe opens");
+    };
+    let pipe = opened.file_id;
+
+    // The first write is a transceive.
+    let header = on_tree(&mut client, tree, Command::Ioctl, false);
+    let body = ioctl(fsctl::PIPE_TRANSCEIVE, pipe, b"auth, in parts", 4);
+    client.send_encrypted(vec![(header, body)]).await;
+    assert_eq!(
+        output(&finals(&mut client, 1).await[0]),
+        (NtStatus::BUFFER_OVERFLOW, b"auth".to_vec())
+    );
+    let header = on_tree(&mut client, tree, Command::Ioctl, false);
+    client
+        .send_encrypted(vec![(header, ioctl(fsctl::PIPE_PEEK, pipe, b"", 20))])
+        .await;
+    let (status, peeked) = output(&finals(&mut client, 1).await[0]);
+    assert_eq!(status, NtStatus::BUFFER_OVERFLOW);
+    // Connected, 10 bytes to read, 1 message of 10 bytes.
+    assert_eq!(
+        peeked,
+        [&[3, 0, 0, 0, 10, 0, 0, 0, 1, 0, 0, 0, 10, 0, 0, 0], &b", in"[..]].concat()
+    );
+    let header = on_tree(&mut client, tree, Command::Read, false);
+    client.send_encrypted(vec![(header, read(pipe, 0))]).await;
+    assert_eq!(
+        output(&finals(&mut client, 1).await[0]),
+        (NtStatus::SUCCESS, b", in parts".to_vec())
+    );
+
+    // A read that waits is answered with an interim response, then cancelled.
+    let header = on_tree(&mut client, tree, Command::Read, false);
+    client.send_encrypted(vec![(header, read(pipe, 0))]).await;
+    let pending = client.receive().await.unwrap().remove(0).header;
+    assert_eq!(pending.status, NtStatus::PENDING);
+    let mut cancel = client.header(Command::Cancel);
+    cancel.flags |= HeaderFlags::ASYNC_COMMAND;
+    cancel.async_id = pending.async_id;
+    cancel.message_id = 0;
+    client.send_encrypted(vec![(cancel, RequestBody::Cancel)]).await;
+    assert_eq!(finals(&mut client, 1).await[0].header.status, NtStatus::CANCELLED);
+    let header = on_tree(&mut client, tree, Command::Ioctl, false);
+    let body = ioctl(fsctl::PIPE_TRANSCEIVE, pipe, b"next", 100);
+    client.send_encrypted(vec![(header, body)]).await;
+    assert_eq!(
+        output(&finals(&mut client, 1).await[0]),
+        (NtStatus::SUCCESS, b"next".to_vec())
+    );
+    assert!(server.written.lock().unwrap().is_empty());
+    drop(client);
+    finish(task).await;
+    backend.handle.shutdown().await;
+}
+
+/// Each side waits while the other does not read.
+#[tokio::test]
+async fn taken_pipes_have_backpressure() {
+    let (backend, _) = pipe_backend().await;
+    let (sent, go) = (Arc::new(AtomicUsize::new(0)), Arc::new(tokio::sync::Notify::new()));
+    let (counter, wait) = (Arc::clone(&sent), Arc::clone(&go));
+    let pipes = TakeAuth::new(move |mut client: ClientPipe, _server: File| {
+        let (sent, go) = (Arc::clone(&counter), Arc::clone(&wait));
+        async move {
+            for i in 0..10u8 {
+                assert!(client.writer.send(vec![i; 1000]).await);
+                sent.fetch_add(1, Ordering::SeqCst);
+            }
+            go.notified().await;
+            while client.reader.receive().await.is_some() {}
+        }
+    });
+    let (proxy, task) = pipe_proxy(backend.connect(), AllowAll, pipes);
+    let tree = pipe_client(proxy).await;
+    let pipe = open_pipe(&tree).await;
+    pipe.write_all_at(0, b"auth").await.unwrap();
+    tokio::time::sleep(A_WHILE).await;
+    assert_eq!(sent.load(Ordering::SeqCst), 1);
+    for i in 0..10 {
+        assert_eq!(pipe.read_at(0, 2000).await.unwrap(), [i; 1000]);
+    }
+    // The first write still waits for the service: the next one does too.
+    {
+        let mut write = std::pin::pin!(pipe.write_all_at(0, b"second"));
+        assert!(tokio::time::timeout(A_WHILE, &mut write).await.is_err());
+        go.notify_one();
+        write.await.unwrap();
+    }
+    pipe.close().await.unwrap();
+    drop(tree);
+    finish(task).await;
+    backend.handle.shutdown().await;
+}
+
+/// The messages of a service that ended are still there, then the pipe is broken.
+#[tokio::test]
+async fn a_service_that_ends_breaks_the_pipe() {
+    let (backend, server) = pipe_backend().await;
+    let pipes = TakeAuth::new(async |client: ClientPipe, server: File| {
+        client.writer.send(b"the last".to_vec()).await;
+        // Lent: the handle is the client's to close.
+        server.close().await.unwrap();
+    });
+    let (proxy, task) = pipe_proxy(backend.connect(), AllowAll, Arc::clone(&pipes));
+    let tree = pipe_client(proxy).await;
+    let pipe = open_pipe(&tree).await;
+    pipe.write_all_at(0, b"auth").await.unwrap();
+    until("the service ends", || pipes.running() == 0).await;
+    assert_eq!(pipe.read_at(0, 100).await.unwrap(), b"the last");
+    let error = pipe.read_at(0, 100).await.unwrap_err();
+    assert_eq!(status(&error), Some(NtStatus::PIPE_BROKEN), "{error}");
+    let error = pipe.write_all_at(0, b"more").await.unwrap_err();
+    assert_eq!(status(&error), Some(NtStatus::PIPE_BROKEN), "{error}");
+    assert_eq!(server.open.load(Ordering::SeqCst), 1);
+    pipe.close().await.unwrap();
+    until("the pipe is closed", || server.open.load(Ordering::SeqCst) == 0).await;
+    drop(tree);
+    finish(task).await;
+    backend.handle.shutdown().await;
+}
+
+/// However the client leaves, a service that is stuck ends, and the server's pipe is closed.
+#[tokio::test]
+async fn services_do_not_outlive_their_client() {
+    let (backend, server) = pipe_backend().await;
+    for way in ["close", "disconnect", "logoff", "cut", "abort"] {
+        let pipes = TakeAuth::new(stuck);
+        let (mut proxy, task) = pipe_proxy(backend.connect(), AllowAll, Arc::clone(&pipes));
+        let (client, mut cable) = tokio::io::duplex(1 << 20);
+        let cable = tokio::spawn(async move { tokio::io::copy_bidirectional(&mut cable, &mut proxy).await });
+        let tree = pipe_client(client).await;
+        let pipe = open_pipe(&tree).await;
+        pipe.write_all_at(0, b"auth").await.unwrap();
+        assert_eq!(pipes.running(), 1);
+        // A read waits.
+        assert!(tokio::time::timeout(A_WHILE, pipe.read_at(0, 100)).await.is_err());
+        let session = tree.session().clone();
+        match way {
+            "close" => pipe.close().await.unwrap(),
+            "disconnect" => tree.clone().disconnect().await.unwrap(),
+            "logoff" => session.logoff().await.unwrap(),
+            "cut" => cable.abort(),
+            _ => task.abort(),
+        }
+        if way == "cut" {
+            finish(task).await;
+            // At once: nothing goes on after the proxy.
+            assert_eq!(pipes.running(), 0);
+        } else {
+            until(way, || pipes.running() == 0).await;
+        }
+        until(way, || server.open.load(Ordering::SeqCst) == 0).await;
+    }
+    backend.handle.shutdown().await;
+}
+
+/// What the client wrote before it closed the pipe still gets through.
+#[tokio::test]
+async fn the_last_write_gets_through() {
+    let (backend, server) = pipe_backend().await;
+    let pipes = TakeAuth::new(async |mut client: ClientPipe, server: File| {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        while let Some(data) = client.reader.receive().await {
+            server.write_all_at(0, &data).await.unwrap();
+        }
+    });
+    let (proxy, task) = pipe_proxy(backend.connect(), AllowAll, pipes);
+    let tree = pipe_client(proxy).await;
+    let pipe = open_pipe(&tree).await;
+    pipe.write_all_at(0, b"auth").await.unwrap();
+    pipe.write_all_at(0, b"last").await.unwrap();
+    pipe.close().await.unwrap();
+    assert_eq!(*server.written.lock().unwrap(), [b"auth", b"last"]);
+    drop(tree);
+    finish(task).await;
+    backend.handle.shutdown().await;
+}
+
+/// Denies writes.
+struct NoWrites;
+
+impl Filter for NoWrites {
+    fn on_request(&mut self, request: &RequestInfo) -> Verdict {
+        match request.command {
+            Command::Write => Verdict::deny(),
+            _ => Verdict::Allow,
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_filter_comes_before_the_interceptor() {
+    let (backend, server) = pipe_backend().await;
+    let pipes = TakeAuth::new(mark);
+    let (proxy, task) = pipe_proxy(backend.connect(), NoWrites, Arc::clone(&pipes));
+    let tree = pipe_client(proxy).await;
+    let pipe = open_pipe(&tree).await;
+    let error = pipe.write_all_at(0, b"auth").await.unwrap_err();
+    assert_eq!(status(&error), Some(NtStatus::ACCESS_DENIED), "{error}");
+    assert!(pipes.asked.lock().unwrap().is_empty());
+    assert!(server.written.lock().unwrap().is_empty());
+    pipe.close().await.unwrap();
+    // The files of a disk share are not pipes.
+    let disk = tree.session().tree_connect("data").await.unwrap();
+    assert!(disk.read_file("secret.txt").await.is_ok());
+    drop((tree, disk));
+    finish(task).await;
     backend.handle.shutdown().await;
 }

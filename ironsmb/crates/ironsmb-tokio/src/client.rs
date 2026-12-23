@@ -16,9 +16,9 @@ use ironsmb_pdu::dfs::{DfsReferralRequest, DfsReferralResponse};
 use ironsmb_pdu::fscc::fsctl;
 use ironsmb_pdu::network::{InterfaceCapability, NetworkInterfaceInfo};
 use ironsmb_pdu::{
-    Command, CreateContext, Dialect, FileId, HeaderFlags, IoctlFlags, IoctlRequest, NtStatus, RequestBody,
-    ResponseBody, ShareFlags, ShareType, TreeConnectRequest, ValidateNegotiateInfoRequest,
-    ValidateNegotiateInfoResponse, find_create_context,
+    Command, CreateContext, CreateResponse, Dialect, FileId, HeaderFlags, IoctlFlags, IoctlRequest, NtStatus,
+    RequestBody, ResponseBody, ShareFlags, ShareType, TreeConnectRequest, TreeConnectResponse,
+    ValidateNegotiateInfoRequest, ValidateNegotiateInfoResponse, find_create_context,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, ToSocketAddrs};
@@ -717,6 +717,23 @@ impl Session {
             body: response.body,
             encrypted: response.encrypted,
         })
+    }
+
+    /// A [`File`](crate::File) for a handle opened with [`request_raw`](Self::request_raw): `tree_id` and `tree` from
+    /// the TREE_CONNECT response of its share (`path`), `encrypt` as for the requests on it, and the CREATE response,
+    /// one without an oplock or a durable handle.
+    ///
+    /// The file is lent: closing or dropping it does nothing. Whoever opened the handle closes it.
+    pub fn lend_file(
+        &self,
+        tree_id: u32,
+        encrypt: bool,
+        tree: &TreeConnectResponse,
+        path: &str,
+        create: &CreateResponse,
+    ) -> crate::File {
+        let tree = Tree::new(self.clone(), tree_id, encrypt, tree.clone(), path.to_owned());
+        crate::File::lent(tree, create)
     }
 
     /// Sends a request of this session; after `STATUS_NETWORK_SESSION_EXPIRED`, reauthenticates and sends it

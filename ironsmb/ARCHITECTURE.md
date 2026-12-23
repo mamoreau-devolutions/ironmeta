@@ -148,7 +148,10 @@ sides keep one message sequence and one credit count; a denied signed request en
 two endpoints can sign. `Terminator` is the client side of a terminated connection, sans I/O too: it negotiates,
 authenticates (an `Authenticator`), verifies, decrypts, signs and encrypts, and yields the other requests as
 `Call`s that `reoriginate` makes again with `Session::request_raw` of ironsmb-tokio, one task per call (one per
-related chain), with an interim response after half a second. See the crate's README for what a relay sees at
+related chain), with an interim response after half a second. A named pipe that a `PipeInterceptor` takes has its READs,
+WRITEs, transceives and peeks answered from two bounded channels to its service (`pipe.rs`); its CLOSE still goes to the
+server, once the service ended. A READ that waited at the server from before is cancelled first, and the service starts
+after that, so that nobody else reads the server's pipe. See the crate's README for what a relay sees at
 each protection level.
 
 ## ironsmb-server

@@ -68,6 +68,8 @@ impl Binding {
 pub(crate) struct HandleShared {
     binding: RwLock<Binding>,
     pub(crate) closed: AtomicBool,
+    /// Somebody else closes the handle ([`Session::lend_file`](crate::Session::lend_file)).
+    lent: bool,
 }
 
 impl HandleShared {
@@ -262,6 +264,21 @@ impl File {
         record: Option<Arc<OpenRecord>>,
         durable: Option<DurableHandle>,
     ) -> Self {
+        Self::with_owner(tree, response, record, durable, false)
+    }
+
+    /// The file of a handle that somebody else closes.
+    pub(crate) fn lent(tree: Tree, response: &CreateResponse) -> Self {
+        Self::with_owner(tree, response, None, None, true)
+    }
+
+    fn with_owner(
+        tree: Tree,
+        response: &CreateResponse,
+        record: Option<Arc<OpenRecord>>,
+        durable: Option<DurableHandle>,
+        lent: bool,
+    ) -> Self {
         Self {
             metadata: Metadata::from(response),
             handle: Handle(Arc::new(HandleShared {
@@ -272,6 +289,7 @@ impl File {
                     durable,
                 }),
                 closed: AtomicBool::new(false),
+                lent,
             })),
         }
     }
@@ -727,13 +745,16 @@ impl File {
     /// Closes the handle.
     pub async fn close(self) -> Result<()> {
         self.handle.0.closed.store(true, Ordering::SeqCst);
+        if self.handle.0.lent {
+            return Ok(());
+        }
         self.handle.close().await
     }
 }
 
 impl Drop for File {
     fn drop(&mut self) {
-        if self.handle.0.closed.swap(true, Ordering::SeqCst) {
+        if self.handle.0.closed.swap(true, Ordering::SeqCst) || self.handle.0.lent {
             return;
         }
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {

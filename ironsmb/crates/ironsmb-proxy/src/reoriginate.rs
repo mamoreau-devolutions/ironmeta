@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ironsmb_pdu::{
-    Command, CreateContext, FileId, Header, HeaderFlags, NtStatus, RequestBody, ResponseBody, ShareFlags,
-    fscc::OplockLevel,
+    Command, CreateContext, FileId, Header, HeaderFlags, NtStatus, RequestBody, ResponseBody, ShareFlags, ShareType,
+    TreeConnectResponse,
+    fscc::{OplockLevel, fsctl},
 };
 use ironsmb_tokio::Session;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
@@ -16,6 +17,7 @@ use tokio::task::JoinSet;
 
 use crate::driver::{ProxyError, write_frames};
 use crate::filter::{Filter, RequestInfo, Verdict, Visibility, is_dfs_share, request_file_id, set_request_file_id};
+use crate::pipe::{self, Opened, Pipe, PipeInterceptor, Reader, Taken};
 use crate::relay::FrameReader;
 use crate::terminate::{Call, Event, InboundConfig, Terminator};
 
@@ -43,6 +45,7 @@ struct Tree {
     encrypt: bool,
     /// The server said that the share is a DFS one.
     dfs: bool,
+    response: TreeConnectResponse,
 }
 
 #[derive(Debug)]
@@ -51,6 +54,14 @@ struct Open {
     tree_id: u32,
     share: Option<String>,
     path: String,
+    /// A pipe that may be served here.
+    pipe: Option<Arc<Pipe>>,
+}
+
+impl Open {
+    fn service(&self) -> Option<Arc<Taken>> {
+        self.pipe.as_ref()?.service()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -63,7 +74,22 @@ impl Tracker {
     /// Forgets a tree and its opens, which the server closes with it.
     fn forget_tree(&mut self, tree_id: u32) {
         self.trees.remove(&tree_id);
-        self.opens.retain(|_, open| open.tree_id != tree_id);
+        self.opens.retain(|_, open| {
+            let stays = open.tree_id != tree_id;
+            if !stays && let Some(service) = open.service() {
+                service.abandon();
+            }
+            stays
+        });
+    }
+
+    /// The services of the pipes for which `on` is true.
+    fn services(&self, on: impl Fn(&Open) -> bool) -> Vec<Arc<Taken>> {
+        self.opens
+            .values()
+            .filter(|open| on(open))
+            .filter_map(Open::service)
+            .collect()
     }
 
     /// Takes out the trees of a session (of all of them for `None`); returns their ids and whether they encrypt.
@@ -101,6 +127,8 @@ struct InFlight {
     /// Ends this call, not the others of its compound.
     cancel: Arc<Notify>,
     async_id: Arc<Mutex<Option<u64>>>,
+    /// It has a message of a pipe that nobody else gets: too late to cancel it.
+    committed: bool,
 }
 
 /// The answers to write to the client.
@@ -147,6 +175,37 @@ pub async fn reoriginate<C, F>(
     outbound: Session,
     inbound: Arc<InboundConfig>,
     filter: F,
+) -> Result<F, ProxyError>
+where
+    C: AsyncRead + AsyncWrite + Send + 'static,
+    F: Filter + 'static,
+{
+    run(client, outbound, inbound, filter, None).await
+}
+
+/// Like [`reoriginate`], but `pipes` may take over the named pipes the client opens (those of `IPC$`), each at its
+/// first write: what the client writes to the pipe and reads from it then goes to the service it returns, not to
+/// the server. The filter still sees every request. No service outlives this future.
+pub async fn reoriginate_with_pipes<C, F>(
+    client: C,
+    outbound: Session,
+    inbound: Arc<InboundConfig>,
+    filter: F,
+    pipes: Arc<dyn PipeInterceptor>,
+) -> Result<F, ProxyError>
+where
+    C: AsyncRead + AsyncWrite + Send + 'static,
+    F: Filter + 'static,
+{
+    run(client, outbound, inbound, filter, Some(pipes)).await
+}
+
+async fn run<C, F>(
+    client: C,
+    outbound: Session,
+    inbound: Arc<InboundConfig>,
+    filter: F,
+    pipes: Option<Arc<dyn PipeInterceptor>>,
 ) -> Result<F, ProxyError>
 where
     C: AsyncRead + AsyncWrite + Send + 'static,
@@ -225,9 +284,11 @@ where
                             }
                             stays
                         });
-                        let trees = lock(&tracker).take_trees(Some(session_id));
-                        let (outbound, tx) = (outbound.clone(), tx.clone());
+                        let services = lock(&tracker).services(|open| open.session_id == session_id);
+                        let (outbound, tx, tracker) = (outbound.clone(), tx.clone(), Arc::clone(&tracker));
                         tasks.spawn(async move {
+                            pipe::end_all(services).await;
+                            let trees = lock(&tracker).take_trees(Some(session_id));
                             disconnect_trees(&outbound, trees).await;
                             tx.send(answer);
                         });
@@ -242,6 +303,7 @@ where
                             let key = in_flight
                                 .iter()
                                 .find(|(id, f)| match async_id {
+                                    _ if f.committed => false,
                                     Some(a) => *lock(&f.async_id) == Some(a),
                                     None => **id == message_id,
                                 })
@@ -285,6 +347,7 @@ where
                                 tracker: Arc::clone(&tracker),
                                 in_flight: Arc::clone(&in_flight),
                                 tx: tx.clone(),
+                                pipes: pipes.clone(),
                             };
                             let (task_async_ids, task_cancels) = (async_ids.clone(), cancels.clone());
                             // Registered before the task can finish: it removes its calls when they complete.
@@ -292,7 +355,13 @@ where
                             tasks.spawn(async move { context.run(group, task_async_ids, task_cancels).await });
                             for (((message_id, call), async_id), cancel) in ids.into_iter().zip(async_ids).zip(cancels)
                             {
-                                in_flight.insert(message_id, InFlight { call, cancel, async_id });
+                                let flight = InFlight {
+                                    call,
+                                    cancel,
+                                    async_id,
+                                    committed: false,
+                                };
+                                in_flight.insert(message_id, flight);
                             }
                         }
                     }
@@ -302,6 +371,8 @@ where
     };
     // The calls hold the filter: they must be gone, not only told to stop.
     tasks.shutdown().await;
+    let services = lock(&tracker).services(|_| true);
+    pipe::end_all(services).await;
     // The caller may keep the session for other clients.
     let trees = lock(&tracker).take_trees(None);
     disconnect_trees(&outbound, trees).await;
@@ -323,6 +394,7 @@ struct CallContext<F> {
     tracker: Shared<Tracker>,
     in_flight: Shared<HashMap<u64, InFlight>>,
     tx: Answers,
+    pipes: Option<Arc<dyn PipeInterceptor>>,
 }
 
 impl<F: Filter> CallContext<F> {
@@ -466,10 +538,7 @@ impl<F: Filter> CallContext<F> {
                 .contexts
                 .retain(|c: &CreateContext| !DROPPED_CONTEXTS.contains(&c.name.as_slice()));
         }
-        let tree_id = call.header.tree_id;
-        let encrypt = lock(&self.tracker).trees.get(&tree_id).is_some_and(|t| t.encrypt);
-        let flags = call.header.flags & HeaderFlags::DFS_OPERATIONS;
-        let request = self.outbound.request_raw(body, tree_id, encrypt, flags);
+        let request = self.answer(call, body);
         tokio::pin!(request);
         let response = tokio::select! {
             response = &mut request => response,
@@ -479,16 +548,120 @@ impl<F: Filter> CallContext<F> {
                 request.await
             }
         };
-        let response = match response {
+        let (header, body) = match response {
             Ok(response) => response,
+            // From a service: like an answer of the server.
+            Err(Failure::Pipe(status)) => {
+                lock(&self.filter).on_response(&info, status);
+                return Err(status);
+            }
+            Err(Failure::Outbound) => return Err(NtStatus::UNEXPECTED_NETWORK_ERROR),
+        };
+        self.learn(&info, &header, &body);
+        lock(&self.filter).on_response(&info, header.status);
+        Ok((header, body))
+    }
+
+    /// Makes a request that the filter let through: on the server, or on the service of its pipe.
+    async fn answer(&self, call: &Call, body: RequestBody) -> Result<(Header, ResponseBody), Failure> {
+        if self.pipes.is_none() {
+            return self.outbound(call, body).await;
+        }
+        if body.command() == Command::TreeDisconnect {
+            let services = lock(&self.tracker).services(|open| open.tree_id == call.header.tree_id);
+            pipe::end_all(services).await;
+            return self.outbound(call, body).await;
+        }
+        let pipe = request_file_id(&body)
+            .and_then(|file_id| lock(&self.tracker).opens.get(&file_id).and_then(|o| o.pipe.clone()));
+        let Some(pipe) = pipe else {
+            return self.outbound(call, body).await;
+        };
+        let commit = || self.commit(call);
+        let (status, body) = match &body {
+            RequestBody::Close(_) => {
+                if let Some(service) = pipe.service() {
+                    service.end().await;
+                }
+                return self.outbound(call, body).await;
+            }
+            RequestBody::Write(write) => match pipe.writer(&self.outbound, &call.user, &write.data) {
+                Some((service, written)) => {
+                    if !written {
+                        service.write(&write.data).await?;
+                    }
+                    pipe::write_response(write.data.len())
+                }
+                None => return self.outbound(call, body).await,
+            },
+            RequestBody::Read(read) => {
+                let service = match pipe.reader() {
+                    Reader::Service(service) => service,
+                    Reader::Server => return self.outbound(call, body).await,
+                    Reader::ServerUntilTaken(mut taken) => {
+                        // Dropped before `taken`, which cancels it on the server.
+                        let request = self.outbound(call, body.clone());
+                        tokio::select! {
+                            biased;
+                            answer = request => return answer,
+                            () = pipe::taken(&mut taken) => {}
+                        }
+                        drop(taken);
+                        pipe.service().ok_or(NtStatus::PIPE_BROKEN)?
+                    }
+                };
+                pipe::read_response(service.read(read.length as usize, commit).await?)
+            }
+            RequestBody::Ioctl(ioctl) if ioctl.ctl_code == fsctl::PIPE_TRANSCEIVE => {
+                let Some((service, written)) = pipe.writer(&self.outbound, &call.user, &ioctl.input) else {
+                    return self.outbound(call, body).await;
+                };
+                if !written {
+                    service.write(&ioctl.input).await?;
+                }
+                let output = service.read(ioctl.max_output_response as usize, commit).await?;
+                pipe::ioctl_response(ioctl.ctl_code, ioctl.file_id, output)
+            }
+            RequestBody::Ioctl(ioctl) if ioctl.ctl_code == fsctl::PIPE_PEEK => {
+                let Some(service) = pipe.service() else {
+                    return self.outbound(call, body).await;
+                };
+                let output = service.peek(ioctl.max_output_response as usize)?;
+                pipe::ioctl_response(ioctl.ctl_code, ioctl.file_id, output)
+            }
+            _ => return self.outbound(call, body).await,
+        };
+        let header = Header {
+            status,
+            tree_id: call.header.tree_id,
+            ..Header::default()
+        };
+        Ok((header, body))
+    }
+
+    /// Makes a request on the server.
+    async fn outbound(&self, call: &Call, body: RequestBody) -> Result<(Header, ResponseBody), Failure> {
+        let tree_id = call.header.tree_id;
+        let encrypt = lock(&self.tracker).trees.get(&tree_id).is_some_and(|t| t.encrypt);
+        let flags = call.header.flags & HeaderFlags::DFS_OPERATIONS;
+        match self.outbound.request_raw(body, tree_id, encrypt, flags).await {
+            Ok(response) => Ok((response.header, response.body)),
             Err(error) => {
                 tracing::debug!(%error, "the outbound request failed");
-                return Err(NtStatus::UNEXPECTED_NETWORK_ERROR);
+                Err(Failure::Outbound)
             }
-        };
-        self.learn(&info, &response.header, &response.body);
-        lock(&self.filter).on_response(&info, response.header.status);
-        Ok((response.header, response.body))
+        }
+    }
+
+    /// The client can no longer cancel a call, whose answer takes a message out of a pipe; `false` when it did.
+    fn commit(&self, call: &Call) -> bool {
+        let mut in_flight = lock(&self.in_flight);
+        let flight = in_flight.get_mut(&call.header.message_id);
+        if let Some(flight) = flight {
+            flight.committed = true;
+            return true;
+        }
+        false
     }
 
     /// Tells the client that a call takes time, unless it was cancelled and answered.
@@ -515,6 +688,7 @@ impl<F: Filter> CallContext<F> {
                         share: request.share.clone().unwrap_or_default(),
                         encrypt,
                         dfs: is_dfs_share(tc),
+                        response: tc.clone(),
                     },
                 );
             }
@@ -522,6 +696,25 @@ impl<F: Filter> CallContext<F> {
                 tracker.forget_tree(request.tree_id);
             }
             (Command::Create, ResponseBody::Create(create)) => {
+                let tree = tracker.trees.get(&request.tree_id);
+                let pipe = self
+                    .pipes
+                    .as_ref()
+                    .zip(tree.filter(|tree| tree.response.share_type == ShareType::PIPE))
+                    .map(|(pipes, tree)| {
+                        let opened = Opened {
+                            tree_id: request.tree_id,
+                            encrypt: tree.encrypt,
+                            share: tree.share.clone(),
+                            tree: tree.response.clone(),
+                            create: create.clone(),
+                        };
+                        Arc::new(Pipe::new(
+                            request.path.clone().unwrap_or_default(),
+                            opened,
+                            Arc::clone(pipes),
+                        ))
+                    });
                 tracker.opens.insert(
                     create.file_id,
                     Open {
@@ -529,15 +722,32 @@ impl<F: Filter> CallContext<F> {
                         tree_id: request.tree_id,
                         share: request.share.clone(),
                         path: request.path.clone().unwrap_or_default(),
+                        pipe,
                     },
                 );
             }
             (Command::Close, _) => {
                 if let Some(file_id) = request.file_id {
-                    tracker.opens.remove(&file_id);
+                    let open = tracker.opens.remove(&file_id);
+                    if let Some(service) = open.as_ref().and_then(Open::service) {
+                        service.abandon();
+                    }
                 }
             }
             _ => {}
         }
+    }
+}
+
+/// Why a request has no answer of the server.
+enum Failure {
+    Outbound,
+    /// What the service of a pipe, or its end, answers.
+    Pipe(NtStatus),
+}
+
+impl From<NtStatus> for Failure {
+    fn from(status: NtStatus) -> Self {
+        Self::Pipe(status)
     }
 }
