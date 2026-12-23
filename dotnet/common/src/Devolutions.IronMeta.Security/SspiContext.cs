@@ -136,15 +136,24 @@ internal abstract class SspiContext : ISecurityContext
 
         _failed = true;
         SecurityStep step;
-        if (MayBlock)
+        try
         {
-            step = await (RunsAsProcess
-                ? ProcessUser.RunAsync(() => StepApartAsync(token, cancellationToken))
-                : StepApartAsync(token, cancellationToken)).ConfigureAwait(false);
+            await PrepareStepAsync(cancellationToken).ConfigureAwait(false);
+            if (MayBlock)
+            {
+                step = await (RunsAsProcess
+                    ? ProcessUser.RunAsync(() => StepApartAsync(token, cancellationToken))
+                    : StepApartAsync(token, cancellationToken)).ConfigureAwait(false);
+            }
+            else
+            {
+                step = StepHere(token);
+            }
         }
-        else
+        catch
         {
-            step = StepHere(token);
+            AbandonStep();
+            throw;
         }
 
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -392,6 +401,17 @@ internal abstract class SspiContext : ISecurityContext
     }
 
     protected abstract void DisposeCredentials();
+
+    /// <summary>What a step has to wait for before the native call.</summary>
+    protected virtual ValueTask PrepareStepAsync(CancellationToken cancellationToken) => ValueTask.CompletedTask;
+
+    /// <summary>
+    /// Undoes <see cref="PrepareStepAsync"/> after a failure or a cancellation, unless <see cref="Step"/>, which may still be
+    /// running, has taken it over.
+    /// </summary>
+    protected virtual void AbandonStep()
+    {
+    }
 
     /// <summary>One step of the exchange. It fails with an exception, never with a status.</summary>
     protected abstract SecurityStep Step(ReadOnlyMemory<byte> token);

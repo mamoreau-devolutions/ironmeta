@@ -105,6 +105,133 @@ public sealed class SystemBackendTests
         })));
     }
 
+    /// <summary>
+    /// Contexts of one user with other credentials, for another package or with another password, do not disturb each other
+    /// either: see <c>AccountGate</c>.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Ntlm, SecurityPackage.Ntlm, true)]
+    [InlineData(SecurityPackage.Ntlm, SecurityPackage.Negotiate, false)]
+    [InlineData(SecurityPackage.Negotiate, SecurityPackage.Ntlm, false)]
+    [InlineData(SecurityPackage.Negotiate, SecurityPackage.Negotiate, true)]
+    public async Task IsNotDisturbedByOtherCredentialsOfTheUser(
+        SecurityPackage package, SecurityPackage otherPackage, bool otherPassword)
+    {
+        SkipElsewhere();
+        var other = otherPassword ? new NetworkCredential("alice", "other", "EXAMPLE") : s_alice;
+        using var done = new CancellationTokenSource();
+        var others = Enumerable.Range(0, 2).Select(_ => Task.Run(async () =>
+        {
+            while (!done.IsCancellationRequested)
+            {
+                using var client = SecurityContext.CreateClient(Options(other, otherPackage));
+                await client.StepAsync(default);
+            }
+        })).ToArray();
+        var failures = 0;
+        await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
+        {
+            for (var i = 0; i < 100; i++)
+            {
+                using var server = Server(package, s_alice);
+                using var client = SecurityContext.CreateClient(Options(s_alice, package));
+                try
+                {
+                    await AuthenticateAsync(client, server);
+                }
+                catch (SecurityContextException)
+                {
+                    Interlocked.Increment(ref failures);
+                }
+            }
+        })));
+        await done.CancelAsync();
+        await Task.WhenAll(others);
+        Assert.Equal(0, failures);
+    }
+
+    /// <summary>
+    /// A first step waits while credentials of its user are acquired, and an acquisition while a first step runs. The wait
+    /// can be cancelled, concerns no other user and leaves nothing behind.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Ntlm, true)]
+    [InlineData(SecurityPackage.Ntlm, false)]
+    [InlineData(SecurityPackage.Negotiate, true)]
+    [InlineData(SecurityPackage.Negotiate, false)]
+    public async Task WaitsOnlyForItsUserAndCanBeCancelled(SecurityPackage package, bool acquires)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            throw WindowsOnly();
+        }
+
+        var carol = new NetworkCredential("carol", "One more horse 5", "EXAMPLE");
+        var name = new AccountName("CAROL", "example");
+        using var server = Server(package, carol, s_bob);
+        using var bobServer = Server(package, carol, s_bob);
+        using var client = SecurityContext.CreateClient(Options(carol, package));
+        using var cancelled = SecurityContext.CreateClient(Options(carol, package));
+        using var bob = SecurityContext.CreateClient(Options(s_bob, package));
+        using var cancellation = new CancellationTokenSource();
+        Task login;
+        using (await AccountGate.EnterAsync(name, acquires, default))
+        {
+            var step = cancelled.StepAsync(default, cancellation.Token).AsTask();
+            login = AuthenticateAsync(client, server);
+            Assert.Equal(2, AccountGate.CountWaiters(name));
+            await AuthenticateAsync(bob, bobServer).WaitAsync(TimeSpan.FromSeconds(60));
+            Assert.False(step.IsCompleted);
+            await cancellation.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => step.WaitAsync(TimeSpan.FromSeconds(60)));
+            Assert.Equal(1, AccountGate.CountWaiters(name));
+            Assert.False(login.IsCompleted);
+        }
+
+        await login.WaitAsync(TimeSpan.FromSeconds(60));
+        Assert.Equal(@"EXAMPLE\carol", server.ClientName);
+        Assert.False(AccountGate.IsInUse(name));
+    }
+
+    /// <summary>First steps go together, an acquisition alone and in its turn: many first steps do not keep it waiting.</summary>
+    [SkippableFact]
+    public async Task FirstStepsGoTogetherAndAcquisitionsAlone()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            throw WindowsOnly();
+        }
+
+        var name = new AccountName("dave", "EXAMPLE");
+        var first = await AccountGate.EnterAsync(name, acquires: false, default);
+        var second = await AccountGate.EnterAsync(name, acquires: false, default);
+        using var cancellation = new CancellationTokenSource();
+        var given = AccountGate.EnterAsync(name, acquires: true, cancellation.Token).AsTask();
+        var acquisition = AccountGate.EnterAsync(name, acquires: true, default).AsTask();
+        var third = AccountGate.EnterAsync(name, acquires: false, default).AsTask();
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => given);
+        first.Dispose();
+        first.Dispose();
+        Assert.False(acquisition.IsCompleted);
+        second.Dispose();
+        using (await acquisition.WaitAsync(TimeSpan.FromSeconds(60)))
+        {
+            Assert.False(third.IsCompleted);
+        }
+
+        // The ones behind an acquisition that is given up go on at once.
+        using var held = await third.WaitAsync(TimeSpan.FromSeconds(60));
+        using var again = new CancellationTokenSource();
+        var abandoned = AccountGate.EnterAsync(name, acquires: true, again.Token).AsTask();
+        var fourth = AccountGate.EnterAsync(name, acquires: false, default).AsTask();
+        await again.CancelAsync();
+        (await fourth.WaitAsync(TimeSpan.FromSeconds(60))).Dispose();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => abandoned);
+        held.Dispose();
+        Assert.False(AccountGate.IsInUse(name));
+    }
+
     /// <summary>One that is disposed, before or after the end, takes nothing from the others.</summary>
     [SkippableFact]
     public async Task SharesNothingThatEnds()

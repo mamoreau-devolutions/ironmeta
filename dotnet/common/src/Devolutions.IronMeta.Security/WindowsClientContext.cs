@@ -11,10 +11,14 @@ namespace Devolutions.IronMeta.Security;
 [SupportedOSPlatform("windows")]
 internal sealed class WindowsClientContext : SspiContext
 {
-    private readonly SafeCredentialsHandle _credentials;
+    /// <summary>Those of the current user; null for an account.</summary>
+    private readonly SafeCredentialsHandle? _currentUser;
 
-    /// <summary>Whose <see cref="_credentials"/> they are; null for the current user.</summary>
-    private WindowsAccount? _account;
+    /// <summary>Null for the current user.</summary>
+    private readonly WindowsAccount? _account;
+
+    /// <summary>The turn of the first step with an account, until that step takes it over.</summary>
+    private IDisposable? _turn;
     private readonly SecurityPackage _package;
     private readonly string _targetName;
     private readonly byte[]? _channelBindings;
@@ -37,23 +41,21 @@ internal sealed class WindowsClientContext : SspiContext
         }
 
         // Without the list, SPNEGO would also try PKU2U and others, for the users of Entra ID.
-        _credentials = options.Package switch
+        var (package, packageList) = options.Package switch
         {
-            SecurityPackage.Ntlm => Acquire(NtlmPackage, null),
-            SecurityPackage.Kerberos => Acquire(KerberosPackage, null),
-            SecurityPackage.Negotiate => Acquire(NegotiatePackage, "kerberos,ntlm"),
+            SecurityPackage.Ntlm => (NtlmPackage, null),
+            SecurityPackage.Kerberos => (KerberosPackage, null),
+            SecurityPackage.Negotiate => (NegotiatePackage, "kerberos,ntlm"),
             _ => throw new ArgumentOutOfRangeException(nameof(options), options.Package, "unknown security package"),
         };
-
-        SafeCredentialsHandle Acquire(string package, string? packageList)
+        if (_isCurrentUser)
         {
-            if (_isCurrentUser)
-            {
-                return SspiCalls.AcquireCurrentUser(package, packageList);
-            }
-
-            _account = WindowsAccount.Acquire(package, packageList, options.Credential!);
-            return _account.Handle;
+            _currentUser = SspiCalls.AcquireCurrentUser(package, packageList);
+        }
+        else
+        {
+            // Its credentials wait for the first step: they may have to wait for other contexts, which can be cancelled there.
+            _account = new WindowsAccount(package, packageList, options.Credential!);
         }
     }
 
@@ -64,8 +66,19 @@ internal sealed class WindowsClientContext : SspiContext
 
     protected override bool MayBlock => _package != SecurityPackage.Ntlm;
 
+    protected override async ValueTask PrepareStepAsync(CancellationToken cancellationToken)
+    {
+        if (_account is not null && !_started)
+        {
+            _turn = await _account.EnterFirstStepAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    protected override void AbandonStep() => Interlocked.Exchange(ref _turn, null)?.Dispose();
+
     protected override SecurityStep Step(ReadOnlyMemory<byte> token)
     {
+        using var turn = Interlocked.Exchange(ref _turn, null);
         if (_started == token.IsEmpty)
         {
             throw _started
@@ -73,9 +86,15 @@ internal sealed class WindowsClientContext : SspiContext
                 : new ArgumentException("the client goes first: its first step takes an empty token", nameof(token));
         }
 
+        if (_account is not null && !_started && turn is null)
+        {
+            // Abandoned before it began: nobody waits for it anymore.
+            throw new OperationCanceledException();
+        }
+
         _started = true;
         var status = SspiCalls.Initialize(
-            _credentials,
+            _currentUser ?? _account!.Handle,
             Context,
             _targetName,
             _requirements,
@@ -183,13 +202,7 @@ internal sealed class WindowsClientContext : SspiContext
 
     protected override void DisposeCredentials()
     {
-        if (_isCurrentUser)
-        {
-            _credentials.Dispose();
-        }
-        else
-        {
-            Interlocked.Exchange(ref _account, null)?.Dispose();
-        }
+        _currentUser?.Dispose();
+        _account?.Dispose();
     }
 }
