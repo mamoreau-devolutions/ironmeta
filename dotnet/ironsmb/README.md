@@ -44,6 +44,18 @@ earlier, which the caller disposes once the sessions are closed), and `SmbCreden
 A guest is a user name that the server makes one of (`SessionInfo.IsGuest` tells). Nothing signs or encrypts the session of
 either: a client that requires that refuses them.
 
+`SmbCredential.Backend` chooses the security library at run time: `Portable` (sspi-rs, with an account and its password),
+`System` (the SSPI of Windows, for the current user or for an account with its password), or `Auto`, the default, which is
+Windows for the current user and portable for an account. The session keeps the choice for its channels, reauthentications
+and reconnections, a `DfsResolver` for the servers that it reaches, and a terminating proxy has that of the session it was
+given. Windows finds the KDC itself, so `System` with a `KdcUrl` is an error, as is `Portable` with the current user. An
+account or a KDC that a connector gives with its connection is for the portable library. See
+[Portable or Windows SSPI](../README.md#portable-or-windows-sspi).
+
+```csharp
+var credential = new SmbCredential(@"EXAMPLE\alice", password) { Backend = SecurityBackend.System };
+```
+
 A request that the server does not answer fails with a `TimeoutException` after a minute (`SmbClientOptions.RequestTimeout`);
 on a slow link, the time starts again as the server answers the requests ahead of it. Locks that wait, change notifications and
 what is done with a named pipe have no timeout: cancel them.
@@ -139,8 +151,8 @@ sealed class Interceptor(SmbSession session) : IPipeInterceptor
 ## Command-line tool
 
 `dotnet run --project ironsmb/src/Devolutions.IronSmb.Cli -- --help` prints the commands, which are those of the Rust tool. The
-current user is `--current-user`, and nobody `--anonymous`: an empty user name is an error. There is no
-`--sspi`, `--kdc-ca-only` or `--verbose`.
+current user is `--current-user`, and nobody `--anonymous`: an empty user name is an error. `--sspi` chooses the security
+library: `auto` (the default), `sspi-rs` or `system`. There is no `--kdc-ca-only` or `--verbose`.
 
 ## Test server
 
@@ -183,7 +195,9 @@ Some tests need more, and are skipped without it:
 - The Rust client against the C# server: `cargo build -p ironsmb-cli`, and `IRONSMB_TEST_RUST_CLIENT` names the program
   (`target/debug/ironsmb`).
 - Against a live server: `IRONSMB_TEST_SERVER`, `IRONSMB_TEST_SHARE`, `IRONSMB_TEST_USER` and `IRONSMB_TEST_PASSWORD`, as for
-  the Rust tests.
+  the Rust tests. Those of the SSPI of Windows take a server of a domain, by its DNS name, and an account of the domain.
+- The current Windows user, in a process that Windows does not let impersonate (not elevated): start the tests with
+  `runas /netonly` as `alice`, the user of the test server, or as that of the live one, and `IRONSMB_TEST_CURRENT_USER=1`.
 - Guests and anonymous users: `IRONSMB_TEST_GUEST_SERVER` and `IRONSMB_TEST_GUEST_SHARE`, for which
   `ironsmb/testsuite/docker-compose.yml` has `samba-guest` (`localhost:4447`, share `public`).
 - DFS: `IRONSMB_TEST_DFS_PATH` and `IRONSMB_TEST_DFS_DOMAIN_PATH`, as for the Rust tests.

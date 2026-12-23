@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronSmb.Connector;
 using Devolutions.IronSmb.Pdu;
 using Devolutions.IronSmb.Proxy;
@@ -377,6 +378,66 @@ public class LiveTests
             await ToListAsync(tree.ListAsync(""));
             await session.ReauthenticateAsync();
         }
+    }
+
+    /// <summary>
+    /// The SSPI of Windows, with an account of the domain of the server: by Kerberos, without a KDC to name, and by NTLM.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Negotiate, "Kerberos")]
+    [InlineData(SecurityPackage.Kerberos, "Kerberos")]
+    [InlineData(SecurityPackage.Ntlm, "NTLM")]
+    public async Task TheSspiOfWindows(SecurityPackage package, string expected)
+    {
+        var account = AccountForWindows();
+        await LogsInByWindowsAsync(new SmbCredential(account), package, expected, run => run());
+    }
+
+    /// <summary>
+    /// The same as the current user, for whom the account stands on the network: see
+    /// <see cref="SecurityBackendTests.RunAsAsync"/>.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Negotiate, "Kerberos")]
+    [InlineData(SecurityPackage.Kerberos, "Kerberos")]
+    [InlineData(SecurityPackage.Ntlm, "NTLM")]
+    public async Task TheCurrentUser(SecurityPackage package, string expected)
+    {
+        var account = AccountForWindows();
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        await LogsInByWindowsAsync(
+            SmbCredential.CurrentUser,
+            package,
+            expected,
+            run => OperatingSystem.IsWindows() ? SecurityBackendTests.RunAsAsync(account, run) : run());
+    }
+
+    private static NetworkCredential AccountForWindows()
+    {
+        var (_, _, _, user, password) = Settings();
+        Skip.IfNot(OperatingSystem.IsWindows(), "only Windows has its SSPI");
+        var separator = user.IndexOf('\\');
+        return new NetworkCredential(user[(separator + 1)..], password, user[..Math.Max(separator, 0)]);
+    }
+
+    private static async Task LogsInByWindowsAsync(
+        SmbCredential credential,
+        SecurityPackage package,
+        string expected,
+        Func<Func<Task<SmbSession>>, Task<SmbSession>> runAs)
+    {
+        var (server, options, share, _, _) = Settings();
+        await using var client = await SmbClient.ConnectAsync(server, options);
+        var chosen = credential with { Package = package, Backend = SecurityBackend.System };
+        await using var session = await runAs(() => client.AuthenticateAsync(chosen));
+        Assert.Equal(expected, session.Info.PackageName);
+        await session.ReauthenticateAsync();
+        await using var tree = await session.ConnectTreeAsync(share);
+        await ToListAsync(tree.ListAsync(""));
     }
 
     /// <summary>

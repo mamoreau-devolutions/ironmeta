@@ -1,4 +1,5 @@
 using System.Text;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronSmb.Cli;
 using Devolutions.IronSmb.Pdu;
 using Devolutions.IronSmb.Tests.Client;
@@ -173,6 +174,7 @@ public class ArgumentsTests
     [InlineData("cannot read", "ls", @"\\files\data", "-u", "me", "--kdc-ca", "no-such-file.pem")]
     [InlineData("needs a URL", "ls", @"\\files\data", "-u", "me", "--kdc", "dc")]
     [InlineData("negotiate, kerberos, ntlm", "ls", @"\\files\data", "-u", "me", "--package", "1")]
+    [InlineData("auto, sspi-rs, system", "ls", @"\\files\data", "-u", "me", "--sspi", "windows")]
     [InlineData("dialect", "ls", @"\\files\data", "-u", "me", "--min", "4")]
     [InlineData("above", "ls", @"\\files\data", "-u", "me", "--min", "3.1.1", "--max", "2.1")]
     public async Task RefusesWrongCommandLines(string message, params string[] args)
@@ -206,6 +208,21 @@ public class ArgumentsTests
         Assert.Equal("from the environment", args.Credential.Credential!.Password);
         Assert.Equal("cifs/other", args.Credential.ServicePrincipalName);
         Assert.Equal("gateway.example.com", args.Credential.KdcUrl!.Host);
+    }
+
+    [Theory]
+    [InlineData(null, SecurityBackend.Auto)]
+    [InlineData("auto", SecurityBackend.Auto)]
+    [InlineData("sspi-rs", SecurityBackend.Portable)]
+    [InlineData("SYSTEM", SecurityBackend.System)]
+    public void ReadsTheSecurityLibrary(string? name, SecurityBackend expected)
+    {
+        string[] option = name is null ? [] : ["--sspi", name];
+        foreach (var user in new[] { new[] { "-u", "me" }, ["--current-user"] })
+        {
+            var args = Arguments.Parse(["ls", @"\\files\data", .. user, .. option], _ => "from the environment");
+            Assert.Equal(expected, args.Credential.Backend);
+        }
     }
 
     [Fact]

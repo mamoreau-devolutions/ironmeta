@@ -62,13 +62,23 @@ public sealed record SmbCredential
     /// <summary>Negotiate (Kerberos, falling back to NTLM) by default.</summary>
     public SecurityPackage Package { get; init; } = SecurityPackage.Negotiate;
 
+    /// <summary>
+    /// The security library, also for what the session does later: channels, reauthentications, reconnections and the
+    /// targets of DFS. By default, that of Windows for its current or captured user, and the portable one of
+    /// <see cref="SmbClientOptions.SecurityContextFactory"/> for an account. What the chosen one cannot do, such as
+    /// <see cref="KdcUrl"/> for that of Windows, is an error when a session authenticates. A credential or a KDC that comes
+    /// with a connection is for the portable one (see <see cref="ClientSecurityOptions.For"/>).
+    /// </summary>
+    public SecurityBackend Backend { get; init; }
+
     /// <summary>The account, with its password and domain; null for <see cref="CurrentUser"/>, a captured user and
     /// <see cref="Anonymous"/>.</summary>
     public NetworkCredential? Credential { get; }
 
     /// <summary>
     /// The KDC (<c>tcp://dc.example.com:88</c>) or the KDC proxy (<c>https://gateway.example.com/KdcProxy</c>). When
-    /// null, the KDC is discovered, as it always is for <see cref="CurrentUser"/>.
+    /// null, the KDC is discovered, as it always is for <see cref="CurrentUser"/> and with
+    /// <see cref="SecurityBackend.System"/>.
     /// </summary>
     public Uri? KdcUrl { get; init; }
 
@@ -121,6 +131,7 @@ public sealed record SmbCredential
         var options = new ClientSecurityOptions
         {
             Package = Package,
+            Backend = Backend,
             Credential = Credential,
             UseCurrentUser = Credential is null,
             TargetName = ServicePrincipalName ?? $"cifs/{serverName}",

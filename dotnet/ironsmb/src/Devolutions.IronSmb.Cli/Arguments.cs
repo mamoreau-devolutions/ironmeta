@@ -35,6 +35,7 @@ internal sealed class Arguments
           -u, --user <user>         user name (DOMAIN\user or user@REALM)
           -p, --password <pass>     password (default: $IRONSMB_PASSWORD)
               --current-user        authenticate as the current user, with Windows' own packages
+              --sspi <library>      auto (default), sspi-rs or system (Windows', also for --user)
               --anonymous           authenticate as nobody, where the server allows it
               --package <name>      negotiate (default), ntlm or kerberos
               --spn <name>          service principal name (default: cifs/<server>)
@@ -75,6 +76,7 @@ internal sealed class Arguments
         var isCurrentUser = false;
         var isAnonymous = false;
         var package = SecurityPackage.Negotiate;
+        var backend = SecurityBackend.Auto;
         Uri? kdc = null;
         X509Certificate2Collection? authorities = null;
         var (minimum, maximum) = (Dialect.Smb202, Dialect.Smb311);
@@ -99,6 +101,9 @@ internal sealed class Arguments
                     break;
                 case "--package":
                     package = ParseEnum<SecurityPackage>(name, Value());
+                    break;
+                case "--sspi":
+                    backend = ParseBackend(name, Value());
                     break;
                 case "--spn":
                     spn = Value();
@@ -200,6 +205,7 @@ internal sealed class Arguments
             Credential = credential with
             {
                 Package = package,
+                Backend = backend,
                 KdcUrl = kdc,
                 KdcCertificateAuthorities = authorities,
                 ServicePrincipalName = spn,
@@ -216,6 +222,15 @@ internal sealed class Arguments
         ? Enum.Parse<T>(value, ignoreCase: true)
         : throw new UsageException(
             $"{option} is one of {string.Join(", ", Enum.GetNames<T>()).ToLowerInvariant()}, not {value}");
+
+    /// <summary>The names of the Rust tool.</summary>
+    private static SecurityBackend ParseBackend(string option, string value) => value.ToLowerInvariant() switch
+    {
+        "auto" => SecurityBackend.Auto,
+        "sspi-rs" => SecurityBackend.Portable,
+        "system" => SecurityBackend.System,
+        _ => throw new UsageException($"{option} is one of auto, sspi-rs, system, not {value}"),
+    };
 
     private static X509Certificate2 LoadCertificate(string file)
     {
