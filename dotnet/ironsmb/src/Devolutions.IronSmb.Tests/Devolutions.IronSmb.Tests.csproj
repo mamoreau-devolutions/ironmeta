@@ -14,6 +14,7 @@
   </ItemGroup>
   <!-- The KDC of the shared tests, and what it derives keys with. -->
   <ItemGroup>
+    <Compile Include="../../../common/src/Devolutions.IronMeta.Common.Tests/KerberosContextFactory.cs" LinkBase="Server" />
     <Compile Include="../../../common/src/Devolutions.IronMeta.Common.Tests/TestKdc.cs" LinkBase="Server" />
     <Compile Include="../../../common/src/Devolutions.IronMeta.Security/KerberosServiceKeys.cs" LinkBase="Server" />
     <Compile Include="../../../common/src/Devolutions.IronMeta.Security/KerberosSignature.cs" LinkBase="Server" />

@@ -36,6 +36,10 @@ public class KerberosTests
             ServicePrincipalName = kdc.Service.ServicePrincipalName,
         };
 
+    /// <summary>Tries again when a busy machine is late to reach the KDC, instead of going on with NTLM.</summary>
+    private static SmbClientOptions WithKerberos(SmbClientOptions options) =>
+        options with { SecurityContextFactory = KerberosContextFactory.Instance };
+
     /// <summary>Whoever is no account is not let in as a guest instead.</summary>
     private static LocalServer Start(NetworkCredential account, string realm = TestKdc.Realm) => LocalServer.Start(
         null,
@@ -72,14 +76,15 @@ public class KerberosTests
         await LogsInAsync(server, kdc, Dialect.Smb311, package);
         await using var other = await RustServer.StartAsync(
             new() { KerberosKey = Key(), Users = [($@"{OtherRealm}\alice", "unrelated")] });
-        var client = await other.ConnectAsync();
+        var client = await other.ConnectAsync(WithKerberos);
         await FileTests.FailsAsync(NtStatus.LogonFailure, () => client.AuthenticateAsync(Client(kdc, package)));
     }
 
     private static async Task LogsInAsync(TestServer server, TestKdc kdc, Dialect dialect, SecurityPackage package)
     {
         File.WriteAllText(server.PathOf("a.txt"), "kerberos");
-        var client = await server.ConnectAsync(options => options with { Dialects = [dialect], AlwaysSign = true });
+        var client = await server.ConnectAsync(
+            options => WithKerberos(options) with { Dialects = [dialect], AlwaysSign = true });
         var session = await client.AuthenticateAsync(Client(kdc, package));
         Assert.False(session.Info.IsGuest);
         var tree = await session.ConnectTreeAsync(TestServer.Share);
@@ -102,7 +107,7 @@ public class KerberosTests
     {
         await using var kdc = new TestKdc { Service = Key() };
         await using var server = Start(Account(user, domain), realm);
-        var client = await server.ConnectAsync();
+        var client = await server.ConnectAsync(WithKerberos);
         if (isAccepted)
         {
             await client.AuthenticateAsync(Client(kdc));
@@ -127,12 +132,12 @@ public class KerberosTests
         await using var proxy = ProxyFixture.Terminate(new SmbPolicy { Shares = ["data"] }, inbound);
         if (isAccepted)
         {
-            var session = await proxy.AuthenticateAsync(Client(kdc));
+            var session = await proxy.AuthenticateAsync(Client(kdc), WithKerberos);
             await ProxyFixture.ReadsAsync(await session.ConnectTreeAsync("data"), "docs/real.txt", "the real file");
         }
         else
         {
-            await FileTests.FailsAsync(NtStatus.LogonFailure, () => proxy.AuthenticateAsync(Client(kdc)));
+            await FileTests.FailsAsync(NtStatus.LogonFailure, () => proxy.AuthenticateAsync(Client(kdc), WithKerberos));
         }
     }
 
