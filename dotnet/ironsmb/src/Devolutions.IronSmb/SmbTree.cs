@@ -227,18 +227,22 @@ public sealed class SmbTree : IAsyncDisposable
         }
     }
 
-    /// <summary>Deletes a file.</summary>
+    /// <summary>Deletes a file; for a link, the link itself.</summary>
     public Task DeleteFileAsync(string path, CancellationToken cancellationToken = default) =>
         DeleteAsync(path, CreateOptions.NonDirectoryFile, cancellationToken);
 
-    /// <summary>Deletes an empty directory.</summary>
+    /// <summary>
+    /// Deletes an empty directory; for a junction or another link, the link itself. What deletes a directory with its
+    /// content must not go into those either (<see cref="FileAttributes.ReparsePoint"/> in the listing): that is the
+    /// content of another directory.
+    /// </summary>
     public Task DeleteDirectoryAsync(string path, CancellationToken cancellationToken = default) =>
         WithOpenAsync(
             path,
             new SmbOpenOptions
             {
                 Access = new SmbOpenOptions().Access | AccessMask.Delete,
-                Options = CreateOptions.DirectoryFile,
+                Options = CreateOptions.DirectoryFile | CreateOptions.OpenReparsePoint,
             },
             async file =>
             {
@@ -248,7 +252,9 @@ public sealed class SmbTree : IAsyncDisposable
             },
             cancellationToken);
 
-    /// <summary>Renames or moves a file or directory within the share.</summary>
+    /// <summary>
+    /// Renames or moves a file or directory within the share; for a link, the link itself.
+    /// </summary>
     public Task RenameAsync(
         string path, string newPath, bool replaceIfExists = false, CancellationToken cancellationToken = default)
     {
@@ -260,7 +266,11 @@ public sealed class SmbTree : IAsyncDisposable
         }.Encode(writer);
         return WithOpenAsync(
             path,
-            new SmbOpenOptions { Access = new SmbOpenOptions().Access | AccessMask.Delete },
+            new SmbOpenOptions
+            {
+                Access = new SmbOpenOptions().Access | AccessMask.Delete,
+                Options = CreateOptions.OpenReparsePoint,
+            },
             async file =>
             {
                 await file.SetInfoAsync(
@@ -356,7 +366,8 @@ public sealed class SmbTree : IAsyncDisposable
     /// <param name="progress">Told how many bytes were copied so far.</param>
     /// <param name="cancellationToken">Gives up.</param>
     /// <exception cref="SmbStatusException">
-    /// <c>STATUS_NOT_SUPPORTED</c> or <c>STATUS_INVALID_DEVICE_REQUEST</c> from servers that cannot.
+    /// <c>STATUS_NOT_SUPPORTED</c> or <c>STATUS_INVALID_DEVICE_REQUEST</c> from servers that cannot;
+    /// <c>STATUS_SHARING_VIOLATION</c> when the copy to replace is open elsewhere, or is the file itself.
     /// </exception>
     public Task CopyFileAsync(
         string path,
@@ -366,16 +377,24 @@ public sealed class SmbTree : IAsyncDisposable
         CancellationToken cancellationToken = default) => WithOpenAsync(
             path,
             SmbOpenOptions.Read,
-            source => WithOpenAsync(
-                newPath,
-                SmbOpenOptions.Create(
-                    replaceIfExists ? FileMode.Create : FileMode.CreateNew, FileAccess.ReadWrite),
-                async target =>
-                {
-                    await target.CopyFromServerAsync(source, progress, cancellationToken).ConfigureAwait(false);
-                    return true;
-                },
-                cancellationToken),
+            async source =>
+            {
+                // Before the target loses its content: the server may not copy at all.
+                var key = await source.GetResumeKeyAsync(cancellationToken).ConfigureAwait(false);
+
+                // Shared with nobody, which fails when the target is the source under this name or another.
+                return await WithOpenAsync(
+                    newPath,
+                    SmbOpenOptions.Create(
+                        replaceIfExists ? FileMode.Create : FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None),
+                    async target =>
+                    {
+                        await target.CopyFromServerAsync(source, key, progress, cancellationToken)
+                            .ConfigureAwait(false);
+                        return true;
+                    },
+                    cancellationToken).ConfigureAwait(false);
+            },
             cancellationToken);
 
     /// <summary>Size and free space of the volume behind the share.</summary>
@@ -514,7 +533,7 @@ public sealed class SmbTree : IAsyncDisposable
         new SmbOpenOptions
         {
             Access = new SmbOpenOptions().Access | AccessMask.Delete,
-            Options = kind | CreateOptions.DeleteOnClose,
+            Options = kind | CreateOptions.DeleteOnClose | CreateOptions.OpenReparsePoint,
         },
         cancellationToken);
 

@@ -1,7 +1,10 @@
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Text;
 using Devolutions.IronSmb.Connector;
 using Devolutions.IronSmb.Crypto;
 using Devolutions.IronSmb.Pdu;
+using Devolutions.IronSmb.Tests.Server;
 
 namespace Devolutions.IronSmb.Tests.Client;
 
@@ -339,6 +342,59 @@ public abstract class FileTests
 
         var volume = await tree.GetVolumeSizeAsync();
         Assert.True(volume.TotalBytes > volume.AvailableBytes);
+    }
+
+    /// <summary>A copy onto itself is refused, and what a server cannot copy does not empty the target.</summary>
+    [SkippableFact]
+    public async Task CopiesThatFailLeaveTheFiles()
+    {
+        await using var server = await StartAsync();
+        var tree = await server.ConnectTreeAsync();
+        await tree.WriteAllBytesAsync("a.txt", "kept"u8.ToArray());
+        await tree.WriteAllBytesAsync("b.txt", "too"u8.ToArray());
+        await Assert.ThrowsAsync<SmbStatusException>(
+            () => tree.CopyFileAsync("a.txt", "./a.txt", replaceIfExists: true));
+        Assert.Equal("kept"u8.ToArray(), await tree.ReadAllBytesAsync("a.txt"));
+        try
+        {
+            await tree.CopyFileAsync("a.txt", "b.txt", replaceIfExists: true);
+            Assert.Equal("kept"u8.ToArray(), await tree.ReadAllBytesAsync("b.txt"));
+        }
+        catch (SmbStatusException)
+        {
+            // This server does not copy.
+            Assert.Equal("too"u8.ToArray(), await tree.ReadAllBytesAsync("b.txt"));
+        }
+    }
+
+    /// <summary>What is deleted or renamed is the link itself, as Windows clients do, not what it leads to.</summary>
+    [SkippableFact]
+    public async Task LinksAreNotFollowedToDeleteThem()
+    {
+        await using var server = await StartAsync();
+        var opens = new ConcurrentQueue<CreateOptions>();
+        var relay = new RelayConnector
+        {
+            OnRequest = frame =>
+            {
+                if (Header.Decode(frame).Command == Command.Create)
+                {
+                    // CreateOptions ([MS-SMB2] 2.2.13).
+                    opens.Enqueue((CreateOptions)BinaryPrimitives.ReadUInt32LittleEndian(frame.AsSpan(Header.Size + 40)));
+                }
+
+                return true;
+            },
+        };
+        var tree = await server.ConnectTreeAsync(o => o with { Connector = relay });
+        await tree.CreateDirectoryAsync("dir");
+        await tree.WriteAllBytesAsync("a.txt", "a"u8.ToArray());
+        opens.Clear();
+        await tree.RenameAsync("a.txt", "b.txt");
+        await tree.DeleteFileAsync("b.txt");
+        await tree.DeleteDirectoryAsync("dir");
+        Assert.Equal(3, opens.Count);
+        Assert.All(opens, options => Assert.True((options & CreateOptions.OpenReparsePoint) != 0));
     }
 
     [SkippableFact]

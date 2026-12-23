@@ -1,5 +1,7 @@
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
+using System.Text;
 using Devolutions.IronSmb.Connector;
 using Devolutions.IronSmb.Pdu;
 using Devolutions.IronSmb.Proxy;
@@ -124,6 +126,71 @@ public class LiveTests
             Assert.IsType<CachingBreak.Lease>(
                 await breaks.ReadAsync().AsTask().WaitAsync(TestServer.Patience));
         });
+
+    /// <summary>A copy onto itself does not empty the file.</summary>
+    [SkippableFact]
+    public async Task ACopyOntoItself() => await WithDirectoryAsync(
+        o => o,
+        async (tree, directory) =>
+        {
+            await tree.WriteAllBytesAsync($"{directory}/a.txt", "kept"u8.ToArray());
+            await FailsAsync(
+                NtStatus.SharingViolation,
+                () => tree.CopyFileAsync($"{directory}/a.txt", $"{directory}/A.TXT", replaceIfExists: true));
+            Assert.Equal("kept"u8.ToArray(), await tree.ReadAllBytesAsync($"{directory}/a.txt"));
+            await tree.WriteAllBytesAsync($"{directory}/b.txt", "replaced, and longer"u8.ToArray());
+            await FailsAsync(
+                NtStatus.ObjectNameCollision, () => tree.CopyFileAsync($"{directory}/a.txt", $"{directory}/b.txt"));
+            await tree.CopyFileAsync($"{directory}/a.txt", $"{directory}/b.txt", replaceIfExists: true);
+            Assert.Equal("kept"u8.ToArray(), await tree.ReadAllBytesAsync($"{directory}/b.txt"));
+        });
+
+    /// <summary>What is renamed or deleted is the junction, not the directory it leads to.</summary>
+    [SkippableFact]
+    public async Task Junctions()
+    {
+        Skip.IfNot(Settings().Share.Equals("C$", StringComparison.OrdinalIgnoreCase), "the share is not C$");
+        await WithDirectoryAsync(
+            o => o,
+            async (tree, directory) =>
+            {
+                await tree.CreateDirectoryAsync($"{directory}/target");
+                await tree.CreateDirectoryAsync($"{directory}/link");
+                try
+                {
+                    // A mount point ([MS-FSCC] 2.1.2.5).
+                    var name = Encoding.Unicode.GetBytes($@"\??\C:\{directory}\target");
+                    var data = new byte[16 + name.Length + 4];
+                    BinaryPrimitives.WriteUInt32LittleEndian(data, 0xA000_0003);
+                    BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(4), (ushort)(data.Length - 8));
+                    BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(10), (ushort)name.Length);
+                    BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(12), (ushort)(name.Length + 2));
+                    name.CopyTo(data, 16);
+                    await using (var link = await tree.OpenAsync($"{directory}/link", new()
+                    {
+                        Access = SmbOpenOptions.WriteAccess,
+                        Options = CreateOptions.DirectoryFile | CreateOptions.OpenReparsePoint,
+                    }))
+                    {
+                        await link.ControlAsync(ControlCode.SetReparsePoint, data, 0);
+                    }
+
+                    var entry = await ToListAsync(tree.ListAsync(directory, "link"));
+                    Assert.True((Assert.Single(entry).FileAttributes & FileAttributes.ReparsePoint) != 0);
+                    await tree.RenameAsync($"{directory}/link", $"{directory}/moved");
+                    Assert.True(await tree.ExistsAsync($"{directory}/target"));
+                    await tree.DeleteDirectoryAsync($"{directory}/moved");
+                    Assert.True(await tree.ExistsAsync($"{directory}/target"));
+                }
+                finally
+                {
+                    await foreach (var entry in tree.ListAsync(directory))
+                    {
+                        await tree.DeleteDirectoryAsync($"{directory}/{entry.FileName}");
+                    }
+                }
+            });
+    }
 
     /// <summary>Large transfers while requests wait at the server, which grants credits as it likes.</summary>
     [SkippableFact]

@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Net;
+using System.Runtime.InteropServices;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSmb.Connector;
 using Devolutions.IronSmb.Pdu;
@@ -266,6 +267,17 @@ internal static class Forger
         if (IsSuccess(frame, Command.QueryInfo))
         {
             frame.AsSpan(Header.Size + 8 + 40, 8).Fill(0xFF);
+        }
+
+        return frame;
+    }
+
+    /// <summary>A QUERY_DIRECTORY response whose names have <paramref name="other"/> for each <c>#</c>.</summary>
+    public static byte[] ReplaceHashes(byte[] frame, char other)
+    {
+        if (IsSuccess(frame, Command.QueryDirectory))
+        {
+            MemoryMarshal.Cast<byte, char>(frame.AsSpan(Header.Size + 8)).Replace('#', other);
         }
 
         return frame;

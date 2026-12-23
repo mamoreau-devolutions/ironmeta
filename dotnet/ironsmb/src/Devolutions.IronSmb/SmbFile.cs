@@ -112,6 +112,8 @@ public sealed class SmbFile : IAsyncDisposable
     /// <summary>Two lists of at most 64 KiB, and two identifiers.</summary>
     private const uint LargestSecurity = 3 * 65536;
 
+    private const int ResumeKeySize = 24;
+
     private readonly OpenHandle _handle;
 
     internal SmbFile(OpenHandle handle, SmbMetadata metadata)
@@ -746,32 +748,32 @@ public sealed class SmbFile : IAsyncDisposable
         }
     }
 
+    /// <summary>What names this open in a copy on the server ([MS-SMB2] 2.2.32.3).</summary>
+    internal async Task<ReadOnlyMemory<byte>> GetResumeKeyAsync(CancellationToken cancellationToken)
+    {
+        var key = await ControlAsync(
+            ControlCode.SrvRequestResumeKey, ReadOnlyMemory<byte>.Empty, 32, cancellationToken).ConfigureAwait(false);
+        return key.Length < ResumeKeySize ? throw new SmbProtocolException("short resume key") : key[..ResumeKeySize];
+    }
+
     /// <summary>
     /// Copies all of <paramref name="source"/>, a file of the same share, on the server ([MS-SMB2] 3.2.4.20.2).
     /// </summary>
     internal async Task CopyFromServerAsync(
-        SmbFile source, IProgress<long>? progress, CancellationToken cancellationToken)
+        SmbFile source, ReadOnlyMemory<byte> key, IProgress<long>? progress, CancellationToken cancellationToken)
     {
         // The limits of Windows servers: 16 chunks of 1 MiB.
         const int MaxChunks = 16;
-        const int KeySize = 24;
         const int ChunkSize = 24;
         const int ResponseSize = 12;
-        var key = await source.ControlAsync(
-            ControlCode.SrvRequestResumeKey, ReadOnlyMemory<byte>.Empty, 32, cancellationToken).ConfigureAwait(false);
-        if (key.Length < KeySize)
-        {
-            throw new SmbProtocolException("short resume key");
-        }
-
         var size = (await source.GetMetadataAsync(cancellationToken).ConfigureAwait(false)).Length;
         ulong copied = 0;
         while (copied < size)
         {
             // SRV_COPYCHUNK_COPY ([MS-SMB2] 2.2.31.1).
             var count = (int)Math.Min(MaxChunks, ((size - copied - 1) / MaxChunk) + 1);
-            var writer = new WireWriter(KeySize + 8 + (count * ChunkSize));
-            writer.WriteBytes(key.Span[..KeySize]);
+            var writer = new WireWriter(ResumeKeySize + 8 + (count * ChunkSize));
+            writer.WriteBytes(key.Span);
             writer.WriteUInt32LittleEndian((uint)count);
             writer.WriteUInt32LittleEndian(0);
             ulong asked = 0;

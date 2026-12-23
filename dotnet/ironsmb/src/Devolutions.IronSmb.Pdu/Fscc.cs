@@ -520,7 +520,7 @@ public sealed record DirectoryEntry
         or FileInformationClass.IdBothDirectory
         or FileInformationClass.IdFullDirectory;
 
-    /// <summary>Decodes a QUERY_DIRECTORY output buffer.</summary>
+    /// <summary>Decodes a QUERY_DIRECTORY output buffer. Refuses names with a separator.</summary>
     public static List<DirectoryEntry> DecodeList(FileInformationClass informationClass, ReadOnlySpan<byte> buffer)
     {
         if (!Supports(informationClass))
@@ -533,7 +533,15 @@ public sealed record DirectoryEntry
         {
             var reader = new WireReader(buffer);
             var next = reader.ReadUInt32LittleEndian();
-            entries.Add(DecodeOne(informationClass, ref reader));
+            var entry = DecodeOne(informationClass, ref reader);
+
+            // One would take whoever makes a path of it, for a download, out of the directory.
+            if (entry.FileName.AsSpan().ContainsAny('\\', '/'))
+            {
+                throw Body.Invalid(nameof(DirectoryEntry), nameof(FileName), "a separator in a name");
+            }
+
+            entries.Add(entry);
             if (next == 0)
             {
                 return entries;

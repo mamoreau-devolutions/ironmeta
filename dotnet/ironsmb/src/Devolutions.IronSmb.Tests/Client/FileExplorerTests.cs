@@ -86,7 +86,6 @@ public class FileExplorerTests
         await FailsAsync(
             NtStatus.ObjectNameCollision,
             () => tree.OpenStreamAsync("taken.txt", FileMode.CreateNew, FileAccess.Write));
-        await FailsAsync(NtStatus.ObjectNameCollision, () => tree.CopyFileAsync("taken.txt", "taken.txt"));
         Assert.Equal("old"u8.ToArray(), await tree.ReadAllBytesAsync("taken.txt"));
         await using (var stream = await tree.OpenStreamAsync("taken.txt", FileMode.Create, FileAccess.Write))
         {
@@ -207,7 +206,12 @@ public class FileExplorerTests
         await foreach (var entry in tree.ListAsync(path))
         {
             var child = $"{path}/{entry.FileName}";
-            await (entry.IsDirectory ? DeleteAsync(tree, child) : tree.DeleteFileAsync(child));
+
+            // What a junction shows is not in this directory, and stays.
+            var isLink = (entry.FileAttributes & FileAttributes.ReparsePoint) != 0;
+            await (!entry.IsDirectory ? tree.DeleteFileAsync(child)
+                : isLink ? tree.DeleteDirectoryAsync(child)
+                : DeleteAsync(tree, child));
         }
 
         await tree.DeleteDirectoryAsync(path);

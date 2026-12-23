@@ -1,3 +1,4 @@
+using Devolutions.IronMeta.Core;
 using Devolutions.IronSmb.Connector;
 using Devolutions.IronSmb.Pdu;
 using Devolutions.IronSmb.Tests.Client;
@@ -378,6 +379,22 @@ public abstract class HostileTests
         var tree = await server.ConnectTreeAsync(o => o with { Connector = relay, AlwaysSign = false });
         relay.OnResponse = Forger.HalveReads;
         FileTests.Same(data, await tree.ReadAllBytesAsync("short.bin"));
+    }
+
+    // A name in a listing is one of a file in the directory: with a separator, a download would leave its folder.
+    [SkippableFact]
+    public async Task ListedNamesHaveNoSeparators()
+    {
+        await using var server = await StartAsync();
+        await File.WriteAllBytesAsync(server.PathOf("..#up.txt"), new byte[1]);
+        var relay = new RelayConnector();
+        var tree = await server.ConnectTreeAsync(o => o with { Connector = relay, AlwaysSign = false });
+        Assert.Equal("..#up.txt", Assert.Single(await FileTests.ToListAsync(tree.ListAsync(""))).FileName);
+        foreach (var separator in @"\/")
+        {
+            relay.OnResponse = frame => Forger.ReplaceHashes(frame, separator);
+            await Assert.ThrowsAnyAsync<WireFormatException>(() => FileTests.ToListAsync(tree.ListAsync("")));
+        }
     }
 
     // The chunks of a file said to end at the largest offset do not go beyond it.
