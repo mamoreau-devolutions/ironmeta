@@ -33,9 +33,9 @@ internal static class WindowsStatus
     internal static SecurityContextException StepFailed(uint status) => status switch
     {
         NoCredentials => Failure(
-            SecurityError.LogonDenied, "the current user has no credentials for this server", status),
+            SecurityError.LogonDenied, "the user has no credentials for this server", status),
         LogonDenied or KdcInvalidRequest =>
-            Failure(SecurityError.LogonDenied, "the logon of the current user was refused", status),
+            Failure(SecurityError.LogonDenied, "the user name or the password was refused", status),
         InvalidToken or OutOfSequence =>
             Failure(SecurityError.InvalidToken, "the peer's token is malformed or unexpected", status),
         DowngradeDetected => Failure(

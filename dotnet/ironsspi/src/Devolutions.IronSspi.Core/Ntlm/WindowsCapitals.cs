@@ -1,14 +1,14 @@
 namespace Devolutions.IronSspi.Ntlm;
 
 /// <summary>
-/// The capitals of Windows (<c>RtlUpcaseUnicodeChar</c>): one for each UTF-16 unit. Those of .NET are of whatever Unicode
-/// the machine has, in ICU or in .NET itself, and other keys come from them.
+/// The capitals of Windows (<c>RtlUpcaseUnicodeChar</c>): one for each UTF-16 unit. Those of .NET are of whatever
+/// Unicode the machine has, in ICU or in .NET itself, and other keys come from them.
 /// </summary>
 internal static class WindowsCapitals
 {
     /// <summary>
-    /// The characters that have one: the first and the last of a run, the step between them, and the capital of the first.
-    /// The capitals of a run have the same step.
+    /// The characters that have one: the first and the last of a run, the step between them, and the capital of the
+    /// first. The capitals of a run have the same step.
     /// </summary>
     private static readonly (ushort First, ushort Last, byte Step, ushort Capital)[] s_runs =
     [

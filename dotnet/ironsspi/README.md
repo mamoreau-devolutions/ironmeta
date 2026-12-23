@@ -40,14 +40,25 @@ do not. Those against Windows skip themselves elsewhere, and those against a dom
 | User-to-user Kerberos | done | done, with the account of the service and its KDC |
 | CredSSP, PKINIT, PKU2U | planned | planned |
 
-What is not there is a `NotSupportedException` when the context is created, such as the delegation of an account with a password.
+What is not there is a `NotSupportedException` when the context is created, such as delegation with the port.
 
-## The current Windows user
+## Windows' own SSPI
 
-Only the security packages of Windows have that user's credentials, so `ClientSecurityOptions.UseCurrentUser` calls them, in
-`secur32.dll`, as `Devolutions.IronMeta.Security` does: Negotiate, Kerberos and NTLM, with delegation. Elsewhere it is a
-`PlatformNotSupportedException`. Together with the DNS lookups on Windows (`dnsapi.dll`), this is all that calls native code
-directly.
+`ClientSecurityOptions.Backend` chooses between the port and the security packages of Windows (`secur32.dll`), as it does for
+`Devolutions.IronMeta.Security`: Negotiate, Kerberos and NTLM, with delegation.
+
+- `Auto`, the default, is the port for an account, and Windows for `UseCurrentUser`, whose credentials nothing else has.
+- `System` is Windows for an account with its password too. Windows finds the KDC itself, so a `KdcUrl` is refused, and so are a
+  password that is an NT hash and the `KerberosClientOptions` below. Elsewhere than on Windows, it is a
+  `PlatformNotSupportedException`.
+- `Portable` is always the port, and an error for the current user.
+
+A login with NTLM through Windows may fail with `InvalidToken` when the same process gives the same user to Windows again
+during its first step. The contexts here keep out of each other's way, but cannot do so for another library, such as
+`NegotiateAuthentication`, which has the same user at the same time.
+
+Neither ever takes over from the other. A server is always the port. Together with the DNS lookups on Windows (`dnsapi.dll`), this
+is all that calls native code directly.
 
 ## Kerberos
 
@@ -75,7 +86,7 @@ directly.
   directions. In the DCE style only the port and sspi-rs know it: Windows' client brings an ordinary ticket then, and its server
   refuses the request.
 - **Delegation** is as far as in sspi-rs: `KerberosClientOptions.Forwardable` asks the KDC for tickets that could be forwarded, but
-  nothing forwards them. Only the current Windows user can be delegated.
+  nothing forwards them. Only Windows' own SSPI delegates.
 
 These options are not in the shared `ISecurityContextFactory`, so they are arguments of `IronSspiSecurityContextFactory`'s own
 overloads:

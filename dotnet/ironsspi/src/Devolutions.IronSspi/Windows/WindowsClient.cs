@@ -6,11 +6,11 @@ using Devolutions.IronMeta.Security;
 namespace Devolutions.IronSspi.Windows;
 
 /// <summary>
-/// The client side as the current Windows user, with Windows' own packages: only they have the user's credentials. They
-/// do SPNEGO, find the KDC and check the order of the messages themselves.
+/// The client side with Windows' own packages, as the current user, whose credentials only they have, or with an
+/// account. They do SPNEGO, find the KDC and check the order of the messages themselves.
 /// </summary>
 [SupportedOSPlatform("windows")]
-internal sealed class CurrentUserClient : Mechanism
+internal sealed class WindowsClient : Mechanism
 {
     private const string NtlmPackage = "NTLM";
     private const string KerberosPackage = "Kerberos";
@@ -29,7 +29,12 @@ internal sealed class CurrentUserClient : Mechanism
     /// <summary>Not to negotiate signatures that nobody asked for: a server may refuse them under TLS.</summary>
     private const uint NoIntegrity = 0x800000;
 
-    private readonly SafeCredentialsHandle _credentials;
+    /// <summary>The credentials of the current user; null for an account.</summary>
+    private readonly SafeCredentialsHandle? _currentUser;
+
+    /// <summary>Null for the current user.</summary>
+    private readonly WindowsAccount? _account;
+
     private readonly SafeContextHandle _context;
     private readonly SecurityPackage _package;
     private readonly string _targetName;
@@ -38,8 +43,8 @@ internal sealed class CurrentUserClient : Mechanism
     private string _packageName = string.Empty;
     private SecuritySizes _sizes;
 
-    /// <summary>Takes the user of the calling thread, whoever calls the steps.</summary>
-    internal CurrentUserClient(ClientSecurityOptions options)
+    /// <summary>The current user is the one of the calling thread, whoever calls the steps.</summary>
+    internal WindowsClient(ClientSecurityOptions options)
     {
         _package = options.Package;
         _targetName = options.TargetName;
@@ -52,21 +57,31 @@ internal sealed class CurrentUserClient : Mechanism
             | (options.Sign || options.Encrypt ? Integrity | ReplayDetection | SequenceDetection : NoIntegrity);
 
         // Without the list, SPNEGO would also try PKU2U and others, for the users of Entra ID.
-        _credentials = options.Package switch
+        var (package, packageList) = options.Package switch
         {
-            SecurityPackage.Ntlm => SecurityPackages.AcquireCurrentUser(NtlmPackage, null),
-            SecurityPackage.Kerberos => SecurityPackages.AcquireCurrentUser(KerberosPackage, null),
-            SecurityPackage.Negotiate => SecurityPackages.AcquireCurrentUser("Negotiate", "kerberos,ntlm"),
+            SecurityPackage.Ntlm => (NtlmPackage, null),
+            SecurityPackage.Kerberos => (KerberosPackage, null),
+            SecurityPackage.Negotiate => ("Negotiate", "kerberos,ntlm"),
             _ => throw new ArgumentOutOfRangeException(nameof(options), options.Package, "unknown security package"),
         };
         _context = new SafeContextHandle();
+        if (options.UseCurrentUser)
+        {
+            _currentUser = SecurityPackages.AcquireCurrentUser(package, packageList);
+        }
+        else
+        {
+            _account = new WindowsAccount(package, packageList, options.Credential!);
+        }
     }
 
-    /// <summary>Windows asks the KDC in its call.</summary>
-    internal override bool MayWait => _package != SecurityPackage.Ntlm;
+    /// <summary>Windows asks the KDC in its call, and an account may wait for other contexts that ask one.</summary>
+    internal override bool MayWait => _account is not null || _package != SecurityPackage.Ntlm;
 
-    /// <summary>Windows decides what the user may do.</summary>
-    internal override bool RunsAsProcess => false;
+    /// <summary>
+    /// Windows decides what the current user may do. An account does not depend on whom the thread impersonates.
+    /// </summary>
+    internal override bool RunsAsProcess => _account is not null;
 
     internal override string PackageName => _packageName;
 
@@ -81,7 +96,7 @@ internal sealed class CurrentUserClient : Mechanism
     {
         if (!MayWait)
         {
-            return Step(token.Span);
+            return Step(token);
         }
 
         // On a thread of its own, as it blocks for as long as the KDC takes. When it is cancelled the call goes on,
@@ -253,13 +268,28 @@ internal sealed class CurrentUserClient : Mechanism
     public override void Dispose()
     {
         _context.Dispose();
-        _credentials.Dispose();
+        _currentUser?.Dispose();
+        _account?.Dispose();
     }
 
-    private SecurityStep Step(ReadOnlySpan<byte> token)
+    private SecurityStep Step(ReadOnlyMemory<byte> token)
+    {
+        if (_account is null || !token.IsEmpty)
+        {
+            return CallWindows(token.Span);
+        }
+
+        // Kerberos alone has no need to be kept away from acquisitions.
+        _account.Acquire();
+        return _package == SecurityPackage.Kerberos
+            ? CallWindows(default)
+            : _account.TakeFirstStep(() => CallWindows(default));
+    }
+
+    private SecurityStep CallWindows(ReadOnlySpan<byte> token)
     {
         var status = SecurityPackages.Initialize(
-            _credentials,
+            _currentUser ?? _account!.Credentials,
             _context,
             _targetName,
             _requirements,

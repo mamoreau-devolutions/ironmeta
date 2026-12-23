@@ -2,6 +2,7 @@ using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using Devolutions.IronMeta.Security;
+using Devolutions.IronSspi.Ntlm;
 
 namespace Devolutions.IronSspi.Windows;
 
@@ -47,17 +48,39 @@ internal static unsafe class SecurityPackages
             }
         }
 
+        return Acquire(package, null, packageList, null);
+    }
+
+    /// <summary>The credentials of an account, which Windows does not check yet.</summary>
+    internal static SafeCredentialsHandle AcquireAccount(
+        string package, string? packageList, AccountName name, string password) =>
+        Acquire(package, name, packageList, password);
+
+    /// <param name="name">Null for the current user.</param>
+    /// <param name="password">
+    /// Empty when the account has none. Null means that Windows is to take the current user's.
+    /// </param>
+    private static SafeCredentialsHandle Acquire(
+        string package, AccountName? name, string? packageList, string? password)
+    {
         var handle = new SafeCredentialsHandle();
         try
         {
             using var lease = handle.Use();
             fixed (char* packagePointer = package, listPointer = packageList)
+            fixed (char* user = name?.User, domain = name?.Domain, passwordPointer = password)
             {
-                // Without a user: only the list counts.
+                // Of the current user, only the list counts.
                 var identity = new AuthIdentity
                 {
                     Version = AuthIdentity.CurrentVersion,
                     Length = (uint)sizeof(AuthIdentity),
+                    User = user,
+                    UserLength = (uint)(name?.User.Length ?? 0),
+                    Domain = domain,
+                    DomainLength = (uint)(name?.Domain.Length ?? 0),
+                    Password = passwordPointer,
+                    PasswordLength = (uint)(password?.Length ?? 0),
                     Flags = AuthIdentity.Unicode,
                     PackageList = listPointer,
                     PackageListLength = (uint)(packageList?.Length ?? 0),
@@ -67,12 +90,12 @@ internal static unsafe class SecurityPackages
                     packagePointer,
                     OutboundCredentials,
                     null,
-                    packageList is null ? null : &identity,
+                    name is null && packageList is null ? null : &identity,
                     null,
                     null,
                     lease.Pointer,
                     null);
-                if (status == WindowsStatus.NoCredentials)
+                if (name is null && status == WindowsStatus.NoCredentials)
                 {
                     throw NoCurrentUser("Windows has none for this logon, as when it came over the network");
                 }

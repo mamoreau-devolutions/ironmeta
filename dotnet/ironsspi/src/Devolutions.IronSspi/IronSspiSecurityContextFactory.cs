@@ -2,6 +2,7 @@ using System.Security.Cryptography.X509Certificates;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSspi.Kdc;
 using Devolutions.IronSspi.Kerberos;
+using Devolutions.IronSspi.Ntlm;
 using Devolutions.IronSspi.Windows;
 
 namespace Devolutions.IronSspi;
@@ -38,17 +39,18 @@ public sealed class IronSspiSecurityContextFactory : ISecurityContextFactory
 
     /// <inheritdoc cref="CreateClient(ClientSecurityOptions)"/>
     /// <param name="kerberos">
-    /// What else to ask of Kerberos. It is not for the current user, whom Windows signs in.
+    /// What else to ask of Kerberos. It is not for <see cref="SecurityBackend.System"/>.
     /// </param>
     public ISecurityContext CreateClient(ClientSecurityOptions options, KerberosClientOptions kerberos)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(kerberos);
-        if (options.UseCurrentUser)
+        ManagedSecurityContext.CheckTargetName(options);
+        if (options.ResolveBackend() == SecurityBackend.System)
         {
             return kerberos.UserToUser || kerberos.Forwardable
-                ? throw new NotSupportedException("the current user has no options for Kerberos")
-                : CreateCurrentUser(options);
+                ? throw new NotSupportedException("the SSPI of Windows does not take the options for Kerberos")
+                : CreateSystem(options);
         }
 
         return ManagedSecurityContext.CreateClient(
@@ -92,21 +94,16 @@ public sealed class IronSspiSecurityContextFactory : ISecurityContextFactory
         return () => new KdcClient(url, KdcLocator.Instance, new KdcTransport(authorities));
     }
 
-    private static SecurityExchangeContext CreateCurrentUser(ClientSecurityOptions options)
+    private static SecurityExchangeContext CreateSystem(ClientSecurityOptions options)
     {
-        ManagedSecurityContext.CheckTargetName(options);
-        if (options.Credential is not null)
+        if (options.Credential is { } credential && NtlmComputations.IsHash(credential.Password))
         {
-            throw new ArgumentException("the options have a credential and also ask for the current user", nameof(options));
+            // Windows would take the text of it for the password.
+            throw new NotSupportedException("the SSPI of Windows needs the password, not its NT hash");
         }
 
-        if (!OperatingSystem.IsWindows())
-        {
-            throw new PlatformNotSupportedException("only Windows can authenticate as its current user");
-        }
-
-        return options.KdcUrl is null
-            ? new SecurityExchangeContext(new CurrentUserClient(options), isClient: true)
-            : throw new NotSupportedException("Windows finds the KDC of the current user itself: do not give its URL");
+        return OperatingSystem.IsWindows()
+            ? new SecurityExchangeContext(new WindowsClient(options), isClient: true)
+            : throw new PlatformNotSupportedException("only Windows has its SSPI");
     }
 }

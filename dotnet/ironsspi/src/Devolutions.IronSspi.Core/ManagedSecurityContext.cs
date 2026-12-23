@@ -23,7 +23,9 @@ public static class ManagedSecurityContext
     /// by cancelling it.
     /// </param>
     /// <param name="kerberos">What else to ask of Kerberos; null for nothing.</param>
-    /// <exception cref="NotSupportedException">The options ask for the current user or for delegation.</exception>
+    /// <exception cref="NotSupportedException">
+    /// The options ask for <see cref="SecurityBackend.System"/>, or for what only that one can do.
+    /// </exception>
     /// <exception cref="ArgumentException">A name, the credential or its NT hash cannot be used.</exception>
     public static ISecurityContext CreateClient(
         ClientSecurityOptions options, Func<IKdcClient> createKdcClient, KerberosClientOptions? kerberos = null)
@@ -32,14 +34,9 @@ public static class ManagedSecurityContext
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(createKdcClient);
         CheckTargetName(options);
-        if (options.UseCurrentUser)
+        if (options.ResolveBackend() != SecurityBackend.Portable)
         {
-            throw new NotSupportedException("only the security packages of Windows can authenticate as its current user");
-        }
-
-        if (options.Delegate)
-        {
-            throw new NotSupportedException("only the current user can be delegated");
+            throw new NotSupportedException("this is the portable library, not the SSPI of Windows");
         }
 
         var account = AccountName.Of(

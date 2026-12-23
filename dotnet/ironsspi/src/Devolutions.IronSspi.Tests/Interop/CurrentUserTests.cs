@@ -320,7 +320,7 @@ public sealed class CurrentUserTests
     /// The live account, in its realm when <c>IRONMETA_TEST_REALM</c> tells which: a machine of another domain does not
     /// find the KDC from the short name of the domain.
     /// </summary>
-    private static NetworkCredential Account(LiveServer live) =>
+    internal static NetworkCredential Account(LiveServer live) =>
         Environment.GetEnvironmentVariable("IRONMETA_TEST_REALM") is { Length: > 0 } realm
             ? new NetworkCredential(live.Credential.UserName, live.Credential.Password, realm)
             : live.Credential;

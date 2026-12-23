@@ -15,7 +15,7 @@ SecurityExchange
          |-- NtlmClient, NtlmServer              keys and messages: NtlmProtection
          |-- KerberosClient, KerberosServer      keys and messages: KerberosProtection
          |     `-- KdcSession -> IKdcClient      the tickets of an account
-         `-- CurrentUserClient                   secur32.dll, in Devolutions.IronSspi
+         `-- WindowsClient                       secur32.dll, in Devolutions.IronSspi
 ```
 
 - `SecurityExchangeContext` has the rules that every caller relies on, once for all mechanisms: one step at a time, none after a
@@ -83,12 +83,21 @@ a query goes to the servers of the system's interfaces, over UDP, and over TCP w
 | `crates/kdc` | `Devolutions.IronSspi.KdcServer/` |
 | `src/kdc.rs`, `src/krb.rs`, `src/dns.rs`, `src/network_client.rs` | `Devolutions.IronSspi/Kdc/` |
 
-## The current Windows user
+## Windows' own SSPI
 
 `Devolutions.IronSspi/Windows/` is all that calls Windows' packages: `Secur32` has the functions and their structures,
-`SecurityPackages` gives them managed arguments, and `CurrentUserClient` is a `Mechanism` on top, for all three packages, as Windows
-does SPNEGO itself. The credentials are those of the thread that creates the context, whoever calls the steps. A step that may ask a
-KDC runs on a thread of its own, as the call blocks; when it is cancelled, the call goes on, and the handles live until it ends.
+`SecurityPackages` gives them managed arguments, and `WindowsClient` is a `Mechanism` on top, for all three packages, as Windows
+does SPNEGO itself. `IronSspiSecurityContextFactory` chooses it when `ClientSecurityOptions.ResolveBackend` says so;
+`ManagedSecurityContext`, which does not have it, refuses then.
+
+The credentials of the current user are those of the thread that creates the context, whoever calls the steps. Those of an account
+are acquired and used as the process, whomever the thread impersonates. `WindowsAccount` shares them between the contexts that have
+the same package, name and password at the same time, and knows the password by a MAC only. Windows may refuse the second step of
+an NTLM exchange when credentials of the same user are acquired during its first, so `WindowsAccount` also keeps the two apart, for
+each user. A new package or password for a user may thus wait for a first step that waits for a KDC: it does so in its own first
+step, which can be cancelled, and not when the context is created.
+
+A step that may wait runs on a thread of its own, as the call blocks; when it is cancelled, the call goes on, and the handles live until it ends.
 
 ## Cryptography
 
@@ -124,7 +133,8 @@ has nothing but the characters of a host name. The tests cut every token at ever
 
 `NtlmClient` and `NtlmServer` take a clock and a source of random bytes from the tests. With those of an exchange of sspi-rs, they
 send the same bytes, which `NativeInteropTests` checks. `ManagedSecurityContextTests` are the tests that `dotnet/common` has for
-the contexts of sspi-rs.
+the contexts of sspi-rs, and `SystemBackendTests` those for Windows' own SSPI. Tests that give an account to Windows have users of
+their own in each class, as the classes run at the same time.
 
 `TestKdc` is a KDC in memory, which checks the requests and answers wrongly on demand. `KerberosClientTests` has the client against
 it and against the server of sspi-rs, and `LiveTests` against Windows. `KdcServer/` has the tests of the KDC of sspi-rs, which
