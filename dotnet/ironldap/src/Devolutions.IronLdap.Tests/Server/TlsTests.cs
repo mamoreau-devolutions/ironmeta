@@ -203,6 +203,7 @@ public sealed class TlsTests : IDisposable
         TlsOptions = new LdapTlsOptions { CertificateAuthorities = [_certificates.Authority] },
         Authentication = authentication,
         ConnectTimeout = TimeSpan.FromSeconds(20),
+        Connector = TestListener.Connector,
     };
 
     /// <summary>Runs a bind that the client would not make, over LDAPS.</summary>

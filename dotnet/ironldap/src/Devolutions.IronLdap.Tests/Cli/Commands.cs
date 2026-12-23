@@ -76,6 +76,7 @@ internal static class Commands
             Input = new MemoryStream(Encoding.UTF8.GetBytes(input)),
             Output = output ?? written,
             Error = error,
+            Connector = TestListener.Connector,
             Variable = name => name switch
             {
                 "IRONLDAP_PASSWORD" => password,

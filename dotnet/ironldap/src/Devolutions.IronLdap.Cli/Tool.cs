@@ -23,12 +23,16 @@ internal sealed partial class Tool
     /// <summary>Reads an environment variable.</summary>
     public required Func<string, string?> Variable { get; init; }
 
+    /// <summary>Opens the connections to the server.</summary>
+    public IStreamConnector Connector { get; init; } = TcpStreamConnector.Instance;
+
     /// <summary>Runs a command line; returns the exit code.</summary>
     public async Task<int> RunAsync(IReadOnlyList<string> args, CancellationToken cancellationToken = default)
     {
         try
         {
             var arguments = Arguments.Parse(args, Variable);
+            arguments.Client = arguments.Client with { Connector = Connector };
             if (arguments.Warning is not null)
             {
                 await Error.WriteLineAsync($"warning: {arguments.Warning}");

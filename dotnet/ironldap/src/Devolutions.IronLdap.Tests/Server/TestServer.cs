@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Text;
 using Devolutions.IronLdap.Connector;
@@ -10,7 +9,7 @@ using Xunit;
 
 namespace Devolutions.IronLdap.Tests.Server;
 
-/// <summary>The test server on a TCP port, and clients of it.</summary>
+/// <summary>The test server on a port, and clients of it.</summary>
 internal sealed class TestServer : IAsyncDisposable
 {
     public const string Base = "DC=example,DC=com";
@@ -19,9 +18,7 @@ internal sealed class TestServer : IAsyncDisposable
     public const string Admin = $"CN=Admin,{Users}";
     public const string Password = "P@ssw0rd";
 
-    private readonly CancellationTokenSource _stop = new();
-    private readonly List<TcpListener> _listeners = [];
-    private readonly List<Task> _serving = [];
+    private readonly List<TestListener> _listeners = [];
 
     private TestServer(LdapServer server) => Server = server;
 
@@ -82,17 +79,13 @@ internal sealed class TestServer : IAsyncDisposable
         return server;
     }
 
-    public static int Listen(Func<TcpListener, Task> serve, List<TcpListener> listeners, List<Task> serving)
+    public int Listen(bool isLdaps = false)
     {
-        var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        listeners.Add(listener);
-        serving.Add(serve(listener));
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
+        _listeners.Add(new TestListener(
+            (listener, token) => Server.ListenAsync(listener, isLdaps, token),
+            (stream, token) => Server.ServeAsync(stream, isLdaps, token)));
+        return _listeners[^1].Port;
     }
-
-    public int Listen(bool isLdaps = false) =>
-        Listen(listener => Server.ListenAsync(listener, isLdaps, _stop.Token), _listeners, _serving);
 
     public LdapClientOptions Options(LdapAuthentication? authentication = null) => new()
     {
@@ -101,6 +94,7 @@ internal sealed class TestServer : IAsyncDisposable
         Authentication = authentication,
         AllowCleartextPassword = true,
         ConnectTimeout = TimeSpan.FromSeconds(20),
+        Connector = TestListener.Connector,
     };
 
     public Task<LdapClient> ConnectAsync(LdapAuthentication? authentication = null) =>
@@ -110,15 +104,10 @@ internal sealed class TestServer : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        await _stop.CancelAsync();
-        foreach (var serving in _serving)
+        foreach (var listener in _listeners)
         {
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(
-                () => serving.WaitAsync(TimeSpan.FromSeconds(20)));
+            await listener.DisposeAsync();
         }
-
-        _listeners.ForEach(listener => listener.Dispose());
-        _stop.Dispose();
     }
 }
 

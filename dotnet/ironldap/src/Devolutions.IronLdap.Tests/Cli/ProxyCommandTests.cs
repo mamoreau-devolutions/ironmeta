@@ -138,6 +138,7 @@ public class ProxyCommandTests
                 Input = Stream.Null,
                 Output = output,
                 Error = proxy._log,
+                Connector = TestListener.Connector,
                 Variable = name => name == "IRONLDAP_PASSWORD" ? Password : "token",
             };
             proxy._running = tool.RunAsync(

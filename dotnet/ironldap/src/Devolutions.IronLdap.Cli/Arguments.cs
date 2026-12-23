@@ -139,7 +139,7 @@ internal sealed class Arguments
     /// <summary>The argument after the URL: an attribute, a file, a number of seconds.</summary>
     public string? Operand { get; private set; }
 
-    public LdapClientOptions Client { get; private set; } = new() { ServerName = "" };
+    public LdapClientOptions Client { get; set; } = new() { ServerName = "" };
 
     /// <summary>The user name, for <c>check</c>.</summary>
     public string? User { get; private set; }

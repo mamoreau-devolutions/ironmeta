@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using Devolutions.IronLdap.Tests.Server;
 using Devolutions.IronMeta.Core;
 using Xunit;
 
@@ -153,8 +154,8 @@ internal sealed class RecordingConnector(Func<string, int, IPEndPoint?> map) : I
 
         // The error of an application's own tunnel, of a type the client does not know.
         var target = map(host, port) ?? throw new InvalidOperationException($"the gateway cannot reach {host}");
-        var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
-        await socket.ConnectAsync(target, cancellationToken);
-        return Complete(host, new ConnectedStream(new NetworkStream(socket, ownsSocket: true)));
+        return Complete(
+            host,
+            await TestListener.Connector.ConnectAsync(target.Address.ToString(), target.Port, cancellationToken));
     }
 }

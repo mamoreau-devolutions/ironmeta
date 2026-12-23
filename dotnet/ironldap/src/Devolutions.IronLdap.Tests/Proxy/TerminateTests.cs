@@ -786,6 +786,7 @@ public sealed class TerminateTests : IDisposable
         Authentication = authentication,
         AllowCleartextPassword = true,
         ConnectTimeout = ScriptedServer.Patience,
+        Connector = TestListener.Connector,
     };
 
     private Task<LdapClient> ConnectAsync(int port, LdapTlsMode tls, LdapAuthentication? authentication) =>

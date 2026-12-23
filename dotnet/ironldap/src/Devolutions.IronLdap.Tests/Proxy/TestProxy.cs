@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.Sockets;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Devolutions.IronLdap.Connector;
@@ -13,16 +12,14 @@ using Xunit;
 
 namespace Devolutions.IronLdap.Tests.Proxy;
 
-/// <summary>A proxy on TCP ports, in front of a test server.</summary>
+/// <summary>A proxy on ports, in front of a test server.</summary>
 internal sealed class TestProxy : IAsyncDisposable
 {
     public const string Gateway = "CN=Gateway";
     public const string Reader = $"CN=Reader,{TestServer.Base}";
     public const string ReaderPassword = "Re@der-pw";
 
-    private readonly CancellationTokenSource _stop = new();
-    private readonly List<TcpListener> _listeners = [];
-    private readonly List<Task> _serving = [];
+    private readonly List<TestListener> _listeners = [];
     private readonly Func<Stream, bool, CancellationToken, Task> _serve;
     private readonly LdapProxy _proxy;
 
@@ -68,22 +65,19 @@ internal sealed class TestProxy : IAsyncDisposable
         SecurityContextFactory = IronMeta.Security.SspiSecurityContextFactory.Instance,
     };
 
-    public int Listen(bool isLdaps = false) => TestServer.Listen(
-        listener => _proxy.ListenAsync(listener, (stream, token) => _serve(stream, isLdaps, token), _stop.Token),
-        _listeners,
-        _serving);
+    public int Listen(bool isLdaps = false)
+    {
+        Task ServeAsync(Stream stream, CancellationToken token) => _serve(stream, isLdaps, token);
+        _listeners.Add(new TestListener((listener, token) => _proxy.ListenAsync(listener, ServeAsync, token), ServeAsync));
+        return _listeners[^1].Port;
+    }
 
     public async ValueTask DisposeAsync()
     {
-        await _stop.CancelAsync();
-        foreach (var serving in _serving)
+        foreach (var listener in _listeners)
         {
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(
-                () => serving.WaitAsync(TimeSpan.FromSeconds(20)));
+            await listener.DisposeAsync();
         }
-
-        _listeners.ForEach(listener => listener.Dispose());
-        _stop.Dispose();
     }
 }
 
@@ -197,52 +191,31 @@ internal class Authenticator : LdapProxyAuthenticator
     }
 }
 
-/// <summary>Forwards TCP connections to a server; counts them, and delays them.</summary>
+/// <summary>Forwards connections to a server; counts them, and delays them.</summary>
 internal sealed class Forwarder : IAsyncDisposable
 {
-    private readonly CancellationTokenSource _stop = new();
-    private readonly List<TcpListener> _listeners = [];
-    private readonly List<Task> _serving = [];
-    private readonly List<Stream> _streams = [];
+    private readonly TestListener _listener;
     private int _connections;
 
-    public Forwarder(int target, TimeSpan delay = default) => Port = TestServer.Listen(
-        listener => new LdapProxy(new LdapProxyOptions { Upstream = new() { ServerName = "none" } }).ListenAsync(
-            listener,
-            async (client, token) =>
-            {
-                Interlocked.Increment(ref _connections);
-                await Task.Delay(delay, token);
-                using var tcp = new TcpClient();
-                await tcp.ConnectAsync(IPAddress.Loopback, target, token);
-                var server = tcp.GetStream();
-                lock (_streams)
-                {
-                    _streams.AddRange([client, server]);
-                }
+    public Forwarder(int target, TimeSpan delay = default)
+    {
+        var listening = new LdapProxy(new LdapProxyOptions { Upstream = new() { ServerName = "none" } });
+        _listener = new TestListener((listener, token) => listening.ListenAsync(listener, ServeAsync, token), ServeAsync);
 
-                await Task.WhenAny(client.CopyToAsync(server, token), server.CopyToAsync(client, token));
-            },
-            _stop.Token),
-        _listeners,
-        _serving);
+        async Task ServeAsync(Stream client, CancellationToken token)
+        {
+            Interlocked.Increment(ref _connections);
+            await Task.Delay(delay, token);
+            await using var server = (await TestListener.Connector.ConnectAsync("127.0.0.1", target, token)).Stream;
+            await Task.WhenAny(client.CopyToAsync(server, token), server.CopyToAsync(client, token));
+        }
+    }
 
-    public int Port { get; }
+    public int Port => _listener.Port;
 
     public int Connections => Volatile.Read(ref _connections);
 
-    public async ValueTask DisposeAsync()
-    {
-        await _stop.CancelAsync();
-        lock (_streams)
-        {
-            _streams.ForEach(stream => stream.Dispose());
-        }
-
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _serving[0]);
-        _listeners.ForEach(listener => listener.Dispose());
-        _stop.Dispose();
-    }
+    public ValueTask DisposeAsync() => _listener.DisposeAsync();
 }
 
 /// <summary>Connects to a test server in memory, and cuts the last connection.</summary>
