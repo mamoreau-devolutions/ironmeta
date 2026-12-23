@@ -11,6 +11,8 @@ internal sealed class Keygen : IDisposable
     private readonly string _program = Live.Require("IRONSSH_TEST_SSH_KEYGEN");
     private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("ironssh-keys-");
 
+    public string GetPath(string name) => Path.Combine(_directory.FullName, name);
+
     public string Read(string name) => File.ReadAllText(Path.Combine(_directory.FullName, name));
 
     public void Write(string name, string text) => File.WriteAllText(Path.Combine(_directory.FullName, name), text);
