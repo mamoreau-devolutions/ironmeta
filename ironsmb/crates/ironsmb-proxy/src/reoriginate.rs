@@ -278,6 +278,8 @@ where
                 Ok(n) => n,
                 Err(_) => {
                     tracing::debug!("closing the client connection: nobody logged in in time");
+                    // Nothing is due to it: it ends at once.
+                    writer_task.abort();
                     break Ok(());
                 }
             },

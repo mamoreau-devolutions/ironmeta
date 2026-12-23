@@ -31,7 +31,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ironsmb_server::Dialect;
 use ironsmb_tokio::connector::{SspiBackend, SspiPackage};
 use ironsmb_tokio::pdu::fscc::{
-    AccessMask, FileInformationClass, FsInformationClass, InfoType, SecurityInformation, fsctl,
+    AccessMask, FileInformationClass, FsInformationClass, InfoType, SecurityInformation, ShareAccess, fsctl,
 };
 use ironsmb_tokio::pdu::{CompletionFilter, NtStatus};
 use ironsmb_tokio::{
@@ -876,6 +876,43 @@ async fn remote_transfers_while_watching() {
         tested += 1;
     }
     assert!(tested > 0, "the server accepted no dialect");
+}
+
+/// A client that is dropped while it writes leaves nothing open on the server, whatever was on its way.
+#[tokio::test]
+async fn remote_dropped_clients_leave_nothing_open() {
+    let Some(target) = target() else { return };
+    let tree = connect(&target, ClientConfig::default()).await.expect("connect");
+    let dir = unique_dir("dropped");
+    tree.create_directory(&dir).await.expect("mkdir");
+    let path = format!(r"{dir}\file.bin");
+    let alone = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .share(ShareAccess::empty());
+    for millis in [1, 20, 60] {
+        let leaving = connect(&target, ClientConfig::default()).await.expect("connect");
+        let file = leaving.open(&path, &alone).await.expect("open");
+        let data = pattern(40_000_000, 3);
+        let writing = tokio::time::timeout(Duration::from_millis(millis), file.write_all_at(0, &data)).await;
+        assert!(writing.is_err(), "still writing");
+        drop((file, leaving));
+        let reopened = async {
+            loop {
+                match tree.open(&path, &alone).await {
+                    Ok(file) => break file.close().await.expect("close"),
+                    Err(error) => assert_eq!(error.status(), Some(NtStatus::SHARING_VIOLATION), "{error}"),
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), reopened)
+            .await
+            .expect("the file is closed");
+    }
+    tree.remove_file(&path).await.expect("remove");
+    tree.remove_directory(&dir).await.expect("rmdir");
 }
 
 /// Reauthentications over two channels, one of which is then lost with the reauthentication on it.

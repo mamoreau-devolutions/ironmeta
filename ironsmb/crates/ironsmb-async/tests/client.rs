@@ -10,6 +10,7 @@ mod forger;
 use common::ws::{WsClient, start_gateway};
 use common::{Fixture, SHARE, credentials, pattern};
 use futures_util::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use ironsmb_async::pdu::fscc::ShareAccess;
 use ironsmb_async::pdu::{Dialect, NtStatus};
 use ironsmb_async::{Client, ClientConfig, EncryptionMode, NoNetwork, OpenOptions, Tree};
 
@@ -138,6 +139,57 @@ async fn compressed_reads_and_writes() {
     };
     let session = fixture.session(config).await;
     assert!(!session.tree_connect("IPC$").await.unwrap().compresses_data());
+    fixture.shutdown().await;
+}
+
+/// A page that goes away leaves nothing open: a dropped file is closed when the WebSocket still sends that, and with
+/// its connection when it does not (this client asks for no durable handles).
+#[tokio::test]
+async fn a_client_that_goes_leaves_no_file_open() {
+    let fixture = Fixture::start().await;
+    let (gateway, _) = start_gateway(fixture.addr(), 4096).await;
+    let options = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .share(ShareAccess::empty());
+    let other = fixture.tree(ClientConfig::default()).await;
+    for close_gets_out in [true, false] {
+        let (client, driver) = if close_gets_out {
+            let socket = WsClient::connect(gateway, "/jet/fwd/tcp/1?token=t").await.unwrap();
+            Client::connect(socket, "localhost", ClientConfig::default())
+                .await
+                .unwrap()
+        } else {
+            let stream = common::ws::Compat(fixture.connect());
+            Client::connect(stream, "localhost", ClientConfig::default())
+                .await
+                .unwrap()
+        };
+        let driver = tokio::spawn(driver);
+        let session = client.authenticate(&credentials(), &NoNetwork).await.unwrap();
+        let tree = session.tree_connect(SHARE).await.unwrap();
+        let file = tree.open("mine.txt", &options).await.unwrap();
+        let error = other.open("mine.txt", &options).await.unwrap_err();
+        assert_eq!(error.status(), Some(NtStatus::SHARING_VIOLATION), "{error}");
+        if !close_gets_out {
+            driver.abort();
+            assert!(driver.await.unwrap_err().is_cancelled());
+        }
+        drop((file, tree, session, client));
+        let reopened = async {
+            loop {
+                match other.open("mine.txt", &options).await {
+                    Ok(file) => break file.close().await.unwrap(),
+                    Err(error) => assert_eq!(error.status(), Some(NtStatus::SHARING_VIOLATION), "{error}"),
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), reopened)
+            .await
+            .expect("the file is closed");
+    }
     fixture.shutdown().await;
 }
 

@@ -1806,9 +1806,12 @@ dependencies = [
  "ironsmb-pdu",
  "ironsmb-server",
  "ironsmb-tokio",
+ "picky",
  "picky-krb",
+ "rustls",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 

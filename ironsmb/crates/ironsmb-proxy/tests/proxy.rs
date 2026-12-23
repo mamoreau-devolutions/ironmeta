@@ -566,6 +566,9 @@ fn live_target() -> Option<(String, String, String, Credentials)> {
     Some((address, server, share, credentials))
 }
 
+/// The most a proxy takes to end after a client that has all its answers: it waits longer for those that have not.
+const LEAVING: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Through the proxy to a real server: relayed as is (signed sessions pass, the policy allows the share), then
 /// terminated, the client authenticating as the proxy's user and the proxy as the lab user over encryption, with a
 /// read-only policy.
@@ -589,6 +592,12 @@ async fn live_relay_and_termination() {
     let tree = session.tree_connect(&share).await.unwrap();
     tree.write_file(&marker, b"through the relay").await.unwrap();
     assert_eq!(tree.read_file(&marker).await.unwrap(), b"through the relay");
+    let large: Vec<u8> = (0..32_000_017_u32)
+        .map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes()[3])
+        .collect();
+    let large_file = format!("large-{marker}");
+    tree.write_file(&large_file, &large).await.unwrap();
+    assert!(tree.read_file(&large_file).await.unwrap() == large);
     assert!(
         tree.list_directory("")
             .await
@@ -598,7 +607,9 @@ async fn live_relay_and_termination() {
     );
     session.logoff().await.unwrap();
     drop((tree, client));
+    let left = std::time::Instant::now();
     assert!(finish(task).await.is_some());
+    assert!(left.elapsed() < LEAVING, "the relay took {:?} to end", left.elapsed());
 
     // Termination: the proxy's own encrypted session to the server; this one may only read.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -640,9 +651,12 @@ async fn live_relay_and_termination() {
     assert_eq!(tree.read_file(&marker).await.unwrap(), b"through the relay");
     let error = tree.write_file(&marker, b"denied").await.unwrap_err();
     assert_eq!(status(&error), Some(NtStatus::ACCESS_DENIED), "{error}");
+    assert!(tree.read_file(&large_file).await.unwrap() == large);
     session.logoff().await.unwrap();
     drop(tree);
+    let left = std::time::Instant::now();
     finish(task).await;
+    assert!(left.elapsed() < LEAVING, "the proxy took {:?} to end", left.elapsed());
 
     // Clean up directly.
     let session = Client::connect(resolved, &host, patient(ClientConfig::default()))
@@ -651,13 +665,9 @@ async fn live_relay_and_termination() {
         .authenticate(&credentials)
         .await
         .unwrap();
-    session
-        .tree_connect(&share)
-        .await
-        .unwrap()
-        .remove_file(&marker)
-        .await
-        .unwrap();
+    let tree = session.tree_connect(&share).await.unwrap();
+    tree.remove_file(&marker).await.unwrap();
+    tree.remove_file(&large_file).await.unwrap();
 }
 
 /// Under path prefixes, a rename or a hard link may not name a path outside them, and no path may climb with
@@ -1090,6 +1100,85 @@ async fn reoriginate_ends_connections_without_a_login() {
     assert_eq!(statuses(&finals(&mut logged_in, 1).await), [NtStatus::SUCCESS]);
     drop(logged_in);
     finish(serving).await;
+    backend.handle.shutdown().await;
+}
+
+/// Clients that never log in, and do not close, end with the time to log in: the proxy does not wait for them any
+/// longer, as it does for others. Until then their futures run, for the limit that a caller sets on connections.
+#[tokio::test]
+async fn reoriginate_does_not_wait_for_clients_without_a_login() {
+    const TIME_TO_LOG_IN: std::time::Duration = std::time::Duration::from_millis(500);
+    let backend = backend(|c| c).await;
+    let outbound = open_session(
+        backend.connect(),
+        patient(ClientConfig::default()),
+        SERVER_USER,
+        SERVER_PASSWORD,
+    )
+    .await
+    .unwrap();
+    let mut inbound = inbound();
+    inbound.login_timeout = TIME_TO_LOG_IN;
+    let inbound = Arc::new(inbound);
+    let started = std::time::Instant::now();
+    let mut clients = Vec::new();
+    let mut tasks = Vec::new();
+    for _ in 0..40 {
+        let (client, end) = tokio::io::duplex(1 << 16);
+        clients.push(client);
+        let (outbound, inbound) = (outbound.clone(), Arc::clone(&inbound));
+        tasks.push(tokio::spawn(async move {
+            reoriginate(end, outbound, inbound, Policy::new()).await.is_ok()
+        }));
+    }
+    for task in tasks {
+        assert!(finish(task).await);
+    }
+    let took = started.elapsed();
+    assert!(
+        took >= TIME_TO_LOG_IN && took < std::time::Duration::from_secs(4),
+        "{took:?}"
+    );
+    for mut client in clients {
+        assert_eq!(client.read(&mut [0; 16]).await.unwrap(), 0, "closed");
+    }
+    backend.handle.shutdown().await;
+}
+
+/// The CLOSE requests that were answered.
+#[derive(Default)]
+struct CountCloses(usize);
+
+impl Filter for CountCloses {
+    fn on_response(&mut self, request: &RequestInfo, status: NtStatus) {
+        if request.command == Command::Close && status == NtStatus::SUCCESS {
+            self.0 += 1;
+        }
+    }
+}
+
+/// A dropped file is closed in the background, which keeps the connection until the server answered, even when
+/// everything else of the client is dropped with it.
+#[tokio::test]
+async fn dropped_files_are_closed_before_their_connection() {
+    const FILES: usize = 20;
+    let backend = backend(|c| ServerConfig {
+        require_signing: false,
+        ..c
+    })
+    .await;
+    let (proxy, task) = relay_proxy(backend.connect(), CountCloses::default());
+    let session = open_session(proxy, unsigned(), SERVER_USER, SERVER_PASSWORD)
+        .await
+        .unwrap();
+    let tree = session.tree_connect("data").await.unwrap();
+    let mut files = Vec::new();
+    for index in 0..FILES {
+        let options = OpenOptions::new().write(true).create(true);
+        files.push(tree.open(&format!("{index}.txt"), &options).await.unwrap());
+    }
+    drop((files, tree, session));
+    assert_eq!(finish(task).await.unwrap().0, FILES);
     backend.handle.shutdown().await;
 }
 
@@ -2407,16 +2496,75 @@ async fn tcp_pair() -> std::io::Result<(TcpStream, TcpStream)> {
     Ok((near, far))
 }
 
+/// TLS between the ends of a connection.
+struct Tls {
+    server: tokio_rustls::TlsAcceptor,
+    client: tokio_rustls::TlsConnector,
+}
+
+impl Tls {
+    fn new() -> Self {
+        use picky::key::{EcCurve, PrivateKey};
+        use picky::x509::date::UtcDate;
+        use picky::x509::name::{DirectoryName, GeneralName, GeneralNames};
+        use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+
+        let key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
+        let certificate = picky::x509::certificate::CertificateBuilder::new()
+            .validity(UtcDate::ymd(2020, 1, 1).unwrap(), UtcDate::ymd(2100, 1, 1).unwrap())
+            .self_signed(DirectoryName::new_common_name("localhost"), &key)
+            .signature_hash_type(picky::signature::SignatureAlgorithm::Ecdsa(
+                picky::hash::HashAlgorithm::SHA2_256,
+            ))
+            .subject_alt_name(GeneralNames::new(GeneralName::new_dns_name("localhost").unwrap()))
+            .build()
+            .unwrap();
+        let certificate = CertificateDer::from(certificate.to_der().unwrap());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate.clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate],
+                PrivatePkcs8KeyDer::from(key.to_pkcs8().unwrap()).into(),
+            )
+            .unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Self {
+            server: Arc::new(server).into(),
+            client: Arc::new(client).into(),
+        }
+    }
+}
+
+/// [`tcp_pair`], over TLS when there is some.
+async fn pair(tls: Option<&Tls>) -> std::io::Result<(Box<dyn raw::Stream>, Box<dyn raw::Stream>)> {
+    let (near, far) = tcp_pair().await?;
+    let Some(tls) = tls else {
+        return Ok((Box::new(near), Box::new(far)));
+    };
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let (near, far) = tokio::try_join!(tls.client.connect(name, near), tls.server.accept(far))?;
+    Ok((Box::new(near), Box::new(far)))
+}
+
 /// A client asks for much, and says at once that nothing more comes, or breaks the protocol and goes on sending; returns
 /// how many answers it gets, reading slowly.
-async fn last_answers(answering: Answering, violates: bool) -> usize {
+async fn last_answers(answering: Answering, violates: bool, tls: Option<&Tls>) -> usize {
     let backend = backend(|c| c).await;
     std::fs::write(
         backend.data.path().join("large.bin"),
         vec![7u8; LAST_READS * LAST_READ_LEN],
     )
     .unwrap();
-    let (near, far) = tcp_pair().await.unwrap();
+    let (near, far) = pair(tls).await.unwrap();
     let (user, password) = match answering {
         Answering::Termination => (PROXY_USER, PROXY_PASSWORD),
         _ => (SERVER_USER, SERVER_PASSWORD),
@@ -2425,7 +2573,7 @@ async fn last_answers(answering: Answering, violates: bool) -> usize {
     match answering {
         Answering::Server => backend.handle.serve_stream(far, None),
         Answering::Relay => {
-            let (server, served) = tcp_pair().await.unwrap();
+            let (server, served) = pair(tls).await.unwrap();
             backend.handle.serve_stream(served, None);
             tokio::spawn(async move { relay_streams(far, server, Relay::new(policy)).await.is_ok() });
         }
@@ -2480,13 +2628,23 @@ async fn last_answers(answering: Answering, violates: bool) -> usize {
 /// what is still on its way to the other side. So whoever ends a connection waits for the peer to close it too.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_last_answers_get_to_a_slow_client() {
+    expect_the_last_answers(None).await;
+}
+
+/// The same over TLS, where the `close_notify` alert ends the sending half.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_answers_get_to_a_slow_client_over_tls() {
+    expect_the_last_answers(Some(&Tls::new())).await;
+}
+
+async fn expect_the_last_answers(tls: Option<&Tls>) {
     let mut failed = Vec::new();
     for answering in [Answering::Server, Answering::Relay, Answering::Termination] {
         for violates in [false, true] {
             // Again when the machine itself drops a connection, which some do now and then.
             let mut received = Vec::new();
             while received.len() < 4 && received.last() != Some(&LAST_READS) {
-                received.push(last_answers(answering, violates).await);
+                received.push(last_answers(answering, violates, tls).await);
             }
             if received.last() != Some(&LAST_READS) {
                 failed.push((answering, violates, received));
