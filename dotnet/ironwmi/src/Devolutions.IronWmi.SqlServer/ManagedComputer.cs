@@ -639,9 +639,8 @@ public sealed class ManagedComputer : IAsyncDisposable
         }
     }
 
+    // WinRM says "DestinationUnreachable" for a namespace or a class that does not exist, without the code of WMI.
     private static bool IsMissing(Exception exception) =>
-
-        // WinRM says so for a namespace or a class that does not exist, without the code of WMI.
         exception is WsManFaultException { Fault.Subcode: { } subcode }
             && subcode[(subcode.LastIndexOf(':') + 1)..] == "DestinationUnreachable"
         || unchecked((uint)WmiError.HResultOf(exception))
