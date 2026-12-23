@@ -62,11 +62,9 @@ pub trait TransportWriter: Send + 'static {
 
 /// Checks a PDU's `frag_length`.
 fn checked_len(header: &[u8]) -> Result<usize> {
-    let len = frame_len(header).ok_or_else(|| Error::protocol("PDU header truncated"))?;
-    if len < HEADER_SIZE {
-        return Err(Error::protocol("frag_length shorter than the PDU header"));
-    }
-    Ok(len)
+    frame_len(header)
+        .map_err(|e| Error::protocol(e.to_string()))?
+        .ok_or_else(|| Error::protocol("PDU header truncated"))
 }
 
 /// Reads one PDU from a byte stream.
@@ -348,6 +346,16 @@ mod tests {
         bad[8..10].copy_from_slice(&8u16.to_le_bytes());
         server.write_all(&bad).await.unwrap();
         assert!(matches!(transport.receive().await, Err(Error::Protocol(_))));
+    }
+
+    /// Another protocol fails at once: what stands where the length would be is not waited for.
+    #[tokio::test(start_paused = true)]
+    async fn not_a_pdu() {
+        let (client, mut server) = tokio::io::duplex(64);
+        let (mut transport, _writer) = StreamTransport::new(client).split();
+        server.write_all(b"RPC_CONNECT server:593 HTTP/1.1\r\n").await.unwrap();
+        let received = tokio::time::timeout(std::time::Duration::from_secs(5), transport.receive()).await;
+        assert!(matches!(received, Ok(Err(Error::Protocol(_)))));
     }
 
     /// Each PDU reaches the peer when sent, even over a buffering stream (TLS, a gateway's WebSocket): nothing

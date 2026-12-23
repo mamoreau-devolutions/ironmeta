@@ -70,7 +70,7 @@ impl Connection {
     fn receive(&mut self) -> Vec<u8> {
         let mut pdu = vec![0; HEADER_SIZE];
         self.0.read_exact(&mut pdu).expect("receive header");
-        let len = frame_len(&pdu).expect("frag_length");
+        let len = frame_len(&pdu).expect("a PDU").expect("a whole header");
         assert!(len >= HEADER_SIZE);
         pdu.resize(len, 0);
         self.0.read_exact(&mut pdu[HEADER_SIZE..]).expect("receive body");

@@ -5,6 +5,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use ironmsrpc_pdu::frame_len;
+
 use crate::connection::{ConnectionConfig, Event, ServerConnection};
 use crate::service::{CallInfo, Services};
 #[cfg(feature = "tokio")]
@@ -12,10 +14,6 @@ use crate::{
     connection::{IncomingCall, ResponseStream},
     service::{InputParts, Outbox, OutputParts, StubInput, StubOutput},
 };
-
-/// The offset and size of `frag_length` in the common PDU header.
-const FRAG_LENGTH: core::ops::Range<usize> = 8..10;
-const HEADER_SIZE: usize = 16;
 
 /// The RPC server of a named pipe: [`PipeEndpoint::open`] makes the [`PipeServer`] of each open of the pipe,
 /// each its own association (and association group).
@@ -202,11 +200,11 @@ impl PipeServer {
     }
 
     fn next_pdu(&mut self) -> Option<Vec<u8>> {
-        let length = usize::from(u16::from_le_bytes(self.input.get(FRAG_LENGTH)?.try_into().ok()?));
-        if length < HEADER_SIZE {
+        let Ok(length) = frame_len(&self.input) else {
             // Not a PDU: let the connection reject it.
             return Some(core::mem::take(&mut self.input));
-        }
+        };
+        let length = length?;
         if self.input.len() < length {
             return None;
         }

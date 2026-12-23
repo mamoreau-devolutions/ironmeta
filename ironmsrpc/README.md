@@ -94,6 +94,7 @@ anything unless configured:
 | `IRONMSRPC_TEST_SESSION_CLIENT` | the client computer name of one RDP session that was opened for the tests: `ironmsrpc-tsts` shows messages in it, disconnects it and logs it off |
 | `IRONMSRPC_TEST_EVENT_LOG` | a log that the tests of `ironmsrpc-even` and `ironmsrpc-even6` clear, such as one made for them: its events are lost |
 | `IRONMSRPC_TEST_DNS_CHANGES` | `1` lets the tests of `ironmsrpc-dnsp` make a zone `ironmsrpc-<random>.test` in a file on the server, and delete it |
+| `IRONMSRPC_TEST_GATEWAY` | `ws://127.0.0.1:7171`: a Devolutions Gateway with `disable_token_validation`, which the DCOM test of `ironmsrpc-async` goes through with JMUX (the C# live tests all do) |
 | `IRONMSRPC_TEST_KDC`, `IRONMSRPC_TEST_SPN` | `tcp://dc:88` and `host/dc.example.com`: enable the Kerberos and SPNEGO tests (the KDC proxy test of ironmsrpc-tokio defaults them to the server) |
 | `IRONMSRPC_TEST_KDC_PROXY`, `IRONMSRPC_TEST_KDC_PROXY_CA` | a KDC proxy URL (`https://dc.example.com/KdcProxy`) and a file with the root of its certificate: a Kerberos bind through it, trusting only that root |
 | `IRONMSRPC_TEST_SERVICE_SPN`, `IRONMSRPC_TEST_SERVICE_ACCOUNT`, `IRONMSRPC_TEST_SERVICE_PASSWORD` | an SPN registered on a domain account (`account@REALM`, AES256 allowed) and its password: the test server, and the proxy in front of Windows, accept Kerberos for it (with the KDC proxy variables) |

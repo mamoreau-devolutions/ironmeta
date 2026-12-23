@@ -20,7 +20,7 @@ const EPM: SyntaxId = SyntaxId::new(
 
 fn round_trip(pdu: &Pdu) -> Vec<u8> {
     let bytes = encode_vec(pdu).expect("encode");
-    assert_eq!(frame_len(&bytes), Some(bytes.len()));
+    assert_eq!(frame_len(&bytes), Ok(Some(bytes.len())));
     let decoded: Pdu = decode_exact(&bytes).expect("decode");
     assert_eq!(&decoded, pdu);
     bytes
@@ -386,7 +386,14 @@ fn malformed_pdus() {
         let err = Pdu::decode(&mut ReadCursor::new(&bytes[..len])).unwrap_err();
         assert!(err.is_incomplete(), "{len}: {err}");
     }
-    assert_eq!(frame_len(&bytes[..9]), None);
+    assert_eq!(frame_len(&bytes[..9]), Ok(None));
+    assert_eq!(frame_len(b""), Ok(None));
+    // Another protocol, known from its first byte.
+    assert!(frame_len(b"R").is_err());
+    assert!(frame_len(b"GET /index.html HTTP/1.1").is_err());
+    let mut short = bytes.clone();
+    short[8..10].copy_from_slice(&15u16.to_le_bytes());
+    assert!(frame_len(&short).is_err());
 
     let mut big_endian = bytes.clone();
     big_endian[4] = 0x00;

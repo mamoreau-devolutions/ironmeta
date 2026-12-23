@@ -13,14 +13,16 @@ use ironmsrpc_pdu::{HEADER_SIZE, PacketType, SyntaxId, frame_len};
 
 use crate::{Error, Result};
 
+/// The length of the PDU that starts `bytes`, once it is known.
+fn checked_len(bytes: &[u8]) -> Result<Option<usize>> {
+    frame_len(bytes).map_err(|e| Error::protocol(e.to_string()))
+}
+
 /// Reads one PDU from `stream`, delimited by its `frag_length`.
 pub async fn read_pdu<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>> {
     let mut pdu = vec![0; HEADER_SIZE];
     stream.read_exact(&mut pdu).await?;
-    let len = frame_len(&pdu).ok_or_else(|| Error::protocol("PDU header truncated"))?;
-    if len < HEADER_SIZE {
-        return Err(Error::protocol("frag_length shorter than the PDU header"));
-    }
+    let len = checked_len(&pdu)?.ok_or_else(|| Error::protocol("PDU header truncated"))?;
     pdu.resize(len, 0);
     stream.read_exact(&mut pdu[HEADER_SIZE..]).await?;
     Ok(pdu)
@@ -142,13 +144,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRpcClient<S> {
     /// Reads the next PDU. Cancel-safe: the bytes read stay in `inbound` until a whole PDU is there.
     async fn receive(&mut self) -> Result<Vec<u8>> {
         loop {
-            if let Some(len) = frame_len(&self.inbound) {
-                if len < HEADER_SIZE {
-                    return Err(Error::protocol("frag_length shorter than the PDU header"));
-                }
-                if self.inbound.len() >= len {
-                    return Ok(self.inbound.drain(..len).collect());
-                }
+            if let Some(len) = checked_len(&self.inbound)?.filter(|&len| self.inbound.len() >= len) {
+                return Ok(self.inbound.drain(..len).collect());
             }
             let read = self.stream.read(&mut self.chunk).await?;
             if read == 0 {

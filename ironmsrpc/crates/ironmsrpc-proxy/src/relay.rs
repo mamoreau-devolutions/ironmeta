@@ -21,8 +21,8 @@ use std::collections::HashMap;
 use ironmsrpc_core::{Decode as _, ReadCursor, encode_vec};
 use ironmsrpc_ndr::NdrSyntax;
 use ironmsrpc_pdu::{
-    AuthLevel, AuthType, BindNak, ContextElement, DEFAULT_MAX_FRAG, Fault, HEADER_SIZE, Pdu, PduBody, PfcFlags,
-    REQUEST_HEADER_SIZE, RejectReason, Request, SyntaxId, VerificationTrailer, Version, frame_len,
+    AuthLevel, AuthType, BindNak, ContextElement, DEFAULT_MAX_FRAG, Fault, Pdu, PduBody, PfcFlags, REQUEST_HEADER_SIZE,
+    RejectReason, Request, SyntaxId, VerificationTrailer, Version, frame_len,
 };
 
 use crate::filter::{BindInfo, Filter, RequestInfo, StubVisibility, Verdict};
@@ -641,12 +641,7 @@ impl PduFramer {
     pub fn push(&mut self, bytes: &[u8]) -> RelayResult<Vec<Vec<u8>>> {
         self.buffer.extend_from_slice(bytes);
         let mut pdus = Vec::new();
-        while let Some(len) = frame_len(&self.buffer) {
-            if len < HEADER_SIZE {
-                return Err(RelayError::Protocol(String::from(
-                    "frag_length shorter than the PDU header",
-                )));
-            }
+        while let Some(len) = frame_len(&self.buffer).map_err(|e| RelayError::Protocol(e.to_string()))? {
             if self.buffer.len() < len {
                 break;
             }
@@ -698,6 +693,8 @@ mod tests {
         let mut bad = pdu(3, b"");
         bad[8..10].copy_from_slice(&4u16.to_le_bytes());
         assert!(PduFramer::new().push(&bad).is_err());
+        // Another protocol, before what would be its length is there.
+        assert!(PduFramer::new().push(b"RPC_CON").is_err());
     }
 
     /// A filter that asks for every stub and keeps what it saw.

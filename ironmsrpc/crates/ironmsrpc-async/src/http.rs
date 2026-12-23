@@ -75,12 +75,15 @@ async fn read_legacy_response<R: AsyncRead + Unpin>(stream: &mut R) -> io::Resul
     Ok(())
 }
 
+/// The length of the PDU that starts `bytes`, once it is known.
+fn pdu_len(bytes: &[u8]) -> io::Result<Option<usize>> {
+    frame_len(bytes).map_err(|e| invalid(e.to_string()))
+}
+
 async fn read_pdu<R: AsyncRead + Unpin>(stream: &mut R) -> io::Result<Vec<u8>> {
     let mut pdu = vec![0; HEADER_SIZE];
     stream.read_exact(&mut pdu).await?;
-    let len = frame_len(&pdu)
-        .filter(|&len| len >= HEADER_SIZE)
-        .ok_or_else(|| invalid("bad frag_length"))?;
+    let len = pdu_len(&pdu)?.ok_or_else(|| invalid("PDU header truncated"))?;
     pdu.resize(len, 0);
     stream.read_exact(&mut pdu[HEADER_SIZE..]).await?;
     Ok(pdu)
@@ -499,8 +502,8 @@ where
     /// Cuts the PDUs out of what was read: RTS PDUs are taken (acknowledgments) or dropped (recycling refused),
     /// data PDUs are queued and counted for flow control.
     fn process(&mut self) -> io::Result<()> {
-        while let Some(len) = frame_len(&self.raw) {
-            if !(HEADER_SIZE..=MAX_PDU).contains(&len) {
+        while let Some(len) = pdu_len(&self.raw)? {
+            if len > MAX_PDU {
                 return Err(invalid("bad frag_length on the OUT channel"));
             }
             if self.raw.len() < len {
@@ -543,8 +546,8 @@ where
 
     /// Takes the server's acknowledgments of the IN channel, on the IN connection (direct).
     fn process_in(&mut self) -> io::Result<()> {
-        while let Some(len) = frame_len(&self.in_raw) {
-            if !(HEADER_SIZE..=MAX_PDU).contains(&len) {
+        while let Some(len) = pdu_len(&self.in_raw)? {
+            if len > MAX_PDU {
                 return Err(invalid("bad frag_length on the IN connection"));
             }
             if self.in_raw.len() < len {
@@ -674,9 +677,7 @@ where
             let mut start = core::mem::take(&mut self.head);
             let held = start.len();
             start.extend_from_slice(&buf[..missing]);
-            let len = frame_len(&start)
-                .filter(|&len| len >= HEADER_SIZE)
-                .ok_or_else(|| invalid("a write that does not start a PDU"))?;
+            let len = pdu_len(&start)?.ok_or_else(|| invalid("a write that does not start a PDU"))?;
             if held > 0 {
                 // The pieces held back go first; this write's part of the header follows with the rest.
                 start.truncate(held);

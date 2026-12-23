@@ -1,6 +1,7 @@
 //! The common header of the connection-oriented PDUs (\[C706\] 12.6.1, [MS-RPCE] 2.2.2).
 
 use bitflags::bitflags;
+use ironmsrpc_core::{DecodeError, DecodeResult};
 
 /// `rpc_vers`: connection-oriented DCE/RPC is version 5.
 pub const RPC_VERSION: u8 = 5;
@@ -94,8 +95,24 @@ impl PfcFlags {
 
 /// Length of the PDU that starts `bytes` (its `frag_length`), once its header is there.
 ///
-/// A connection-oriented transport delivers a stream: read [`HEADER_SIZE`] bytes, then the rest of the frame.
-pub fn frame_len(bytes: &[u8]) -> Option<usize> {
-    let len = bytes.get(FRAG_LENGTH_OFFSET..FRAG_LENGTH_OFFSET + 2)?;
-    Some(usize::from(u16::from_le_bytes([len[0], len[1]])))
+/// A connection-oriented transport delivers a stream: read [`HEADER_SIZE`] bytes, then the rest of the frame. Bytes
+/// that start no PDU are an error at the first one, as another protocol has no length there to wait for.
+pub fn frame_len(bytes: &[u8]) -> DecodeResult<Option<usize>> {
+    const CTX: &str = "PDU header";
+
+    if let Some(&version) = bytes.first().filter(|&&version| version != RPC_VERSION) {
+        return Err(DecodeError::unsupported(CTX, format!("RPC version {version}")));
+    }
+    let Some(len) = bytes.get(FRAG_LENGTH_OFFSET..FRAG_LENGTH_OFFSET + 2) else {
+        return Ok(None);
+    };
+    let len = usize::from(u16::from_le_bytes([len[0], len[1]]));
+    if len < HEADER_SIZE {
+        return Err(DecodeError::invalid_field(
+            CTX,
+            "frag_length",
+            format!("{len} is too small"),
+        ));
+    }
+    Ok(Some(len))
 }

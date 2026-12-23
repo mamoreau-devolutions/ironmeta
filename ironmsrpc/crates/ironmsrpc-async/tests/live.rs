@@ -201,9 +201,22 @@ const IID_IWBEM_LEVEL1_LOGIN: ironmsrpc_core::Uuid = ironmsrpc_core::Uuid::new(
     [0xA0, 0x75, 0x00, 0xC0, 0x4F, 0xB6, 0x88, 0x20],
 );
 
+/// The path of `/jet/jmux` for every port of `server`, on a gateway that does not check the signature of its token.
+fn jmux_path(server: &str, session: usize) -> String {
+    use base64::Engine as _;
+    let encode = |json: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json);
+    let id = format!("00000000-0000-0000-0000-{session:012}");
+    let claims = format!(
+        r#"{{"dst_hst":"tcp://{server}:0","exp":9999999999,"jet_aid":"{id}","jet_ap":"msrpc","jet_rec":"none","jti":"{id}","nbf":0}}"#
+    );
+    let header = encode(r#"{"alg":"RS256","typ":"JWT","cty":"JMUX"}"#);
+    format!("/jet/jmux?token={header}.{}.ZHVtbXk", encode(&claims))
+}
+
 /// DCOM as a browser does it: one WebSocket to the gateway's `/jet/jmux`, a channel to the object resolver (135)
 /// for the activation and the pings, and one to the port of the object exporter it names. NTLM, then Kerberos
-/// through the KDC proxy when it is configured.
+/// through the KDC proxy when it is configured. `IRONMSRPC_TEST_GATEWAY` (`ws://127.0.0.1:7171`) is a Devolutions
+/// Gateway to go through, with `disable_token_validation`; without it, a stand-in counts the connections.
 #[tokio::test(flavor = "multi_thread")]
 async fn live_dcom_over_jmux() {
     use ironmsrpc_async::dcom::{DcomClient, JmuxConnect};
@@ -217,7 +230,12 @@ async fn live_dcom_over_jmux() {
     };
     let spn = env("IRONMSRPC_TEST_SPN").unwrap_or_else(|| format!("host/{server}"));
     let (jmux_server, stats) = common::jmux_server::start_jmux_server_allowing(Some(server.clone())).await;
-    let (gateway, gateway_stats) = start_gateway(jmux_server, 1400).await;
+    let (stand_in, gateway_stats) = start_gateway(jmux_server, 1400).await;
+    let real = env("IRONMSRPC_TEST_GATEWAY").map(|url| {
+        let address = url.strip_prefix("ws://").expect("a ws:// URL");
+        address.parse().expect("an address and a port")
+    });
+    let gateway = real.unwrap_or(stand_in);
 
     let mut packages: Vec<(Credentials, Option<Arc<dyn AsyncNetworkClient>>)> = Vec::new();
     let mut ntlm = Credentials::new(user.clone(), password.clone());
@@ -236,9 +254,9 @@ async fn live_dcom_over_jmux() {
     }
 
     let clients = packages.len();
-    for (credentials, network) in packages {
+    for (session, (credentials, network)) in packages.into_iter().enumerate() {
         let package = credentials.package;
-        let socket = WsClient::connect(gateway, "/jet/jmux?token=dcom").await.unwrap();
+        let socket = WsClient::connect(gateway, &jmux_path(&server, session)).await.unwrap();
         let (mux, driver) = ironmsrpc_async::jmux::connect(socket);
         let driver = tokio::spawn(driver);
         let spn = spn.clone();
@@ -296,12 +314,17 @@ async fn live_dcom_over_jmux() {
         // The last ComplexPing takes the OID out of the set; then there is nothing to ping.
         assert!(dcom.ping().await.expect("ping removing the OID"));
         assert!(!dcom.ping().await.unwrap());
-        assert_eq!(
-            stats.opened.load(std::sync::atomic::Ordering::SeqCst) - opened,
-            2,
-            "{package:?}: one resolver channel and one exporter channel for everything"
-        );
+        if real.is_none() {
+            assert_eq!(
+                stats.opened.load(std::sync::atomic::Ordering::SeqCst) - opened,
+                2,
+                "{package:?}: one resolver channel and one exporter channel for everything"
+            );
+        }
         driver.abort();
+    }
+    if real.is_some() {
+        return;
     }
     assert_eq!(
         gateway_stats.sessions.load(std::sync::atomic::Ordering::SeqCst),
