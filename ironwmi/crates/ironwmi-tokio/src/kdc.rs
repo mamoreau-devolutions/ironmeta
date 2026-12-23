@@ -2,9 +2,9 @@
 //! KDC proxy ([MS-KKDCP], `https://server/KdcProxy`).
 //!
 //! sspi-rs wraps each Kerberos message in a `KDC-PROXY-MESSAGE` and asks the network client to POST it. It calls
-//! the client synchronously from the authentication step, which runs on a runtime thread; so the POST runs on
-//! a thread of its own with a small runtime, which works whatever the caller's runtime (a current-thread one
-//! included).
+//! the client synchronously from the authentication step, which runs on a thread that may wait but belongs to the
+//! caller's runtime; so the POST runs on a thread of its own with a small runtime, which works whatever the
+//! caller's (a current-thread one included).
 //!
 //! [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
 

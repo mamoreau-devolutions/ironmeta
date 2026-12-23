@@ -141,6 +141,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WinRmClient<S> {
     /// Authenticates on `stream`, which leads to `target`, with the package of `credentials` (NTLM, Kerberos
     /// or Negotiate), sending sspi-rs's KDC requests through `kdc`. `namespace` is the WMI namespace of the
     /// queries, such as `root\\cimv2`.
+    ///
+    /// With the library of Windows, the login blocks the thread, also while Windows talks to the KDC. The current user is then
+    /// that of the thread that polls, unless [`with_current_logon`](Credentials::with_current_logon) said before who that is.
     pub async fn connect(
         stream: S,
         target: &Target,

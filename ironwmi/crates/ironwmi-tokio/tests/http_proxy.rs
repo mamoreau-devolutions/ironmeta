@@ -169,6 +169,21 @@ async fn it_has_its_own_account() {
     }
 }
 
+// It sent an empty name and password.
+#[tokio::test]
+async fn the_current_user_has_no_password_to_give() {
+    let proxy = HttpProxy::new("127.0.0.1:1");
+    for proxy in [
+        proxy.clone().with_basic(Credentials::current_user()),
+        proxy.with_digest(Credentials::current_user()),
+    ] {
+        let connector = WinRmConnector::http("server", account(PASSWORD)).with_http_proxy(proxy);
+        let error = connector.connect(NAMESPACE).await.expect_err("no password");
+        assert!(error.to_string().contains("need an account"), "{error}");
+        assert!(!WmiQueryClient::is_unavailable(&error));
+    }
+}
+
 #[tokio::test]
 async fn a_proxy_that_opens_no_tunnel() {
     for (answer, hresult) in [

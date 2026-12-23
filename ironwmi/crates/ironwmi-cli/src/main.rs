@@ -36,7 +36,7 @@ Commands:
 
 Options:
   -u, --user <user>          DOMAIN\\user, user@REALM or user; none for the current user, with --sspi system
-  -p, --password <pass>      password (default: $IRONWMI_PASSWORD)
+  -p, --password <pass>      password (default: $IRONWMI_PASSWORD, which is not used without -u)
   -n, --namespace <ns>       WMI namespace (default: root\\cimv2)
   -t, --transport <t>        dcom (default), winrm (HTTP, port 5985, message encryption), https (port 5986)
                              or credssp (HTTP with CredSSP, which delegates the credentials)
@@ -100,7 +100,7 @@ struct Args {
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut positional = Vec::new();
     let mut user = None;
-    let mut password = std::env::var("IRONWMI_PASSWORD").ok();
+    let mut password = None;
     let mut namespace = "root\\cimv2".to_owned();
     let mut transport = Transport::Dcom;
     let mut package = AuthPackage::Negotiate;
@@ -206,7 +206,12 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     if transport == Transport::CredSsp && backend == SspiBackend::System {
         return Err("credssp works with --sspi sspi-rs only".to_owned());
     }
+    if user.is_none() && password.is_some() {
+        return Err("--password needs --user".to_owned());
+    }
+    let password = password.or_else(|| std::env::var("IRONWMI_PASSWORD").ok());
     let credentials = match user {
+        Some(user) if user.is_empty() => return Err("--user is empty".to_owned()),
         Some(user) => Credentials::new(user, password.ok_or("--password or $IRONWMI_PASSWORD is required")?),
         None if anonymous || backend == SspiBackend::System => Credentials::new("", ""),
         None => return Err("--user is required".to_owned()),
@@ -1059,6 +1064,11 @@ mod tests {
         let current = parse(&["--sspi", "system"]).unwrap().credentials;
         assert_eq!((current.username.as_str(), current.password.as_str()), ("", ""));
         assert_eq!(parse(&[]).err().unwrap(), "--user is required");
+        // Not somebody else than whom the password is for.
+        let error = parse(&["--sspi", "system", "-p", "p"]).err().unwrap();
+        assert_eq!(error, "--password needs --user");
+        let error = parse(&["--sspi", "system", "-u", "", "-p", "p"]).err().unwrap();
+        assert_eq!(error, "--user is empty");
         assert!(parse(&["--sspi", "windows"]).is_err());
         assert!(parse(&["--sspi", "system", "-t", "credssp"]).is_err());
     }

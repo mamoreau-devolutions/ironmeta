@@ -9,7 +9,7 @@ use tokio::net::TcpStream;
 
 use crate::KdcProxyConfig;
 use crate::error::{Error, Result};
-use crate::winrm::{http_error, tcp_connect};
+use crate::winrm::{blocking, http_error, login_step, tcp_connect};
 
 /// The port of a proxy that names none.
 const DEFAULT_PORT: u16 = 80;
@@ -75,14 +75,14 @@ impl HttpProxy {
         self
     }
 
-    /// Authenticates to the proxy with HTTP Basic: the password goes to it in clear.
+    /// Authenticates to the proxy with HTTP Basic: the password goes to it in clear. Not for the current user.
     #[must_use]
     pub fn with_basic(mut self, credentials: Credentials) -> Self {
         self.login = Login::Basic(credentials);
         self
     }
 
-    /// Authenticates to the proxy with HTTP Digest.
+    /// Authenticates to the proxy with HTTP Digest. Not for the current user.
     #[must_use]
     pub fn with_digest(mut self, credentials: Credentials) -> Self {
         self.login = Login::Digest(credentials);
@@ -106,6 +106,13 @@ impl HttpProxy {
         } else {
             format!("{server}:{port}")
         };
+        if let Login::Basic(account) | Login::Digest(account) = &self.login
+            && account.username.is_empty()
+        {
+            return Err(crate::winrm::refused(
+                "Basic and Digest need an account and its password for the HTTP proxy",
+            ));
+        }
         let mut stream = tcp_connect(&self.host, self.port).await?;
         match &self.login {
             Login::None => {
@@ -159,11 +166,13 @@ impl HttpProxy {
             AuthPackage::Ntlm => "NTLM",
             _ => "Negotiate",
         };
-        let network = crate::kdc::KdcNetwork::new(self.kdc_proxy.clone());
-        let mut security = HttpSecurity::new(credentials, format!("HTTP/{}", self.host))?;
+        let network = self.kdc_proxy.network_client();
+        let (account, spn) = (credentials.clone(), format!("HTTP/{}", self.host));
+        let mut security = blocking(move || Ok(HttpSecurity::new(&account, spn)?)).await?;
         let mut proxy_token = None;
         for _ in 0..8 {
-            let token = security.step(proxy_token.as_deref(), &network)?;
+            let token;
+            (security, token) = login_step(security, proxy_token, std::sync::Arc::clone(&network)).await?;
             let authorization = format!("{scheme} {}", base64_encode(&token));
             let reply = request(stream, target, Some(&authorization)).await?;
             if reply.status != 407 {

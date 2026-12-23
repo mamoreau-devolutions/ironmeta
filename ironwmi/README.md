@@ -81,7 +81,7 @@ What `New-CimSessionOption` of PowerShell sets for a session is here:
 | `MaxEnvelopeSizeKB` | `WinRmClient::set_max_envelope_size` |
 | `Culture`, `UICulture` | `WinRmConnector::with_locale("fr-CA")` and, over DCOM, `Login::locale` (`MS_C0C`), given to `WmiQueryClient::connect_with`: one language for both |
 | `PacketPrivacy`, `PacketIntegrity` | `DcomClient::with_auth_level`: `PKT_PRIVACY` by default, or `PKT_INTEGRITY` |
-| `Impersonation` | none: always `Impersonate`. WMI refuses the lower levels with an access denied error. `Delegate` needs the user's Kerberos ticket on the server, which sspi-rs does not give; over WinRM, `WinRmConnector::credssp` lets the server log in elsewhere as the user |
+| `Impersonation` | none: always `Impersonate`. WMI refuses the lower levels with an access denied error. `Delegate` needs the user's Kerberos ticket on the server, which neither security library gives over DCOM and WinRM; over WinRM, `WinRmConnector::credssp` lets the server log in elsewhere as the user |
 | `NoEncryption` | none: the messages are always encrypted over HTTP |
 | `Encoding` | none: always UTF-8, which every server reads |
 

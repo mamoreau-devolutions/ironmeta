@@ -122,7 +122,8 @@ where
 /// A WinRM client for one server and one WMI namespace, over one authenticated HTTP connection.
 pub struct WinRmClient {
     stream: Stream,
-    security: HttpSecurity,
+    /// What the client logged in with, except with CredSSP and Digest.
+    security: Option<HttpSecurity>,
     /// The TLS session of CredSSP, which then seals the messages.
     #[cfg(feature = "winrm-credssp")]
     credssp: Option<Box<crate::credssp::CredSspSession>>,
@@ -395,8 +396,33 @@ fn denied(message: &str) -> Error {
     Error::Http(HttpError::with_hresult(message, hresult::ACCESS_DENIED))
 }
 
-fn refused(message: &str) -> Error {
+fn not_logged_in() -> Error {
+    Error::Http(HttpError::with_hresult("the client did not log in", hresult::FAIL))
+}
+
+pub(crate) fn refused(message: &str) -> Error {
     Error::Http(HttpError::with_hresult(message, hresult::INVALID_ARGUMENT))
+}
+
+/// Runs a part of a login where it may wait. The library may talk to the KDC meanwhile, and Windows' own lets the logins of an
+/// account wait for each other.
+pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| Error::Http(HttpError::with_hresult(format!("the login failed: {e}"), hresult::FAIL)))?
+}
+
+/// [`HttpSecurity::step`], where it may wait.
+pub(crate) async fn login_step(
+    mut security: HttpSecurity,
+    server_token: Option<Vec<u8>>,
+    network: std::sync::Arc<dyn NetworkClient + Send + Sync>,
+) -> Result<(HttpSecurity, Vec<u8>)> {
+    blocking(move || {
+        let token = security.step(server_token.as_deref(), network.as_ref())?;
+        Ok((security, token))
+    })
+    .await
 }
 
 fn unexpected_status(status: u16) -> Error {
@@ -498,14 +524,14 @@ impl WinRmClient {
                 if connector.digest {
                     return Err(http_error("CredSSP and Digest cannot be used together"));
                 }
-                if connector.credentials.checked_backend().ok() == Some(SspiBackend::System) {
+                let backend = connector.credentials.checked_backend();
+                if backend.map_err(|e| refused(&e.to_string()))? == SspiBackend::System {
                     return Err(refused(
                         "CredSSP works with sspi-rs only, which needs an account and its password",
                     ));
                 }
-                let security = HttpSecurity::new(&connector.credentials, connector.spn())?;
                 let credssp = crate::credssp::CredSspSession::new(&server)?;
-                let mut client = Self::new(stream, security, "http", connector, namespace);
+                let mut client = Self::new(stream, "http", connector, namespace);
                 client.credssp = Some(Box::new(credssp));
                 let credentials = client.connector.credentials.clone();
                 Box::pin(client.authenticate_credssp(&credentials)).await?;
@@ -514,7 +540,7 @@ impl WinRmClient {
         }
     }
 
-    fn new(stream: Stream, security: HttpSecurity, scheme: &str, connector: Connector, namespace: &str) -> Self {
+    fn new(stream: Stream, scheme: &str, connector: Connector, namespace: &str) -> Self {
         let (server, port) = (&connector.server, connector.port);
         let mut settings = Settings::new(format!("{scheme}://{server}:{port}{}", connector.path));
         if let Some(locale) = &connector.locale {
@@ -523,7 +549,7 @@ impl WinRmClient {
         let timeout = Duration::from_secs(u64::from(settings.operation_timeout)) + TIMEOUT_MARGIN;
         Self {
             stream,
-            security,
+            security: None,
             digest: None,
             #[cfg(feature = "winrm-credssp")]
             credssp: None,
@@ -551,11 +577,7 @@ impl WinRmClient {
         tls: bool,
         tls_certificate: Option<Vec<u8>>,
     ) -> Result<Self> {
-        let mut security = HttpSecurity::new(&connector.credentials, connector.spn())?;
-        if let Some(certificate) = &tls_certificate {
-            security.bind_to_certificate(certificate);
-        }
-        let mut client = Self::new(stream, security, scheme, connector, namespace);
+        let mut client = Self::new(stream, scheme, connector, namespace);
         client.encrypt = !tls;
         if client.connector.digest {
             let account = &client.connector.credentials;
@@ -571,7 +593,16 @@ impl WinRmClient {
             client.settings.is_standard = true;
             return Ok(client);
         }
-        client.authenticate().await?;
+        let (credentials, spn) = (client.connector.credentials.clone(), client.connector.spn());
+        let security = blocking(move || {
+            let mut security = HttpSecurity::new(&credentials, spn)?;
+            if let Some(certificate) = &tls_certificate {
+                security.bind_to_certificate(certificate);
+            }
+            Ok(security)
+        })
+        .await?;
+        client.security = Some(client.authenticate(security).await?);
         Ok(client)
     }
 
@@ -622,7 +653,12 @@ impl WinRmClient {
             CredSspExchange::new(credentials, self.connector.spn(), session.server_public_key()?, network)?;
         let mut server_request: Option<Vec<u8>> = None;
         for _ in 0..8 {
-            let (request, last) = exchange.step(server_request.as_deref())?;
+            let (request, last);
+            (exchange, request, last) = blocking(move || {
+                let (request, last) = exchange.step(server_request.as_deref())?;
+                Ok((exchange, request, last))
+            })
+            .await?;
             let session = self.credssp.as_mut().ok_or_else(|| http_error("no CredSSP session"))?;
             let mut records = session.outgoing()?;
             records.extend(session.wrap(&request)?);
@@ -725,20 +761,21 @@ impl WinRmClient {
     }
 
     /// The token exchange in `Authorization` / `WWW-Authenticate` headers, on empty POSTs.
-    async fn authenticate(&mut self) -> Result<()> {
-        let scheme = self.security.scheme();
+    async fn authenticate(&mut self, mut security: HttpSecurity) -> Result<HttpSecurity> {
+        let scheme = security.scheme();
         let network = self.connector.network();
         let mut server_token: Option<Vec<u8>> = None;
         for _ in 0..8 {
-            let token = self.security.step(server_token.as_deref(), network.as_ref())?;
-            if token.is_empty() && self.security.is_complete() {
-                return Ok(());
+            let token;
+            (security, token) = login_step(security, server_token, std::sync::Arc::clone(&network)).await?;
+            if token.is_empty() && security.is_complete() {
+                return Ok(security);
             }
             let header = format!("{scheme} {}", base64_encode(&token));
             let reply = self.exchange(Some(&header), None, &[]).await?;
             let reply_token = reply.token(scheme);
             if reply.status == 401 {
-                if self.security.is_complete() || reply_token.is_none() {
+                if security.is_complete() || reply_token.is_none() {
                     return Err(denied("authentication failed (401)"));
                 }
                 server_token = reply_token;
@@ -749,15 +786,15 @@ impl WinRmClient {
             }
             // Mutual authentication: the last token comes with the success.
             if let Some(token) = reply_token
-                && !self.security.is_complete()
+                && !security.is_complete()
             {
-                self.security.step(Some(&token), network.as_ref())?;
+                (security, _) = login_step(security, Some(token), std::sync::Arc::clone(&network)).await?;
             }
             // A server that skips the rest did not prove what it is.
-            if !self.security.is_complete() {
+            if !security.is_complete() {
                 break;
             }
-            return Ok(());
+            return Ok(security);
         }
         Err(denied("authentication did not complete"))
     }
@@ -991,8 +1028,9 @@ impl WinRmClient {
             return self.send_credssp(&plain).await;
         }
         let plain_length = plain.len();
-        let signature = self.security.seal(&mut plain)?;
-        let protocol = self.security.protocol();
+        let security = self.security.as_mut().ok_or_else(not_logged_in)?;
+        let signature = security.seal(&mut plain)?;
+        let protocol = security.protocol();
         let body = encryption::encode(protocol, plain_length, &signature, &plain);
         let reply = self.exchange(None, Some(&protocol.content_type()), &body).await?;
         // After an answer that cannot be read, the sequence numbers may not match any more.
@@ -1008,12 +1046,13 @@ impl WinRmClient {
         {
             return Err(unexpected_status(reply.status));
         }
+        let security = self.security.as_mut().ok_or_else(not_logged_in)?;
         let mut envelope = Vec::new();
         // Several when the server sends an answer again: a message about the connection comes before it.
         for encrypted in encryption::decode_all(&reply.body).map_err(Error::WsMan)? {
             let mut signature = encrypted.signature.to_vec();
             let mut sealed = encrypted.sealed.to_vec();
-            self.security.unseal(&mut signature, &mut sealed)?;
+            security.unseal(&mut signature, &mut sealed)?;
             sealed.truncate(encrypted.plain_length);
             envelope.append(&mut sealed);
         }
@@ -1685,9 +1724,8 @@ mod tests {
         drop(server);
         assert!(connecting.await.unwrap().is_err());
 
-        let security = HttpSecurity::new(&credentials, connector.0.spn()).unwrap();
         let stream = Box::new(tokio::io::empty());
-        let client = WinRmClient::new(stream, security, "http", connector.0, "root\\cimv2");
+        let client = WinRmClient::new(stream, "http", connector.0, "root\\cimv2");
         assert_eq!(client.endpoint(), "http://server:5985/other");
         assert_eq!(client.settings.locale, "fr-CA");
     }
@@ -1730,9 +1768,8 @@ mod tests {
                 "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n<a/>",
             ));
             let credentials = Credentials::new("a".to_owned(), "b".to_owned());
-            let connector = Connector::new("server", HTTP_PORT, credentials.clone(), Transport::Http);
-            let security = HttpSecurity::new(&credentials, "HTTP/server".to_owned()).unwrap();
-            let mut client = WinRmClient::new(Box::new(client), security, "http", connector, "root\\cimv2");
+            let connector = Connector::new("server", HTTP_PORT, credentials, Transport::Http);
+            let mut client = WinRmClient::new(Box::new(client), "http", connector, "root\\cimv2");
             client.encrypt = false;
             client.set_timeout(Duration::from_millis(100));
             let envelope = format!("<e><Header><OperationTimeout>{timeout}</OperationTimeout></Header></e>");

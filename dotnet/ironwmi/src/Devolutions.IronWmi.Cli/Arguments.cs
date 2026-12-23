@@ -44,7 +44,7 @@ internal sealed class Arguments
 
         Options:
           -u, --user <user>          DOMAIN\user, user@REALM or user; none for the current user, with --sspi system
-          -p, --password <pass>      password (default: $IRONWMI_PASSWORD)
+          -p, --password <pass>      password (default: $IRONWMI_PASSWORD, which is not used without -u)
           -n, --namespace <ns>       WMI namespace (default: root\cimv2)
           -t, --transport <t>        dcom (default), winrm (HTTP, port 5985, message encryption), https (port 5986)
                                      or credssp (HTTP with CredSSP, which gives the password to the server)
@@ -133,14 +133,14 @@ internal sealed class Arguments
     /// <summary>Parses the command line, and reads the certificate files it names.</summary>
     public static Arguments Parse(IReadOnlyList<string> args, Func<string, string?> variable)
     {
-        var parsed = new Arguments { _password = variable("IRONWMI_PASSWORD") };
+        var parsed = new Arguments();
         for (var i = 0; i < args.Count; i++)
         {
             var name = args[i];
             parsed.Read(name, () => ++i < args.Count ? args[i] : throw new UsageException($"{name} needs a value"));
         }
 
-        parsed.Complete();
+        parsed.Complete(variable);
         return parsed;
     }
 
@@ -325,7 +325,7 @@ internal sealed class Arguments
         _context.Add((name, value));
     }
 
-    private void Complete()
+    private void Complete(Func<string, string?> variable)
     {
         Command = _positional.Count > 0 ? _positional[0] : throw new UsageException("no command");
         Host = _positional.Count > 1 ? _positional[1] : throw new UsageException("no host");
@@ -337,6 +337,17 @@ internal sealed class Arguments
         if (Transport == Transport.CredSsp && Backend == SecurityBackend.System)
         {
             throw new UsageException("credssp works with --sspi sspi-rs only");
+        }
+
+        // Not somebody else than whom the password is for.
+        if (_user is null && _password is not null)
+        {
+            throw new UsageException("--password needs --user");
+        }
+
+        if (_user is "")
+        {
+            throw new UsageException("--user is empty");
         }
 
         Rest = _positional[2..];
@@ -356,7 +367,8 @@ internal sealed class Arguments
         }
 
         var user = _user ?? throw new UsageException("--user is required");
-        var password = _password ?? throw new UsageException("--password or $IRONWMI_PASSWORD is required");
+        var password = _password ?? variable("IRONWMI_PASSWORD")
+            ?? throw new UsageException("--password or $IRONWMI_PASSWORD is required");
         Credential = user.Split('\\', 2) is [var domain, var name]
             ? new NetworkCredential(name, password, domain)
             : new NetworkCredential(user, password);

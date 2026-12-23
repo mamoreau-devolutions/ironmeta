@@ -50,12 +50,18 @@ impl HttpError {
     /// The SSPI of Windows failed.
     #[cfg(windows)]
     pub(crate) fn system_security(error: &system_sspi::Error) -> Self {
-        Self::with_hresult(
-            format!("SSPI of Windows: {error}"),
-            error.status().map_or(hresult::INVALID_DATA, |status| {
-                hresult::from_security_status(status.cast_unsigned())
-            }),
-        )
+        use system_sspi::Error;
+
+        let code = match (error.status(), error) {
+            (Some(status), _) => hresult::from_security_status(status.cast_unsigned()),
+            // The client's own refusals, one of them of a server that did not prove what it is: not a sign that the server has
+            // no WinRM.
+            (_, Error::IdentificationOnly | Error::NotGranted(_) | Error::NotEncrypted | Error::UnknownPackage(_)) => {
+                hresult::ACCESS_DENIED
+            }
+            _ => hresult::FAIL,
+        };
+        Self::with_hresult(format!("SSPI of Windows: {error}"), code)
     }
 
     pub fn hresult(&self) -> u32 {
@@ -195,5 +201,40 @@ fn status_hresult(status: u16) -> u32 {
         401 | 403 => hresult::ACCESS_DENIED,
         300..=599 => 0x8019_0000 | u32::from(status),
         _ => hresult::INVALID_DATA,
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_by_the_client_is_an_access_denied() {
+        use system_sspi::Error;
+
+        for error in [
+            Error::IdentificationOnly,
+            Error::NotGranted("mutual authentication"),
+            Error::NotEncrypted,
+            Error::UnknownPackage("Other".to_owned()),
+        ] {
+            assert_eq!(
+                HttpError::system_security(&error).hresult(),
+                hresult::ACCESS_DENIED,
+                "{error}"
+            );
+        }
+        assert_eq!(
+            HttpError::system_security(&Error::NotEstablished).hresult(),
+            hresult::FAIL
+        );
+        let denied = Error::Windows {
+            function: "InitializeSecurityContextW",
+            status: 0x8009_030C_u32.cast_signed(),
+        };
+        assert_eq!(
+            HttpError::system_security(&denied).hresult(),
+            hresult::from_security_status(0x8009_030C)
+        );
     }
 }

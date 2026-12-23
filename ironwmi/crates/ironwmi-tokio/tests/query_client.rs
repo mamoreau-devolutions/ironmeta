@@ -385,6 +385,34 @@ fn unavailable() {
     assert!(WmiQueryClient::is_unavailable(&Error::Timeout("late".into())));
 }
 
+/// Without a server that was asked: the client refuses its own user.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_user_who_cannot_log_in_is_not_a_missing_winrm() {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ImpersonateAnonymousToken(thread: isize) -> i32;
+        fn RevertToSelf() -> i32;
+    }
+
+    // A thread of its own: nothing else runs as this user.
+    let connector = std::thread::spawn(|| {
+        // SAFETY: -2 is the current thread.
+        assert_ne!(unsafe { ImpersonateAnonymousToken(-2) }, 0);
+        let connector = WinRmConnector::http("server", Credentials::current_user());
+        // SAFETY: it has no arguments.
+        assert_ne!(unsafe { RevertToSelf() }, 0);
+        connector
+    })
+    .join()
+    .expect("connector");
+    let (stream, _server) = tokio::io::duplex(4096);
+    let stream = ironwmi_tokio::UpstreamStream::plain(stream);
+    let error = connector.connect_over(stream, "root\\cimv2").await.expect_err("nobody");
+    assert_eq!(error.hresult(), 0x8007_0005, "{error}");
+    assert!(!WmiQueryClient::is_unavailable(&error));
+}
+
 fn variable(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }

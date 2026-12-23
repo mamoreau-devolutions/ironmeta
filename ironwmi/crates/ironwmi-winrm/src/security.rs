@@ -100,6 +100,8 @@ impl HttpSecurity {
     /// A client context for the SPN `target` (`HTTP/server.example.com`), with the package and the security library of
     /// `credentials`. The current user is that of the calling thread, unless
     /// [`with_current_logon`](Credentials::with_current_logon) said before who that is.
+    ///
+    /// With the library of Windows it may block, as may every step: the logins of an account wait for each other.
     pub fn new(credentials: &Credentials, target: String) -> Result<Self> {
         let backend = credentials.checked_backend();
         let backend =
@@ -256,6 +258,9 @@ impl HttpSecurity {
     }
 
     /// One step of the exchange, with KDC requests sent by `kdc` (which may await).
+    ///
+    /// The library of Windows does not use `kdc`: it talks to the KDC itself, and blocks the thread until it answers. Where
+    /// that matters, run the step on a thread that may wait.
     pub async fn step_async(&mut self, server_token: Option<&[u8]>, kdc: &mut impl KdcSender) -> Result<Vec<u8>> {
         let mut input = self.input(server_token);
         let (context, credentials) = match &mut self.engine {
