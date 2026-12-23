@@ -15,6 +15,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../../ironwmi-tokio/tests/common/loopback.rs"]
+mod loopback;
+
 use std::sync::{Arc, Mutex};
 
 use ironwmi_proxy::{AllowAll, AuthMethod, ClientIdentity, ProxyHandler, Upstream};
@@ -23,7 +26,8 @@ use ironwmi_server::{KerberosService, Repository, ServerConfig, WinRmServer};
 use ironwmi_tokio::wsman::{Instance, Value};
 use ironwmi_tokio::{Credentials, WinRmConnector};
 use ironwmi_winrm::{AuthPackage, Target, WinRmClient};
-use tokio::net::{TcpListener, TcpStream};
+use loopback::tcp_pair;
+use tokio::net::TcpStream;
 
 const NAMESPACE: &str = "root\\cimv2";
 
@@ -175,14 +179,12 @@ impl Upstream for Recording {
 /// Kerberos and Negotiate clients through `handler`, then a ticket for another service, refused.
 async fn run(handler: ProxyHandler, host: &str, user: &str, password: &str, kdc: &str) {
     let (user, password, kdc) = (user.to_owned(), password.to_owned(), kdc.to_owned());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let serving = tokio::spawn(async move {
-        while let Ok((tcp, _)) = listener.accept().await {
-            let handler = handler.clone();
-            tokio::spawn(async move { handler.serve(tcp, None).await });
-        }
-    });
+    let connect = async || -> TokioIo<TcpStream> {
+        let (near, far) = tcp_pair().await;
+        let handler = handler.clone();
+        tokio::spawn(async move { handler.serve(far, None).await });
+        TokioIo(near)
+    };
 
     let network = ironwmi_tokio::KdcProxyConfig {
         ca_certificate: std::env::var("IRONWMI_TEST_KDC_PROXY_CA")
@@ -191,15 +193,14 @@ async fn run(handler: ProxyHandler, host: &str, user: &str, password: &str, kdc:
         ..ironwmi_tokio::KdcProxyConfig::default()
     }
     .network_client();
-    // The SPN is the proxy's name; the stream goes to its local address.
-    let target = Target::http(&format!("{host}:{}", address.port()));
+    // The SPN is the proxy's name; the stream is one to it on this machine.
+    let target = Target::http(&format!("{host}:5985"));
     for package in [AuthPackage::Kerberos, AuthPackage::Negotiate] {
         let credentials = Credentials::new(user.clone(), password.clone())
             .with_package(package)
             .with_kdc_url(kdc.clone());
-        let tcp = TokioIo(TcpStream::connect(address).await.unwrap());
         let mut kdc_client = ironwmi_winrm::Blocking(network.as_ref());
-        let mut client = WinRmClient::connect(tcp, &target, &credentials, NAMESPACE, &mut kdc_client)
+        let mut client = WinRmClient::connect(connect().await, &target, &credentials, NAMESPACE, &mut kdc_client)
             .await
             .unwrap_or_else(|e| panic!("{package:?} to the proxy: {e}"));
         let processes = client.query("SELECT * FROM Win32_Process").await.unwrap();
@@ -209,19 +210,16 @@ async fn run(handler: ProxyHandler, host: &str, user: &str, password: &str, kdc:
 
     // A ticket for another service is refused: the proxy cannot decrypt it.
     let other = Target::http(&format!(
-        "{}:{}",
-        std::env::var("IRONWMI_WINRM_SERVER").unwrap_or_default(),
-        address.port()
+        "{}:5985",
+        std::env::var("IRONWMI_WINRM_SERVER").unwrap_or_default()
     ));
     if !other.server.is_empty() {
         let credentials = Credentials::new(user, password)
             .with_package(AuthPackage::Kerberos)
             .with_kdc_url(kdc);
-        let tcp = TokioIo(TcpStream::connect(address).await.unwrap());
         let mut kdc_client = ironwmi_winrm::Blocking(network.as_ref());
-        WinRmClient::connect(tcp, &other, &credentials, NAMESPACE, &mut kdc_client)
+        WinRmClient::connect(connect().await, &other, &credentials, NAMESPACE, &mut kdc_client)
             .await
             .expect_err("a ticket for another SPN");
     }
-    serving.abort();
 }

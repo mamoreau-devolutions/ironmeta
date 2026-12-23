@@ -1,5 +1,8 @@
 //! WinRM through an HTTP proxy that has another account than the server.
 
+#[path = "common/loopback.rs"]
+mod loopback;
+
 use ironwmi_server::{Repository, ServerConfig, WinRmServer};
 use ironwmi_tokio::wsman::{Instance, Value};
 use ironwmi_tokio::{AuthPackage, Credentials, Error, HttpProxy, WinRmConnector, WmiQueryClient};
@@ -121,6 +124,7 @@ fn account(password: &str) -> Credentials {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn it_has_its_own_account() {
+    let _limit = loopback::TimeLimit::start();
     let server = server("alice", "s3cret!").await;
     let accounts = self::server("carol", PASSWORD).await;
     let mut credentials = Credentials::new("alice", "s3cret!");
@@ -186,6 +190,7 @@ async fn the_current_user_has_no_password_to_give() {
 
 #[tokio::test]
 async fn a_proxy_that_opens_no_tunnel() {
+    let _limit = loopback::TimeLimit::start();
     for (answer, hresult) in [
         ("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 4\r\n\r\ngone", 0x8019_01F6),
         ("HTTP/1.1 200 OK\r\n\r\nx", 0x8007_000D),

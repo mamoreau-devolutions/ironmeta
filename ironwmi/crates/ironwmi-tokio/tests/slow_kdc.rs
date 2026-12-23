@@ -3,6 +3,9 @@
 #![cfg(feature = "winrm")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/loopback.rs"]
+mod loopback;
+
 use std::net::TcpListener;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -50,6 +53,7 @@ async fn gives_up(
 
 #[tokio::test]
 async fn a_server() {
+    let _limit = loopback::TimeLimit::start();
     let (credentials, kdc, is_asked) = kdc();
     let (stream, _server) = tokio::io::duplex(4096);
     let login = WinRmConnector::http("server", credentials).connect_over(UpstreamStream::plain(stream), "root\\cimv2");
@@ -58,6 +62,7 @@ async fn a_server() {
 
 #[tokio::test]
 async fn an_http_proxy() {
+    let _limit = loopback::TimeLimit::start();
     let (credentials, kdc, is_asked) = kdc();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = HttpProxy::new(&listener.local_addr().unwrap().to_string()).with_credentials(credentials);

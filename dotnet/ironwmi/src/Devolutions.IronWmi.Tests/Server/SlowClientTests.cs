@@ -1,7 +1,5 @@
 using System.Diagnostics;
-using System.Net;
 using System.Net.Security;
-using System.Net.Sockets;
 using System.Text;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
@@ -59,13 +57,11 @@ public sealed class SlowClientTests : IDisposable
             IdleTimeout = WinRmServerOptions.DefaultIdleTimeout,
             TimeProvider = clock,
         });
-        using var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true, ReceiveBufferSize = 4096 };
-        await socket.ConnectAsync(IPAddress.Loopback, server.Port);
-        Stream stream = new NetworkStream(socket);
+        var stream = await server.ConnectAsync(receiveBufferSize: 4096);
         if (useTls)
         {
             var tls = new SslStream(stream, false, (_, _, _, _) => true);
-            await tls.AuthenticateAsClientAsync("localhost");
+            await tls.AuthenticateAsClientAsync("localhost").WaitAsync(Limit);
             stream = tls;
         }
 
@@ -112,7 +108,7 @@ public sealed class SlowClientTests : IDisposable
         }
 
         await stop.CancelAsync();
-        await sending;
+        await sending.WaitAsync(Limit);
         var received = answer.ToArray();
         var head = received.AsSpan().IndexOf("\r\n\r\n"u8) + 4;
         var body = received.AsSpan(head);
@@ -159,18 +155,14 @@ public sealed class SlowClientTests : IDisposable
                 RequestsPerConnection = 1,
             },
             new ScriptedService((_, _) => Task.FromResult(new string('x', 1000))));
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
         for (var i = 0; i < (isShared ? 20 : 1); i++)
         {
-            using var socket = new TcpClient();
-            await socket.ConnectAsync((IPEndPoint)listener.LocalEndpoint);
-            var accepted = (await listener.AcceptTcpClientAsync()).GetStream();
+            var (connected, accepted) = await TcpPair.ConnectAsync();
             SslStream near = isShared ? new TlsStream(accepted) : new SslStream(accepted);
-            await using var client = new SslStream(socket.GetStream(), false, (_, _, _, _) => true);
+            await using var client = new SslStream(connected, false, (_, _, _, _) => true);
             await Task.WhenAll(
                 client.AuthenticateAsClientAsync("localhost"),
-                near.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificateContext = certificate }));
+                near.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificateContext = certificate })).WaitAsync(Limit);
             var serving = server.ServeAsync(near, WinRmServerTls.Terminated);
             await client.WriteAsync(Encoding.ASCII.GetBytes(
                 $"POST /wsman HTTP/1.1\r\n{RawClient.Basic("alice", TestServer.Password)}\r\nContent-Length: 1\r\n\r\nx"));
@@ -182,17 +174,17 @@ public sealed class SlowClientTests : IDisposable
             Assert.Equal(isShared, isTold);
             Assert.EndsWith("\r\n\r\n" + new string('x', 1000), Encoding.ASCII.GetString(answer.ToArray()), StringComparison.Ordinal);
             await stop.CancelAsync();
-            await talking;
+            await talking.WaitAsync(Limit);
 
             // Then the client closes the connection, or the server does after a time.
             if (isTold)
             {
-                await reading;
+                await reading.WaitAsync(Limit);
                 await client.DisposeAsync();
             }
 
             await serving.WaitAsync(Limit);
-            await reading.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+            Assert.Same(reading, await Task.WhenAny(reading, Task.Delay(Limit)));
         }
 
         static async Task TalkAsync(SslStream client, CancellationToken cancellationToken)

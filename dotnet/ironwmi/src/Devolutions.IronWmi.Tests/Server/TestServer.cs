@@ -11,8 +11,8 @@ using Xunit;
 namespace Devolutions.IronWmi.Tests.Server;
 
 /// <summary>
-/// A <see cref="WinRmServer"/> on a free port of the loopback interface, for the clients of other processes and
-/// <see cref="ConnectAsync()"/>. Those of <see cref="Client"/> connect in memory.
+/// A <see cref="WinRmServer"/> on a free port of the loopback interface, for the clients of other processes. Those of
+/// <see cref="Client"/> connect in memory, and <see cref="ConnectAsync(int?)"/> gives a connection over TCP.
 /// </summary>
 internal sealed class TestServer : IStreamConnector, IAsyncDisposable
 {
@@ -81,11 +81,13 @@ internal sealed class TestServer : IStreamConnector, IAsyncDisposable
         }
     }
 
-    public async Task<Stream> ConnectAsync()
+    /// <summary>A connection over TCP, whose other end this server has.</summary>
+    /// <param name="receiveBufferSize">What the client takes before it reads; the system chooses by default.</param>
+    public async Task<Stream> ConnectAsync(int? receiveBufferSize = null)
     {
-        var client = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
-        await client.ConnectAsync(IPAddress.Loopback, Port);
-        return new NetworkStream(client, ownsSocket: true);
+        var (client, server) = await TcpPair.ConnectAsync(receiveBufferSize);
+        _connections.Add(ServeAsync(server));
+        return client;
     }
 
     public async ValueTask DisposeAsync()
@@ -101,6 +103,47 @@ internal sealed class TestServer : IStreamConnector, IAsyncDisposable
 
         _listener.Dispose();
         _stop.Dispose();
+    }
+}
+
+/// <summary>
+/// Connections between two sockets of a test, made again when the machine itself loses one: some do now and then, and
+/// then the side that accepts waits for ever, though the other may take itself for connected. Both ends are the test's
+/// own, so that this never hides a proxy or a server that hangs.
+/// </summary>
+internal static class TcpPair
+{
+    private const int Attempts = 4;
+
+    private static readonly TimeSpan s_limit = TimeSpan.FromSeconds(10);
+
+    /// <param name="receiveBufferSize">What the near end takes before it is read; the system chooses by default.</param>
+    /// <returns>The two ends; each stream owns its socket.</returns>
+    public static async Task<(NetworkStream Near, NetworkStream Far)> ConnectAsync(int? receiveBufferSize = null)
+    {
+        var failed = new List<Exception>();
+        while (failed.Count < Attempts)
+        {
+            using var limit = new CancellationTokenSource(s_limit);
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            var near = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            try
+            {
+                near.ReceiveBufferSize = receiveBufferSize ?? near.ReceiveBufferSize;
+                await near.ConnectAsync((IPEndPoint)listener.LocalEndpoint, limit.Token);
+                var far = await listener.AcceptSocketAsync(limit.Token);
+                far.NoDelay = true;
+                return (new NetworkStream(near, ownsSocket: true), new NetworkStream(far, ownsSocket: true));
+            }
+            catch (Exception exception) when (exception is OperationCanceledException or SocketException)
+            {
+                near.Dispose();
+                failed.Add(exception);
+            }
+        }
+
+        throw new AggregateException("no connection to this machine", failed);
     }
 }
 

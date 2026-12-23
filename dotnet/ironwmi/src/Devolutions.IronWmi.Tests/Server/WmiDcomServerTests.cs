@@ -268,7 +268,7 @@ public class WmiDcomServerTests
         await using var dcom = new DcomClient(
             "127.0.0.1", new() { Bind = new() { AuthLevel = AuthLevel.None } }, host.Port);
         var denied = await Assert.ThrowsAsync<RpcException>(
-            () => dcom.ActivateAsync(WmiId.ClsidWbemLevel1Login, WmiId.IidWbemLevel1Login));
+            () => dcom.ActivateAsync(WmiId.ClsidWbemLevel1Login, WmiId.IidWbemLevel1Login).WaitAsync(TimeSpan.FromSeconds(60)));
         Assert.Equal(RpcStatus.ErrorAccessDenied, denied.Status);
         Assert.Equal(0, host.Server.Statistics.Activations);
     }

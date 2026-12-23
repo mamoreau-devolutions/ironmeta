@@ -118,10 +118,16 @@ internal sealed class DcomHost : IStreamConnector, IAsyncDisposable
         }
     }
 
-    /// <summary>A client of the objects themselves, over TCP.</summary>
+    /// <summary>A client of the objects themselves, which connects in memory.</summary>
     public DcomClient CreateDcom() => new(
         "127.0.0.1",
-        new RpcConnectionOptions { Credential = Account, Package = SecurityPackage.Ntlm, TargetName = "host/testserver" },
+        new RpcConnectionOptions
+        {
+            Credential = Account,
+            Package = SecurityPackage.Ntlm,
+            TargetName = "host/testserver",
+            Connector = this,
+        },
         Port);
 
     public static Instance Process(string name, int id) => Instance.New("Win32_Process", "")

@@ -1,6 +1,9 @@
 //! WinRmClient against ironwmi-server on a local port: NTLM, message encryption, WS-Transfer,
 //! WS-Enumeration, methods and events, with no Windows machine.
 
+#[path = "common/loopback.rs"]
+mod loopback;
+
 use ironwmi_server::{Repository, ServerConfig, WinRmServer};
 use ironwmi_tokio::wsman::{CimError, Fault, Instance, Value};
 use ironwmi_tokio::{AuthPackage, CimStatus, Credentials, Error, WinRmClient};
@@ -667,6 +670,7 @@ async fn relay(
 /// it, and does not run the method again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_that_was_sent_is_not_sent_again() {
+    let _limit = loopback::TimeLimit::start();
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -716,6 +720,7 @@ async fn a_request_that_was_sent_is_not_sent_again() {
 /// message more or less than the client.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_with_an_unreadable_answer_is_replaced() {
+    let _limit = loopback::TimeLimit::start();
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 

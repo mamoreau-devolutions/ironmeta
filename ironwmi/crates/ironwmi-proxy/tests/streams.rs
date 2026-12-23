@@ -4,6 +4,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../../ironwmi-tokio/tests/common/loopback.rs"]
+mod loopback;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,7 +15,8 @@ use ironwmi_proxy::{AllowAll, ProxyHandler, UpstreamStream};
 use ironwmi_server::{Repository, ServerConfig, WinRmServer};
 use ironwmi_tokio::wsman::{Instance, Value};
 use ironwmi_tokio::{Credentials, WinRmClient, WinRmConnector};
-use tokio::net::{TcpListener, TcpStream};
+use loopback::tcp_pair;
+use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 
 const NAMESPACE: &str = "root\\cimv2";
@@ -45,30 +49,25 @@ fn handler(upstream: WinRmConnector) -> ProxyHandler {
     ProxyHandler::new(ServerConfig::with_user("alice", "proxy secret"), upstream, AllowAll)
 }
 
-async fn client(address: SocketAddr) -> WinRmClient {
-    WinRmClient::connect_ntlm(
-        &address.to_string(),
-        Credentials::new("alice".to_owned(), "proxy secret".to_owned()),
-        NAMESPACE,
-    )
-    .await
-    .expect("authenticate to the proxy")
-}
-
-/// A listener for the client side, serving each connection with `serve`.
-async fn gateway<F, Fut>(serve: F) -> SocketAddr
+/// The client side's end of a connection, whose other one `serve` gets.
+async fn gateway<F, Fut>(serve: F) -> TcpStream
 where
-    F: Fn(TcpStream) -> Fut + Send + Sync + 'static,
+    F: FnOnce(TcpStream) -> Fut,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((tcp, _)) = listener.accept().await {
-            tokio::spawn(serve(tcp));
-        }
-    });
-    address
+    let (near, far) = tcp_pair().await;
+    tokio::spawn(serve(far));
+    near
+}
+
+/// A client of the proxy, over such a connection.
+async fn client(stream: TcpStream) -> WinRmClient {
+    let credentials =
+        Credentials::new("alice".to_owned(), "proxy secret".to_owned()).with_package(ironwmi_tokio::AuthPackage::Ntlm);
+    WinRmConnector::http("gateway", credentials)
+        .connect_over(UpstreamStream::plain(stream), NAMESPACE)
+        .await
+        .expect("authenticate to the proxy")
 }
 
 /// A connection to `server` that the test can cut, as a gateway's tunnel that goes down.
@@ -93,7 +92,7 @@ async fn plain_stream() {
     let server = WinRmServer::start(service(), repository()).await.unwrap();
     let target = server.address();
     let handler = handler(WinRmConnector::http(UNREACHABLE, service_credentials()));
-    let address = gateway(move |tcp| {
+    let stream = gateway(move |tcp| {
         let handler = handler.clone();
         async move {
             let upstream = TcpStream::connect(target).await.unwrap();
@@ -101,7 +100,7 @@ async fn plain_stream() {
         }
     })
     .await;
-    let mut client = client(address).await;
+    let mut client = client(stream).await;
     assert_eq!(client.query("SELECT * FROM Win32_Process").await.unwrap().len(), 2);
     let system = client.get("Win32_Process", &[("Handle", "4")]).await.unwrap();
     assert_eq!(system.text("Name"), Some("System"));
@@ -115,7 +114,7 @@ async fn lost_stream_without_dialer() {
     let target = server.address();
     let (cut_tx, cut_rx) = tokio::sync::mpsc::unbounded_channel::<JoinHandle<()>>();
     let handler = handler(WinRmConnector::http(UNREACHABLE, service_credentials()));
-    let address = gateway(move |tcp| {
+    let stream = gateway(move |tcp| {
         let (handler, cut_tx) = (handler.clone(), cut_tx.clone());
         async move {
             let (upstream, bridge) = cuttable(target).await;
@@ -125,7 +124,7 @@ async fn lost_stream_without_dialer() {
     })
     .await;
     let mut cut_rx = cut_rx;
-    let mut client = client(address).await;
+    let mut client = client(stream).await;
     assert_eq!(client.query("SELECT * FROM Win32_Process").await.unwrap().len(), 2);
     cut(cut_rx.recv().await.unwrap()).await;
     let error = client
@@ -144,7 +143,7 @@ async fn dialer() {
     let (cut_tx, mut cut_rx) = tokio::sync::mpsc::unbounded_channel::<JoinHandle<()>>();
     let handler = handler(WinRmConnector::http(UNREACHABLE, service_credentials()));
     let counter = Arc::clone(&dials);
-    let address = gateway(move |tcp| {
+    let stream = gateway(move |tcp| {
         let (handler, dials, cut_tx) = (handler.clone(), Arc::clone(&counter), cut_tx.clone());
         async move {
             let dial = move || {
@@ -160,7 +159,7 @@ async fn dialer() {
         }
     })
     .await;
-    let mut client = client(address).await;
+    let mut client = client(stream).await;
     assert_eq!(
         dials.load(Ordering::SeqCst),
         0,
@@ -242,7 +241,7 @@ async fn proxy_runs_tls_over_plain_stream() {
     let target = server.address();
     let upstream = WinRmConnector::https("winrm.test", service_credentials(), tls_config(&pki.ca));
     let handler = handler(upstream);
-    let address = gateway(move |tcp| {
+    let stream = gateway(move |tcp| {
         let handler = handler.clone();
         async move {
             let upstream = TcpStream::connect(target).await.unwrap();
@@ -250,7 +249,7 @@ async fn proxy_runs_tls_over_plain_stream() {
         }
     })
     .await;
-    let mut client = client(address).await;
+    let mut client = client(stream).await;
     assert_eq!(client.query("SELECT * FROM Win32_Process").await.unwrap().len(), 2);
     client.close().await.unwrap();
 }
@@ -266,7 +265,7 @@ async fn gateway_runs_tls() {
     let target = server.address();
     let tls = tls_config(&pki.ca);
     let handler = handler(WinRmConnector::http("winrm.test", service_credentials()));
-    let address = gateway(move |tcp| {
+    let stream = gateway(move |tcp| {
         let (handler, tls) = (handler.clone(), Arc::clone(&tls));
         async move {
             let upstream = TcpStream::connect(target).await.unwrap();
@@ -288,7 +287,7 @@ async fn gateway_runs_tls() {
         }
     })
     .await;
-    let mut client = client(address).await;
+    let mut client = client(stream).await;
     assert_eq!(client.query("SELECT * FROM Win32_Process").await.unwrap().len(), 2);
     client.close().await.unwrap();
 }
@@ -314,7 +313,7 @@ async fn dialing_to_windows() {
     };
     let dials = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&dials);
-    let address = gateway(move |tcp| {
+    let stream = gateway(move |tcp| {
         let connector = WinRmConnector::http(&server, credentials.clone());
         let target = target.clone();
         let dials = Arc::clone(&counted);
@@ -338,10 +337,7 @@ async fn dialing_to_windows() {
         "gateway",
         Credentials::new("alice".to_owned(), "proxy secret".to_owned()),
     )
-    .connect_over(
-        UpstreamStream::plain(TcpStream::connect(address).await.unwrap()),
-        NAMESPACE,
-    )
+    .connect_over(UpstreamStream::plain(stream), NAMESPACE)
     .await
     .expect("authenticate to the proxy");
     let os = client

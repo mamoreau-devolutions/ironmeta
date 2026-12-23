@@ -3,6 +3,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../../ironwmi-tokio/tests/common/loopback.rs"]
+mod loopback;
+
 use ironwmi_proxy::{Decision, ProxyHandler};
 use ironwmi_server::compat::{FuturesIo, TokioIo};
 use ironwmi_server::{Repository, ServerConfig, WinRmServer};
@@ -11,7 +14,7 @@ use ironwmi_tokio::wsman::{Instance, Value};
 use ironwmi_tokio::{Credentials, WinRmConnector};
 use ironwmi_winrm::websocket;
 use ironwmi_winrm::{AuthPackage, NoKdc, Target, WinRmClient};
-use tokio::net::{TcpListener, TcpStream};
+use loopback::tcp_pair;
 
 const NAMESPACE: &str = "root\\cimv2";
 
@@ -41,25 +44,18 @@ async fn websocket_client_through_the_proxy() {
     let handler = ProxyHandler::new(ServerConfig::with_user("alice", "proxy secret"), upstream, policy);
 
     // The gateway side: accept the WebSocket, hand its byte stream to the proxy.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let (tcp, accepted) = tcp_pair().await;
     tokio::spawn(async move {
-        while let Ok((tcp, _)) = listener.accept().await {
-            let handler = handler.clone();
-            tokio::spawn(async move {
-                let (ws, _path) = websocket::accept(TokioIo(tcp)).await.unwrap();
-                handler.serve(FuturesIo(ws), None).await
-            });
-        }
+        let (ws, _path) = websocket::accept(TokioIo(accepted)).await.unwrap();
+        handler.serve(FuturesIo(ws), None).await
     });
 
     // The browser side: a WebSocket and the runtime-agnostic client, with the proxy's account.
-    let tcp = TcpStream::connect(address).await.unwrap();
-    let ws = websocket::connect(TokioIo(tcp), &address.to_string(), "/jet/fwd/tcp/1?token=t")
+    let ws = websocket::connect(TokioIo(tcp), "gateway:7171", "/jet/fwd/tcp/1?token=t")
         .await
         .unwrap();
     let credentials = Credentials::new("alice".to_owned(), "proxy secret".to_owned()).with_package(AuthPackage::Ntlm);
-    let target = Target::http(&address.to_string());
+    let target = Target::http("gateway:7171");
     let mut client = WinRmClient::connect(ws, &target, &credentials, NAMESPACE, &mut NoKdc)
         .await
         .expect("authenticate to the proxy over the WebSocket");

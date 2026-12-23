@@ -275,7 +275,11 @@ mod tests {
         request.extend_from_slice(&body);
         tcp.write_all(&request).await.unwrap();
         let mut response = Vec::new();
-        tcp.read_to_end(&mut response).await.unwrap();
+        // A machine may lose the connection to the KDC.
+        tokio::time::timeout(Duration::from_secs(60), tcp.read_to_end(&mut response))
+            .await
+            .expect("an answer in time")
+            .unwrap();
         assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
         assert!(response.ends_with(&wrap_message(b"\0\0\0\x05world")));
         assert_eq!(proxy.requests(), 1);

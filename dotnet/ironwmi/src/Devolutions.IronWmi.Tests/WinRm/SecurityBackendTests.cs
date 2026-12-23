@@ -192,7 +192,8 @@ public sealed class SecurityBackendTests : IDisposable
                 KdcUrl = new Uri($"tcp://127.0.0.1:{((IPEndPoint)kdc.LocalEndpoint).Port}"),
             },
             stop.Token);
-        using var question = await kdc.AcceptSocketAsync();
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        using var question = await kdc.AcceptSocketAsync(limit.Token);
         Assert.False(connecting.IsCompleted);
         await stop.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connecting);

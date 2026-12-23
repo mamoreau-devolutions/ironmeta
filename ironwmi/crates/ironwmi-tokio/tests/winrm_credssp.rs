@@ -2,6 +2,9 @@
 
 #![expect(clippy::unwrap_used, reason = "test code")]
 
+#[path = "common/loopback.rs"]
+mod loopback;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -67,6 +70,7 @@ async fn relay(server: std::net::SocketAddr, alters: Arc<AtomicBool>) -> std::ne
 /// The length of a part is not protected: a response that does not have the one it says was altered.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_altered_length_is_refused() {
+    let _limit = loopback::TimeLimit::start();
     let mut repository = Repository::new();
     repository.add(
         NAMESPACE,
