@@ -14,7 +14,7 @@ use ironssh_async::{
     ChannelEvent, Client, Config, Credentials, FileAttributes, HostKeyPolicy, NoNetwork, OpenFlags, SftpClient,
     StatusCode,
 };
-use ironssh_connector::{ChannelId, ServerConfig, ServerConnector, ServerEvent};
+use ironssh_connector::{ChannelId, ConnectorError, ServerConfig, ServerConnector, ServerEvent};
 use ironssh_sftp::{Hello, PacketReader, Request, Response, packet_type};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf};
 use tokio::sync::mpsc;
@@ -52,7 +52,16 @@ where
             }
             match stream.read(&mut buf).await {
                 Ok(0) | Err(_) => return,
-                Ok(n) => server.receive(&buf[..n]).expect("the client keeps to the protocol"),
+                Ok(n) => match server.receive(&buf[..n]) {
+                    Err(ConnectorError::Disconnected { .. }) => {
+                        // What came right before the goodbye.
+                        while let Some(event) = server.poll_event() {
+                            handler(&mut server, event);
+                        }
+                        return;
+                    }
+                    result => result.expect("the client keeps to the protocol"),
+                },
             }
         }
     });
@@ -238,6 +247,63 @@ async fn handles_of_calls_given_up_are_closed() {
     assert!(matches!(next(&mut requests).await, Request::Readdir { .. }));
     let handle = b"directory".to_vec();
     assert_eq!(next(&mut requests).await, Request::Close { handle });
+}
+
+/// The `close` of a file that was given up while it waited for another call to end sent nothing, and nothing else closed
+/// the file.
+#[tokio::test]
+async fn a_close_given_up_closes_the_file_all_the_same() {
+    use futures_util::FutureExt as _;
+
+    let (sftp, mut requests) = sftp(|request| match request {
+        Request::Open { .. } => (Response::Handle(b"file".to_vec()), 0, Duration::ZERO),
+        Request::Stat { .. } => (Response::Attrs(FileAttributes::default()), 0, Duration::ZERO),
+        _ => (status(StatusCode::OK), 0, Duration::ZERO),
+    })
+    .await;
+    let file = sftp.open("/f", OpenFlags::READ).await.unwrap();
+    {
+        let mut stat = core::pin::pin!(sftp.stat("/"));
+        assert!(stat.as_mut().now_or_never().is_none());
+        assert!(file.close().now_or_never().is_none());
+        stat.await.unwrap();
+    }
+    sftp.stat("/").await.unwrap();
+    assert!(matches!(next(&mut requests).await, Request::Open { .. }));
+    assert!(matches!(next(&mut requests).await, Request::Stat { .. }));
+    let handle = b"file".to_vec();
+    assert_eq!(next(&mut requests).await, Request::Close { handle });
+}
+
+/// What was written during a key exchange goes out once it ends: a client that disconnected meanwhile dropped it.
+#[tokio::test]
+async fn a_disconnect_during_a_key_exchange_keeps_what_was_written() {
+    use futures_util::FutureExt as _;
+
+    for disconnects in [true, false] {
+        let (report, mut reports) = mpsc::unbounded_channel();
+        let client = connect(move |_, event| {
+            if let ServerEvent::Data { data, .. } = event {
+                let _ = report.send(data);
+            }
+            Duration::ZERO
+        })
+        .await;
+        let channel = client.open_direct_tcpip("echo", 7, ("127.0.0.1", 1)).await.unwrap();
+        // The connection takes all of them before it reads the server's answer to the first.
+        assert!(client.rekey().now_or_never().is_none());
+        assert!(channel.write(b"last words").now_or_never().is_none());
+        if disconnects {
+            assert!(client.disconnect().now_or_never().is_none());
+        } else {
+            drop(channel);
+            drop(client);
+        }
+        let received = tokio::time::timeout(Duration::from_secs(60), reports.recv())
+            .await
+            .unwrap();
+        assert_eq!(received.as_deref(), Some(&b"last words"[..]), "{disconnects}");
+    }
 }
 
 /// Round 18 bug: when the call that closes dropped files was given up, only the first of them was closed.

@@ -397,22 +397,11 @@ where
         let up = async {
             if let Some(up) = &mut relay.up {
                 up.out.extend(up.connector.take_output());
-                // The same for the last data of the client. The server's own data is credited, though it goes nowhere: one
-                // that waits to write may not read.
+                // The same for the last data of the client.
                 let server = &mut up.connector;
                 let mut listening = ended && !relay.server_left;
                 let receive = |data: &[u8], out: &mut Vec<u8>| {
-                    listening = listening && out.len() < MAX_UNREAD && server.receive(data).is_ok();
-                    while let Some(event) = server.poll_event().filter(|_| listening) {
-                        if let Event::ChannelData { channel, data } | Event::ChannelExtendedData { channel, data, .. } =
-                            event
-                        {
-                            listening = server.consume(channel, data.len()).is_ok();
-                        }
-                    }
-                    if listening {
-                        out.extend(server.take_output());
-                    }
+                    listening = listening && out.len() < MAX_UNREAD && crate::driver::receive_last(server, data, out);
                     listening && server.awaits_server()
                 };
                 crate::driver::write_last(&mut up.reader, &mut up.writer, &mut up.out, &moved, receive).await;

@@ -579,12 +579,11 @@ impl SftpFile {
 
     /// Closes the file and waits for the server's answer.
     pub async fn close(mut self) -> Result<()> {
+        let mut session = self.client.session().await?;
+        // Not before: given up while another call has the session, the drop leaves the handle for the next one to close.
         self.closed = true;
-        self.client
-            .call_status(Request::Close {
-                handle: core::mem::take(&mut self.handle),
-            })
-            .await
+        let handle = core::mem::take(&mut self.handle);
+        expect_ok(session.call(&Request::Close { handle }).await?)
     }
 }
 

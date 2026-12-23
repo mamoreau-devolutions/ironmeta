@@ -579,25 +579,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 let _ = reply.send(self.connector.rekey().map_err(Into::into));
             }
             Command::Disconnect { reply } => {
-                let _ = reply.send(
-                    self.connector
-                        .disconnect("disconnected by the client")
-                        .map_err(Into::into),
-                );
+                let _ = reply.send(Ok(()));
                 return false;
             }
         }
         true
     }
 
-    /// Waits for a command, received bytes, or progress writing the pending output.
+    /// Waits for a command, if there are more to take, received bytes, or progress writing the pending output.
     fn poll_step(
         &mut self,
         cx: &mut Context<'_>,
-        commands: &mut mpsc::UnboundedReceiver<Command>,
+        commands: Option<&mut mpsc::UnboundedReceiver<Command>>,
         buf: &mut [u8],
     ) -> Poll<Result<Step>> {
-        if let Poll::Ready(command) = commands.poll_next_unpin(cx) {
+        if let Some(commands) = commands
+            && let Poll::Ready(command) = commands.poll_next_unpin(cx)
+        {
             return Poll::Ready(Ok(Step::Command(command)));
         }
         if self.control < MAX_UNREAD_ANSWERS
@@ -794,6 +792,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         } = self;
         let mut buf = vec![0u8; 64 * 1024];
         let mut ignored_banners = Vec::new();
+        // Disconnected by the client, or every handle is gone.
+        let mut leaving = false;
         let result = loop {
             driver.dispatch(&mut ignored_banners);
             driver.release_writes();
@@ -802,19 +802,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             if let Some(e) = driver.failure.take() {
                 break Err(e);
             }
-            match poll_fn(|cx| driver.poll_step(cx, &mut commands, &mut buf)).await {
-                Ok(Step::Command(None)) => {
-                    // Every handle is gone.
-                    let _ = driver.connector.disconnect("disconnected by the client");
-                    driver.finish().await;
-                    break Ok(());
-                }
-                Ok(Step::Command(Some(command))) => {
-                    if !driver.command(command) {
-                        driver.finish().await;
-                        break Ok(());
-                    }
-                }
+            // What was written during a key exchange goes out at its end.
+            if leaving && !driver.connector.kex_in_progress() {
+                let _ = driver.connector.disconnect("disconnected by the client");
+                driver.finish().await;
+                break Ok(());
+            }
+            match poll_fn(|cx| driver.poll_step(cx, (!leaving).then_some(&mut commands), &mut buf)).await {
+                Ok(Step::Command(command)) => leaving = !command.is_some_and(|command| driver.command(command)),
                 Ok(Step::Read(n)) => {
                     // The server is there, however many answers it still owes.
                     driver.keepalives_unanswered = 0;
@@ -827,6 +822,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                 Err(e) => break Err(e),
             }
         };
+        let result = if leaving { Ok(()) } else { result };
         // What arrived before the end, such as the last output with a disconnect right behind it.
         driver.dispatch(&mut ignored_banners);
         let reason = match &result {

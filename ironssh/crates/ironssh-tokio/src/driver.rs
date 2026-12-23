@@ -222,13 +222,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         reason.ok().flatten().unwrap_or_else(|| error.into())
     }
 
-    /// Writes the pending output at the end of the connection, and closes the stream. What still arrives is read
-    /// and dropped, as the server may write before it reads again; one that does neither is left after
-    /// [`LAST_WRITES`], and a slow one after [`LONGEST_LAST_WRITES`].
+    /// Writes what is queued at the end of the connection, says goodbye, and closes the stream. What waits for the end of a
+    /// key exchange, or for a window, goes out once the server does its part. What still arrives is dropped, as the server
+    /// may write before it reads again; one that does neither is left after [`LAST_WRITES`], and a slow one after
+    /// [`LONGEST_LAST_WRITES`].
     async fn finish(&mut self) {
         self.collect_output();
+        let connector = &mut self.connector;
+        let mut said_goodbye = false;
+        let receive = |data: &[u8], out: &mut Vec<u8>| {
+            if said_goodbye {
+                return false;
+            }
+            if out.len() < MAX_UNREAD_ANSWERS && receive_last(connector, data, out) && connector.awaits_server() {
+                return true;
+            }
+            said_goodbye = true;
+            let _ = connector.disconnect("disconnected by the client");
+            out.extend(connector.take_output());
+            false
+        };
         let moved = tokio::sync::Notify::new();
-        let last_writes = write_last(&mut self.reader, &mut self.writer, &mut self.out, &moved, |_, _| false);
+        let last_writes = write_last(&mut self.reader, &mut self.writer, &mut self.out, &moved, receive);
         while_moving(last_writes, &moved, LONGEST_LAST_WRITES).await;
     }
 
@@ -604,11 +619,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 let _ = reply.send(self.connector.rekey().map_err(Into::into));
             }
             Command::Disconnect { reply } => {
-                let _ = reply.send(
-                    self.connector
-                        .disconnect("disconnected by the client")
-                        .map_err(Into::into),
-                );
+                let _ = reply.send(Ok(()));
                 return false;
             }
         }
@@ -628,6 +639,21 @@ pub(crate) async fn while_moving(
         () = stalled => {}
         () = tokio::time::sleep(longest) => {}
     }
+}
+
+/// Takes what the server sends at the end of a connection, and adds the answers to `out`. Its data goes nowhere, but is credited:
+/// one that waits to write may not read. Returns whether the server can go on.
+pub(crate) fn receive_last(connector: &mut ClientConnector, data: &[u8], out: &mut Vec<u8>) -> bool {
+    let mut can_go_on = connector.receive(data).is_ok();
+    while let Some(event) = connector.poll_event().filter(|_| can_go_on) {
+        if let Event::ChannelData { channel, data } | Event::ChannelExtendedData { channel, data, .. } = event {
+            can_go_on = connector.consume(channel, data.len()).is_ok();
+        }
+    }
+    if can_go_on {
+        out.extend(connector.take_output());
+    }
+    can_go_on
 }
 
 /// Writes `out` at the end of a connection, closes the stream, and waits for the peer to close it too. What still arrives
@@ -900,7 +926,6 @@ pub(crate) async fn run<S>(
             command = commands.recv() => {
                 let Some(command) = command else {
                     // Every handle is gone.
-                    let _ = driver.connector.disconnect("disconnected by the client");
                     driver.finish().await;
                     return;
                 };

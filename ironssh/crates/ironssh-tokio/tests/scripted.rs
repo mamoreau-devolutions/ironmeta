@@ -1567,6 +1567,91 @@ async fn the_end_waits_for_the_window_of_the_server() {
     }
 }
 
+/// Begins a call, and does not wait for it.
+async fn give_up(call: impl Future) {
+    let mut call = core::pin::pin!(call);
+    core::future::poll_fn(|cx| {
+        assert!(call.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+}
+
+/// What was written during a key exchange goes out once it ends: a client that disconnected meanwhile dropped it.
+#[tokio::test]
+async fn a_disconnect_during_a_key_exchange_keeps_what_was_written() {
+    for disconnects in [true, false] {
+        let (report, mut reports) = mpsc::unbounded_channel();
+        let client = connect(move |_, event| {
+            if let ServerEvent::Data { data, .. } = event {
+                let _ = report.send(data);
+            }
+            Duration::ZERO
+        })
+        .await;
+        let channel = client
+            .open_direct_tcpip("echo", 7, ([127, 0, 0, 1], 1).into())
+            .await
+            .unwrap();
+        // The connection takes all of them at once: the server has not answered the first when it gets to the last.
+        give_up(client.rekey()).await;
+        give_up(channel.write(b"last words")).await;
+        if disconnects {
+            give_up(client.disconnect()).await;
+        } else {
+            drop(channel);
+            drop(client);
+        }
+        let received = tokio::time::timeout(Duration::from_secs(60), reports.recv())
+            .await
+            .unwrap();
+        assert_eq!(received.as_deref(), Some(&b"last words"[..]), "{disconnects}");
+    }
+}
+
+/// The same for what waits for the window of the server, for as long as it goes on.
+#[tokio::test(start_paused = true)]
+async fn a_disconnect_waits_for_the_window_of_the_server() {
+    // More than a window, though not so much that the writer waits.
+    const LENGTH: usize = 1_200_000;
+    const WINDOW: usize = 1 << 20;
+
+    for opened in [true, false] {
+        let (report, mut reports) = mpsc::unbounded_channel();
+        let mut config = server_config();
+        config.auto_window_adjust = false;
+        let mut received = 0;
+        let stream = scripted(config, move |server, event| {
+            let ServerEvent::Data { channel, data } = event else {
+                return Duration::ZERO;
+            };
+            let full = received < WINDOW && received + data.len() >= WINDOW;
+            received += data.len();
+            let _ = report.send(received);
+            if full && opened {
+                // Long after the client left.
+                server.consume(channel, received).unwrap();
+                return Duration::from_secs(3);
+            }
+            Duration::ZERO
+        });
+        let client = Client::connect_stream(stream, common::injected_config()).await.unwrap();
+        let channel = client
+            .open_direct_tcpip("echo", 7, ([127, 0, 0, 1], 1).into())
+            .await
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        channel.write(&vec![b'x'; LENGTH]).await.unwrap();
+        client.disconnect().await.unwrap();
+        let mut received = 0;
+        while let Some(length) = reports.recv().await {
+            received = length;
+        }
+        assert_eq!(received, if opened { LENGTH } else { WINDOW });
+        assert_eq!(start.elapsed().as_secs(), if opened { 3 } else { 5 });
+    }
+}
+
 /// Puts something between a peer and `stream` that has a last word: once `stream` ended, it still sends something to the
 /// peer, and reports whether the peer was there to take it. A socket that closed before resets the connection instead,
 /// and drops what is still on its way to the other side.

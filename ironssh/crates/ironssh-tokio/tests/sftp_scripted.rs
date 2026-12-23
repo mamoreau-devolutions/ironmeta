@@ -121,6 +121,39 @@ async fn the_handle_of_an_open_given_up_is_closed() {
     );
 }
 
+/// The same when the answer is there already, and only the caller has not looked at it yet.
+#[tokio::test]
+async fn the_handle_of_an_open_given_up_with_its_answer_is_closed() {
+    let (stream, mut requests) = spawn(|request| match request {
+        Request::Open { .. } => Response::Handle(b"lost".to_vec()),
+        Request::Stat { .. } => Response::Attrs(FileAttributes::default()),
+        _ => status(StatusCode::OK),
+    });
+    let client = SftpClient::start_on(stream).await.expect("start");
+    {
+        let open = client.open("/f", OpenFlags::READ);
+        tokio::pin!(open);
+        core::future::poll_fn(|cx| {
+            assert!(open.as_mut().poll(cx).is_pending());
+            core::task::Poll::Ready(())
+        })
+        .await;
+        // The answers come in order.
+        client.stat("/").await.expect("stat");
+    }
+    assert!(matches!(requests.recv().await, Some(Request::Open { .. })));
+    assert!(matches!(requests.recv().await, Some(Request::Stat { .. })));
+    let next = tokio::time::timeout(Duration::from_secs(60), requests.recv())
+        .await
+        .expect("nothing closes the handle");
+    assert_eq!(
+        next,
+        Some(Request::Close {
+            handle: b"lost".to_vec()
+        })
+    );
+}
+
 /// Round 5 bug: the client never flushed, so over a buffered stream it waited for answers to requests that
 /// had not left.
 #[tokio::test]

@@ -1990,9 +1990,14 @@ impl ClientConnector {
         self.channels.get(&id.0).map_or(0, |channel| channel.pending.len())
     }
 
+    /// Whether a key exchange is under way: nothing else goes out until it ends.
+    pub fn kex_in_progress(&self) -> bool {
+        !matches!(self.kex, KexState::Idle)
+    }
+
     /// Whether something is queued until the server does its part: opens a window, or ends a key exchange.
     pub fn awaits_server(&self) -> bool {
-        !matches!(self.kex, KexState::Idle)
+        self.kex_in_progress()
             || self
                 .channels
                 .values()

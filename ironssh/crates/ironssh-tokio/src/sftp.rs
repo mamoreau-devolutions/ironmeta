@@ -252,7 +252,11 @@ impl SftpClient {
     }
 
     async fn call_handle(&self, request: Request) -> TokioResult<Vec<u8>> {
-        match self.call(request).await? {
+        let mut opening = Opening {
+            client: self,
+            receiver: self.send(request),
+        };
+        match (&mut opening.receiver).await.map_err(|_| TokioError::closed())?? {
             Response::Handle(handle) => Ok(handle),
             other => Err(unexpected(other)),
         }
@@ -418,6 +422,22 @@ impl SftpClient {
         let closed = file.close().await;
         result?;
         closed
+    }
+}
+
+/// A request for a handle. The call may be dropped with the answer on its way to it: nobody else would close the handle.
+struct Opening<'a> {
+    client: &'a SftpClient,
+    receiver: ReplyReceiver,
+}
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        // From here on the session learns that nobody takes the answer, and closes the handle itself.
+        self.receiver.close();
+        if let Ok(Ok(Response::Handle(handle))) = self.receiver.try_recv() {
+            drop(self.client.send(Request::Close { handle }));
+        }
     }
 }
 
