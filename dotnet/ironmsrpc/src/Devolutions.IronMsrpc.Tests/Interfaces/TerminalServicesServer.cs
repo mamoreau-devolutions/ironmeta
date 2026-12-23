@@ -542,9 +542,7 @@ internal sealed class TerminalServicesServer
     private RpcService ServeListeners() => new RpcService(RemoteConnectionListener.Interface)
         .Serve(RemoteConnectionListener.OpenListener, (_, name) =>
             Listeners.ContainsKey(name) ? (Open(name), 0) : (default, UnknownListener))
-
-        // As Windows does.
-        .Serve(RemoteConnectionListener.CloseListener, (_, handle) => (Close(handle).Handle, 0x8000_4001u))
+        .Serve(RemoteConnectionListener.CloseListener, (_, handle) => (Close(handle).Handle, 0x8000_4001u)) // Windows
         .Serve(RemoteConnectionListener.StopListener, (_, handle) => Listen(handle, false))
         .Serve(RemoteConnectionListener.StartListener, (_, handle) => Listen(handle, true))
         .Serve(RemoteConnectionListener.IsListening, (_, handle) =>
