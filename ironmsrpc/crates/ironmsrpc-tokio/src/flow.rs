@@ -216,7 +216,7 @@ impl ReceiveWindow {
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_sender_waits_for_room() {
         let cookie = Uuid::new(1, 2, 3, [4; 8]);
         let window = std::sync::Arc::new(SendWindow::new(cookie, 100));
@@ -252,7 +252,7 @@ mod tests {
 
     /// A sender waiting for an acknowledgment that can no longer come (the channel carrying them closed) fails at
     /// once, instead of waiting 30 s for each window before sending into a dead connection.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_closed_window_fails_its_senders() {
         let window = std::sync::Arc::new(SendWindow::new(Uuid::new(1, 2, 3, [4; 8]), 100));
         window.reserve(100).await.unwrap();

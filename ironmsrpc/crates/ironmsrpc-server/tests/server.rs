@@ -940,8 +940,9 @@ async fn streaming_pipes() {
 }
 
 /// A proxy connection that cannot be made, at any point of a virtual connection that recycles its channels (as a
-/// machine that drops connections for a while does): the calls fail or succeed, and none waits forever.
-#[tokio::test(flavor = "multi_thread")]
+/// machine that drops connections for a while does): the calls fail or succeed, and none waits forever. Everything is
+/// in memory: the time is paused, and only goes on when nothing else does.
+#[tokio::test(start_paused = true)]
 async fn rpc_over_http_recycling_with_a_failed_connection() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 

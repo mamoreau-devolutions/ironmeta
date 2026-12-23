@@ -88,7 +88,7 @@ mod tests {
     }
 
     /// A full table of abandoned channels empties by itself; it used to refuse every client from then on.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn abandoned_channels_expire() {
         let pending = Pending::default();
         let timeout = Duration::from_millis(200);
@@ -107,7 +107,7 @@ mod tests {
     }
 
     /// The expiry of a channel already paired leaves a later one with the same cookie alone.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_expiry_only_drops_its_own_channel() {
         let pending = Pending::default();
         assert!(

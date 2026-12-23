@@ -40,7 +40,7 @@ rustls-native-certs = { version = "0.8", optional = true }
 
 [dev-dependencies]
 ironmsrpc-server = { workspace = true, features = ["tokio"] }
-tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "rt-multi-thread", "macros", "test-util"] }
 tracing-subscriber = { workspace = true }
 # The in-test KDC proxy of `tests/kdc_proxy.rs`: its TLS server and test certificates.
 rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "tls12", "logging"] }
