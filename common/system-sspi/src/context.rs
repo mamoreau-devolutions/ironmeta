@@ -611,9 +611,9 @@ mod tests {
         };
         // Windows gives the same handle for the same credentials, unless it is broken: compare ours.
         let share = |a: &Context, b: &Context| Arc::ptr_eq(&a.credentials.handle, &b.credentials.handle);
-        // Cut, and without EXTENDED_SESSIONSECURITY, which Windows does not accept: one status or another.
+        // Cut, and of another type than a challenge: no policy lets Windows accept these.
         let mut other = challenge();
-        other[22] &= 0xF7;
+        other[8] = 3;
         for bad in [&challenge()[..8], &other] {
             let open = start();
             let mut failed = start();
