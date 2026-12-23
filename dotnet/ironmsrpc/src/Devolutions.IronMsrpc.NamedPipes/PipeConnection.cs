@@ -21,7 +21,10 @@ public static class PipeConnection
     /// <param name="host">The server.</param>
     /// <param name="pipe">The name of the pipe, such as <c>lsarpc</c>.</param>
     /// <param name="syntax">The interface.</param>
-    /// <param name="options">The account, and how to connect.</param>
+    /// <param name="options">
+    /// The account, and how to connect. The user of <see cref="RpcConnectionOptions.WithCapturedUser"/> is for RPC only: the
+    /// SMB session is of the current user of the calling thread.
+    /// </param>
     /// <param name="smbOptions">
     /// The settings of SMB. Its connector is that of <paramref name="options"/>, unless it has its own.
     /// </param>
@@ -35,6 +38,7 @@ public static class PipeConnection
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(options);
+        options = options.WithCapturedUser();
         smbOptions ??= new SmbClientOptions();
         var connector = smbOptions.Connector is null && options.Connector is not TcpStreamConnector
             ? new SingleConnector(options.Connector)
@@ -79,6 +83,7 @@ public static class PipeConnection
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(ipc);
+        options = options?.WithCapturedUser();
         var transport = await PipeTransport.OpenAsync(ipc, pipe, cancellationToken).ConfigureAwait(false);
         return await BindAsync(
             transport, ipc.Session.Client.ServerName, syntax, options ?? new RpcConnectionOptions(), cancellationToken)

@@ -49,6 +49,12 @@ public sealed record HttpProxyOptions
     /// </summary>
     public bool UseCurrentUser { get; init; }
 
+    /// <summary>
+    /// Who the current user of <see cref="UseCurrentUser"/> is, once <see cref="WithCapturedUser"/> found out. Nobody
+    /// disposes it, as connections may share it: its handle closes when nothing refers to it any more.
+    /// </summary>
+    public CapturedUser? CapturedUser { get; private init; }
+
     public HttpProxyAuthentication Authentication { get; init; } = HttpProxyAuthentication.Negotiate;
 
     /// <summary>The service principal name of the proxy: <c>HTTP/</c> and its host by default.</summary>
@@ -89,6 +95,15 @@ public sealed record HttpProxyOptions
     public TimeSpan RecycleTimeout { get; init; } = TimeSpan.FromSeconds(30);
 
     private bool IsHttps => Proxy.Scheme == Uri.UriSchemeHttps;
+
+    /// <summary>
+    /// With <see cref="UseCurrentUser"/>, the same for the user of the calling thread from now on, on any thread; itself
+    /// otherwise, or when this was done already. A transport does this when it connects, for the channels that it opens later.
+    /// </summary>
+    public HttpProxyOptions WithCapturedUser() =>
+        OperatingSystem.IsWindows() && UseCurrentUser && CapturedUser is null
+            ? this with { CapturedUser = CapturedUser.Capture() }
+            : this;
 
     internal void Validate()
     {
@@ -190,7 +205,7 @@ public sealed record HttpProxyOptions
         // The limit on the legs ends an exchange that never completes: NTLM takes two, and SPNEGO a few more.
         const int MaxLegs = 8;
         var scheme = Authentication == HttpProxyAuthentication.Ntlm ? "NTLM" : "Negotiate";
-        using var context = SecurityContextFactory.CreateClient(new ClientSecurityOptions
+        var client = new ClientSecurityOptions
         {
             Credential = Credential,
             UseCurrentUser = UseCurrentUser,
@@ -206,7 +221,9 @@ public sealed record HttpProxyOptions
             ChannelBinding = binding,
             Sign = false,
             Encrypt = false,
-        });
+        };
+        using var context = CapturedUser?.CreateClient(SecurityContextFactory, client)
+            ?? SecurityContextFactory.CreateClient(client);
         var token = ReadOnlyMemory<byte>.Empty;
         for (var leg = 0; leg < MaxLegs; leg++)
         {

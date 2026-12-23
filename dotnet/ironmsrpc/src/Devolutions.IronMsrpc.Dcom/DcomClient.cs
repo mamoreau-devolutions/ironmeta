@@ -35,7 +35,8 @@ public sealed class DcomClient : IAsyncDisposable
     /// <param name="options">
     /// How to connect and authenticate. Authentication is that of <see cref="BindConfig.AuthLevel"/> on every connection;
     /// servers require <see cref="AuthLevel.PacketIntegrity"/> at least to activate objects. DCOM interfaces are only spoken in
-    /// NDR20.
+    /// NDR20. With <see cref="RpcConnectionOptions.UseCurrentUser"/>, it is the user of the thread that makes this client, for
+    /// all its connections.
     /// </param>
     /// <param name="resolverPort">The port of the object resolver.</param>
     /// <param name="pingPeriod">How often to ping the objects: <see cref="DefaultPingPeriod"/> by default.</param>
@@ -49,7 +50,7 @@ public sealed class DcomClient : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(options);
         Host = host;
         ResolverPort = resolverPort;
-        _options = options with { Bind = options.Bind with { Ndr64 = false, Interfaces = [] } };
+        _options = options.WithCapturedUser() with { Bind = options.Bind with { Ndr64 = false, Interfaces = [] } };
         _pinger = new Pinger(
             ct => ConnectAsync(ResolverPort, DcomId.ObjectExporter, null, ct), pingPeriod ?? DefaultPingPeriod);
     }

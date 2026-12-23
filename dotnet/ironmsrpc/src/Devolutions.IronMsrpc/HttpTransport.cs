@@ -111,6 +111,7 @@ public sealed class HttpTransport : IRpcTransport
     {
         ArgumentNullException.ThrowIfNull(options);
         options.Validate();
+        options = options.WithCapturedUser();
         return await WithTimeoutAsync(
             token => OpenAsync(options, token),
             options.Timeout,

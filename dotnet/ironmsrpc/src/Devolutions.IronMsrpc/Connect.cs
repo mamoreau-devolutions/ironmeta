@@ -22,6 +22,12 @@ public sealed record RpcConnectionOptions
     /// </summary>
     public bool UseCurrentUser { get; init; }
 
+    /// <summary>
+    /// Who the current user of <see cref="UseCurrentUser"/> is, once <see cref="WithCapturedUser"/> found out. Nobody
+    /// disposes it, as connections may share it: its handle closes when nothing refers to it any more.
+    /// </summary>
+    public CapturedUser? CapturedUser { get; private init; }
+
     public SecurityPackage Package { get; init; } = SecurityPackage.Negotiate;
 
     /// <summary>
@@ -63,6 +69,9 @@ public sealed record RpcConnectionOptions
     /// </summary>
     public Func<string, ISecurityContext>? SecurityContextFactory { get; init; }
 
+    /// <summary>Creates the contexts without <see cref="SecurityContextFactory"/>; the tests have others.</summary>
+    internal ISecurityContextFactory Contexts { get; init; } = SspiSecurityContextFactory.Instance;
+
     /// <summary>
     /// These options for one connection: with the <see cref="ConnectedStream.Credential"/> and the
     /// <see cref="ConnectedStream.KdcUrl"/> that its connector gave, each if it did. A credential also replaces
@@ -76,6 +85,15 @@ public sealed record RpcConnectionOptions
         SecurityContextFactory = connection.Credential is null ? SecurityContextFactory : null,
     };
 
+    /// <summary>
+    /// With <see cref="UseCurrentUser"/>, the same for the user of the calling thread from now on, on any thread; itself
+    /// otherwise, or when this was done already. A connection does this when it starts, a DCOM client when it is made.
+    /// </summary>
+    public RpcConnectionOptions WithCapturedUser() =>
+        OperatingSystem.IsWindows() && UseCurrentUser && CapturedUser is null
+            ? this with { CapturedUser = CapturedUser.Capture() }
+            : this;
+
     /// <summary>A binder of <paramref name="syntax"/> for a server.</summary>
     public Binder CreateBinder(string host, SyntaxId syntax)
     {
@@ -84,7 +102,7 @@ public sealed record RpcConnectionOptions
         var context = SecurityContextFactory?.Invoke(target);
         if (context is null && (Credential is not null || UseCurrentUser) && Bind.AuthLevel != AuthLevel.None)
         {
-            context = SecurityContext.CreateClient(new ClientSecurityOptions
+            var client = new ClientSecurityOptions
             {
                 Credential = Credential,
                 UseCurrentUser = UseCurrentUser,
@@ -93,7 +111,8 @@ public sealed record RpcConnectionOptions
                 KdcUrl = KdcUrl,
                 KdcCertificateAuthorities = KdcCertificateAuthorities,
                 DceStyle = true,
-            });
+            };
+            context = CapturedUser?.CreateClient(Contexts, client) ?? Contexts.CreateClient(client);
         }
 
         try
@@ -129,6 +148,7 @@ public static class RpcConnection
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(options);
+        options = options.WithCapturedUser();
         var connected = await options.Connector.ConnectAsync(host, port, cancellationToken).ConfigureAwait(false);
         Binder binder;
         try
@@ -153,6 +173,7 @@ public static class RpcConnection
         string host, SyntaxId syntax, RpcConnectionOptions options, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(options);
+        options = options.WithCapturedUser();
         var port = await MapTcpAsync(host, syntax, options.Connector, options.EndpointObject, cancellationToken)
             .ConfigureAwait(false);
         return await ConnectAsync(host, port, syntax, options, cancellationToken).ConfigureAwait(false);
