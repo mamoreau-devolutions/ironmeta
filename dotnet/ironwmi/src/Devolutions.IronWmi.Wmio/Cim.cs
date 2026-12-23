@@ -127,7 +127,23 @@ public abstract record CimValue
     /// <summary>An embedded class or instance.</summary>
     public sealed record Object(ObjectBlock Value) : CimValue;
 
-    /// <summary>An array; every element has the base type of the array type. Equality compares the elements.</summary>
+    /// <summary>
+    /// An element without value of an array of strings, date-times, references or objects: the other types have none. A
+    /// property without value is a null reference instead. Windows refuses an object with one: its own clients send an empty
+    /// string instead.
+    /// </summary>
+    public sealed record Null : CimValue
+    {
+        private Null()
+        {
+        }
+
+        public static Null Instance { get; } = new();
+    }
+
+    /// <summary>
+    /// An array; every element has the base type of the array type, or is <see cref="Null"/>. Equality compares the elements.
+    /// </summary>
     public sealed record Array(IReadOnlyList<CimValue> Items) : CimValue
     {
         public bool Equals(Array? other) =>
@@ -136,7 +152,7 @@ public abstract record CimValue
         public override int GetHashCode() => Items.Count;
     }
 
-    /// <summary>The base type of a scalar value; <c>null</c> for an array.</summary>
+    /// <summary>The base type of a scalar value; <c>null</c> for an array or a <see cref="Null"/>.</summary>
     public CimBaseType? BaseType => this switch
     {
         Sint8 => CimBaseType.Sint8,
@@ -176,6 +192,12 @@ public abstract record CimValue
             var converted = new List<CimValue>(array.Items.Count);
             foreach (var item in array.Items)
             {
+                if (item is Null && CimType.Scalar(type.Base).IsHeapRef)
+                {
+                    converted.Add(item);
+                    continue;
+                }
+
                 if (!item.TryConform(CimType.Scalar(type.Base), out var element))
                 {
                     return false;
@@ -298,7 +320,7 @@ internal static class Cim
             for (var i = 0L; i < count; i++)
             {
                 var value = DecodeValue(CimType.Scalar(type.Base), ref items, heap, depth)
-                    ?? throw DecodeException.Unsupported(Ctx, "NULL array element");
+                    ?? CimValue.Null.Instance;
                 values.Add(value);
             }
 
@@ -361,7 +383,14 @@ internal static class Cim
             block.WriteUInt32LittleEndian(Wire.U32Field(Ctx, "ArrayCount", array.Items.Count));
             foreach (var item in array.Items)
             {
-                EncodeValue(element, item, heap, block);
+                if (item is CimValue.Null && element.IsHeapRef)
+                {
+                    block.WriteUInt32LittleEndian(Heap.NullRef);
+                }
+                else
+                {
+                    EncodeValue(element, item, heap, block);
+                }
             }
 
             heap.Patch(offset, block.WrittenSpan);
@@ -383,9 +412,9 @@ internal static class Cim
             case (CimBaseType.Real32, CimValue.Real32 v): Wire.WriteSingle(dst, v.Value); break;
             case (CimBaseType.Real64, CimValue.Real64 v): Wire.WriteDouble(dst, v.Value); break;
             case (CimBaseType.Boolean, CimValue.Boolean v): dst.WriteUInt16LittleEndian(v.Value ? (ushort)0xFFFF : (ushort)0); break;
-            case (CimBaseType.String, CimValue.String s): dst.WriteUInt32LittleEndian(heap.PushString(s.Value)); break;
-            case (CimBaseType.DateTime, CimValue.DateTime s): dst.WriteUInt32LittleEndian(heap.PushString(s.Value)); break;
-            case (CimBaseType.Reference, CimValue.Reference s): dst.WriteUInt32LittleEndian(heap.PushString(s.Value)); break;
+            case (CimBaseType.String, CimValue.String s): dst.WriteUInt32LittleEndian(heap.PushPlainString(s.Value)); break;
+            case (CimBaseType.DateTime, CimValue.DateTime s): dst.WriteUInt32LittleEndian(heap.PushPlainString(s.Value)); break;
+            case (CimBaseType.Reference, CimValue.Reference s): dst.WriteUInt32LittleEndian(heap.PushPlainString(s.Value)); break;
             case (CimBaseType.Object, CimValue.Object o):
                 var bytes = o.Value.Encode();
                 var block = new WireWriter(4 + bytes.Length);

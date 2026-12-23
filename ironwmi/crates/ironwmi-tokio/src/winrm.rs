@@ -902,7 +902,7 @@ impl WinRmClient {
                 Some(value) => core::slice::from_ref(value),
                 None => &[],
             };
-            let value = if let Some(Value::Instance(_)) = items.first() {
+            let value = if items.iter().any(|item| matches!(item, Value::Instance(_))) {
                 let mut rows = Vec::with_capacity(items.len());
                 for item in items {
                     if let Value::Instance(embedded) = item {
@@ -914,10 +914,10 @@ impl WinRmClient {
                 } else {
                     rows.pop().map(RowValue::Object)
                 }
-            } else if let Some(Value::Reference(_)) = items.first() {
-                let paths = items.iter().filter_map(|item| match item {
-                    Value::Reference(reference) => Some(CimValue::Reference(row::path_of(reference))),
-                    _ => None,
+            } else if items.iter().any(|item| matches!(item, Value::Reference(_))) {
+                let paths = items.iter().map(|item| match item {
+                    Value::Reference(reference) => CimValue::Reference(row::path_of(reference)),
+                    _ => CimValue::Null,
                 });
                 let value = if property.ty.array {
                     Some(CimValue::Array(paths.collect()))

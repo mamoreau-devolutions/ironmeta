@@ -16,7 +16,6 @@ It is a peer of the Rust code: [PORTING.md](../PORTING.md) has the rules.
 
 ## Planned scope
 
-- Null elements in arrays, and a synchronous API over DCOM
 - Methods that return a job: wait for it, with its progress, its error and cancellation
 - Hyper-V: the state of a virtual machine and its checkpoints, and instances written as CIM-XML text
 - Restart and shutdown, and the registry in its 64-bit view
@@ -102,6 +101,10 @@ await server.ServeAsync(stream, tls, channelBinding, cancellationToken);
 
 `WmiDcomProxy` does the same for DCOM. Its clients open several connections, to port 135 and to the ports that the server
 announces, so `ServeAsync` takes the port that each was for.
+
+The clients are asynchronous only. For an application whose calls block, `SynchronousWmi` in
+[the tests](src/Devolutions.IronWmi.Tests/Adapter/SynchronousWmi.cs) is a sample to start from: queries, objects and methods
+over DCOM, from any thread, also that of a window.
 
 ## Commands
 

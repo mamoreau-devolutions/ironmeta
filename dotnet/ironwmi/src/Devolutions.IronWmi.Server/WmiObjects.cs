@@ -589,7 +589,7 @@ internal sealed class WmiObjects(Repository repository, string ns)
                 var items = new List<CimValue>();
                 foreach (var item in array.Items)
                 {
-                    if (ToCim(item, CimBaseType.Object) is not { } converted)
+                    if ((item is Value.NullValue ? CimValue.Null.Instance : ToCim(item, CimBaseType.Object)) is not { } converted)
                     {
                         return null;
                     }
@@ -600,7 +600,8 @@ internal sealed class WmiObjects(Repository repository, string ns)
                 return new CimValue.Array(items);
 
             default:
-                return value.ToCim(type);
+                // Without a NULL among numbers, which the encoding cannot have.
+                return value.ToCim(type) is { } typed && typed.TryConform(type, out var conformed) ? conformed : null;
         }
     }
 }

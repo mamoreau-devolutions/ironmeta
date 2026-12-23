@@ -153,12 +153,16 @@ pub enum CimValue {
     Char16(u16),
     /// An embedded class or instance.
     Object(Box<ObjectBlock>),
-    /// An array; every element has the base type of the array type.
+    /// An array; every element has the base type of the array type, or is [`CimValue::Null`].
     Array(Vec<CimValue>),
+    /// An element without value of an array of strings, date-times, references or objects: the other types have none.
+    /// Windows refuses an object with one: its own clients send an empty string instead.
+    /// A property without value is an absent [`CimValue`] instead.
+    Null,
 }
 
 impl CimValue {
-    /// The base type of a scalar value; `None` for an array.
+    /// The base type of a scalar value; `None` for an array or a NULL element.
     pub fn base_type(&self) -> Option<CimBaseType> {
         Some(match self {
             Self::Sint8(_) => CimBaseType::Sint8,
@@ -177,7 +181,7 @@ impl CimValue {
             Self::Reference(_) => CimBaseType::Reference,
             Self::Char16(_) => CimBaseType::Char16,
             Self::Object(_) => CimBaseType::Object,
-            Self::Array(_) => return None,
+            Self::Array(_) | Self::Null => return None,
         })
     }
 
@@ -190,6 +194,10 @@ impl CimValue {
                     let mut converted = Vec::with_capacity(items.len());
                     let mut rest = items.into_iter();
                     while let Some(item) = rest.next() {
+                        if item == Self::Null && CimType::scalar(ty.base).is_heap_ref() {
+                            converted.push(item);
+                            continue;
+                        }
                         match item.conform(CimType::scalar(ty.base)) {
                             Ok(item) => converted.push(item),
                             Err(item) => {
@@ -302,9 +310,8 @@ pub(crate) fn decode_value(
         crate::budget::spend(CTX, count.saturating_mul(element_size.max(4)))?;
         let mut values = Vec::with_capacity(count);
         for _ in 0..count {
-            let value = decode_value(CimType::scalar(ty.base), &mut items, heap, depth)?
-                .ok_or_else(|| DecodeError::unsupported(CTX, "NULL array element"))?;
-            values.push(value);
+            let value = decode_value(CimType::scalar(ty.base), &mut items, heap, depth)?;
+            values.push(value.unwrap_or(CimValue::Null));
         }
         return Ok(Some(CimValue::Array(values)));
     }
@@ -367,7 +374,11 @@ pub(crate) fn encode_value(
         let mut block = WriteBuf::with_capacity(size);
         block.write_u32(ironwmi_core::u32_field(CTX, "ArrayCount", items.len())?);
         for item in items {
-            encode_value(element, item, heap, &mut block)?;
+            if *item == CimValue::Null && element.is_heap_ref() {
+                block.write_u32(NULL_REF);
+            } else {
+                encode_value(element, item, heap, &mut block)?;
+            }
         }
         heap.patch(offset, block.as_slice());
         dst.write_u32(offset);
@@ -387,7 +398,7 @@ pub(crate) fn encode_value(
         (CimBaseType::Boolean, CimValue::Boolean(v)) => dst.write_u16(if *v { 0xFFFF } else { 0 }),
         (CimBaseType::String, CimValue::String(s))
         | (CimBaseType::DateTime, CimValue::DateTime(s))
-        | (CimBaseType::Reference, CimValue::Reference(s)) => dst.write_u32(heap.push_string(s)?),
+        | (CimBaseType::Reference, CimValue::Reference(s)) => dst.write_u32(heap.push_plain_string(s)?),
         (CimBaseType::Object, CimValue::Object(object)) => {
             let bytes = ironwmi_core::encode_vec(object.as_ref())?;
             let mut block = WriteBuf::with_capacity(4 + bytes.len());
@@ -503,6 +514,39 @@ mod tests {
                 decode_value(ty, &mut ReadCursor::new(&bytes), &reader, 0).unwrap(),
                 None
             );
+        }
+    }
+
+    #[test]
+    fn values_have_no_dictionary_references() {
+        for text in ["", "key", "read"] {
+            let mut inline = WriteBuf::new();
+            let value = CimValue::String(text.into());
+            encode_value(CimBaseType::String.into(), &value, &mut HeapBuilder::new(), &mut inline).unwrap();
+            assert_eq!(inline.as_slice(), [0; 4]);
+        }
+    }
+
+    #[test]
+    fn null_elements() {
+        use CimBaseType as B;
+        let array = |item| CimValue::Array(vec![CimValue::Null, item, CimValue::Null]);
+        roundtrip(CimType::array_of(B::String), array(CimValue::String("a".into())));
+        roundtrip(
+            CimType::array_of(B::Reference),
+            array(CimValue::Reference("A=@".into())),
+        );
+        roundtrip(CimType::array_of(B::DateTime), CimValue::Array(vec![CimValue::Null]));
+        let dates = array(CimValue::String("d".into())).conform(CimType::array_of(B::DateTime));
+        assert_eq!(dates, Ok(array(CimValue::DateTime("d".into()))));
+
+        // Numbers have no NULL, and a value that is NULL is an absent one.
+        for (ty, value) in [
+            (CimType::array_of(B::Uint8), array(CimValue::Uint8(1))),
+            (B::String.into(), CimValue::Null),
+        ] {
+            assert!(encode_value(ty, &value, &mut HeapBuilder::new(), &mut WriteBuf::new()).is_err());
+            assert_eq!(value.clone().conform(ty), Err(value));
         }
     }
 

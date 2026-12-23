@@ -331,27 +331,29 @@ public sealed class WmiRow : IReadOnlyDictionary<string, object?>
 
     private static Array ToArray(IReadOnlyList<CimValue> items) => TypedArray([.. items.Select(ToObject)]);
 
-    private static Array TypedArray(object?[] values) => values switch
+    private static Array TypedArray(object?[] values) => values.FirstOrDefault(v => v is not null) switch
     {
-        [sbyte, ..] => Typed<sbyte>(values),
-        [byte, ..] => Typed<byte>(values),
-        [short, ..] => Typed<short>(values),
-        [ushort, ..] => Typed<ushort>(values),
-        [int, ..] => Typed<int>(values),
-        [uint, ..] => Typed<uint>(values),
-        [long, ..] => Typed<long>(values),
-        [ulong, ..] => Typed<ulong>(values),
-        [float, ..] => Typed<float>(values),
-        [double, ..] => Typed<double>(values),
-        [bool, ..] => Typed<bool>(values),
-        [char, ..] => Typed<char>(values),
-        [string, ..] => Typed<string>(values),
-        [DateTimeOffset, ..] => Typed<DateTimeOffset>(values),
-        [TimeSpan, ..] => Typed<TimeSpan>(values),
-        [WmiRow, ..] => Typed<WmiRow>(values),
+        sbyte => Typed<sbyte>(values),
+        byte => Typed<byte>(values),
+        short => Typed<short>(values),
+        ushort => Typed<ushort>(values),
+        int => Typed<int>(values),
+        uint => Typed<uint>(values),
+        long => Typed<long>(values),
+        ulong => Typed<ulong>(values),
+        float => Typed<float>(values),
+        double => Typed<double>(values),
+        bool => Typed<bool>(values),
+        char => Typed<char>(values),
+        string => Typed<string>(values),
+        DateTimeOffset => Typed<DateTimeOffset>(values),
+        TimeSpan => Typed<TimeSpan>(values),
+        WmiRow => Typed<WmiRow>(values),
         _ => values,
     };
 
-    /// <summary>As an array of the type, unless an item is of another: a date that is not valid, in an array of dates.</summary>
-    private static Array Typed<T>(object?[] values) => values.All(v => v is T) ? values.Cast<T>().ToArray() : values;
+    /// <summary>
+    /// As an array of the type, unless an item is of another: a date that is not valid or has no value, in an array of dates.
+    /// </summary>
+    private static Array Typed<T>(object?[] values) => values.All(v => v is T || (v is null && default(T) is null)) ? values.Cast<T>().ToArray() : values;
 }

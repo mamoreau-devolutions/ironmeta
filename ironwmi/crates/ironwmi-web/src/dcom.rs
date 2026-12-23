@@ -843,6 +843,7 @@ fn cim_to_js(value: &CimValue) -> JsValue {
             .clone()
             .into_instance()
             .map_or(JsValue::NULL, |i| instance_to_js(&i)),
+        CimValue::Null => JsValue::NULL,
         CimValue::Array(items) => items.iter().map(cim_to_js).collect::<Array>().into(),
     }
 }

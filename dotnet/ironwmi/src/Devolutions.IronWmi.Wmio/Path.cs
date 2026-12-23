@@ -283,7 +283,7 @@ public sealed class ObjectPath : IEquatable<ObjectPath>
         CimValue.Boolean b => b.Value ? "TRUE" : "FALSE",
         CimValue.Real32 v => FormatFloat(v.Value, single: true),
         CimValue.Real64 v => FormatFloat(v.Value, single: false),
-        CimValue.Object or CimValue.Array => null,
+        CimValue.Object or CimValue.Array or CimValue.Null => null,
         _ => value.AsInt64()?.ToString(CultureInfo.InvariantCulture)
             ?? value.AsUInt64()?.ToString(CultureInfo.InvariantCulture),
     };

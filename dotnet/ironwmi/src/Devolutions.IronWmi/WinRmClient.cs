@@ -195,11 +195,11 @@ public sealed class WinRmClient : IAsyncDisposable, IDisposable
                 Value.InstanceValue v => property.Type.IsArray
                     ? new[] { await EmbeddedAsync(v.Instance).ConfigureAwait(false) }
                     : await EmbeddedAsync(v.Instance).ConfigureAwait(false),
-                Value.ArrayValue v when v.Items.Count > 0 && v.Items.All(i => i is Value.InstanceValue) =>
+                Value.ArrayValue v when v.Items.Any(i => i is Value.InstanceValue) && v.Items.All(i => i is Value.InstanceValue or Value.NullValue) =>
                     await ArrayAsync(v.Items).ConfigureAwait(false),
                 Value.ReferenceValue v => PathOf(v.Reference),
-                Value.ArrayValue v when v.Items.Count > 0 && v.Items.All(i => i is Value.ReferenceValue) =>
-                    v.Items.Select(i => PathOf(((Value.ReferenceValue)i).Reference)).ToArray(),
+                Value.ArrayValue v when v.Items.Any(i => i is Value.ReferenceValue) && v.Items.All(i => i is Value.ReferenceValue or Value.NullValue) =>
+                    v.Items.Select(i => i is Value.ReferenceValue r ? PathOf(r.Reference) : null).ToArray(),
                 _ => value.ToCim(property.Type) is { } typed ? WmiRow.ToObject(typed) : null,
             }));
         }
@@ -216,12 +216,12 @@ public sealed class WinRmClient : IAsyncDisposable, IDisposable
             null,
             cancellationToken);
 
-        async Task<WmiRow[]> ArrayAsync(IReadOnlyList<Value> items)
+        async Task<WmiRow?[]> ArrayAsync(IReadOnlyList<Value> items)
         {
-            var rows = new WmiRow[items.Count];
+            var rows = new WmiRow?[items.Count];
             for (var i = 0; i < rows.Length; i++)
             {
-                rows[i] = await EmbeddedAsync(((Value.InstanceValue)items[i]).Instance).ConfigureAwait(false);
+                rows[i] = items[i] is Value.InstanceValue v ? await EmbeddedAsync(v.Instance).ConfigureAwait(false) : null;
             }
 
             return rows;

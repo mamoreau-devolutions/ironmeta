@@ -343,7 +343,7 @@ fn parse_argument(argument: &str) -> Result<(String, CimValue), String> {
 
 fn show_cim(value: Option<&CimValue>) -> String {
     match value {
-        None => "NULL".to_owned(),
+        None | Some(CimValue::Null) => "NULL".to_owned(),
         Some(CimValue::Array(items)) => {
             let items: Vec<_> = items.iter().map(|item| show_cim(Some(item))).collect();
             format!("{{{}}}", items.join(", "))

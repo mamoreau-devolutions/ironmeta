@@ -2020,10 +2020,14 @@ fn cim_value(repository: &Repository, namespace: &str, value: &Value, ty: CimTyp
         Value::Array(items) if ty.base == CimBaseType::Object => Some(CimValue::Array(
             items
                 .iter()
-                .map(|item| cim_value(repository, namespace, item, CimBaseType::Object.into()))
+                .map(|item| match item {
+                    Value::Null => Some(CimValue::Null),
+                    item => cim_value(repository, namespace, item, CimBaseType::Object.into()),
+                })
                 .collect::<Option<_>>()?,
         )),
-        other => other.to_cim(ty),
+        // Without a NULL among numbers, which the encoding cannot have.
+        other => other.to_cim(ty)?.conform(ty).ok(),
     }
 }
 

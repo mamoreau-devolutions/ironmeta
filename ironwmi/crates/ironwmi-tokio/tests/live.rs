@@ -416,10 +416,12 @@ async fn semisynchronous_calls() {
 async fn class_put_and_delete() {
     use ironwmi_tokio::connector::{PutClass, PutInstance};
     use ironwmi_tokio::wmio::{
-        CimBaseType, ClassAndMethods, ClassPart, ClassType, Property, Qualifier, QualifierFlavor,
+        CimBaseType, CimType, ClassAndMethods, ClassPart, ClassType, Property, Qualifier, QualifierFlavor,
     };
 
     let Some((server, credentials)) = target() else { return };
+    #[cfg(feature = "winrm")]
+    let winrm_credentials = credentials.clone().with_package(ironwmi_tokio::AuthPackage::Ntlm);
     let namespace = format!("IronWmiTest{}", std::process::id());
     let root = WmiClient::connect(&server, credentials.clone(), "root")
         .await
@@ -440,9 +442,10 @@ async fn class_put_and_delete() {
     let mut name = Property::new("Name", CimBaseType::String.into(), 0, 0);
     name.qualifiers.push(Qualifier::flag("key", QualifierFlavor::empty()));
     let count = Property::new("Count", CimBaseType::Uint32.into(), 1, 0);
+    let tags = Property::new("Tags", CimType::array_of(CimBaseType::String), 2, 0);
     let mut class = ClassPart {
         name: Some("IronWmi_Thing".into()),
-        properties: vec![name, count],
+        properties: vec![name, count, tags],
         ..ClassPart::default()
     };
     class.sort_properties();
@@ -464,12 +467,38 @@ async fn class_put_and_delete() {
     let mut thing = stored.spawn_instance();
     thing.set("Name", CimValue::String("a".into())).expect("Name");
     thing.set("Count", CimValue::Uint32(3)).expect("Count");
+    let array = |middle| CimValue::Array(vec![CimValue::String("a".into()), middle, CimValue::String("b".into())]);
+    thing.set("Tags", array(CimValue::Null)).expect("Tags");
+    let error = client
+        .put_instance(&PutInstance::new(thing.clone()))
+        .await
+        .expect_err("an element without value");
+    assert_eq!(error.hresult(), 0x8000_4005, "{error}");
+    // Strings of the dictionary, which is not for values.
+    thing.set("Name", CimValue::String("key".into())).expect("Name");
+    let tags = array(CimValue::String(String::new()));
+    thing.set("Tags", tags.clone()).expect("Tags");
     client
         .put_instance(&PutInstance::new(thing))
         .await
         .expect("PutInstance");
-    let read = client.get_instance("IronWmi_Thing.Name=\"a\"").await.expect("instance");
+    let read = client
+        .get_instance("IronWmi_Thing.Name=\"key\"")
+        .await
+        .expect("instance");
     assert_eq!(read.get("Count").and_then(CimValue::as_u64), Some(3));
+    assert_eq!(read.get("Tags"), Some(&tags));
+    #[cfg(feature = "winrm")]
+    {
+        let connector = ironwmi_tokio::WinRmConnector::http(&server, winrm_credentials);
+        let mut winrm = connector
+            .connect(&format!("root\\{namespace}"))
+            .await
+            .expect("connect WinRM");
+        let query = "SELECT * FROM IronWmi_Thing";
+        let rows = winrm.query_rows(query).await.expect("WinRM rows");
+        assert_eq!(rows, client.query_rows(query).await.expect("DCOM rows"));
+    }
 
     client.delete_class("IronWmi_Thing").await.expect("DeleteClass");
     let error = client.get_class("IronWmi_Thing").await.expect_err("deleted class");

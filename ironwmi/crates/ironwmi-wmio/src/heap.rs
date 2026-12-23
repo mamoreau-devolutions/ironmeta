@@ -148,6 +148,12 @@ impl HeapBuilder {
         if let Some(index) = dictionary_index(s) {
             return Ok(HIGH_BIT | index);
         }
+        self.push_plain_string(s)
+    }
+
+    /// Appends `s` as an Encoded-String, also when the dictionary has it: Windows refuses an object with a
+    /// `DictionaryReference` for a value.
+    pub(crate) fn push_plain_string(&mut self, s: &str) -> EncodeResult<u32> {
         let mut item = WriteBuf::with_capacity(crate::string::encoded_len(s));
         write_encoded_string(&mut item, s);
         self.push(item.as_slice())

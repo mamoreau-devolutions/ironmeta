@@ -52,6 +52,15 @@ fn repository() -> Repository {
         NAMESPACE,
         Instance::new("Test_Link", "").with("Id", Value::Text("empty".into())),
     );
+    repository.add(
+        NAMESPACE,
+        Instance::new("Test_Link", "")
+            .with("Id", Value::Text("holes".into()))
+            .with(
+                "Tags",
+                Value::Array(vec![Value::Null, Value::Text("key".into()), Value::Null]),
+            ),
+    );
     repository
         .add_class(
             "root\\other",
@@ -114,6 +123,8 @@ async fn both_transports_give_the_same_rows() {
     let date = snapshot.get("CreationDate").and_then(CimValue::as_date_time);
     assert_eq!(date.and_then(|d| d.timestamp()).map(|t| t.offset_minutes()), Some(-300));
     assert!(links[1].properties().any(|p| p == ("Tags", None)));
+    let tags = CimValue::Array(vec![CimValue::Null, CimValue::String("key".into()), CimValue::Null]);
+    assert_eq!(links[2].get("Tags"), Some(&tags));
 
     for client in [&mut first, &mut second] {
         let rows = client
@@ -121,7 +132,7 @@ async fn both_transports_give_the_same_rows() {
             .await
             .expect("other namespace");
         assert_eq!((rows.len(), rows[0].class_name()), (1, "Other"));
-        assert_eq!(client.query("SELECT * FROM Test_Link").await.expect("back").len(), 2);
+        assert_eq!(client.query("SELECT * FROM Test_Link").await.expect("back").len(), 3);
     }
     first.close().await.expect("close");
     second.close().await.expect("close");

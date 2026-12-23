@@ -21,7 +21,7 @@ pub enum RowValue {
     Value(CimValue),
     /// An embedded object.
     Object(Row),
-    /// An array of embedded objects.
+    /// An array of embedded objects, without the elements that have no value.
     Objects(Vec<Row>),
 }
 
@@ -91,15 +91,17 @@ pub(crate) fn from_cim(value: &CimValue, namespace: &str) -> Option<RowValue> {
             .as_instance()
             .map(|i| RowValue::Object(Row::from_dcom(i, namespace))),
         CimValue::Array(items) if items.is_empty() => None,
-        CimValue::Array(items) if matches!(items[0], CimValue::Object(_)) => Some(RowValue::Objects(
-            items
-                .iter()
-                .filter_map(|item| match item {
-                    CimValue::Object(block) => block.as_instance().map(|i| Row::from_dcom(i, namespace)),
-                    _ => None,
-                })
-                .collect(),
-        )),
+        CimValue::Array(items) if items.iter().any(|item| matches!(item, CimValue::Object(_))) => {
+            Some(RowValue::Objects(
+                items
+                    .iter()
+                    .filter_map(|item| match item {
+                        CimValue::Object(block) => block.as_instance().map(|i| Row::from_dcom(i, namespace)),
+                        _ => None,
+                    })
+                    .collect(),
+            ))
+        }
         CimValue::Array(items) => Some(RowValue::Value(CimValue::Array(
             items.iter().map(|item| scalar(item, namespace)).collect(),
         ))),

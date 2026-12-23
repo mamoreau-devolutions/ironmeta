@@ -599,7 +599,7 @@ public abstract partial record Value
     /// <summary>
     /// The value as a <see cref="CimValue"/> of type <paramref name="type"/>: text parsed by type, date-times converted
     /// to the DMTF form (<c>yyyymmddHHMMSS.mmmmmmsUUU</c>). Null for a NULL, or for text that does not parse as
-    /// <paramref name="type"/>. Embedded instances have no <see cref="CimValue"/> form without their class, and give
+    /// <paramref name="type"/>; an element of an array that is NULL is <see cref="CimValue.Null"/>. Embedded instances have no <see cref="CimValue"/> form without their class, and give
     /// null.
     /// </summary>
     public CimValue? ToCim(CimType type)
@@ -616,7 +616,7 @@ public abstract partial record Value
                         var items = new List<CimValue>(array.Items.Count);
                         foreach (var item in array.Items)
                         {
-                            if (item.ToCim(scalar) is not { } converted)
+                            if ((item is NullValue ? CimValue.Null.Instance : item.ToCim(scalar)) is not { } converted)
                             {
                                 return null;
                             }
@@ -686,7 +686,7 @@ public abstract partial record Value
                     var items = new List<CimValue>(array.Items.Count);
                     foreach (var item in array.Items)
                     {
-                        if (item.ToCimUntyped() is not { } converted)
+                        if ((item is NullValue ? CimValue.Null.Instance : item.ToCimUntyped()) is not { } converted)
                         {
                             return null;
                         }
@@ -717,6 +717,8 @@ public abstract partial record Value
         // Recursion bounded by the nesting of the CimValue, which a decoder bounds.
         switch (value)
         {
+            case CimValue.Null:
+                return Null;
             case CimValue.Array array:
                 {
                     var items = new List<Value>(array.Items.Count);

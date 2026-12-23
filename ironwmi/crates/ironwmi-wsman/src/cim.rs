@@ -193,14 +193,18 @@ impl Value {
     }
 
     /// The value as a [`CimValue`] of type `ty`: text parsed by type, date-times converted to the DMTF
-    /// form (`yyyymmddHHMMSS.mmmmmmsUUU`). `None` for a NULL, or for text that does not parse as `ty`.
+    /// form (`yyyymmddHHMMSS.mmmmmmsUUU`). `None` for a NULL, or for text that does not parse as `ty`; an element of an
+    /// array that is NULL is [`CimValue::Null`].
     /// Embedded instances have no `CimValue` form without their class, and give `None`.
     pub fn to_cim(&self, ty: CimType) -> Option<CimValue> {
         if ty.array {
             let scalar = CimType { array: false, ..ty };
             return Some(CimValue::Array(match self {
                 Self::Null => return None,
-                Self::Array(items) => items.iter().map(|v| v.to_cim(scalar)).collect::<Option<_>>()?,
+                Self::Array(items) => items
+                    .iter()
+                    .map(|v| v.element(|v| v.to_cim(scalar)))
+                    .collect::<Option<_>>()?,
                 single => vec![single.to_cim(scalar)?],
             }));
         }
@@ -236,11 +240,22 @@ impl Value {
         })
     }
 
+    /// An element of an array: NULL has a value of its own there.
+    fn element(&self, convert: impl FnOnce(&Self) -> Option<CimValue>) -> Option<CimValue> {
+        match self {
+            Self::Null => Some(CimValue::Null),
+            value => convert(value),
+        }
+    }
+
     /// The value as a [`CimValue`] without a schema: text as strings, date-times in the DMTF form.
     pub fn to_cim_untyped(&self) -> Option<CimValue> {
         match self {
             Self::Array(items) => Some(CimValue::Array(
-                items.iter().map(Self::to_cim_untyped).collect::<Option<_>>()?,
+                items
+                    .iter()
+                    .map(|v| v.element(Self::to_cim_untyped))
+                    .collect::<Option<_>>()?,
             )),
             Self::DateTime(_) => self.to_cim(CimBaseType::DateTime.into()),
             other => other.to_cim(CimBaseType::String.into()),
@@ -261,6 +276,7 @@ impl Value {
 
     fn convert(value: &CimValue, namespace: Option<&str>) -> Option<Self> {
         Some(match value {
+            CimValue::Null => Self::Null,
             CimValue::Array(items) => Self::Array(
                 items
                     .iter()

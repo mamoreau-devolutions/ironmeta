@@ -111,7 +111,7 @@ internal static class Syntax
     /// <summary>A value as the output has it.</summary>
     public static string Show(CimValue? value) => value switch
     {
-        null => "NULL",
+        null or CimValue.Null => "NULL",
         CimValue.Array array => $"{{{string.Join(", ", array.Items.Select(Show))}}}",
         CimValue.Object embedded => embedded.Value.AsInstance() is { } instance
             ? $"<instance of {instance.ClassName}>"

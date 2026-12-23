@@ -266,7 +266,7 @@ fn key_value(value: &CimValue) -> Option<String> {
         CimValue::Boolean(b) => if *b { "TRUE" } else { "FALSE" }.to_owned(),
         CimValue::Real32(v) => v.to_string(),
         CimValue::Real64(v) => v.to_string(),
-        CimValue::Object(_) | CimValue::Array(_) => return None,
+        CimValue::Object(_) | CimValue::Array(_) | CimValue::Null => return None,
         integer => integer
             .as_i64()
             .map_or_else(|| integer.as_u64().map(|n| n.to_string()), |n| Some(n.to_string()))?,

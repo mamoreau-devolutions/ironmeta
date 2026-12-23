@@ -144,6 +144,15 @@ internal sealed class HeapBuilder
             return Heap.HighBit | index;
         }
 
+        return PushPlainString(s);
+    }
+
+    /// <summary>
+    /// Appends <paramref name="s"/> as an Encoded-String, also when the dictionary has it: Windows refuses an object with a
+    /// <c>DictionaryReference</c> for a value.
+    /// </summary>
+    public uint PushPlainString(string s)
+    {
         var item = new WireWriter(EncodedString.EncodedLength(s));
         EncodedString.Write(item, s);
         return Push(item.WrittenSpan);

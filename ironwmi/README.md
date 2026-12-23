@@ -44,7 +44,6 @@ Live tests run against a Windows server when `IRONWMI_TEST_SERVER`, `IRONWMI_TES
 Next:
 
 - Signing in as the current Windows user
-- Null elements in arrays
 - Methods that return a job: wait for it, with its progress, its error and cancellation
 - Hyper-V: the state of a virtual machine and its checkpoints, and instances written as CIM-XML text
 - Restart and shutdown, and the registry in its 64-bit view

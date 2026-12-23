@@ -31,6 +31,9 @@ public class WmiQueryClientTests
             .With("Snapshot", new Value.InstanceValue(DcomHost.Process("then.exe", 7)))
             .With("Tags", Value.Text("alone")));
         repository.Add(DcomHost.Namespace, Instance.New("Test_Link", "").With("Id", Value.Text("empty")));
+        repository.Add(DcomHost.Namespace, Instance.New("Test_Link", "")
+            .With("Id", Value.Text("holes"))
+            .With("Tags", new Value.ArrayValue([Value.Null, Value.Text("key"), Value.Null])));
         return repository;
     }
 
@@ -87,6 +90,7 @@ public class WmiQueryClientTests
         Assert.Equal("then.exe", links[0].GetObject("Snapshot")!["Name"]);
         Assert.Equal(["alone"], links[0].GetArray<string>("Tags"));
         Assert.Null(links[1]["Tags"]);
+        Assert.Equal([null, "key", null], links[2].GetArray<string?>("Tags"));
         foreach (var client in new[] { first, second })
         {
             var tpm = await client.QueryAsync("SELECT * FROM Win32_Tpm", "root/cimv2/security").ToListAsync();

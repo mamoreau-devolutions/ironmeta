@@ -350,6 +350,15 @@ public class WmiClientLiveTests
             thing.Set("Value", new CimValue.Uint64(3));
             await client.PutAsync(thing);
             Assert.Equal(new CimValue.Uint64(3), (await client.GetAsync("IronWmi_Thing.Name=\"a\"")).Get("Value"));
+
+            // Strings that the dictionary has, which is not for values.
+            foreach (var text in new[] { "", "key", "read" })
+            {
+                thing.Set("Name", Text(text));
+                await client.PutAsync(thing);
+                Assert.Equal(Text(text), (await client.GetAsync($"IronWmi_Thing.Name=\"{text}\"")).Get("Name"));
+            }
+
             await client.DeleteClassAsync("IronWmi_Thing");
             await FailsAsync(WbemStatus.NotFound, () => client.GetClassAsync("IronWmi_Thing"));
         }

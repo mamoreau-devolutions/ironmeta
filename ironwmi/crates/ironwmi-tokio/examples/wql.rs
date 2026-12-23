@@ -18,7 +18,7 @@ fn env(name: &str) -> Result<String, String> {
 
 fn show(value: Option<&CimValue>) -> String {
     match value {
-        None => "NULL".to_owned(),
+        None | Some(CimValue::Null) => "NULL".to_owned(),
         Some(CimValue::Array(items)) => {
             let items: Vec<_> = items.iter().map(|item| show(Some(item))).collect();
             format!("{{{}}}", items.join(", "))

@@ -189,6 +189,52 @@ public class UnitTests
     }
 
     [Fact]
+    public void ValuesHaveNoDictionaryReferences()
+    {
+        foreach (var text in new[] { "", "key", "read" })
+        {
+            var inline = new WireWriter();
+            Cim.EncodeValue(CimBaseType.String, new CimValue.String(text), new HeapBuilder(), inline);
+            Assert.Equal(new byte[4], inline.WrittenSpan.ToArray());
+        }
+    }
+
+    [Fact]
+    public void NullElements()
+    {
+        static CimValue Of(CimValue item) => new CimValue.Array([CimValue.Null.Instance, item, CimValue.Null.Instance]);
+        foreach (var (type, value) in new (CimBaseType, CimValue)[]
+        {
+            (CimBaseType.String, Of(new CimValue.String("a"))),
+            (CimBaseType.Reference, Of(new CimValue.Reference("A=@"))),
+            (CimBaseType.DateTime, new CimValue.Array([CimValue.Null.Instance])),
+        })
+        {
+            var heap = new HeapBuilder();
+            var inline = new WireWriter();
+            Cim.EncodeValue(CimType.ArrayOf(type), value, heap, inline);
+            var cursor = new ReadCursor(inline.WrittenSpan);
+            Assert.Equal(
+                value,
+                Cim.DecodeValue(CimType.ArrayOf(type), ref cursor, new HeapReader(heap.ToArray(), new DecodeBudget()), 0));
+        }
+
+        Assert.True(Of(new CimValue.String("d")).TryConform(CimType.ArrayOf(CimBaseType.DateTime), out var dates));
+        Assert.Equal(Of(new CimValue.DateTime("d")), dates);
+
+        // Numbers have no NULL, and a value that is NULL is an absent one.
+        foreach (var (type, value) in new (CimType, CimValue)[]
+        {
+            (CimType.ArrayOf(CimBaseType.Uint8), Of(new CimValue.Uint8(1))),
+            (CimBaseType.String, CimValue.Null.Instance),
+        })
+        {
+            Assert.False(value.TryConform(type, out _));
+            Assert.Throws<EncodeException>(() => Cim.EncodeValue(type, value, new HeapBuilder(), new WireWriter()));
+        }
+    }
+
+    [Fact]
     public void OversizedArrayIsRejected()
     {
         // ArrayCount of 0x40000000 with no elements.

@@ -27,7 +27,10 @@ pub(crate) fn coerce(value: Loose, ty: CimType) -> Result<Option<CimValue>, Stri
         };
         let items = items
             .into_iter()
-            .map(|item| scalar(item, ty.base))
+            .map(|item| match item {
+                Loose::Null if CimType::scalar(ty.base).is_heap_ref() => Ok(CimValue::Null),
+                item => scalar(item, ty.base),
+            })
             .collect::<Result<Vec<_>, _>>()?;
         return Ok(Some(CimValue::Array(items)));
     }
