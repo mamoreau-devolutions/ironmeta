@@ -144,7 +144,7 @@ public sealed class CurrentUserTests
     /// Starts an operation on a thread that impersonates a user, which .NET knows nothing of: what goes on later is of the
     /// process's user.
     /// </summary>
-    private static Task<T> BeginAs<T>(SafeAccessTokenHandle user, Func<Task<T>> begin)
+    internal static Task<T> BeginAs<T>(SafeAccessTokenHandle user, Func<Task<T>> begin)
     {
         Assert.True(ImpersonateLoggedOnUser(user));
         try
@@ -158,7 +158,7 @@ public sealed class CurrentUserTests
     }
 
     /// <summary>A session with other credentials for the network, which nobody checks before they go to a server.</summary>
-    private static SafeAccessTokenHandle LogOn(NetworkCredential user)
+    internal static SafeAccessTokenHandle LogOn(NetworkCredential user)
     {
         if (!OperatingSystem.IsWindows())
         {

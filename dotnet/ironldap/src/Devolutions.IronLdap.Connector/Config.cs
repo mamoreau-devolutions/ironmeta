@@ -12,6 +12,14 @@ public sealed class LdapCredentials
     public SecurityPackage Package { get; init; } = SecurityPackage.Negotiate;
 
     /// <summary>
+    /// The security library, also for later connections: referrals, a proxy that connects again. By default, that of Windows
+    /// for the current user, and the portable one of <see cref="SecurityContextFactory"/> for an account. What the chosen one
+    /// cannot do, such as <see cref="KdcUrl"/> for that of Windows, is an error when the bind starts. A credential or a KDC
+    /// that comes with a connection is for the portable one (see <see cref="ClientSecurityOptions.For"/>).
+    /// </summary>
+    public SecurityBackend Backend { get; init; }
+
+    /// <summary>
     /// The account. Its user name may be a UPN, with an empty domain, but is never empty. Null only with
     /// <see cref="UseCurrentUser"/>.
     /// </summary>
@@ -24,7 +32,8 @@ public sealed class LdapCredentials
     public bool UseCurrentUser { get; init; }
 
     /// <summary>
-    /// The KDC (<c>tcp://dc.example.com:88</c>) or KDC proxy (<c>https://</c>), for Kerberos. Not for the current user.
+    /// The KDC (<c>tcp://dc.example.com:88</c>) or KDC proxy (<c>https://</c>), for Kerberos. Not for the current user, nor
+    /// for <see cref="SecurityBackend.System"/>.
     /// </summary>
     public Uri? KdcUrl { get; init; }
 

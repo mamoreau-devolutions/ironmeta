@@ -279,6 +279,7 @@ public sealed class Bind : IDisposable
         return factory.CreateClient(new ClientSecurityOptions
         {
             Package = package,
+            Backend = credentials.Backend,
             Credential = credentials.Credential,
             UseCurrentUser = credentials.UseCurrentUser,
             TargetName = credentials.ServicePrincipalName ?? $"ldap/{serverName}",

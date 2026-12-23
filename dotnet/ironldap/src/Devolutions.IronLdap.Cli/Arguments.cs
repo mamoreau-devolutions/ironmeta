@@ -48,6 +48,7 @@ internal sealed class Arguments
               --current-user       bind as the current Windows user, with negotiate, ntlm, kerberos, gssapi or sicily
               --auth <method>      anonymous, simple, negotiate, ntlm, kerberos, gssapi, sicily or external
                                    (default: negotiate with --user or --current-user, anonymous without)
+              --sspi <library>     the security library: auto (default), sspi-rs or system (Windows', also for --user)
               --starttls           run StartTLS on an ldap:// URL
               --insecure           accept any server certificate
               --ca <file>          trust this CA certificate (PEM or DER)
@@ -117,6 +118,7 @@ internal sealed class Arguments
     private string? _authentication;
     private bool _startTls;
     private bool _isCurrentUser;
+    private SecurityBackend _backend;
     private bool _isInsecure;
     private bool _isPlain;
     private bool _isReadOnly;
@@ -309,6 +311,9 @@ internal sealed class Arguments
                 break;
             case "--current-user":
                 _isCurrentUser = true;
+                break;
+            case "--sspi":
+                _backend = ParseBackend(name, value());
                 break;
             case "--auth":
                 _authentication = value();
@@ -553,17 +558,33 @@ internal sealed class Arguments
         return options with { AllowCleartextPassword = true };
     }
 
+    /// <summary>The names of the Rust tool.</summary>
+    private static SecurityBackend ParseBackend(string option, string value) => value.ToLowerInvariant() switch
+    {
+        "auto" => SecurityBackend.Auto,
+        "sspi-rs" => SecurityBackend.Portable,
+        "system" => SecurityBackend.System,
+        _ => throw new UsageException($"{option} is one of auto, sspi-rs, system, not {value}"),
+    };
+
     private LdapCredentials Credentials(SecurityPackage package)
     {
         if (_isCurrentUser)
         {
-            return new LdapCredentials { Package = package, Credential = null, UseCurrentUser = true };
+            return new LdapCredentials
+            {
+                Package = package,
+                Backend = _backend,
+                Credential = null,
+                UseCurrentUser = true,
+            };
         }
 
         var user = User ?? throw new UsageException($"--auth {_authentication} needs --user or --current-user");
         return new LdapCredentials
         {
             Package = package,
+            Backend = _backend,
             Credential = user.Split('\\', 2) is [var domain, var name]
                 ? new NetworkCredential(name, Password, domain)
                 : new NetworkCredential(user, Password),

@@ -41,6 +41,7 @@ internal static class CurrentUser
     public static LdapCredentials For(CapturedUser user, LdapCredentials credentials) => new()
     {
         Package = credentials.Package,
+        Backend = credentials.Backend,
         Credential = credentials.Credential,
         UseCurrentUser = credentials.UseCurrentUser,
         KdcUrl = credentials.KdcUrl,

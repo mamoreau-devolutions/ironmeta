@@ -54,6 +54,40 @@ public partial class LiveTests
         }
     }
 
+    /// <summary>An account with its password, through Windows' own security packages.</summary>
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Ntlm, SaslMechanism.GssSpnego)]
+    [InlineData(SecurityPackage.Negotiate, SaslMechanism.GssSpnego)]
+    [InlineData(SecurityPackage.Kerberos, SaslMechanism.GssSpnego)]
+    [InlineData(SecurityPackage.Kerberos, SaslMechanism.Gssapi)]
+    public async Task AccountWithTheLibraryOfWindows(SecurityPackage package, SaslMechanism mechanism)
+    {
+        var options = Options;
+        Skip.IfNot(OperatingSystem.IsWindows(), "only Windows has its library");
+        var credentials = new LdapCredentials
+        {
+            Package = package,
+            Backend = SecurityBackend.System,
+            Credential = NetworkAccount.Get() ?? new NetworkCredential(Account, Password, Domain),
+            SecurityContextFactory = new ScriptedFactory(asked =>
+            {
+                Assert.Equal(SecurityBackend.System, asked.ResolveBackend());
+                return SecurityContext.CreateClient(asked);
+            }),
+        };
+        foreach (var connection in new[] { options, StartTls, Ldaps })
+        {
+            await using var client = await LdapClient.ConnectAsync(connection with
+            {
+                Authentication = LdapAuthentication.Sasl(credentials),
+                SaslMechanism = mechanism,
+            });
+            Assert.Equal(!client.IsTls, client.HasSaslLayer);
+            await AssertIdentityAsync(client);
+            await client.ReadRootDseAsync();
+        }
+    }
+
     /// <summary>
     /// Creates a context as another user, whom Windows only knows on the network. The context keeps the credentials, so
     /// nothing after that is impersonated.

@@ -221,15 +221,17 @@ public class SecurityTests
         var kdc = new Uri("https://gateway.example.com/KdcProxy/token");
         ClientSecurityOptions? asked = null;
         var factory = new ScriptedFactory(options => ScriptedSecurityContext.Client(asked = options));
-        LdapCredentials[] own =
+        LdapCredentials[] own = [.. new[] { SecurityBackend.Auto, SecurityBackend.System }.SelectMany(Own)];
+        LdapCredentials[] Own(SecurityBackend backend) =>
         [
             new()
             {
+                Backend = backend,
                 Credential = new NetworkCredential("alice", "password"),
                 KdcUrl = new Uri("tcp://kdc"),
                 SecurityContextFactory = factory,
             },
-            new() { Credential = null, UseCurrentUser = true, SecurityContextFactory = factory },
+            new() { Backend = backend, Credential = null, UseCurrentUser = true, SecurityContextFactory = factory },
         ];
         var (stream, serverEnd) = Duplex.Create();
         using var closing = serverEnd;
@@ -245,6 +247,7 @@ public class SecurityTests
             await server.SendAsync(await server.ReceiveAsync<BindRequest>(), Refusal);
             await Assert.ThrowsAsync<LdapResultException>(() => refused.WaitAsync(ScriptedServer.Patience));
             Assert.Equal((account, kdc, false), (asked!.Credential, asked.KdcUrl, asked.UseCurrentUser));
+            Assert.Equal(SecurityBackend.Portable, asked.ResolveBackend());
         }
 
         var binding = client.BindAsync(Admin);

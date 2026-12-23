@@ -1,8 +1,10 @@
 using System.Diagnostics;
+using Devolutions.IronLdap.Cli;
 using Devolutions.IronLdap.Pdu;
 using Devolutions.IronLdap.Server;
 using Devolutions.IronLdap.Tests.Client;
 using Devolutions.IronLdap.Tests.Server;
+using Devolutions.IronMeta.Security;
 using Xunit;
 using static Devolutions.IronLdap.Tests.Cli.Commands;
 
@@ -58,6 +60,7 @@ public class CommandTests
     [InlineData("--auth external needs --cert and --key", "whoami", "ldap://localhost", "--auth", "external")]
     [InlineData("--proxy-cert and --proxy-key", "proxy", "ldap://localhost", "--proxy-cert", "x")]
     [InlineData("--inject needs the proxy's own", "proxy", "ldap://localhost", "--inject")]
+    [InlineData("auto, sspi-rs, system", "whoami", "ldap://localhost", "--sspi", "windows")]
     [InlineData("--vlv, the target", "search", "ldap://localhost", "--vlv", "0,0,x")]
     [InlineData("--page: at least 1", "search", "ldap://localhost", "--page", "0")]
     [InlineData("unknown part \"bogus\"", "search", "ldap://localhost", "--sd-flags", "owner,bogus")]
@@ -340,6 +343,35 @@ public class CommandTests
             .Where(line => line.StartsWith("dn: ", StringComparison.Ordinal))
             .Select(line => line[4..]),
     ];
+
+    [Theory]
+    [InlineData(null, SecurityBackend.Auto)]
+    [InlineData("auto", SecurityBackend.Auto)]
+    [InlineData("sspi-rs", SecurityBackend.Portable)]
+    [InlineData("SYSTEM", SecurityBackend.System)]
+    public void TheSecurityLibrary(string? name, SecurityBackend expected)
+    {
+        string[] option = name is null ? [] : ["--sspi", name];
+        foreach (var user in new[] { new[] { "-u", "alice" }, ["--current-user"] })
+        {
+            var arguments = Arguments.Parse(["whoami", "ldap://localhost", .. user, .. option], _ => "password");
+            var bind = Assert.IsType<LdapAuthentication.SaslBind>(arguments.Client.Authentication);
+            Assert.Equal(expected, bind.Credentials.Backend);
+        }
+    }
+
+    [SkippableFact]
+    public async Task BindsWithTheLibraryOfWindows()
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "only Windows has its library");
+        await using var server = Start();
+        foreach (var method in new[] { "ntlm", "negotiate", "sicily" })
+        {
+            var identity = await RunAsync(
+                ["whoami", server.Url(), "-u", @"EXAMPLE\admin", "--auth", method, "--sspi", "system"]);
+            Assert.Equal($"dn:{Admin}\n", identity.Succeeded());
+        }
+    }
 
     /// <summary>The current user is never what a missing user name means, and has no other settings.</summary>
     [Theory]

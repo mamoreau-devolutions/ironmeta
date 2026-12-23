@@ -22,7 +22,7 @@ The live tests run against a domain controller when `IRONLDAP_TEST_SERVER`, `IRO
 `IRONLDAP_TEST_PASSWORD` are set, as those of the Rust client; the user must be allowed to create users.
 
 To test binds as the current Windows user where Windows does not let the tests act as another one, start them as the test
-user (`runas /netonly`) with `IRONLDAP_TEST_CURRENT_USER=1`.
+user (`runas /netonly`) with `IRONLDAP_TEST_CURRENT_USER=1`. Those of `SecurityBackendTests`, on the test server, then run too.
 
 The interop tests run the same commands with the C# and Rust tools, on the C# and Rust servers and through both proxies, and
 compare what they print. They need the Rust programs:
@@ -62,6 +62,12 @@ await foreach (var item in client.SearchPaged(request).WithCancellation(cancella
 - `LdapCredentials.KdcCertificateAuthorities` are for the certificate of a KDC proxy that the system does not trust.
 - `LdapCredentials.UseCurrentUser` binds as the current Windows user: that of the thread that makes the call, also when the
   bind comes later on another thread, as in a followed referral or a proxy that connects again.
+- `LdapCredentials.Backend` chooses the security library at run time: `Portable` (sspi-rs, with an account and its password),
+  `System` (the SSPI of Windows, for the current user or for an account with its password), or `Auto`, the default, which is
+  Windows for the current user and portable for an account. Referrals, `DomainControllerLocator` and the connections of a
+  terminating proxy to its server keep the choice. Windows finds the KDC itself, so `System` with a `KdcUrl` is an error, as
+  is `Portable` with the current user. An account or a KDC that a connector gives with its connection is for the portable
+  library. See [Portable or Windows SSPI](../README.md#portable-or-windows-sspi).
 - TLS works while the caller impersonates a Windows user whom the thread may only identify, to whom Windows can refuse it:
   the handshake runs as the process, the certificate callback and the bind as the caller. With a client certificate, the
   handshake is the caller's too, as only they may have its key.
@@ -186,8 +192,8 @@ await proxy.ListenAsync(
 ## Command-line tool
 
 `dotnet run --project ironldap/src/Devolutions.IronLdap.Cli -- --help` lists the commands: those of the
-[Rust tool](../../ironldap/crates/ironldap-cli/README.md), with the same output. It has no `--sspi`, binds as the
-current Windows user only with `--current-user`, and `-v` only logs the messages of the proxy. `--insecure` does not concern
+[Rust tool](../../ironldap/crates/ironldap-cli/README.md), with the same output. `--sspi` takes the same
+`auto`, `sspi-rs` and `system`, but it binds as the current Windows user only with `--current-user`, and `-v` only logs the messages of the proxy. `--insecure` does not concern
 the KDC proxy, whose certificate the system or `--kdc-ca` must trust.
 
 ## BER

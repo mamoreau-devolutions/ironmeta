@@ -890,6 +890,12 @@ public sealed class LdapClient : IAsyncDisposable
     private LdapCredentials ForConnection(LdapCredentials credentials) => new()
     {
         Package = credentials.Package,
+
+        // As ClientSecurityOptions.For: only the portable library takes what comes with a connection.
+        Backend = credentials.Backend == SecurityBackend.System
+            && (_credential is not null || (_kdcUrl is not null && !credentials.UseCurrentUser))
+                ? SecurityBackend.Portable
+                : credentials.Backend,
         Credential = _credential ?? credentials.Credential,
         UseCurrentUser = credentials.UseCurrentUser && _credential is null,
         KdcUrl = _kdcUrl ?? credentials.KdcUrl,
