@@ -13,8 +13,18 @@ internal sealed class RobustOperations(TimeProvider clock)
     /// </summary>
     private const int MaxLost = 64;
 
+    /// <summary>The most numbers of requests that are over to know, of all clients. The oldest goes first.</summary>
+    private const int MaxEnded = 16 * 1024;
+
     private readonly object _gate = new();
     private readonly Dictionary<(ClientIdentity Client, string Id), RobustRequest> _requests = [];
+
+    /// <summary>
+    /// The requests that are over, for as long as an answer would be kept: a request that was on its way when its connection was
+    /// lost may come after its repetition, and even after the client has the answer. It must not run again.
+    /// </summary>
+    private readonly Dictionary<(ClientIdentity Client, string Id), long> _ended = [];
+    private readonly Queue<((ClientIdentity Client, string Id) Key, long Time)> _endings = [];
     private long _losses;
 
     /// <summary>
@@ -27,7 +37,8 @@ internal sealed class RobustOperations(TimeProvider clock)
         {
             var key = (client, operation.Id);
             var isKnown = _requests.TryGetValue(key, out var request);
-            if (isKnown && !operation.IsRepeated)
+            ForgetEnded();
+            if (!operation.IsRepeated && (isKnown || _ended.ContainsKey(key)))
             {
                 return null;
             }
@@ -111,6 +122,10 @@ internal sealed class RobustOperations(TimeProvider clock)
             if (_requests.TryGetValue(key, out var known) && known == request)
             {
                 _requests.Remove(key);
+                var now = clock.GetTimestamp();
+                _ended[key] = now;
+                _endings.Enqueue((key, now));
+                ForgetEnded();
             }
 
             request.Expiry?.Dispose();
@@ -121,6 +136,21 @@ internal sealed class RobustOperations(TimeProvider clock)
         }
 
         request.Cancel();
+    }
+
+    private void ForgetEnded()
+    {
+        while (_endings.TryPeek(out var first)
+            && (_endings.Count > MaxEnded || clock.GetElapsedTime(first.Time) > Robust.Retention))
+        {
+            _endings.Dequeue();
+
+            // A repetition that came too late ran, and ended again.
+            if (_ended.TryGetValue(first.Key, out var last) && last == first.Time)
+            {
+                _ended.Remove(first.Key);
+            }
+        }
     }
 
     private void Expire(RobustRequest request, long loss)
