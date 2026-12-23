@@ -310,7 +310,7 @@ impl fmt::Debug for Credentials {
             .field("username", &self.username)
             .field("password", &"***")
             .field("domain", &self.domain)
-            .field("kdc_url", &self.kdc_url)
+            .field("kdc_host", &self.kdc_url.as_deref().map(crate::url_host))
             .field("spn", &self.spn)
             .field("anonymous", &self.anonymous)
             .field("logon", &self.logon)
@@ -342,6 +342,11 @@ mod tests {
         assert_eq!("Required".parse::<EncryptionMode>().unwrap(), EncryptionMode::Required);
         assert_eq!("ntlm".parse::<SspiPackage>().unwrap(), SspiPackage::Ntlm);
         assert_eq!("sspi-rs".parse::<SspiBackend>().unwrap(), SspiBackend::Portable);
-        assert!(!format!("{:?}", Credentials::new("u", "secret")).contains("secret"));
+        let credentials = Credentials {
+            kdc_url: Some(String::from("https://gateway/KdcProxy/secret")),
+            ..Credentials::new("u", "secret")
+        };
+        let text = format!("{credentials:?}");
+        assert!(text.contains("gateway") && !text.contains("secret"), "{text}");
     }
 }

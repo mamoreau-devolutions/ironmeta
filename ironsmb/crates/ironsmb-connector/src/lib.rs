@@ -18,7 +18,7 @@ pub use error::{ConnectorError, ConnectorResult};
 pub use ironsmb_crypto as crypto;
 pub use ironsmb_pdu as pdu;
 pub use negotiate::{ConnectionInfo, Negotiator};
-pub use network::{AsyncNetworkClient, LocalBoxFuture, NoNetwork};
+pub use network::{AsyncNetworkClient, LocalBoxFuture, NoNetwork, url_host};
 pub use open::{DirectoryChanges, Metadata, OpenOptions, new_lease_key};
 pub use session::{SessionInfo, SessionSetup, SessionStep};
 pub use sspi;

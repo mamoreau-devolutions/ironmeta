@@ -8,7 +8,7 @@ use ironsmb_async::{
 use ironsmb_pdu::fscc::{FileAttributes, FileTime};
 use wasm_bindgen::prelude::*;
 
-use crate::network::FetchNetworkClient;
+use crate::network::{FetchNetworkClient, without_url};
 
 pub(crate) fn js_error(e: impl core::fmt::Display) -> JsValue {
     JsError::new(&e.to_string()).into()
@@ -27,7 +27,7 @@ fn unix_millis(time: FileTime) -> f64 {
 
 /// How to connect and authenticate.
 #[wasm_bindgen]
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ConnectOptions {
     server_name: Option<String>,
     username: Option<String>,
@@ -39,6 +39,18 @@ pub struct ConnectOptions {
     require_encryption: bool,
     compress: bool,
     anonymous: bool,
+}
+
+/// Without the password, and without the URL of the KDC proxy, which may have a token.
+impl core::fmt::Debug for ConnectOptions {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ConnectOptions")
+            .field("server_name", &self.server_name)
+            .field("username", &self.username)
+            .field("domain", &self.domain)
+            .field("package", &self.package)
+            .finish_non_exhaustive()
+    }
 }
 
 #[wasm_bindgen]
@@ -147,7 +159,7 @@ impl SmbSession {
     pub async fn connect(url: String, options: ConnectOptions) -> Result<SmbSession, JsValue> {
         let credentials = options.credentials_for().map_err(js_error)?;
         let server_name = options.server_name.clone().unwrap_or_else(|| String::from("localhost"));
-        let socket = WebSocket::open(&url).map_err(js_error)?;
+        let socket = WebSocket::open(&url).map_err(|e| js_error(without_url(e, &url)))?;
         let config = ClientConfig {
             encryption: if options.require_encryption {
                 EncryptionMode::Required
