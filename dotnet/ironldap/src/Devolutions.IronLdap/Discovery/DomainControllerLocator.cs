@@ -25,6 +25,13 @@ public sealed class LdapServerNotFoundException : IOException
                 + string.Join("; ", failures.Select(failure => $"{failure.Server}: {failure.Error.Message}"));
 }
 
+/// <summary>A domain controller that <see cref="DomainControllerLocator.LocateAsync"/> found.</summary>
+/// <param name="Name">Its name in DNS, to connect to.</param>
+/// <param name="Description">
+/// What it says it is: its domain, forest and site, and what it does. Nothing proves it without TLS.
+/// </param>
+public sealed record DomainController(string Name, NetlogonResponse Description);
+
 /// <summary>
 /// Finds the domain controllers of a domain through DNS (MS-ADTS 6.3.6), and connects to the first that works, in the
 /// client's site when it can.
@@ -121,6 +128,26 @@ public sealed class DomainControllerLocator
     }
 
     /// <summary>
+    /// Finds the controller that <see cref="ConnectAsync(LdapClientOptions, CancellationToken)"/> would use, without a
+    /// bind: what <c>DsGetDcName</c> does. It keeps nothing from one call to the next, so each looks again, as with
+    /// <c>DS_FORCE_REDISCOVERY</c>: a caller that keeps the answer calls this again once the controller does not answer
+    /// any more.
+    /// </summary>
+    /// <exception cref="LdapServerNotFoundException">DNS names no controller, or none works.</exception>
+    public async Task<DomainController> LocateAsync(
+        LdapClientOptions options,
+        CancellationToken cancellationToken = default)
+    {
+        Check(options);
+        var domain = options.ServerName.TrimEnd('.');
+        var controllers = await FindAsync(domain, SiteName, cancellationToken).ConfigureAwait(false);
+        var (client, name, ping) =
+            await FindUsableAsync(options, controllers, domain, cancellationToken).ConfigureAwait(false);
+        await client.DisposeAsync().ConfigureAwait(false);
+        return new DomainController(name, ping!);
+    }
+
+    /// <summary>
     /// Connects to the first of these servers that works, in this order, and binds as the options say. They need not be
     /// domain controllers unless <see cref="Required"/> asks something of them.
     /// </summary>
@@ -183,11 +210,39 @@ public sealed class DomainControllerLocator
         ? code == ResultCode.Busy || code == ResultCode.Unavailable
         : error is IOException or SocketException or TimeoutException;
 
+    private async Task<LdapClient> ConnectAsync(
+        LdapClientOptions options,
+        IReadOnlyList<string> servers,
+        string? domain,
+        CancellationToken cancellationToken)
+    {
+        var (client, _, _) = await FindUsableAsync(options, servers, domain, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (options.Authentication is { } authentication)
+            {
+                using var timeout = new ConnectTimeout(options.ConnectTimeout, cancellationToken);
+                await client.BindAsync(authentication, timeout).ConfigureAwait(false);
+            }
+
+            return client;
+        }
+        catch
+        {
+            await client.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
     /// <param name="options">The options.</param>
     /// <param name="servers">The servers.</param>
     /// <param name="domain">The domain they must serve; null for any server.</param>
     /// <param name="cancellationToken">Cancels the connection.</param>
-    private async Task<LdapClient> ConnectAsync(
+    /// <returns>
+    /// A connection to one of the servers, without a bind, its name, and its answer if it was asked for one: always,
+    /// with a domain.
+    /// </returns>
+    private async Task<(LdapClient Client, string Name, NetlogonResponse? Ping)> FindUsableAsync(
         LdapClientOptions options,
         IReadOnlyList<string> servers,
         string? domain,
@@ -198,6 +253,7 @@ public sealed class DomainControllerLocator
         var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var mayMove = domain is not null && SiteName is null;
         LdapClient? client = null;
+        var (name, answer) = ("", (NetlogonResponse?)null);
         try
         {
             while (left.TryDequeue(out var server))
@@ -230,7 +286,7 @@ public sealed class DomainControllerLocator
 
                 // One of the client's site, unless the first controller is, or no other works.
                 var further = client;
-                client = found;
+                (client, name, answer) = (found, server, ping);
                 if (further is not null)
                 {
                     await further.DisposeAsync().ConfigureAwait(false);
@@ -248,18 +304,9 @@ public sealed class DomainControllerLocator
                 left = new Queue<string>(await FindInSiteAsync(domain!, site, cancellationToken).ConfigureAwait(false));
             }
 
-            if (client is null)
-            {
-                throw new LdapServerNotFoundException(domain ?? options.ServerName, failures);
-            }
-
-            if (options.Authentication is { } authentication)
-            {
-                using var timeout = new ConnectTimeout(options.ConnectTimeout, cancellationToken);
-                await client.BindAsync(authentication, timeout).ConfigureAwait(false);
-            }
-
-            return client;
+            return client is null
+                ? throw new LdapServerNotFoundException(domain ?? options.ServerName, failures)
+                : (client, name, answer);
         }
         catch
         {

@@ -261,6 +261,40 @@ public class LocatorTests
         Assert.Equal("far.example.com", await HostAsync(locator));
     }
 
+    /// <summary>Where a controller is, without a bind, and again once it is gone.</summary>
+    [Fact]
+    public async Task Locate()
+    {
+        var servers = new Dictionary<string, LdapServer?>
+        {
+            ["far.example.com"] = Server(Ping("far.example.com", DomainControllerFlags.Writable)),
+            ["near.example.com"] = Server(Ping("near.example.com")),
+        };
+        await using var connector = new MemoryConnector(host => servers[host]);
+        var locator = new DomainControllerLocator
+        {
+            AttemptTimeout = Ample,
+            Resolver = new Records
+            {
+                [Service] = [Record("far.example.com"), Record("near.example.com", 1)],
+                ["_ldap._tcp.Here._sites.dc._msdcs.example.com"] = [Record("near.example.com")],
+            },
+        };
+        var options = Options with
+        {
+            Connector = connector,
+            Authentication = LdapAuthentication.Simple(TestServer.Admin, "wrong"),
+        };
+        Assert.Equal(new DomainController("near.example.com", Ping("near.example.com")), await locator.LocateAsync(options));
+
+        // Nothing is kept: it asks again.
+        servers["near.example.com"] = null;
+        Assert.Equal("far.example.com", (await locator.LocateAsync(options)).Name);
+        servers["far.example.com"] = null;
+        var error = await Assert.ThrowsAsync<LdapServerNotFoundException>(() => locator.LocateAsync(options));
+        Assert.Equal(2, error.Failures.Count);
+    }
+
     /// <summary>A controller that answered is not given up for one of the site whose certificate is refused.</summary>
     [Fact]
     public async Task ClosestSiteWithoutTrust()

@@ -175,6 +175,45 @@ public sealed class LdapClient : IAsyncDisposable
         CancellationToken cancellationToken = default) => Search(request, controls).ToResultsAsync(cancellationToken);
 
     /// <summary>
+    /// The users, computers and groups that a text may mean, for a user to choose from: see
+    /// <see cref="Principal.Request"/>. References to other servers are not followed.
+    /// </summary>
+    /// <param name="baseObject">Where to search; empty for the whole forest, on a global catalog.</param>
+    /// <param name="text">The start of a name, not empty.</param>
+    /// <param name="kinds">Which kinds to find.</param>
+    /// <param name="limit">The most to return, 0 for the server's own limit.</param>
+    /// <param name="cancellationToken">Cancels the search.</param>
+    /// <returns>
+    /// What was found, and whether there are more than the limit: a longer text finds fewer.
+    /// </returns>
+    public async Task<(IReadOnlyList<Principal> Principals, bool HasMore)> FindPrincipalsAsync(
+        string baseObject,
+        string text,
+        PrincipalKinds kinds = PrincipalKinds.All,
+        int limit = 0,
+        CancellationToken cancellationToken = default)
+    {
+        using var search = Search(Principal.Request(baseObject, text, kinds, limit));
+        var found = new List<Principal>();
+        try
+        {
+            while (await search.ReadAsync(cancellationToken).ConfigureAwait(false) is { } item)
+            {
+                if (item is SearchItem.Entry { Value: var entry } && Principal.FromEntry(entry) is { } principal)
+                {
+                    found.Add(principal);
+                }
+            }
+
+            return (found, false);
+        }
+        catch (LdapResultException e) when (e.ResultCode == ResultCode.SizeLimitExceeded)
+        {
+            return (found, true);
+        }
+    }
+
+    /// <summary>
     /// A paged search: pages of <paramref name="pageSize"/> entries, each asked for as the previous one ends.
     /// </summary>
     /// <param name="request">The search.</param>

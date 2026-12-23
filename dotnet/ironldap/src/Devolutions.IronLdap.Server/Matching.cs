@@ -22,8 +22,28 @@ internal static class Matching
             ? []
             : entry.Values(attribute);
 
+    /// <summary>
+    /// The attributes of ambiguous name resolution in the schema of Active Directory, and <c>cn</c>, as the entries here
+    /// need not have its copy, <c>name</c>. <c>legacyExchangeDN</c> is apart: it must match whole.
+    /// </summary>
+    private static readonly string[] AnrAttributes =
+    [
+        "cn",
+        "name",
+        "displayName",
+        "givenName",
+        "sn",
+        "sAMAccountName",
+        "proxyAddresses",
+        "physicalDeliveryOfficeName",
+    ];
+
     public static bool Matches(this LdapEntry entry, Filter filter) => filter switch
     {
+        Filter.Comparison anr when IsAnr(anr.Attribute) => Resolves(entry, anr.Value),
+
+        // Only the start counts.
+        Filter.Substrings anr when IsAnr(anr.Attribute) => Resolves(entry, anr.Initial ?? []),
         Filter.And and => and.Filters.All(entry.Matches),
         Filter.Or or => or.Filters.Any(entry.Matches),
         Filter.Not not => !entry.Matches(not.Inner),
@@ -78,6 +98,39 @@ internal static class Matching
             (false, true) => 1,
             _ => ValueComparer.Instance.Compare(x, y),
         };
+
+    private static bool IsAnr(string attribute) => attribute.Equals("anr", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Ambiguous name resolution (MS-ADTS 3.1.1.3.1.3.4): whether <paramref name="text"/> starts one of the names of the
+    /// entry, or is the start of its first and last names.
+    /// </summary>
+    private static bool Resolves(LdapEntry entry, ReadOnlySpan<byte> text)
+    {
+        var isExact = text.TrimStart((byte)' ').StartsWith("="u8);
+        var name = ValueComparer.ToLower((isExact ? text.TrimStart((byte)' ')[1..] : text).ToArray());
+        bool Has(string attribute, byte[] start, bool isWhole) => Visible(entry, attribute)
+            .Any(value => ValueComparer.ToLower(value).AsSpan().StartsWith(start)
+                && (!isWhole || value.Length == start.Length));
+        if (name.Length == 0)
+        {
+            return false;
+        }
+
+        var space = Array.IndexOf(name, (byte)' ');
+        if (space >= 0)
+        {
+            var (one, two) = (name[..space], name[(space + 1)..]);
+            if ((Has("givenName", one, isExact) && Has("sn", two, isExact))
+                || (Has("givenName", two, isExact) && Has("sn", one, isExact)))
+            {
+                return true;
+            }
+        }
+
+        return Has("legacyExchangeDN", name, true)
+            || AnrAttributes.Any(attribute => Has(attribute, name, isExact));
+    }
 
     /// <summary>Integers compare as numbers, other values as text.</summary>
     private static int Compare(byte[] value, byte[] assertion) =>

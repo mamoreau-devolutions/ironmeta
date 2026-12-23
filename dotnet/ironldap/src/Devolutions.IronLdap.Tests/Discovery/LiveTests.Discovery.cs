@@ -7,6 +7,7 @@ using System.Text;
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
 using Devolutions.IronLdap.Server;
+using Devolutions.IronLdap.Tests.Discovery;
 using Devolutions.IronLdap.Tests.Server;
 using Devolutions.IronMeta.Security;
 using Xunit;
@@ -47,6 +48,9 @@ public partial class LiveTests
         Assert.Contains(ping.DnsHostName, found, StringComparer.OrdinalIgnoreCase);
         Assert.NotEmpty(await locator.FindAsync(ping.DnsDomainName, ping.ClientSiteName));
         Assert.Empty(await locator.FindAsync("ironldap.invalid"));
+        var located = await locator.LocateAsync(options with { ServerName = ping.DnsDomainName });
+        Assert.Equal(located.Name, located.Description.DnsHostName, ignoreCase: true);
+        Assert.Equal(ping.DnsForestName, located.Description.DnsForestName);
         foreach (var connection in new[] { options, StartTls, Ldaps })
         {
             foreach (var authentication in new[] { Ntlm(), await KerberosAsync($"tcp://{Host}:88") })
@@ -100,7 +104,8 @@ public partial class LiveTests
     }
 
     /// <summary>
-    /// What Windows LAPS stores, but encrypted here: the schema of the domain may not have its attributes.
+    /// What Windows LAPS stores, but encrypted here, as the schema of the domain may not have its attributes: read from an
+    /// entry, then decrypted with the key of the domain controller, directly, with a KDC proxy, and through a gateway.
     /// </summary>
     [SkippableFact]
     public async Task EncryptedLapsPassword()
@@ -110,21 +115,76 @@ public partial class LiveTests
         var sid = ActiveDirectory.SidString(await SidAsync(client))!;
         var json = Encoding.Unicode.GetBytes(
             """{"n":"Administrator","t":"1d8161b41c41cde","p":"A6a3#7%eb!5"}""" + "\0");
-        var options = new DpapiNgOptions
+        DpapiNgOptions Dpapi(Uri kdc, X509Certificate2Collection? authorities = null, DpapiNgProxy? proxy = null) => new()
         {
             Server = rootDse.DnsHostName!,
             Credential = new NetworkCredential(Account, Password, rootDse.DnsDomain),
-            KdcUrl = new Uri($"tcp://{Host}:88"),
+            KdcUrl = kdc,
+            KdcCertificateAuthorities = authorities,
+            Proxy = proxy,
         };
-        var blob = await DpapiNg.ProtectAsync(json, sid, options);
+        var direct = Dpapi(new Uri($"tcp://{Host}:88"));
+        var blob = await DpapiNg.ProtectAsync(json, sid, direct);
         var value = new byte[16 + blob.Length];
         BinaryPrimitives.WriteInt32LittleEndian(value.AsSpan(8), blob.Length);
         blob.CopyTo(value, 16);
+        const string Computer = $"CN=PC,{TestServer.Base}";
+        await using var server = TestServer.Start(null, TestServer.Directory().Put(
+            Computer,
+            new PartialAttribute(LapsEncryptedPassword.AttributeName, [value])));
+        await using var reader = await server.ConnectAsync(TestServer.Simple);
 
-        var plaintext = await DpapiNg.UnprotectAsync(LapsEncryptedPassword.Decode(value).Blob, options);
-        var password = LapsPassword.ParseDecrypted(plaintext);
-        CryptographicOperations.ZeroMemory(plaintext);
-        Assert.Equal(("Administrator", "A6a3#7%eb!5"), (password.AccountName, password.Password));
+        using var certificates = new Certificates();
+        var kdcProxy = new KdcProxy(Host, 88, certificates.IssueServer("127.0.0.1"));
+        await using var kdc = new TestListener(kdcProxy.ListenAsync, (_, _) => Task.CompletedTask);
+        var kdcUrl = new Uri($"https://127.0.0.1:{kdc.Port}/KdcProxy");
+        await using var tunnel = new Tunnel();
+        foreach (var options in new[]
+        {
+            direct,
+            Dpapi(kdcUrl, [certificates.Authority]),
+            Dpapi(kdcUrl, [certificates.Authority], tunnel.Proxy),
+        })
+        {
+            var entry = await reader.ReadAsync(Computer, LapsEncryptedPassword.AttributeName);
+            var stored = entry.Attribute(LapsEncryptedPassword.AttributeName)!.FirstValue!;
+            var requests = kdcProxy.Requests;
+            var plaintext = await DpapiNg.UnprotectAsync(LapsEncryptedPassword.Decode(stored).Blob, options);
+            var password = LapsPassword.ParseDecrypted(plaintext);
+            CryptographicOperations.ZeroMemory(plaintext);
+            Assert.Equal(("Administrator", "A6a3#7%eb!5"), (password.AccountName, password.Password));
+            Assert.Equal(options != direct, kdcProxy.Requests > requests);
+        }
+
+        // The endpoint mapper, then the port of the key service.
+        Assert.Equal(2, tunnel.Ports.Count);
+        Assert.Equal(135, tunnel.Ports.First());
+        Assert.NotEqual(135, tunnel.Ports.Last());
+    }
+
+    /// <summary>A window to select a user, in one domain and in the forest.</summary>
+    [SkippableFact]
+    public async Task Principals()
+    {
+        await using var client = await LdapClient.ConnectAsync(Options with { Authentication = Ntlm() });
+        await using var catalog = await LdapClient.ConnectAsync(
+            Options with { Authentication = Ntlm(), Port = 3268 });
+        var domain = (await client.ReadRootDseAsync()).DefaultNamingContext!;
+        foreach (var (connection, root) in new[] { (client, domain), (catalog, "") })
+        {
+            // The start of the name, in another case.
+            var (users, _) = await connection.FindPrincipalsAsync(
+                root, Account[..3].ToUpperInvariant(), PrincipalKinds.User);
+            var user = users.Single(u => u.AccountName.Equals(Account, StringComparison.OrdinalIgnoreCase));
+            Assert.StartsWith("S-1-5-21-", user.Sid, StringComparison.Ordinal);
+
+            var (groups, _) = await connection.FindPrincipalsAsync(root, "=Domain Admins");
+            Assert.Equal(PrincipalKinds.SecurityGroup, Assert.Single(groups).Kind);
+            Assert.EndsWith("-512", groups[0].Sid, StringComparison.Ordinal);
+
+            var (some, hasMore) = await connection.FindPrincipalsAsync(root, "Domain", limit: 1);
+            Assert.Equal((1, true), (some.Count, hasMore));
+        }
     }
 
     /// <summary>Creates a managed account whose password the test user may read, and reads it.</summary>

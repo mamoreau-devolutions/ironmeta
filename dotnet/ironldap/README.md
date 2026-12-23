@@ -82,6 +82,8 @@ names, and an overload of `ConnectAsync` takes a list of servers instead of a do
 - DNS answers are not authenticated: only names inside the domain count. For controllers with names elsewhere, give the list.
 - `DnsSrvResolver` asks the DNS servers of the system, or its own `Servers`, through a `Connector` too (DNS over TCP). It does
   not follow the name resolution policies of Windows, such as those of some VPNs. `ISrvResolver` takes another source.
+- `LocateAsync` finds the same controller without a bind, as `DsGetDcName` does: its name and what it says of itself. Nothing
+  is cached, so each call looks again, as with `DS_FORCE_REDISCOVERY`.
 - `LdapClient.PingAsync` is the ping alone: the names of the domain and of the controller, its roles, the client's site.
   `NetlogonResponse.FindDnsDomain` gives the DNS name for a NetBIOS one.
 
@@ -96,8 +98,12 @@ certificates trusted by thumbprint. `AdapterTests` has a test for each need of t
 
 - `LapsPassword` reads `msLAPS-Password`. `LapsEncryptedPassword` gives the blob of `msLAPS-EncryptedPassword`, for
   `DpapiNg.UnprotectAsync` of `Devolutions.IronMeta.Security`; `LapsPassword.ParseDecrypted` reads the result.
-  This is tested with blobs that the tests encrypt themselves, for a real domain in the live one: no value that Windows
-  LAPS stored has been read.
+  This is tested with blobs that the tests encrypt themselves, for a real domain in the live one, which asks for the key
+  directly, with a KDC proxy, and through a tunnel like that of Devolutions Gateway: no value that Windows LAPS stored has
+  been read.
+- `LdapClient.FindPrincipalsAsync` finds the users, computers and groups that a typed name may mean, for a window to select
+  one, in a domain or, on a global catalog, in the forest. The accounts local to a computer are not in the directory: for
+  them, use MS-SAMR.
 - `ManagedPassword` reads `msDS-ManagedPassword`, the password of a group managed service account.
 - `ActiveDirectory` converts security identifiers, dates and passwords, and finds the Win32 error in a diagnostic message;
   `UserAccountControl` names the flags; `DistinguishedName` splits, escapes and compares names.
