@@ -22,7 +22,8 @@ access control beyond "bind to write" and no persistence.
 - `KdcProxy`: a KDC proxy (MS-KKDCP) over HTTP or HTTPS that forwards each `KDC-PROXY-MESSAGE` to one KDC
   over TCP, to test a client's KDC proxy path against a real KDC.
 - Search with the base, one-level and subtree scopes, every filter (substrings, ordering on integers or
-  strings, and Active Directory's `LDAP_MATCHING_RULE_BIT_AND` / `BIT_OR` extensible matches), attribute
+  strings, and Active Directory's `LDAP_MATCHING_RULE_BIT_AND` / `BIT_OR` extensible matches), ambiguous name
+  resolution (`anr`, [MS-ADTS] 3.1.1.3.1.3.4), attribute
   selection, `typesOnly`, the size limit, the paged results control, server-side sorting ([RFC 2891]),
   virtual list views over a sorted search (an offset of 0 or past the end is the last entry, as on Active
   Directory), and DirSync ([MS-ADTS] 3.1.1.3.4.1.3): the directory counts changes in update sequence numbers

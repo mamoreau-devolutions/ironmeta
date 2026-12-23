@@ -24,8 +24,69 @@ pub(crate) fn visible<'a>(entry: &'a Entry, attribute: &str) -> &'a [Vec<u8>] {
     }
 }
 
+/// The attributes of ambiguous name resolution in the schema of Active Directory, and `cn`, as the entries here need
+/// not have its copy, `name`. `legacyExchangeDN` is apart: it must match whole.
+const ANR_ATTRIBUTES: [&str; 8] = [
+    "cn",
+    "name",
+    "displayName",
+    "givenName",
+    "sn",
+    "sAMAccountName",
+    "proxyAddresses",
+    "physicalDeliveryOfficeName",
+];
+
+/// Ambiguous name resolution ([MS-ADTS] 3.1.1.3.1.3.4): whether `text` starts one of the names of the entry, or is the
+/// start of its first and last names.
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+fn resolves(entry: &Entry, text: &[u8]) -> bool {
+    let (text, is_exact) = match text.trim_ascii_start().strip_prefix(b"=") {
+        Some(name) => (name, true),
+        None => (text, false),
+    };
+    let has = |attribute: &str, start: &[u8], is_exact: bool| {
+        visible(entry, attribute).iter().any(|value| {
+            value
+                .get(..start.len())
+                .is_some_and(|v| v.eq_ignore_ascii_case(start) && (!is_exact || value.len() == start.len()))
+        })
+    };
+    if text.is_empty() {
+        return false;
+    }
+    let mut halves = text.splitn(2, |byte| *byte == b' ');
+    let is_full_name = match (halves.next(), halves.next()) {
+        (Some(one), Some(two)) => {
+            let both = |first, last| has("givenName", first, is_exact) && has("sn", last, is_exact);
+            both(one, two) || both(two, one)
+        }
+        _ => false,
+    };
+    is_full_name
+        || has("legacyExchangeDN", text, true)
+        || ANR_ATTRIBUTES.iter().any(|attribute| has(attribute, text, is_exact))
+}
+
+fn is_anr(attribute: &str) -> bool {
+    attribute.eq_ignore_ascii_case("anr")
+}
+
 pub(crate) fn matches(filter: &Filter, entry: &Entry) -> bool {
     match filter {
+        Filter::EqualityMatch(ava)
+        | Filter::ApproxMatch(ava)
+        | Filter::GreaterOrEqual(ava)
+        | Filter::LessOrEqual(ava)
+            if is_anr(&ava.attribute_desc) =>
+        {
+            resolves(entry, &ava.assertion_value)
+        }
+        // Only the start counts.
+        Filter::Substrings(substrings) if is_anr(&substrings.attr_type) => {
+            matches!(substrings.substrings.first(), Some(Substring::Initial(initial)) if resolves(entry, initial))
+        }
         Filter::And(filters) => filters.iter().all(|f| matches(f, entry)),
         Filter::Or(filters) => filters.iter().any(|f| matches(f, entry)),
         Filter::Not(filter) => !matches(filter, entry),
@@ -144,6 +205,10 @@ mod tests {
                 PartialAttribute::new("mail", ["alice@example.com"]),
                 PartialAttribute::new("userAccountControl", ["514"]),
                 PartialAttribute::new("logonCount", ["12"]),
+                PartialAttribute::new("givenName", ["Alice"]),
+                PartialAttribute::new("sn", ["van Dam"]),
+                PartialAttribute::new("legacyExchangeDN", ["/o=x/cn=al"]),
+                PartialAttribute::new("userPassword", ["secret"]),
                 PartialAttribute::new("objectSid", [[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]]),
             ],
         }
@@ -164,6 +229,13 @@ mod tests {
             "(objectClass=*)",
             "(objectSid=S-1-5-18)",
             "(objectSid:=S-1-5-18)",
+            "(anr=ALI)",
+            "(anr=al van)",
+            "(anr=van ali)",
+            "(aNR=ali*zzz)",
+            "(anr>=van)",
+            "(anr= =alice)",
+            "(anr=/o=x/cn=al)",
         ];
         let no = [
             "(cn=bob)",
@@ -174,6 +246,16 @@ mod tests {
             "(userAccountControl:1.2.840.113556.1.4.803:=3)",
             "(title=*)",
             "(cn:1.2.3:=alice)",
+            "(anr=lice)",
+            "(anr=al dam)",
+            "(anr=van Dam ali)",
+            "(anr==ali)",
+            "(anr=*ali)",
+            "(anr=*)",
+            "(anr=)",
+            "(anr=/o=x)",
+            "(anr=secret)",
+            "(anr=alice@example.com)",
         ];
         for filter in yes {
             assert!(matches(&Filter::parse(filter).unwrap(), &entry), "{filter}");

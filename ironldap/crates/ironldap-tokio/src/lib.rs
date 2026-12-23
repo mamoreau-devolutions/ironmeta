@@ -12,9 +12,9 @@ mod srv;
 mod tls;
 mod transport;
 
-pub use client::{Client, Exchange, PagedSearch, Response, Search, SearchItem};
+pub use client::{Client, Exchange, FoundPrincipals, PagedSearch, Response, Search, SearchItem};
 pub use config::{Auth, ClientCertificate, ClientConfig, KdcProxyOptions, TlsMode, TlsOptions};
-pub use discovery::DomainControllerLocator;
+pub use discovery::{DomainController, DomainControllerLocator};
 pub use error::{Error, Result};
 pub use referral::{AddressMap, FollowedSearch, ReferralFollower};
 pub use srv::{DnsResolver, Resolving, SrvResolver};

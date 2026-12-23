@@ -58,6 +58,15 @@ impl fmt::Debug for DomainControllerLocator {
     }
 }
 
+/// A domain controller that [`DomainControllerLocator::locate`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomainController {
+    /// Its name in DNS, to connect to.
+    pub name: String,
+    /// What it says it is: its domain, forest and site, and what it does. Nothing proves it without TLS.
+    pub description: NetlogonResponse,
+}
+
 /// Why a server is not used.
 enum Failure {
     /// Another may do.
@@ -115,6 +124,17 @@ impl DomainControllerLocator {
         self.connect_among(config, controllers, Some(domain)).await
     }
 
+    /// Finds the controller that [`Self::connect`] would use, without a bind: what `DsGetDcName` does. It keeps
+    /// nothing from one call to the next, so each looks again, as with `DS_FORCE_REDISCOVERY`: a caller that keeps
+    /// the answer calls this again once the controller does not answer any more.
+    pub async fn locate(&self, config: &ClientConfig) -> Result<DomainController> {
+        let domain = config.host.trim_end_matches('.');
+        let controllers = self.find(domain, self.site_name.as_deref()).await?;
+        let (_, name, ping) = self.find_usable(config, controllers, Some(domain)).await?;
+        let description = ping.ok_or_else(|| Error::Protocol(String::from("no answer to the LDAP ping")))?;
+        Ok(DomainController { name, description })
+    }
+
     /// Connects to the first of these servers that works, in this order, and binds as `config` says, with each
     /// server's name in place of its host. They need not be domain controllers unless [`Self::required`] asks
     /// something of them.
@@ -122,8 +142,24 @@ impl DomainControllerLocator {
         self.connect_among(config, servers.to_vec(), None).await
     }
 
-    /// `domain` is the one that the servers must serve, `None` for any server.
     async fn connect_among(&self, config: &ClientConfig, servers: Vec<String>, domain: Option<&str>) -> Result<Client> {
+        let (client, ..) = self.find_usable(config, servers, domain).await?;
+        if !matches!(config.auth, Auth::None) {
+            tokio::time::timeout(config.connect_timeout, client.rebind(config.auth.clone()))
+                .await
+                .map_err(|_| Error::Timeout)??;
+        }
+        Ok(client)
+    }
+
+    /// A connection to one of the servers, without a bind, its name, and its answer if it was asked for one. `domain`
+    /// is the one that the servers must serve, `None` for any server.
+    async fn find_usable(
+        &self,
+        config: &ClientConfig,
+        servers: Vec<String>,
+        domain: Option<&str>,
+    ) -> Result<(Client, String, Option<NetlogonResponse>)> {
         let mut failures = Vec::new();
         let mut left = VecDeque::from(servers);
         let mut tried: Vec<String> = Vec::new();
@@ -149,9 +185,12 @@ impl DomainControllerLocator {
                 Err(Failure::End(error)) => return Err(error),
             };
             // One of the client's site, unless the first controller is, or no other works.
-            connected = Some(client);
-            let site = ping.filter(|ping| !ping.flags.contains(DomainControllerFlags::CLOSEST_SITE));
-            let site = site.map(|ping| ping.client_site_name).unwrap_or_default();
+            let site = ping
+                .as_ref()
+                .filter(|ping| !ping.flags.contains(DomainControllerFlags::CLOSEST_SITE))
+                .map(|ping| ping.client_site_name.clone())
+                .unwrap_or_default();
+            connected = Some((client, server, ping));
             let Some(domain) = domain.filter(|_| may_move && !site.is_empty() && !site.contains('.')) else {
                 break;
             };
@@ -164,18 +203,10 @@ impl DomainControllerLocator {
                 .unwrap_or_default()
                 .into();
         }
-        let Some(client) = connected else {
-            return Err(Error::NoServer {
-                wanted: domain.unwrap_or(&config.host).to_owned(),
-                failures,
-            });
-        };
-        if !matches!(config.auth, Auth::None) {
-            tokio::time::timeout(config.connect_timeout, client.rebind(config.auth.clone()))
-                .await
-                .map_err(|_| Error::Timeout)??;
-        }
-        Ok(client)
+        connected.ok_or_else(|| Error::NoServer {
+            wanted: domain.unwrap_or(&config.host).to_owned(),
+            failures,
+        })
     }
 
     /// Connects to a server, without a bind, and asks it what it is.

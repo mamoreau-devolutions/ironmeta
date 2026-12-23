@@ -10,6 +10,7 @@ mod managed_password;
 mod message;
 mod netlogon;
 mod ops;
+mod principal;
 mod range;
 mod result;
 pub mod sddl;

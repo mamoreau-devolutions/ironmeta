@@ -356,6 +356,35 @@ async fn closest_site() {
     );
 }
 
+/// Where a controller is, without a bind, and again once it is gone.
+#[tokio::test]
+async fn locate() {
+    let network = Network::default();
+    network.add_dc("far.example.com", DomainControllerFlags::WRITABLE);
+    network.add_dc("near.example.com", CLOSEST);
+    let config = ClientConfig {
+        auth: simple("wrong"),
+        ..network.config()
+    };
+    let all = Some(vec![record("far.example.com", 0, 0), record("near.example.com", 1, 0)]);
+    let near = Some(vec![record("near.example.com", 0, 0)]);
+    let locator = locator([(SERVICE, all), (SITE_SERVICE, near)]);
+    let found = locator.locate(&config).await.unwrap();
+    assert_eq!(found.name, "near.example.com");
+    assert_eq!(found.description.dns_domain_name, "example.com");
+    assert!(found.description.flags.contains(CLOSEST));
+
+    // Nothing is kept: it asks again.
+    network.hosts.lock().unwrap().remove("near.example.com");
+    assert_eq!(locator.locate(&config).await.unwrap().name, "far.example.com");
+    network.hosts.lock().unwrap().remove("far.example.com");
+    let error = locator.locate(&config).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::NoServer { failures, .. } if failures.len() == 2),
+        "{error}"
+    );
+}
+
 /// A controller that answered is not given up for one of the site whose certificate is refused.
 #[tokio::test]
 async fn closest_site_without_trust() {

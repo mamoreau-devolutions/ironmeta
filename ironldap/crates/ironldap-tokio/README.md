@@ -35,8 +35,11 @@ The Tokio LDAP client on top of `ironldap-connector`:
 - `DomainControllerLocator`: finds the domain controllers of a domain in DNS and connects to the first that works, in
   the client's site when it can. It goes on to the next one only when a controller cannot be reached or does not
   serve: a refused password or certificate ends the search. DNS proves nothing, so it uses only names in the domain.
-  `connect_to` takes a list of servers instead. `DnsResolver` asks the DNS servers of the system (Windows, or
+  `connect_to` takes a list of servers instead. `locate` finds the same controller without a bind, as `DsGetDcName`
+  does; nothing is cached, so each call looks again. `DnsResolver` asks the DNS servers of the system (Windows, or
   `/etc/resolv.conf`) or given ones; `SrvResolver` is the trait for another resolver.
+- `Client::find_principals`: the users, computers and groups that a typed name may mean, for a window to select one, in
+  a domain or, on a global catalog, in the forest. Accounts local to a computer are not in the directory.
 - `ClientConfig::connector` opens the connections in place of TCP, for tunnels and gateways that must open several:
   failover, referrals, proxies.
 - Referrals are never followed on their own: searches yield `SearchItem::Reference`s and `Error::referrals`

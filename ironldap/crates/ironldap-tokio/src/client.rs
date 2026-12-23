@@ -7,6 +7,7 @@ use std::time::Duration;
 use ironldap_connector::{Bind, BindStep, RootDse, request_refusal};
 use ironldap_pdu::ad::{
     DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, LDAP_SERVER_RANGE_OPTION_OID, NetlogonResponse,
+    Principal, PrincipalKind,
 };
 use ironldap_pdu::controls::PagedResults;
 use ironldap_pdu::extended::{BatchResponse, TtlRefreshResponse};
@@ -587,6 +588,37 @@ impl Client {
         Ok(value.map(|value| NetlogonResponse::decode(value)).transpose()?)
     }
 
+    /// The users, computers and groups that `text` may mean, for a user to choose from: see
+    /// [`Principal::request`]. At most `limit` of them, 0 for the server's limit. References to other servers are not
+    /// followed.
+    pub async fn find_principals(
+        &self,
+        base: &str,
+        text: &str,
+        kinds: &[PrincipalKind],
+        limit: u32,
+    ) -> Result<FoundPrincipals> {
+        if text.is_empty() || kinds.is_empty() {
+            return Err(Error::Config(String::from("no name or no kind to search for")));
+        }
+        let mut search = self
+            .search(Principal::request(base, text, kinds, limit), Vec::new())
+            .await?;
+        let mut found = FoundPrincipals::default();
+        loop {
+            match search.next().await {
+                Ok(Some(SearchItem::Entry(entry))) => found.principals.extend(Principal::from_entry(&entry)),
+                Ok(Some(SearchItem::Reference(_))) => {}
+                Ok(None) => return Ok(found),
+                Err(error) if error.result_code() == Some(ResultCode::SIZE_LIMIT_EXCEEDED) => {
+                    found.has_more = true;
+                    return Ok(found);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     /// Starts a search; its results arrive through the returned [`Search`]. Each must come within the operation
     /// timeout ([`Search::set_timeout`] changes that), except for a change notification search
     /// ([`Notification`](ironldap_pdu::ad::Notification)), which stays quiet until something changes.
@@ -755,6 +787,14 @@ pub enum SearchItem {
     Entry(SearchResultEntry),
     /// A continuation reference: URIs where the rest of the search can go on.
     Reference(Vec<String>),
+}
+
+/// What [`Client::find_principals`] found.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FoundPrincipals {
+    pub principals: Vec<Principal>,
+    /// There are more than the limit: a longer text finds fewer.
+    pub has_more: bool,
 }
 
 /// A search in progress. Dropping it before the end abandons the search.

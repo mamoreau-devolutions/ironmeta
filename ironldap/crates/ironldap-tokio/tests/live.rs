@@ -3311,6 +3311,9 @@ async fn domain_controller_discovery() {
     assert!(found.iter().any(|name| name.eq_ignore_ascii_case(&ping.dns_host_name)));
     let client = locator.connect(&config).await.unwrap();
     assert_identity(&client.who_am_i().await.unwrap(), &lab);
+    let located = locator.locate(&config).await.unwrap();
+    assert!(located.name.eq_ignore_ascii_case(&located.description.dns_host_name));
+    assert_eq!(located.description.dns_forest_name, ping.dns_forest_name);
 
     // Kerberos with TLS: the service has the controller's name, not the domain's.
     config.tls = TlsMode::Ldaps;
@@ -3322,4 +3325,50 @@ async fn domain_controller_discovery() {
     config.auth = Auth::Sasl(kerberos);
     let client = locator.connect(&config).await.unwrap();
     assert_identity(&client.who_am_i().await.unwrap(), &lab);
+}
+
+/// A window to select a user, in one domain and in the forest.
+#[tokio::test]
+async fn principals() {
+    use ironldap_pdu::ad::PrincipalKind;
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let (_, account) = lab.user.split_once('\\').unwrap();
+    let mut config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    let client = Client::connect(&config).await.unwrap();
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    config.port = Some(3268);
+    let catalog = Client::connect(&config).await.unwrap();
+    for (client, base) in [(&client, base.as_str()), (&catalog, "")] {
+        // The start of the name, in another case.
+        let start = account.chars().take(3).collect::<String>().to_uppercase();
+        let found = client
+            .find_principals(base, &start, &[PrincipalKind::User], 0)
+            .await
+            .unwrap();
+        let user = found
+            .principals
+            .iter()
+            .find(|p| p.account_name.eq_ignore_ascii_case(account))
+            .unwrap();
+        assert!(user.sid.as_ref().unwrap().starts_with("S-1-5-21-"));
+        assert_eq!(user.kind, PrincipalKind::User);
+
+        let groups = client
+            .find_principals(base, "=Domain Admins", &PrincipalKind::ALL, 0)
+            .await
+            .unwrap()
+            .principals;
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].kind, PrincipalKind::SecurityGroup);
+        assert!(groups[0].sid.as_ref().unwrap().ends_with("-512"));
+
+        let some = client
+            .find_principals(base, "Domain", &PrincipalKind::ALL, 1)
+            .await
+            .unwrap();
+        assert_eq!((some.principals.len(), some.has_more), (1, true));
+    }
 }
