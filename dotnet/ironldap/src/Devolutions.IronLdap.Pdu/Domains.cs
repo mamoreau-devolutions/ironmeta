@@ -12,16 +12,18 @@ namespace Devolutions.IronLdap.Pdu;
 public sealed record ForestDomain(string DnsName, string NetbiosName, string NamingContext)
 {
     /// <summary>
+    /// FLAG_CR_NTDS_NC and FLAG_CR_NTDS_DOMAIN: not the configuration, the schema or an application partition.
+    /// </summary>
+    private static readonly Filter s_isDomain =
+        new Filter.ExtensibleMatch("1.2.840.113556.1.4.803", "systemFlags", "3"u8.ToArray(), false);
+
+    /// <summary>
     /// The search for all of them, in the <c>configurationNamingContext</c> of the rootDSE.
     /// </summary>
     public static SearchRequest Request(string configurationNamingContext) => new(
         $"CN=Partitions,{configurationNamingContext}",
         SearchScope.SingleLevel,
-        Filter.AllOf(
-            Filter.Equal("objectClass", "crossRef"),
-
-            // FLAG_CR_NTDS_NC and FLAG_CR_NTDS_DOMAIN: not the configuration, the schema or an application partition.
-            new Filter.ExtensibleMatch("1.2.840.113556.1.4.803", "systemFlags", "3"u8.ToArray(), false)),
+        Filter.AllOf(Filter.Equal("objectClass", "crossRef"), s_isDomain),
         "dnsRoot",
         "nETBIOSName",
         "nCName");
