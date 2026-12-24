@@ -7,6 +7,13 @@ namespace Devolutions.IronSsh.Native;
 /// <summary>Reads and encrypts private key files with <c>Devolutions.Picky</c>.</summary>
 internal static class PickyKeys
 {
+    /// <summary>
+    /// What a damaged file of PuTTY's may cost: 256 MiB, and 8 GiB over all passes. PuTTY takes 8 MiB, and 34 passes or so.
+    /// </summary>
+    private const uint MaxArgon2Memory = 256 * 1024;
+    private const ulong MaxArgon2Work = 8 * 1024 * 1024;
+    private const uint MaxArgon2Lanes = 64;
+
     public static ConvertedPrivateKey Convert(string text, string? passphrase)
     {
         try
@@ -74,6 +81,17 @@ internal static class PickyKeys
         {
             using var plain = file.PrivateKey;
             return Export(plain, file.Comment);
+        }
+
+        var argon2 = file.Argon2Params();
+        if (argon2 is not null
+            && (argon2.Memory > MaxArgon2Memory
+                || (ulong)argon2.Memory * argon2.Passes > MaxArgon2Work
+                || argon2.Parallelism > MaxArgon2Lanes))
+        {
+            throw new SshCryptoException(
+                SshCryptoError.Unsupported,
+                $"unsupported: Argon2 with {argon2.Memory} KiB, {argon2.Passes} passes and {argon2.Parallelism} lanes");
         }
 
         using var decrypted = file.Decrypt(passphrase ?? throw new SshCryptoException(

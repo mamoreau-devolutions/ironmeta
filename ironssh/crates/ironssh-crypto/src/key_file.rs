@@ -24,6 +24,10 @@ const AES_BLOCK: usize = 16;
 /// What a damaged file may cost: a few seconds.
 const MAX_ITERATIONS: u32 = 10_000_000;
 const MAX_RSA_BITS: usize = 16384;
+/// The same for Argon2: 256 MiB, and 8 GiB over all passes. PuTTY takes 8 MiB, and 34 passes or so.
+const MAX_ARGON2_MEMORY: u32 = 256 * 1024;
+const MAX_ARGON2_WORK: u64 = 8 * 1024 * 1024;
+const MAX_ARGON2_LANES: u32 = 64;
 
 const SEQUENCE: u8 = 0x30;
 const INTEGER: u8 = 0x02;
@@ -76,8 +80,8 @@ impl UserKey {
     /// Reads a private key file: OpenSSH's format, PKCS#8, PKCS#1 and SEC1 in PEM, or PuTTY's PPK, encrypted or not. A
     /// `passphrase` that the file does not need is ignored.
     ///
-    /// Not read: files encrypted with 3DES, and those of PuTTY's version 3 (since 0.75) with a passphrase, which take Argon2:
-    /// PuTTYgen saves version 2 as well.
+    /// Not read: files encrypted with 3DES, and those of PuTTY's version 3 whose Argon2 takes more than 256 MiB of memory,
+    /// 8 GiB over all passes, or 64 lanes.
     pub fn parse(text: &str, passphrase: Option<&str>) -> CryptoResult<Self> {
         if let Some(start) = text.find("PuTTY-User-Key-File-")
             && !text.contains("-----BEGIN ")
@@ -539,12 +543,7 @@ fn parse_putty(text: &str, passphrase: Option<&str>) -> CryptoResult<UserKey> {
     let comment = field("Comment")?;
     let is_encrypted = match (encryption, version) {
         ("none", _) => false,
-        ("aes256-cbc", 2) => true,
-        ("aes256-cbc", _) => {
-            return Err(CryptoError::unsupported(
-                "a PuTTY private key of version 3 with a passphrase, which takes Argon2",
-            ));
-        }
+        ("aes256-cbc", _) => true,
         _ => {
             return Err(CryptoError::unsupported(format!(
                 "a PuTTY private key encrypted with `{encryption}`"
@@ -562,6 +561,23 @@ fn parse_putty(text: &str, passphrase: Option<&str>) -> CryptoResult<UserKey> {
             .map(|(_, value)| value.trim())
             .ok_or_else(damaged)
     };
+    let derivation = if is_encrypted && version == 3 {
+        let kind = field("Key-Derivation")?;
+        let mut number = |name: &str| field(name)?.parse::<u32>().map_err(|_| damaged());
+        Some(Argon2 {
+            algorithm: Argon2::KINDS
+                .iter()
+                .find(|(name, _)| *name == kind)
+                .map(|(_, algorithm)| *algorithm)
+                .ok_or_else(|| CryptoError::unsupported("the hash of a passphrase"))?,
+            memory: number("Argon2-Memory")?,
+            passes: number("Argon2-Passes")?,
+            lanes: number("Argon2-Parallelism")?,
+            salt: decode_hex(field("Argon2-Salt")?)?,
+        })
+    } else {
+        None
+    };
     let private_lines = count(field("Private-Lines")?)?;
     let mut private_key = decode_base64(lines.by_ref().take(private_lines))?;
     let mac = lines
@@ -571,7 +587,10 @@ fn parse_putty(text: &str, passphrase: Option<&str>) -> CryptoResult<UserKey> {
     let mac = decode_hex(mac.trim())?;
 
     let passphrase = if is_encrypted { needed(passphrase)? } else { "" };
-    if is_encrypted {
+    let keys = derivation.map(|argon2| argon2.derive(passphrase)).transpose()?;
+    if let Some(keys) = &keys {
+        private_key = decrypt_aes_cbc(keys.cipher.as_slice(), &keys.iv, &private_key)?;
+    } else if is_encrypted {
         private_key = decrypt_aes_cbc(&putty_key(passphrase), &[0; AES_BLOCK], &private_key)?;
     }
 
@@ -580,7 +599,7 @@ fn parse_putty(text: &str, passphrase: Option<&str>) -> CryptoResult<UserKey> {
     let is_genuine = if version == 2 {
         verify_mac::<Hmac<sha1::Sha1>>(&putty_hash(PUTTY_MAC_KEY, passphrase), &covered, &mac)
     } else {
-        verify_mac::<Hmac<sha2::Sha256>>(&[], &covered, &mac)
+        verify_mac::<Hmac<sha2::Sha256>>(keys.as_ref().map_or(&[], |keys| keys.mac.as_slice()), &covered, &mac)
     };
     if !is_genuine {
         return Err(if is_encrypted { unreadable() } else { damaged() });
@@ -593,8 +612,102 @@ fn parse_putty(text: &str, passphrase: Option<&str>) -> CryptoResult<UserKey> {
     Ok(key.with_comment(comment))
 }
 
+/// How version 3 makes keys of a passphrase.
+struct Argon2 {
+    algorithm: argon2::Algorithm,
+    /// In KiB.
+    memory: u32,
+    passes: u32,
+    lanes: u32,
+    salt: Vec<u8>,
+}
+
+struct PuttyKeys {
+    cipher: Zeroizing<[u8; 32]>,
+    iv: [u8; AES_BLOCK],
+    mac: Zeroizing<[u8; 32]>,
+}
+
+impl Argon2 {
+    const KINDS: [(&str, argon2::Algorithm); 3] = [
+        ("Argon2id", argon2::Algorithm::Argon2id),
+        ("Argon2i", argon2::Algorithm::Argon2i),
+        ("Argon2d", argon2::Algorithm::Argon2d),
+    ];
+
+    /// What PuTTY takes by default, more or less: it measures the passes.
+    fn of_putty() -> CryptoResult<Self> {
+        Ok(Self {
+            algorithm: argon2::Algorithm::Argon2id,
+            memory: 8192,
+            passes: 34,
+            lanes: 1,
+            salt: random::<16>()?.to_vec(),
+        })
+    }
+
+    fn to_lines(&self) -> String {
+        let kind = Self::KINDS.iter().find(|(_, algorithm)| *algorithm == self.algorithm);
+        format!(
+            "Key-Derivation: {}\nArgon2-Memory: {}\nArgon2-Passes: {}\nArgon2-Parallelism: {}\nArgon2-Salt: {}\n",
+            kind.map_or("", |(name, _)| *name),
+            self.memory,
+            self.passes,
+            self.lanes,
+            encode_hex(&self.salt, false)
+        )
+    }
+
+    fn derive(&self, passphrase: &str) -> CryptoResult<PuttyKeys> {
+        let unsupported = || {
+            CryptoError::unsupported(format!(
+                "Argon2 with {} KiB, {} passes, {} lanes and {} bytes of salt",
+                self.memory,
+                self.passes,
+                self.lanes,
+                self.salt.len()
+            ))
+        };
+        if self.memory > MAX_ARGON2_MEMORY
+            || u64::from(self.memory) * u64::from(self.passes) > MAX_ARGON2_WORK
+            || self.lanes > MAX_ARGON2_LANES
+        {
+            return Err(unsupported());
+        }
+        let params = argon2::Params::new(self.memory, self.passes, self.lanes, None).map_err(|_| unsupported())?;
+        let mut memory = Zeroizing::new(Vec::new());
+        memory
+            .try_reserve_exact(params.block_count())
+            .map_err(|_| unsupported())?;
+        memory.resize(params.block_count(), argon2::Block::default());
+        let mut keys = Zeroizing::new([0; 80]);
+        argon2::Argon2::new(self.algorithm, argon2::Version::V0x13, params)
+            .hash_password_into_with_memory(
+                passphrase.as_bytes(),
+                &self.salt,
+                keys.as_mut_slice(),
+                memory.as_mut_slice(),
+            )
+            .map_err(|_| unsupported())?;
+        let mut result = PuttyKeys {
+            cipher: Zeroizing::new([0; 32]),
+            iv: [0; AES_BLOCK],
+            mac: Zeroizing::new([0; 32]),
+        };
+        result.cipher.copy_from_slice(&keys[..32]);
+        result.iv.copy_from_slice(&keys[32..48]);
+        result.mac.copy_from_slice(&keys[48..]);
+        Ok(result)
+    }
+}
+
 fn verify_mac<M: Mac + KeyInit>(key: &[u8], data: &[u8], mac: &[u8]) -> bool {
     <M as KeyInit>::new_from_slice(key).is_ok_and(|keyed| keyed.chain_update(data).verify_slice(mac).is_ok())
+}
+
+fn make_mac<M: Mac + KeyInit>(key: &[u8], data: &[u8]) -> CryptoResult<Vec<u8>> {
+    let keyed = <M as KeyInit>::new_from_slice(key).map_err(|_| damaged())?;
+    Ok(keyed.chain_update(data).finalize().into_bytes().to_vec())
 }
 
 fn from_putty_fields(key_type: &str, public_key: &[u8], private_key: &[u8]) -> CryptoResult<UserKey> {
@@ -680,7 +793,7 @@ pub enum UserKeyKind {
 /// A form of private key file ([`UserKey::to_file`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyFileFormat {
-    /// OpenSSH's own, the only one with a comment besides [`Self::Putty`]. A passphrase goes through bcrypt, 24 rounds by
+    /// OpenSSH's own, the only one with a comment besides PuTTY's. A passphrase goes through bcrypt, 24 rounds by
     /// default, and AES-256-CTR.
     OpenSsh,
     /// PKCS#8. A passphrase goes through PBKDF2 with HMAC-SHA-256, 600,000 rounds by default, and AES-256-CBC (PBES2).
@@ -691,6 +804,9 @@ pub enum KeyFileFormat {
     /// PuTTY's PPK, version 2, which every PuTTY reads. The passphrase goes through one round of SHA-1, with the same
     /// weakness.
     Putty,
+    /// PuTTY's PPK, version 3, for PuTTY 0.75 and later. The passphrase goes through Argon2id with PuTTY's defaults, 8 MiB of
+    /// memory and 34 passes, and AES-256-CBC.
+    Putty3,
 }
 
 fn random<const N: usize>() -> CryptoResult<[u8; N]> {
@@ -755,7 +871,8 @@ impl UserKey {
                 );
                 Ok(to_pem(label, &headers, &file))
             }
-            KeyFileFormat::Putty => self.to_putty(passphrase),
+            KeyFileFormat::Putty => self.to_putty(passphrase, None),
+            KeyFileFormat::Putty3 => self.to_putty(passphrase, Some(Argon2::of_putty()?)),
         }
     }
 
@@ -874,7 +991,8 @@ impl UserKey {
         Ok(sequence(&fields))
     }
 
-    fn to_putty(&self, passphrase: Option<&str>) -> CryptoResult<Zeroizing<String>> {
+    /// Version 3 with `argon2`, which takes effect with a passphrase, and else version 2.
+    fn to_putty(&self, passphrase: Option<&str>, argon2: Option<Argon2>) -> CryptoResult<Zeroizing<String>> {
         let mut private = WriteBuf::new();
         match self.key_type() {
             SSH_RSA => {
@@ -912,19 +1030,28 @@ impl UserKey {
         // It is one line of the file.
         let comment = self.comment().replace(char::is_control, " ");
         let covered = putty_mac_data(self.key_type(), encryption, &comment, self.public_key_blob(), &private)?;
-        let mac =
-            <Hmac<sha1::Sha1> as KeyInit>::new_from_slice(&putty_hash(PUTTY_MAC_KEY, passphrase.unwrap_or_default()))
-                .map_err(|_| damaged())?
-                .chain_update(covered.as_slice())
-                .finalize()
-                .into_bytes();
-        if let Some(passphrase) = passphrase {
-            private = encrypt_aes256_cbc(&putty_key(passphrase), [0; AES_BLOCK], private)?;
-        }
+        let mut derivation = String::new();
+        let version = if argon2.is_some() { 3 } else { 2 };
+        let mac = if let Some(argon2) = argon2 {
+            if let Some(passphrase) = passphrase {
+                derivation = argon2.to_lines();
+                let keys = argon2.derive(passphrase)?;
+                private = encrypt_aes256_cbc(keys.cipher.as_slice(), keys.iv, private)?;
+                make_mac::<Hmac<sha2::Sha256>>(keys.mac.as_slice(), &covered)?
+            } else {
+                make_mac::<Hmac<sha2::Sha256>>(&[], &covered)?
+            }
+        } else {
+            let mac_key = putty_hash(PUTTY_MAC_KEY, passphrase.unwrap_or_default());
+            if let Some(passphrase) = passphrase {
+                private = encrypt_aes256_cbc(&putty_key(passphrase), [0; AES_BLOCK], private)?;
+            }
+            make_mac::<Hmac<sha1::Sha1>>(&mac_key, &covered)?
+        };
         let public = in_lines(self.public_key_blob());
         let private = in_lines(&private);
         Ok(Zeroizing::new(format!(
-            "PuTTY-User-Key-File-2: {}\nEncryption: {encryption}\nComment: {comment}\nPublic-Lines: {}\n{}\
+            "PuTTY-User-Key-File-{version}: {}\nEncryption: {encryption}\nComment: {comment}\nPublic-Lines: {}\n{}{derivation}\
              Private-Lines: {}\n{}Private-MAC: {}\n",
             self.key_type(),
             public.lines().count(),
@@ -1140,6 +1267,42 @@ fn putty_mac_data(
 mod tests {
     use super::*;
 
+    /// Made by PuTTYgen, with the passphrase `test`.
+    const PUTTYGEN_FILE: &str = "\
+PuTTY-User-Key-File-3: ssh-ed25519
+Encryption: aes256-cbc
+Comment: eddsa-key-20240414
+Public-Lines: 2
+AAAAC3NzaC1lZDI1NTE5AAAAILd1uFfzk6dLkf9HbdczyiLRnIz5d0fq0mRS5Nvp
+e9w7
+Key-Derivation: Argon2id
+Argon2-Memory: 8192
+Argon2-Passes: 34
+Argon2-Parallelism: 1
+Argon2-Salt: 1bd64491165a5ffff844c1e73b9b736c
+Private-Lines: 1
+2p+AZMIN7Zne1yD4FBB1dRDEiZq2Vz9Yys2AN2Fr3qo00SGWecBuUfHKugg7fL8e
+Private-MAC: e0afdd77086fee3d602fbae6f9dd7d2dbfb2f4c3f93d110341e30e8d352e15ef
+";
+
+    /// Made by the C# port, with the passphrase `pass phrase é`.
+    const CSHARP_FILE: &str = "\
+PuTTY-User-Key-File-3: ssh-ed25519
+Encryption: aes256-cbc
+Comment: from C#
+Public-Lines: 2
+AAAAC3NzaC1lZDI1NTE5AAAAIHkeTzsqxRMLMTllXssjmW43rbkj9gaAJuYIEqlN
+P5Jc
+Key-Derivation: Argon2id
+Argon2-Memory: 8192
+Argon2-Passes: 34
+Argon2-Parallelism: 1
+Argon2-Salt: dd9de0f3f352a3db08ca66947cc70077
+Private-Lines: 1
+o/M9BP6EtU9IYFoZ7pRJYRs0BkKIY5Jip33IV/8Hwd5wOrSWVVhTfgam9YlbmumW
+Private-MAC: f06a192dc1590e2a6c5b8f71ffe2698555f767ab16b08b819204de744c38dd96
+";
+
     fn pem(label: &str, data: &[u8]) -> String {
         format!(
             "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
@@ -1248,6 +1411,81 @@ mod tests {
     }
 
     #[test]
+    fn putty_version_3_of_others() {
+        for (text, passphrase, comment) in [
+            (PUTTYGEN_FILE, "test", "eddsa-key-20240414"),
+            (CSHARP_FILE, "pass phrase é", "from C#"),
+        ] {
+            let key = UserKey::parse(text, Some(passphrase)).unwrap();
+            assert_eq!(key.comment(), comment);
+            assert_eq!(key.key_type(), SSH_ED25519);
+            UserKey::parse(&text.replace('\n', "\r\n"), Some(passphrase)).unwrap();
+        }
+    }
+
+    #[test]
+    fn putty_version_3_kinds_and_changes() {
+        let secret = Some("a secret");
+        let key = UserKey::generate_ed25519().unwrap().with_comment("a comment");
+        for (name, algorithm) in Argon2::KINDS {
+            let argon2 = Argon2 {
+                algorithm,
+                memory: 64,
+                passes: 3,
+                lanes: 2,
+                salt: random::<16>().unwrap().to_vec(),
+            };
+            let text = key.to_putty(secret, Some(argon2)).unwrap();
+            assert!(text.contains(&format!("Key-Derivation: {name}\n")));
+            let read = UserKey::parse(&text, secret).unwrap();
+            assert_eq!(read.public_key_blob(), key.public_key_blob());
+            for wrong in [None, Some("wrong")] {
+                let error = UserKey::parse(&text, wrong).unwrap_err().to_string();
+                assert!(error.contains("passphrase"), "{error}");
+            }
+
+            // The last digit of the MAC, a comment, and the numbers of Argon2, which the MAC covers through its key.
+            let mut changed_mac = text.trim_end().to_owned();
+            let digit = if changed_mac.pop() == Some('0') { '1' } else { '0' };
+            changed_mac.push(digit);
+            for changed in [
+                changed_mac,
+                text.replace("a comment", "another"),
+                text.replace("Memory: 64", "Memory: 65"),
+                text.replace("Passes: 3", "Passes: 4"),
+                text.replace("Parallelism: 2", "Parallelism: 1"),
+            ] {
+                assert_ne!(changed, *text);
+                let error = UserKey::parse(&changed, secret).unwrap_err().to_string();
+                assert!(error.contains("passphrase is wrong"), "{error}");
+            }
+            for (from, to) in [
+                ("Memory: 64", "Memory: 262145"),
+                ("Memory: 64", "Memory: 4294967295"),
+                ("Memory: 64", "Memory: 15"),
+                ("Passes: 3", "Passes: 131073"),
+                ("Passes: 3", "Passes: 4294967295"),
+                ("Passes: 3", "Passes: 0"),
+                ("Parallelism: 2", "Parallelism: 65"),
+                ("Parallelism: 2", "Parallelism: 0"),
+            ] {
+                let error = UserKey::parse(&text.replace(from, to), secret).unwrap_err().to_string();
+                assert!(error.contains("KiB"), "{to}: {error}");
+            }
+            for (from, to) in [
+                ("Memory: 64", "Memory: 4294967296"),
+                ("Memory: 64", "Memory: -1"),
+                ("Argon2-Salt: ", "Argon2-Salt: x"),
+                ("Argon2-Passes", "Argon2-Other"),
+            ] {
+                assert!(UserKey::parse(&text.replace(from, to), secret).is_err(), "{to}");
+            }
+            let other = text.replace(&format!("Derivation: {name}\n"), "Derivation: scrypt\n");
+            assert!(UserKey::parse(&other, secret).is_err());
+        }
+    }
+
+    #[test]
     fn written_files_are_read_back() {
         for kind in [
             UserKeyKind::Ed25519,
@@ -1262,6 +1500,7 @@ mod tests {
                 (KeyFileFormat::Pkcs8, Some(130)),
                 (KeyFileFormat::Pem, None),
                 (KeyFileFormat::Putty, None),
+                (KeyFileFormat::Putty3, None),
             ] {
                 if (kind, format) == (UserKeyKind::Ed25519, KeyFileFormat::Pem) {
                     assert!(key.to_file(format, None, None).is_err());
@@ -1271,7 +1510,10 @@ mod tests {
                     let text = key.to_file(format, passphrase, rounds).unwrap();
                     let read = UserKey::parse(&text, passphrase).unwrap_or_else(|e| panic!("{kind:?} {format:?}: {e}"));
                     assert_eq!(read.public_key_blob(), key.public_key_blob());
-                    if matches!(format, KeyFileFormat::OpenSsh | KeyFileFormat::Putty) {
+                    if matches!(
+                        format,
+                        KeyFileFormat::OpenSsh | KeyFileFormat::Putty | KeyFileFormat::Putty3
+                    ) {
                         assert_eq!(read.comment(), key.comment());
                     }
                     if passphrase.is_some() {

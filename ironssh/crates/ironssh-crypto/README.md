@@ -45,11 +45,12 @@ SSH key exchange, host keys, key derivation and packet protection, for both side
   the CA is trusted is the caller's decision.
 
 - Private key files (`UserKey::parse`): OpenSSH's format, PKCS#8 (also encrypted, with PBES2: PBKDF2 and AES-CBC), PKCS#1 and
-  SEC1 (also with the old AES encryption of PEM), and PuTTY's PPK, versions 2 and 3. Not read: files encrypted with 3DES, and PPK
-  version 3 with a passphrase, which takes Argon2 (PuTTYgen also saves version 2).
+  SEC1 (also with the old AES encryption of PEM), and PuTTY's PPK, versions 2 and 3. Not read: files encrypted with 3DES.
+  Argon2 of version 3 may take 256 MiB of memory and 8 GiB over all passes, and 64 lanes.
 - `UserKey::generate` makes Ed25519, ECDSA and RSA keys (2048 to 16384 bits), and `UserKey::to_file` writes them in the same
   forms, with or without a passphrase: OpenSSH (bcrypt, AES-256-CTR), PKCS#8 (PBKDF2, AES-256-CBC), PKCS#1 and SEC1 (the old
-  encryption of PEM), and PPK version 2. The rounds of bcrypt and PBKDF2 can be set.
+  encryption of PEM), and PPK versions 2 and 3 (Argon2id with PuTTY's defaults, AES-256-CBC). The rounds of
+  bcrypt and PBKDF2 can be set.
 - User keys (`UserKey`): signing for `publickey`
   authentication with `ssh-ed25519`, `rsa-sha2-256` / `rsa-sha2-512` and `ecdsa-sha2-nistp256` /
   `-nistp384` / `-nistp521` (also the test server's host keys). `UserKey::with_certificate` attaches an OpenSSH user certificate (a `-cert.pub`

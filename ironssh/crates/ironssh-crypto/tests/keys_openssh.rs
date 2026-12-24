@@ -346,7 +346,7 @@ fn pem_files() {
     }
 }
 
-/// PuTTY's files in the folder `IRONSSH_TEST_PPK`, with the passphrase `test`; those of version 3 with one are refused.
+/// PuTTY's files in the folder `IRONSSH_TEST_PPK`, with the passphrase `test`.
 #[test]
 fn putty_files() {
     let Some(dir) = std::env::var_os("IRONSSH_TEST_PPK").filter(|dir| !dir.is_empty()) else {
@@ -360,20 +360,12 @@ fn putty_files() {
         }
         let text = std::fs::read_to_string(&path).unwrap();
         count += 1;
-        match UserKey::parse(&text, Some("test")) {
-            Ok(key) => {
-                signs(&key).unwrap();
-                assert!(text.contains(&format!("Comment: {}", key.comment())));
-                if text.contains("Encryption: aes") {
-                    let error = UserKey::parse(&text, Some("wrong")).unwrap_err().to_string();
-                    assert!(error.contains("passphrase"), "{error}");
-                }
-            }
-            Err(e) => assert!(
-                text.contains("Argon2") && e.to_string().contains("Argon2"),
-                "{}: {e}",
-                path.display()
-            ),
+        let key = UserKey::parse(&text, Some("test")).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        signs(&key).unwrap();
+        assert!(text.contains(&format!("Comment: {}", key.comment())));
+        if text.contains("Encryption: aes") {
+            let error = UserKey::parse(&text, Some("wrong")).unwrap_err().to_string();
+            assert!(error.contains("passphrase"), "{error}");
         }
     }
     assert!(count > 0);

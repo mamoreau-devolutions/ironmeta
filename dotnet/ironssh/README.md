@@ -126,6 +126,8 @@ Private key files, without and with a passphrase (`UserKey.Parse`):
 | PuTTY, version 2 | SHA-1, AES-256-CBC | 1 | |
 | PuTTY, version 3 (only with a passphrase) | Argon2, AES-256-CBC | Picky's default | `Native` |
 
+Reading version 3 refuses an Argon2 that takes more than 256 MiB of memory, 8 GiB over all passes, or 64 lanes.
+
 `UserKey.GenerateRsa` takes the size of a new RSA key.
 
 Other ciphers than `aes256-ctr` and `aes256-cbc` in OpenSSH files, which `ssh-keygen` only uses when asked to, are refused by

@@ -71,6 +71,8 @@ ironssh-async = { path = "ironssh/crates/ironssh-async", version = "0.1.0" }
 ml-kem = { version = "0.3", default-features = false }
 # sntrup761x25519-sha512: a pre-release without a security audit, always combined with X25519; pinned until a stable release.
 sntrup-kem = { version = "=0.1.0-rc.1", default-features = false, features = ["kgen", "ecap", "dcap", "force-scalar"] }
+# Version 3 of PuTTY's key files with a passphrase (approved addition): pure Rust, and the version that picky takes too.
+argon2 = { version = "0.6", default-features = false, features = ["zeroize"] }
 # zlib / zlib@openssh.com compression: flate2 over miniz_oxide, pure Rust (no zlib-sys).
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 

@@ -13,6 +13,58 @@ namespace Devolutions.IronSsh.Tests.Crypto;
 
 public class NativeTests
 {
+    private static readonly string[] s_rustPuttyFiles =
+    [
+        """
+        PuTTY-User-Key-File-3: ssh-ed25519
+        Encryption: aes256-cbc
+        Comment: Argon2id
+        Public-Lines: 2
+        AAAAC3NzaC1lZDI1NTE5AAAAIBOgw1b+zvmjbjWLc1cCAgpxQ1UGmXsEWDch3mfi
+        wQ8X
+        Key-Derivation: Argon2id
+        Argon2-Memory: 64
+        Argon2-Passes: 3
+        Argon2-Parallelism: 2
+        Argon2-Salt: 0102030405060708090a0b0c0d0e0f10
+        Private-Lines: 1
+        74SmSXcjaaHg5do965q8WHP0Kya/vKH0NnPlvMWJKJhN/XHTO1jHwVLwXZ88v2Si
+        Private-MAC: e0f85063b91cfb9fdc67f6d46efc99dd595b8bb2454d9523c6ccfe04759434ea
+        """,
+        """
+        PuTTY-User-Key-File-3: ssh-ed25519
+        Encryption: aes256-cbc
+        Comment: Argon2i
+        Public-Lines: 2
+        AAAAC3NzaC1lZDI1NTE5AAAAIPybzzJ2WiMsXR4/hQieM4AfGDjExsmMX4CAe5ap
+        ncah
+        Key-Derivation: Argon2i
+        Argon2-Memory: 64
+        Argon2-Passes: 3
+        Argon2-Parallelism: 2
+        Argon2-Salt: 0102030405060708090a0b0c0d0e0f10
+        Private-Lines: 1
+        WjhsSa+xvVMv56fg3avsvyfH//Ng1JSo/2Ff82mUcXSxRJ0swJYqRO/y1btuWVsR
+        Private-MAC: 6131bc44d9aa8024d0fab7938714cb971660eca1e2790da48bbe3bdddf5a4cea
+        """,
+        """
+        PuTTY-User-Key-File-3: ssh-ed25519
+        Encryption: aes256-cbc
+        Comment: Argon2d
+        Public-Lines: 2
+        AAAAC3NzaC1lZDI1NTE5AAAAIDM9/sKrJI+9xXJ4bV5Y4jaSh0gYJzvzq+Tha5MD
+        YC2l
+        Key-Derivation: Argon2d
+        Argon2-Memory: 64
+        Argon2-Passes: 3
+        Argon2-Parallelism: 2
+        Argon2-Salt: 0102030405060708090a0b0c0d0e0f10
+        Private-Lines: 1
+        itTaO7sKKTWcyHGHZg1Q8IDXhLkcm6gwLVeYei06SSmWZDQvp4GGYEkfZqWZkQYR
+        Private-MAC: 4ae17a137ba332e6d812dce3fe7b68c5007ca37117dab9db90c6b589ef412cd3
+        """,
+    ];
+
     private static readonly SshAlgorithms Algorithms = NativeAlgorithms.Default;
 
     /// <summary>The systems that the tests run on have the libraries: a failure to load them must not pass for one.</summary>
@@ -223,6 +275,30 @@ public class NativeTests
             Fails(SshCryptoError.InvalidUserKey, () => UserKey.Parse(encrypted.ToRepr(), "wrong", Algorithms));
             Fails(SshCryptoError.InvalidUserKey, () => UserKey.Parse(encrypted.ToRepr(), null, Algorithms));
             Fails(SshCryptoError.Unsupported, () => UserKey.Parse(text));
+        }
+    }
+
+    /// <summary>Version 3 with each kind of Argon2, as the Rust library writes it.</summary>
+    [Fact]
+    public void PuttyFilesOfRust()
+    {
+        foreach (var text in s_rustPuttyFiles)
+        {
+            using var key = UserKey.Parse(text, "pass phrase é", Algorithms);
+            Assert.Contains($"Key-Derivation: {key.Comment}\n", text.ReplaceLineEndings("\n"));
+            Fails(SshCryptoError.InvalidUserKey, () => UserKey.Parse(text, "wrong", Algorithms));
+            Fails(SshCryptoError.InvalidUserKey, () => UserKey.Parse(text[..^1] + "x", "pass phrase é", Algorithms));
+            foreach (var (from, to) in new[]
+            {
+                ("Memory: 64", "Memory: 262145"), ("Memory: 64", "Memory: 4294967295"), ("Passes: 3", "Passes: 131073"),
+                ("Passes: 3", "Passes: 4294967295"), ("Parallelism: 2", "Parallelism: 65"),
+            })
+            {
+                var error = Fails(
+                    SshCryptoError.Unsupported,
+                    () => UserKey.Parse(text.Replace(from, to, StringComparison.Ordinal), "pass phrase é", Algorithms));
+                Assert.Contains("KiB", error.Message);
+            }
         }
     }
 
