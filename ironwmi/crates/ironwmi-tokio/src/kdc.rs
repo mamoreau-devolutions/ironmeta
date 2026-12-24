@@ -460,9 +460,14 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap_err();
-            // Wrapped as the WinRM client does, too.
-            let wrapped = ironwmi_winrm::Error::Http(ironwmi_winrm::HttpError::security("SSPI", &error));
-            let text = format!("{error} {error:?} {wrapped} {wrapped:?}");
+            #[cfg_attr(not(feature = "winrm"), expect(unused_mut, reason = "for the WinRM client"))]
+            let mut text = format!("{error} {error:?}");
+            #[cfg(feature = "winrm")]
+            {
+                // Wrapped as the WinRM client does, too.
+                let wrapped = ironwmi_winrm::Error::Http(ironwmi_winrm::HttpError::security("SSPI", &error));
+                text.push_str(&format!(" {wrapped} {wrapped:?}"));
+            }
             assert!(text.contains(&format!("KDC proxy 127.0.0.1:{port}: ")), "{text}");
             assert!(!text.contains("made-up"), "{text}");
         }

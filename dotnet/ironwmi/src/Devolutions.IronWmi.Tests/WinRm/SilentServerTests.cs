@@ -29,6 +29,50 @@ public partial class TransportTests
         Assert.Equal("A", await first.WaitAsync(TimeSpan.FromSeconds(30)));
     }
 
+    /// <summary>What was read already does not keep the rest on the server.</summary>
+    [Fact]
+    public async Task ACanceledEnumerationIsReleased()
+    {
+        var server = new ScriptedServer();
+        await using var transport = new WinRmTransport(Options(server));
+        await using var client = new WinRmClient(transport, "root\\cimv2");
+        using var cancellation = new CancellationTokenSource();
+        var read = Task.Run(async () =>
+        {
+            await foreach (var instance in client.QueryAsync("SELECT * FROM A", cancellation.Token))
+            {
+                await cancellation.CancelAsync();
+                cancellation.Token.ThrowIfCancellationRequested();
+            }
+        });
+        await (await server.NextAsync()).AnswerAsync(Envelope(
+            "<n:EnumerateResponse><n:EnumerationContext>c</n:EnumerationContext><w:Items><p:A/></w:Items></n:EnumerateResponse>"));
+        var release = await server.NextAsync();
+        Assert.Contains("Release", release.Envelope, StringComparison.Ordinal);
+        await release.AnswerAsync(Envelope("<n:ReleaseResponse/>"));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read.WaitAsync(Limit));
+    }
+
+    /// <summary>The time that the options give a request is that of the requests of a client too.</summary>
+    [Fact]
+    public async Task ARequestOfAClientHasTheTimeOfTheOptions()
+    {
+        var server = new ScriptedServer();
+        await using var transport = new WinRmTransport(Options(server) with { RequestTimeout = TimeSpan.FromSeconds(2) });
+        await using var client = new WinRmClient(transport, "root\\cimv2");
+        var get = client.GetClassAsync("A");
+        var request = await server.NextAsync();
+        Assert.Contains("PT1.000S", request.Envelope, StringComparison.Ordinal);
+        await Assert.ThrowsAsync<TimeoutException>(() => get.WaitAsync(TimeSpan.FromSeconds(30)));
+
+        // Its own operation timeout goes before it.
+        await using var other = new WinRmClient(transport, "root\\cimv2") { OperationTimeout = TimeSpan.FromSeconds(60) };
+        var slow = other.GetClassAsync("A");
+        Assert.Contains("PT60.000S", (await server.NextAsync()).Envelope, StringComparison.Ordinal);
+        await Task.Delay(2500);
+        Assert.False(slow.IsCompleted);
+    }
+
     [Fact]
     public async Task ASubscriptionEndsWithoutTheServer()
     {

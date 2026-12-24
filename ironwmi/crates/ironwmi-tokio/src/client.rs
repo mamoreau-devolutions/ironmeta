@@ -899,6 +899,24 @@ impl PendingCall {
         Ok(CallResult::status_response(&response)?)
     }
 
+    /// [`PendingCall::string`] once the operation is over, for which it has the time of a call ([`Timeouts::request`]).
+    pub(crate) async fn finished_string(&self) -> Result<String> {
+        let limit = self.call_result.limit();
+        // The server answers first, that it is not over.
+        let wait = limit.map_or(ironwmi_pdu::WBEM_INFINITE, |limit| {
+            i32::try_from(limit.as_millis()).unwrap_or(i32::MAX)
+        });
+        loop {
+            match self.string(wait).await? {
+                Poll::Ready(string) => return Ok(string),
+                Poll::Pending if limit.is_some() => {
+                    return Err(Error::Timeout("the operation was not over in time".to_owned()));
+                }
+                Poll::Pending => {}
+            }
+        }
+    }
+
     /// Releases the `IWbemCallResult`.
     pub async fn release(self) -> Result<()> {
         self.call_result.release().await

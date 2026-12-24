@@ -1,8 +1,10 @@
 //! Calls on objects named by a path, with the same values over DCOM and WinRM.
 
-use ironwmi_connector::{Poll, PutInstance};
-use ironwmi_pdu::{WBEM_INFINITE, WbemStatus, flags};
-use ironwmi_wmio::{CimBaseType, CimType, CimValue, ClassPart, InstanceType, PathParts, PropertyError};
+use ironwmi_connector::PutInstance;
+use ironwmi_pdu::{WbemStatus, flags};
+use ironwmi_wmio::{CimBaseType, CimValue, ClassPart, InstanceType, PathParts};
+#[cfg(feature = "winrm")]
+use ironwmi_wmio::{CimType, PropertyError};
 
 use crate::client::WmiClient;
 use crate::error::{Error, Result};
@@ -36,6 +38,7 @@ fn within<'p>(path: &'p str, namespace: &str) -> Result<&'p str> {
 }
 
 /// `value` as the type that the class declares; [`CimValue::Null`] for no value.
+#[cfg(feature = "winrm")]
 fn declared(name: &str, value: CimValue, ty: CimType) -> Result<CimValue> {
     if value == CimValue::Null {
         return Ok(value);
@@ -147,7 +150,7 @@ impl WmiClient {
     }
 
     /// Creates an instance of `class` with `properties`, typed as those of [`WmiClient::invoke_row`], and returns its path,
-    /// in the form of [`Row::path`].
+    /// in the form of [`Row::path`]. After an [`Error::Timeout`], the server may still create it.
     pub async fn create_row(&self, class: &str, properties: &[(&str, CimValue)]) -> Result<String> {
         let mut instance = self.get_class(within(class, self.namespace())?).await?.spawn_instance();
         set_all(&mut instance, properties, self.namespace())?;
@@ -155,13 +158,7 @@ impl WmiClient {
         let mut request = PutInstance::new(instance);
         request.flags = flags::CREATE_ONLY;
         let call = self.put_instance_semisync(&request).await?;
-        let path = loop {
-            match call.string(WBEM_INFINITE).await {
-                Ok(Poll::Pending) => {}
-                Ok(Poll::Ready(path)) => break Ok(path),
-                Err(error) => break Err(error),
-            }
-        };
+        let path = call.finished_string().await;
         // The object is there: that its call cannot be released changes nothing.
         let _ = call.release().await;
         let path = path?;

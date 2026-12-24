@@ -31,6 +31,9 @@ public sealed partial class WinRmClient : IAsyncDisposable, IDisposable
     private readonly ConcurrentDictionary<string, ClassSchema> _classes;
     private readonly Settings _settings;
 
+    /// <summary>The time of the options for a request, when it is less than what the server has by default.</summary>
+    private readonly TimeSpan? _requestTimeout;
+
     /// <summary>
     /// A client for <paramref name="ns"/>, such as <c>root\cimv2</c>. Without a
     /// <see cref="WinRmOptions.SecurityContextFactory"/>, it uses <see cref="SspiSecurityContextFactory"/>.
@@ -63,6 +66,13 @@ public sealed partial class WinRmClient : IAsyncDisposable, IDisposable
             IsStandard = transport.Options.Authentication == WinRmAuthentication.Digest,
             Locale = transport.Options.Locale,
         };
+        var limit = transport.Options.RequestTimeout;
+        if (limit != Timeout.InfiniteTimeSpan && limit < OperationTimeout + TimeoutMargin)
+        {
+            _requestTimeout = limit;
+            _settings.OperationTimeout = Math.Clamp((uint)(limit * 0.75).TotalSeconds, 1, _settings.OperationTimeout);
+        }
+
         Namespace = ns;
         Home = new WmiHome(transport.Options.ServerName, ns);
         _classes = new(StringComparer.OrdinalIgnoreCase);
@@ -73,6 +83,7 @@ public sealed partial class WinRmClient : IAsyncDisposable, IDisposable
         _transport = client._transport;
         _classes = client._classes;
         _settings = client._settings.Clone();
+        _requestTimeout = client._requestTimeout;
         Namespace = client.Namespace;
         Home = client.Home;
         BatchSize = client.BatchSize;
@@ -90,7 +101,8 @@ public sealed partial class WinRmClient : IAsyncDisposable, IDisposable
 
     /// <summary>
     /// How long the server works on a request before it answers with a <c>w:TimedOut</c> fault, in whole seconds; at
-    /// most the server's <c>MaxTimeoutms</c>. The client waits 30 seconds more.
+    /// most the server's <c>MaxTimeoutms</c>. The client waits 30 seconds more. A minute by default, or less when
+    /// <see cref="WinRmOptions.RequestTimeout"/> leaves less: that is then how long the client waits.
     /// </summary>
     public TimeSpan OperationTimeout
     {
@@ -100,6 +112,7 @@ public sealed partial class WinRmClient : IAsyncDisposable, IDisposable
             ArgumentOutOfRangeException.ThrowIfLessThan(value, TimeSpan.FromSeconds(1));
             ArgumentOutOfRangeException.ThrowIfGreaterThan(value, TimeSpan.FromDays(24));
             _settings.OperationTimeout = (uint)value.TotalSeconds;
+            _requestTimeout = null;
         }
     }
 
@@ -186,7 +199,7 @@ public sealed partial class WinRmClient : IAsyncDisposable, IDisposable
     /// <see cref="RequestInfo"/>.
     /// </summary>
     public Task<string> ForwardAsync(string envelope, CancellationToken cancellationToken = default) =>
-        _transport.SendAsync(envelope, OperationTimeout + TimeoutMargin, cancellationToken);
+        _transport.SendAsync(envelope, _requestTimeout ?? (OperationTimeout + TimeoutMargin), cancellationToken);
 
     /// <summary>What the server is, asked on the authenticated connection: it then gives its version.</summary>
     public async Task<Identity> IdentifyAsync(CancellationToken cancellationToken = default) =>
@@ -397,8 +410,8 @@ public sealed partial class WinRmClient : IAsyncDisposable, IDisposable
             {
                 try
                 {
-                    using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                    limit.CancelAfter(ReleaseTimeout);
+                    // Even when the caller canceled the rest.
+                    using var limit = new CancellationTokenSource(ReleaseTimeout);
                     await SendAsync(Request.Release(enumerate.ResourceUri, rest), limit.Token).ConfigureAwait(false);
                 }
                 catch (Exception)

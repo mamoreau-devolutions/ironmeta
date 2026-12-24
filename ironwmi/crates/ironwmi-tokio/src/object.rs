@@ -73,6 +73,11 @@ impl Object {
         self.limit = limit;
     }
 
+    /// The time that a call may take.
+    pub(crate) fn limit(&self) -> Option<Duration> {
+        self.limit
+    }
+
     async fn within<T>(
         &self,
         wait: Option<Duration>,

@@ -1,9 +1,13 @@
 //! WmiClient (WMI over DCOM) against ironwmi-server's DCOM side on a local port: login, queries, objects,
 //! classes, methods, instances, namespaces, semisynchronous calls and events, with no Windows machine.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use ironmsrpc_tokio::{ByteStream, Connecting, Connector};
 use ironwmi_tokio::connector::Poll;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use ironwmi_server::wsman::{Instance, Reference, Value};
 use ironwmi_server::{Repository, ServerConfig, WmiDcomServer};
@@ -1437,4 +1441,72 @@ async fn backups_are_bounded() {
         .await
         .expect("a file kept is written again");
     assert_eq!(server.backups().len(), 64);
+}
+
+/// Connects to a server that stops answering, for the client, after some more answers.
+struct Silenced {
+    server: Arc<dyn Connector>,
+    answers: Arc<AtomicUsize>,
+}
+
+impl Connector for Silenced {
+    fn connect<'a>(&'a self, host: &'a str, port: u16) -> Connecting<'a> {
+        Box::pin(async move {
+            let (mut from_server, mut to_server) = tokio::io::split(self.server.connect(host, port).await?);
+            let (near, far) = tokio::io::duplex(1 << 16);
+            let (mut from_client, mut to_client) = tokio::io::split(far);
+            let answers = Arc::clone(&self.answers);
+            tokio::spawn(async move {
+                // Fails when the client is gone.
+                let _ = tokio::io::copy(&mut from_client, &mut to_server).await;
+            });
+            tokio::spawn(async move {
+                let mut pdu = vec![0; 16];
+                while from_server.read_exact(&mut pdu[..16]).await.is_ok() {
+                    pdu.resize(usize::from(u16::from_le_bytes([pdu[8], pdu[9]])), 0);
+                    let is_last = pdu[3] & 2 != 0;
+                    if from_server.read_exact(&mut pdu[16..]).await.is_err() {
+                        break;
+                    }
+                    let left = answers.load(Ordering::SeqCst);
+                    if left > 0 && to_client.write_all(&pdu).await.is_err() {
+                        break;
+                    }
+                    if is_last && left > 0 && left != usize::MAX {
+                        answers.store(left - 1, Ordering::SeqCst);
+                    }
+                }
+            });
+            Ok(Box::new(near) as Box<dyn ByteStream>)
+        })
+    }
+}
+
+/// To create an object has the time of any other call.
+#[tokio::test]
+async fn creating_an_object_does_not_wait_for_ever() {
+    let server = server().await;
+    let answers = Arc::new(AtomicUsize::new(usize::MAX));
+    let connector = Silenced {
+        server: server.connector(),
+        answers: Arc::clone(&answers),
+    };
+    let dcom = DcomClient::new("127.0.0.1", credentials("s3cret!"))
+        .with_spn("host/testserver")
+        .with_connector(Arc::new(connector));
+    let timeouts = Timeouts::new(Some(Duration::from_secs(30)), Some(Duration::from_secs(2)));
+    let client = WmiClient::connect_with_timeouts(dcom, Login::new(NAMESPACE), timeouts)
+        .await
+        .expect("login");
+    let handle = |id: &str| [("Handle", CimValue::String(id.into()))];
+    let path = client.create_row("Win32_Process", &handle("70")).await.expect("create");
+    assert_eq!(path, r#"root\cimv2:Win32_Process.Handle="70""#);
+
+    // The class and the call are answered, and its result is not.
+    answers.store(2, Ordering::SeqCst);
+    let properties = handle("71");
+    let create = client.create_row("Win32_Process", &properties);
+    let result = tokio::time::timeout(Duration::from_secs(60), create).await;
+    assert!(matches!(result, Ok(Err(Error::Timeout(_)))), "{result:?}");
+    assert_eq!(answers.load(Ordering::SeqCst), 0);
 }
