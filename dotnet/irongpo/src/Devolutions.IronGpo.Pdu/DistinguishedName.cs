@@ -1,8 +1,23 @@
 namespace Devolutions.IronGpo.Pdu;
 
-/// <summary>What there is to know about distinguished names here: their parts and their parents.</summary>
-internal static class DistinguishedName
+/// <summary>What there is to know about distinguished names here.</summary>
+public static class DistinguishedName
 {
+    /// <summary>
+    /// Whether two distinguished names are the same: they may differ in case and in spaces around commas.
+    /// </summary>
+    public static bool AreSame(string first, string second) => Normalize(first) == Normalize(second);
+
+    /// <summary>
+    /// The DNS name of the domain that an object is in: <c>example.com</c> for <c>OU=Staff,DC=example,DC=com</c>. Null when the
+    /// name has no domain.
+    /// </summary>
+    public static string? DomainOf(string dn)
+    {
+        var labels = Parts(dn).Where(part => HasType(part, "DC")).Select(part => part[(part.IndexOf('=') + 1)..].Trim());
+        return string.Join('.', labels) is { Length: > 0 } domain ? domain : null;
+    }
+
     /// <summary>The parts of a name. An escaped comma does not end a part.</summary>
     internal static List<string> Parts(string dn)
     {

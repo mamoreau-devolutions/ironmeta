@@ -13,7 +13,19 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\Devolutions.IronGpo\Devolutions.IronGpo.csproj" />
     <ProjectReference Include="..\Devolutions.IronGpo.Pdu\Devolutions.IronGpo.Pdu.csproj" />
+    <ProjectReference Include="..\..\..\ironldap\src\Devolutions.IronLdap.Server\Devolutions.IronLdap.Server.csproj" />
+    <ProjectReference Include="..\..\..\ironsmb\src\Devolutions.IronSmb.Server\Devolutions.IronSmb.Server.csproj" />
+  </ItemGroup>
+
+  <!-- The KDC of the shared tests, and what it derives keys with. -->
+  <ItemGroup>
+    <Compile Include="..\..\..\common\src\Devolutions.IronMeta.Common.Tests\KerberosContextFactory.cs" LinkBase="Common" />
+    <Compile Include="..\..\..\common\src\Devolutions.IronMeta.Common.Tests\TestKdc.cs" LinkBase="Common" />
+    <Compile Include="..\..\..\common\src\Devolutions.IronMeta.Security\KerberosServiceKeys.cs" LinkBase="Common" />
+    <Compile Include="..\..\..\common\src\Devolutions.IronMeta.Security\KerberosSignature.cs" LinkBase="Common" />
+    <Compile Include="..\..\..\common\src\Devolutions.IronMeta.Security\AccountName.cs" LinkBase="Common" />
   </ItemGroup>
 
 </Project>

@@ -41,6 +41,14 @@ public sealed record Sid
             : throw new WireFormatException($"'{text}' is not a SID.");
     }
 
+    /// <summary>Reads the bytes of a SID, as the attribute <c>objectSid</c> has them.</summary>
+    /// <exception cref="WireFormatException">It is not a SID.</exception>
+    public static Sid FromBytes(ReadOnlySpan<byte> bytes)
+    {
+        var reader = new WireReader(bytes);
+        return Read(ref reader);
+    }
+
     public override string ToString() => _text;
 
     internal static Sid Read(ref WireReader reader)
@@ -94,7 +102,7 @@ public enum PolicyAccess
 /// </summary>
 public static class PolicyAccessCheck
 {
-    private static readonly Guid ApplyGroupPolicy = new("EDACFD8F-FFB3-11D1-B41D-00A0C968F939");
+    internal static readonly Guid ApplyGroupPolicy = new("EDACFD8F-FFB3-11D1-B41D-00A0C968F939");
 
     /// <summary>
     /// Checks the access list of a security descriptor for an account with these SIDs: its own, those of its groups, and those
@@ -114,91 +122,37 @@ public static class PolicyAccessCheck
 
     private static PolicyAccess Evaluate(ReadOnlySpan<byte> descriptor, IReadOnlySet<Sid> sids, PolicyRight right)
     {
-        const int DaclPresent = 0x0004;
-        const int SelfRelative = 0x8000;
-        const byte InheritOnly = 0x08;
-
-        var reader = new WireReader(descriptor);
-        var revision = reader.ReadByte();
-        reader.Skip(1);
-        var control = reader.ReadUInt16LittleEndian();
-        reader.Skip(12);
-        var offset = reader.ReadUInt32LittleEndian();
-        if (revision != 1 || (control & SelfRelative) == 0)
-        {
-            return PolicyAccess.NotEvaluated;
-        }
-
-        if ((control & DaclPresent) == 0 || offset == 0)
+        // The entries are read one by one: what comes after the one that decides does not count.
+        var reader = AccessListReader.Create(descriptor);
+        if (!reader.HasList)
         {
             // Without a list, everybody may do everything.
             return PolicyAccess.Granted;
         }
 
-        if (offset > descriptor.Length)
-        {
-            return PolicyAccess.NotEvaluated;
-        }
-
-        var list = new WireReader(descriptor[(int)offset..]);
-        list.Skip(2);
-        var listSize = list.ReadUInt16LittleEndian();
-        var count = list.ReadUInt16LittleEndian();
-        list.Skip(2);
-        if (listSize < 8)
-        {
-            return PolicyAccess.NotEvaluated;
-        }
-
-        var entries = new WireReader(list.ReadBytes(listSize - 8));
-
         // Entries that cannot be evaluated: one that may grant, and one that may deny.
         var (mayGrant, mayDeny) = (false, false);
-        for (var index = 0; index < count; index++)
+        while (reader.Next())
         {
-            var kind = entries.ReadByte();
-            var flags = entries.ReadByte();
-            var entrySize = entries.ReadUInt16LittleEndian();
-            if (entrySize < 4)
-            {
-                return PolicyAccess.NotEvaluated;
-            }
-
-            var entry = entries.ReadBytes(entrySize - 4);
-            if ((flags & InheritOnly) != 0)
+            if (reader.IsInheritOnly || reader.IsAudit)
             {
                 continue;
             }
 
-            // Whether it grants, has an object, has a condition.
-            (bool IsGrant, bool HasObject, bool HasCondition) form;
-            switch (kind)
+            if (reader.ReadEntry() is not { } entry)
             {
-                case 0x00 or 0x01 or 0x05 or 0x06:
-                    form = (kind is 0x00 or 0x05, kind is 0x05 or 0x06, false);
-                    break;
-                case 0x09 or 0x0A or 0x0B or 0x0C:
-                    form = (kind is 0x09 or 0x0B, kind is 0x0B or 0x0C, true);
-                    break;
-                case 0x02 or 0x07 or 0x0D or 0x0F:
-                    // They audit, and decide nothing.
-                    continue;
-                default:
-                    (mayGrant, mayDeny) = (true, true);
-                    continue;
+                (mayGrant, mayDeny) = (true, true);
             }
-
-            if (!Matches(entry, form.HasObject, sids, right))
+            else if (!IsFor(entry, right) || !sids.Contains(entry.Sid))
             {
                 continue;
             }
-
-            if (form.HasCondition)
+            else if (entry.HasCondition)
             {
-                mayGrant |= form.IsGrant;
-                mayDeny |= !form.IsGrant;
+                mayGrant |= entry.IsAllow;
+                mayDeny |= !entry.IsAllow;
             }
-            else if (form.IsGrant)
+            else if (entry.IsAllow)
             {
                 return mayDeny ? PolicyAccess.NotEvaluated : PolicyAccess.Granted;
             }
@@ -211,28 +165,136 @@ public static class PolicyAccessCheck
         return mayGrant ? PolicyAccess.NotEvaluated : PolicyAccess.NotGranted;
     }
 
-    /// <summary>Whether an entry is about this right and one of these SIDs. It starts at its access mask.</summary>
-    private static bool Matches(ReadOnlySpan<byte> entry, bool hasObject, IReadOnlySet<Sid> sids, PolicyRight right)
+    private static bool IsFor(PermissionEntry entry, PolicyRight right)
     {
         const uint ReadProperty = 0x10;
         const uint ControlAccess = 0x100;
         const uint GenericRead = 0x8000_0000;
         const uint GenericAll = 0x1000_0000;
 
-        var reader = new WireReader(entry);
+        return right == PolicyRight.Read
+            // One for a property or a set of them does not make the policy readable.
+            ? (entry.Mask & (ReadProperty | GenericRead | GenericAll)) != 0 && entry.ObjectType is null
+            : (entry.Mask & (ControlAccess | GenericAll)) != 0
+                && (entry.ObjectType is null || entry.ObjectType == ApplyGroupPolicy);
+    }
+}
+
+/// <summary>Reads the owner and the entries of the access list of a self-relative security descriptor.</summary>
+internal ref struct AccessListReader
+{
+    private WireReader _entries;
+    private ReadOnlySpan<byte> _contents;
+    private int _left;
+    private byte _kind;
+    private byte _flags;
+
+    public Sid? Owner { get; private init; }
+
+    /// <summary>Whether there is a list at all.</summary>
+    public bool HasList { get; private init; }
+
+    /// <summary>Whether the entry is only for objects below.</summary>
+    public readonly bool IsInheritOnly => (_flags & 0x08) != 0;
+
+    /// <summary>Whether the entry only audits, and decides nothing.</summary>
+    public readonly bool IsAudit => _kind is 0x02 or 0x07 or 0x0D or 0x0F;
+
+    /// <exception cref="WireFormatException">It is not a security descriptor.</exception>
+    public static AccessListReader Create(ReadOnlySpan<byte> descriptor)
+    {
+        const int DaclPresent = 0x0004;
+        const int SelfRelative = 0x8000;
+
+        var reader = new WireReader(descriptor);
+        var revision = reader.ReadByte();
+        reader.Skip(1);
+        var control = reader.ReadUInt16LittleEndian();
+        var owner = reader.ReadUInt32LittleEndian();
+        reader.Skip(8);
+        var offset = reader.ReadUInt32LittleEndian();
+        if (revision != 1 || (control & SelfRelative) == 0)
+        {
+            throw new WireFormatException("A security descriptor of another form.");
+        }
+
+        Sid? ownerSid = null;
+        if (owner != 0)
+        {
+            var part = At(descriptor, owner);
+            ownerSid = Sid.Read(ref part);
+        }
+
+        if ((control & DaclPresent) == 0 || offset == 0)
+        {
+            return new AccessListReader { Owner = ownerSid };
+        }
+
+        var list = At(descriptor, offset);
+        list.Skip(2);
+        var size = list.ReadUInt16LittleEndian();
+        var count = list.ReadUInt16LittleEndian();
+        list.Skip(2);
+        if (size < 8)
+        {
+            throw new WireFormatException("An access list that is too short.");
+        }
+
+        return new AccessListReader
+        {
+            Owner = ownerSid,
+            HasList = true,
+            _entries = new WireReader(list.ReadBytes(size - 8)),
+            _left = count,
+        };
+    }
+
+    /// <summary>Goes to the next entry.</summary>
+    public bool Next()
+    {
+        if (_left == 0)
+        {
+            return false;
+        }
+
+        _left--;
+        _kind = _entries.ReadByte();
+        _flags = _entries.ReadByte();
+        var size = _entries.ReadUInt16LittleEndian();
+        _contents = size >= 4
+            ? _entries.ReadBytes(size - 4)
+            : throw new WireFormatException("An entry of an access list that is too short.");
+        return true;
+    }
+
+    /// <summary>The entry, or null for one that neither grants nor denies, or is not known.</summary>
+    public readonly PermissionEntry? ReadEntry()
+    {
+        if (_kind is not (0x00 or 0x01 or 0x05 or 0x06 or 0x09 or 0x0A or 0x0B or 0x0C))
+        {
+            return null;
+        }
+
+        var reader = new WireReader(_contents);
         var mask = reader.ReadUInt32LittleEndian();
         Guid? type = null;
-        if (hasObject)
+        if (_kind is 0x05 or 0x06 or 0x0B or 0x0C)
         {
             var flags = reader.ReadUInt32LittleEndian();
             type = (flags & 1) != 0 ? reader.ReadGuid() : null;
             reader.Skip((flags & 2) != 0 ? 16 : 0);
         }
 
-        var isRight = right == PolicyRight.Read
-            // One for a property or a set of them does not make the policy readable.
-            ? (mask & (ReadProperty | GenericRead | GenericAll)) != 0 && type is null
-            : (mask & (ControlAccess | GenericAll)) != 0 && (type is null || type == ApplyGroupPolicy);
-        return isRight && sids.Contains(Sid.Read(ref reader));
+        return new PermissionEntry(Sid.Read(ref reader), _kind is 0x00 or 0x05 or 0x09 or 0x0B, mask)
+        {
+            ObjectType = type,
+            IsInherited = (_flags & 0x10) != 0,
+            IsInheritOnly = IsInheritOnly,
+            HasCondition = _kind >= 0x09,
+        };
     }
+
+    private static WireReader At(ReadOnlySpan<byte> descriptor, uint offset) => offset <= descriptor.Length
+        ? new WireReader(descriptor[(int)offset..])
+        : throw new WireFormatException("A part of a security descriptor beyond its end.");
 }

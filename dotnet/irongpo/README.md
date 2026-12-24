@@ -1,12 +1,13 @@
 # Devolutions.IronGpo
 
-Group Policy in managed C#: the files and the attributes of a policy, its versions, and which policies apply to a computer or
-a user. It is the peer of the Rust [`irongpo`](../../irongpo), whose [ARCHITECTURE](../../irongpo/ARCHITECTURE.md) says why it is
+Group Policy in managed C#: the files and the attributes of a policy, its versions, which policies apply to a computer or
+a user, and a client that reads them from a domain controller. It is the peer of the Rust [`irongpo`](../../irongpo), whose [ARCHITECTURE](../../irongpo/ARCHITECTURE.md) says why it is
 as it is, and what comes next.
 
 | Project | Rust | |
 | --- | --- | --- |
-| `Devolutions.IronGpo.Pdu` | `irongpo-core` | formats, versions, order of the policies; no I/O |
+| `Devolutions.IronGpo.Pdu` | `irongpo-core` | formats, versions, permissions, order of the policies, backups; no I/O |
+| `Devolutions.IronGpo` | `irongpo-tokio` | reads the policies of a domain, over LDAP and SMB, and backs them up into folders |
 
 ```csharp
 var policy = RegistryPolicy.Parse(file);
@@ -17,6 +18,25 @@ container.MachineExtensions.Add(ExtensionIds.Registry, ExtensionIds.RegistryMach
 // First the directory, from change.Directory.From to change.Directory.To; then the files; then gpt.ini.
 ```
 
+```csharp
+await using var client = await GroupPolicyClient.ConnectAsync(new GroupPolicyClientOptions
+{
+    Server = "dc1.example.com",
+    Credential = new NetworkCredential("reader", password, "EXAMPLE"),
+});
+foreach (var policy in (await client.ListPoliciesAsync()).Policies)
+{
+    Console.WriteLine($"{policy.Container.DisplayName}: {policy.Versions}, owner {policy.Permissions?.Owner}");
+}
+
+var resulting = await client.GetUserPoliciesAsync("alice", new UserPolicyOptions { Computer = "PC1$" });
+await BackupFolder.WriteAsync(await client.BackUpAsync(id), folder);
+```
+
+The directory and SYSVOL are read from the same domain controller, `client.Controller`. With a `Locator`, `Server` is the domain,
+and DNS says which one. What is wrong with the policies is a `GroupPolicyException`; errors of the connections are those of the
+LDAP and SMB clients.
+
 What cannot be read is a `WireFormatException`; what could not be read back as it is, is an `ArgumentException`.
 
 ## Differences from Rust
@@ -24,8 +44,15 @@ What cannot be read is a `WireFormatException`; what could not be read back as i
 - `PolicySides` are flags, and stand for one side or for both.
 - What a policy still depends on is a set of flags, `PolicyOutcome.NotEvaluated`. The WMI filter is in the policy.
 - `AppliedPolicy` and `IgnoredLink` have the policy and the scope themselves, not their places in the lists.
+- One set of options has the account, the package, the backend and the KDC for both connections. An `IStreamConnector` opens both,
+  and a credential or a KDC that it hands over wins.
+- `SysvolState.NotReadable` has the exception, not its text.
+- Backups are the same: what one side writes, the other reads.
 
 ## Tests
 
 `dotnet test irongpo/Devolutions.IronGpo.slnx --artifacts-path ../target/dotnet/irongpo`, from `dotnet/`. With
 `IRONGPO_TEST_POLICIES` set to a copy of the folder `Policies` in SYSVOL, its files are read and written too.
+
+`ClientTests` has the test servers of ironldap and ironsmb in memory, also with Kerberos. `LiveTests` reads from a real domain,
+changes nothing, and takes the [variables of the Rust side](../../irongpo/crates/irongpo-tokio/README.md).

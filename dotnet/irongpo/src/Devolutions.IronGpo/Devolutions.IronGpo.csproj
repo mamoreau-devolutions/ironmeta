@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>Reads the group policies of an Active Directory domain over LDAP and SMB.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Devolutions.IronGpo.Pdu\Devolutions.IronGpo.Pdu.csproj" />
+    <ProjectReference Include="..\..\..\ironldap\src\Devolutions.IronLdap\Devolutions.IronLdap.csproj" />
+    <ProjectReference Include="..\..\..\ironsmb\src\Devolutions.IronSmb\Devolutions.IronSmb.csproj" />
+    <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Security\Devolutions.IronMeta.Security.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronGpo.Tests" />
+  </ItemGroup>
+
+</Project>

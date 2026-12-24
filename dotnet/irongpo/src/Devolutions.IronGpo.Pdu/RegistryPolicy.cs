@@ -175,6 +175,39 @@ public sealed class RegistryPolicy
     public IReadOnlyList<RegistryEntry> Entries => _entries;
 
     /// <summary>
+    /// What this policy sets for loopback processing, from the settings for computers. Null when it says nothing about it.
+    /// </summary>
+    public LoopbackMode? Loopback
+    {
+        get
+        {
+            const string Key = @"Software\Policies\Microsoft\Windows\System";
+            const string Name = "UserPolicyMode";
+
+            LoopbackMode? mode = null;
+            foreach (var entry in _entries.Where(entry => FileText.Same(entry.Key, Key)))
+            {
+                mode = entry.Instruction switch
+                {
+                    RegistryInstruction.Set(var value) when FileText.Same(entry.Name, Name) => value switch
+                    {
+                        RegistryValue.DWord(1) => LoopbackMode.Merge,
+                        RegistryValue.DWord(2) => LoopbackMode.Replace,
+                        _ => LoopbackMode.Off,
+                    },
+                    RegistryInstruction.DeleteValue(var name) when FileText.Same(name, Name) => LoopbackMode.Off,
+                    RegistryInstruction.DeleteValues(var names) when names.Any(name => FileText.Same(name, Name)) =>
+                        LoopbackMode.Off,
+                    RegistryInstruction.DeleteAllValues => LoopbackMode.Off,
+                    _ => mode,
+                };
+            }
+
+            return mode;
+        }
+    }
+
+    /// <summary>
     /// Reads the whole file. A computer skips a file without the signature, and so an error is all that there is to say.
     /// </summary>
     /// <exception cref="WireFormatException">It is not such a file, or ends in an entry.</exception>

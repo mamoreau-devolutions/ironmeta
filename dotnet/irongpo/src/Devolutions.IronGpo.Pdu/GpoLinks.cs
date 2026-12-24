@@ -34,7 +34,7 @@ public sealed record GpoLink(string Gpo, uint Options = 0)
     public Guid? GpoId =>
         DistinguishedName.FirstValue(Gpo, "CN") is { } name && FileText.TryParse(name, out var id) ? id : null;
 
-    internal bool IsTo(string gpo) => DistinguishedName.Normalize(Gpo) == DistinguishedName.Normalize(gpo);
+    internal bool IsTo(string gpo) => DistinguishedName.AreSame(Gpo, gpo);
 }
 
 /// <summary>
