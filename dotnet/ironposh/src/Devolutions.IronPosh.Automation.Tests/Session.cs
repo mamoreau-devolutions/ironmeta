@@ -2,6 +2,7 @@ using System.Management.Automation;
 using System.Management.Automation.Runspaces;
 using System.Net;
 using System.Security;
+using System.Text;
 using Xunit;
 
 namespace Devolutions.IronPosh.Automation.Tests;
@@ -24,9 +25,57 @@ internal static class Session
             shell.AddParameter(name, value);
         }
 
-        var output = await shell.InvokeAsync().WaitAsync(s_limit);
+        PSDataCollection<PSObject> output;
+        try
+        {
+            output = await shell.InvokeAsync().WaitAsync(s_limit);
+        }
+        catch (RemoteException e)
+        {
+            throw new DescribedException(e, pool);
+        }
+
         Assert.Empty(shell.Streams.Error);
         return output;
+    }
+
+    /// <summary>The failure of a pipeline, with all that the server told: its message alone may say nothing.</summary>
+    /// <remarks>
+    /// "An error occurred while creating the pipeline" is one: PowerShell puts it around any exception of .NET that it gets while
+    /// it compiles a script. Windows PowerShell gave it once for the first pipelines of a new pool, and not in 260 other pools:
+    /// the inner exception will tell why.
+    /// </remarks>
+    private sealed class DescribedException(RemoteException error, RunspacePool pool) : RemoteException(Describe(error, pool), error)
+    {
+        private static string Describe(RemoteException error, RunspacePool pool)
+        {
+            var state = pool.RunspacePoolStateInfo;
+            var text = new StringBuilder(error.Message)
+                .Append($"\npool: {state.State} {state.Reason}")
+                .Append($"\nerror: {error.ErrorRecord?.FullyQualifiedErrorId}, {error.ErrorRecord?.CategoryInfo}")
+                .Append($"\n{error.ErrorRecord?.ScriptStackTrace}");
+            Append(error.SerializedRemoteException, "exception", 0);
+            return text.ToString();
+
+            void Append(PSObject? value, string name, int depth)
+            {
+                text.Append($"\n{new string(' ', depth * 2)}{name}: {value}");
+                if (value is null || depth == 5)
+                {
+                    return;
+                }
+
+                foreach (var property in value.Properties.Where(p => p.Name is "StackTrace" or "HResult" or "ParamName" or "ObjectName"))
+                {
+                    text.Append($"\n{new string(' ', depth * 2)}  {property.Name}: {property.Value}");
+                }
+
+                if (value.Properties["InnerException"]?.Value is { } inner)
+                {
+                    Append(PSObject.AsPSObject(inner), "inner exception", depth + 1);
+                }
+            }
+        }
     }
 
     /// <param name="info">A server that signs in.</param>
@@ -76,8 +125,8 @@ internal static class Session
             Assert.Contains("shown", string.Concat(host.Interface.Written));
         }
 
-        var failed = await Assert.ThrowsAsync<RemoteException>(() => InvokeAsync(pool, "throw 'no'"));
-        Assert.Equal("no", failed.Message);
+        var failed = await Assert.ThrowsAnyAsync<RemoteException>(() => InvokeAsync(pool, "throw 'no'"));
+        Assert.Equal("no", failed.InnerException!.Message);
 
         // Stopped, and its runspace is free.
         using (var shell = PowerShell.Create())

@@ -32,7 +32,43 @@ public class LocalTests
     public async Task Pool_works_with_a_process(string executable)
     {
         var transport = Start(executable);
-        await Session.CheckAsync(new TransportConnectionInfo("here", () => transport));
+        try
+        {
+            await Session.CheckAsync(new TransportConnectionInfo("here", () => transport));
+        }
+        catch (RemoteException e)
+        {
+            throw new InvalidOperationException($"{e.Message}\nerror stream of the process: {transport.Errors}", e);
+        }
+    }
+
+    /// <summary>These tests tell what is inside an error, for one that cannot be repeated.</summary>
+    [SkippableTheory]
+    [InlineData("pwsh")]
+    [InlineData("powershell")]
+    public async Task Failures_are_described(string executable)
+    {
+        await using var transport = Start(executable);
+        using var pool = RunspaceFactory.CreateRunspacePool(1, 1, new TransportConnectionInfo("here", () => transport));
+        await pool.OpenAsync();
+        var error = await Assert.ThrowsAnyAsync<RemoteException>(() => Session.InvokeAsync(
+            pool,
+            """
+            $errors = [Console]::OpenStandardError() # PowerShell has replaced [Console]::Error
+            $errors.Write([Text.Encoding]::ASCII.GetBytes("of the process`n"), 0, 15)
+            $errors.Flush()
+            $inner = New-Object ObjectDisposedException 'something'
+            throw (New-Object System.Management.Automation.RuntimeException 'outer', $inner)
+            """));
+        Assert.Contains("pool: Opened", error.Message, StringComparison.Ordinal);
+        Assert.Contains("inner exception: System.ObjectDisposedException", error.Message, StringComparison.Ordinal);
+        Assert.Contains("ObjectName: something", error.Message, StringComparison.Ordinal);
+        for (var i = 0; i < 100 && transport.Errors.Length == 0; i++)
+        {
+            await Task.Delay(100);
+        }
+
+        Assert.Contains("of the process", transport.Errors, StringComparison.Ordinal);
     }
 
     [SkippableTheory]

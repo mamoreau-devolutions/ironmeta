@@ -113,6 +113,18 @@ public sealed class LocalPowerShell : OutOfProcessTransport
         return result;
     }
 
+    /// <summary>The first of what the process wrote to its error stream.</summary>
+    internal string Errors
+    {
+        get
+        {
+            lock (_errors)
+            {
+                return _errors.ToString();
+            }
+        }
+    }
+
     protected override async ValueTask<string?> DescribeEndAsync()
     {
         // The end of its output comes before the end of the process, and both before the last of its errors.

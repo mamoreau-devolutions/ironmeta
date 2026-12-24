@@ -8,6 +8,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Devolutions.IronPosh.Automation" />
+    <InternalsVisibleTo Include="Devolutions.IronPosh.Automation.Tests" />
     <InternalsVisibleTo Include="Devolutions.IronPosh.Proxy" />
     <InternalsVisibleTo Include="Devolutions.IronPosh.Server" />
     <InternalsVisibleTo Include="Devolutions.IronPosh.Tests" />
