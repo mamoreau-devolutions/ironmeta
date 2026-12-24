@@ -424,12 +424,13 @@ public class ServicesTests
         Assert.DoesNotContain(Password, error.ToString());
 
         // The longest, which the specification limits to 514 bytes, and an empty one.
-        foreach (var password in new[] { new string('x', 256), "" })
+        // Windows takes half of a pair as a character.
+        foreach (var password in new[] { new string('x', 256), "", "a\uD83Db" })
         {
             change = service.ChangeConfigurationAsync(new ServiceConfigurationChange { Password = password });
             (_, request) = await server.AnswerAsync(ServiceControl.ChangeServiceConfig, (null, 0));
             await change;
-            Assert.Equal((password.Length + 1) * 2, request.Password!.Length);
+            Assert.Equal(password + "\0", string.Concat(request.Password!.Chunk(2).Select(c => (char)BitConverter.ToUInt16(c))));
         }
 
         await RefusesAsync<ArgumentException>(service, new string('x', 257));

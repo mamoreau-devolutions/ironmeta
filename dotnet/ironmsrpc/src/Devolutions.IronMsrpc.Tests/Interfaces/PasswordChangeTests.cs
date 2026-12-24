@@ -19,6 +19,9 @@ public class PasswordChangeTests
     private const string Old = "Old Passw0rd!";
     private const string New = "N\u00E9w Passw0rd!";
 
+    /// <summary>Windows takes any 16 bits as a character, also half of a pair.</summary>
+    private const string Unpaired = "half \uD83D of a pair";
+
     /// <summary>
     /// Vectors of others: MS-NLMP 4.2.2.1.2 for the hash, RFC 6229 for RC4, and the LM hash of <c>WELCOME</c>, which uses
     /// DES with the same keys.
@@ -86,11 +89,20 @@ public class PasswordChangeTests
         Assert.Equal(New, legacy.Decrypt(Old));
     }
 
+    /// <summary>A replaced character would give the user another password than the one asked for.</summary>
+    [Fact]
+    public void KeepsEveryCharacter()
+    {
+        Assert.NotEqual(
+            LegacyEncryptedPassword.HashOf("half \uFFFD of a pair"), LegacyEncryptedPassword.HashOf(Unpaired));
+        Assert.Null(EncryptedPassword.EncryptWithOldPassword(New, Unpaired).DecryptWithOldPassword("half \uFFFD of a pair"));
+    }
+
     [Fact]
     public void BothWays()
     {
         var longest = new string('x', EncryptedPassword.MaxLength);
-        foreach (var password in (string[])["", New + "\U0001F511", longest])
+        foreach (var password in (string[])["", New + "\U0001F511", Unpaired, longest])
         {
             var aes = EncryptedPassword.EncryptWithOldPassword(password, Old);
             Assert.Equal(password, aes.DecryptWithOldPassword(Old));
@@ -213,7 +225,19 @@ public class PasswordChangeTests
             Assert.DoesNotContain(Old, error.ToString());
         }
 
-        server.Refusal = SamStatus.AccessDenied;
+        // The refusal stands also when the rules, which are only to explain it, make no sense.
+        server = new Server { HasBadRules = true };
+        await using var other = await server.ConnectAsync(isEncrypted: false);
+        error = await RefusedAsync(new SamClient(other), "short");
+        Assert.Equal(PasswordChangeRefusal.Restricted, error.Refusal);
+    }
+
+    [Fact]
+    public async Task TellsTheStatusOfOtherFailures()
+    {
+        var server = new Server { Refusal = SamStatus.AccessDenied };
+        await using var rpc = await server.ConnectAsync(isEncrypted: false);
+        var sam = new SamClient(rpc);
         var other = await Assert.ThrowsAsync<RpcException>(() => sam.ChangePasswordAsync("alice", Old, New));
         Assert.Equal(SamStatus.AccessDenied, other.Status);
         Assert.Equal(Old, server.Password);
@@ -236,6 +260,9 @@ public class PasswordChangeTests
 
         public bool IsOld { get; init; }
 
+        /// <summary>Answers a question about the rules with nothing, not even a status.</summary>
+        public bool HasBadRules { get; init; }
+
         /// <summary>Answered in place of a change.</summary>
         public uint? Refusal { get; set; }
 
@@ -244,7 +271,6 @@ public class PasswordChangeTests
         public Task<RpcClient> ConnectAsync(bool isEncrypted, bool isNdr64 = false)
         {
             var service = new RpcService(Sam.Interface)
-                .Serve(Sam.GetPasswordRules, (_, _) => (new PasswordRules { MinimumLength = 7 }, 0u))
                 .Serve(Sam.ChangePasswordUser2, (_, r) =>
                 {
                     OlderCalls++;
@@ -252,6 +278,22 @@ public class PasswordChangeTests
                     var password = new LegacyEncryptedPassword { NewPassword = r.NewPassword, OldHash = r.OldHash };
                     return Change(r.User, password.Decrypt(Password));
                 });
+            if (HasBadRules)
+            {
+                service.Serve(
+                    new RpcOperation<string?, ValueTuple>(
+                        Sam.Interface,
+                        Sam.GetPasswordRules.Opnum,
+                        Sam.GetPasswordRules.Name,
+                        Sam.GetPasswordRules.Request,
+                        NdrType.Parameters()),
+                    (_, _) => default);
+            }
+            else
+            {
+                service.Serve(Sam.GetPasswordRules, (_, _) => (new PasswordRules { MinimumLength = 7 }, 0u));
+            }
+
             if (!IsOld)
             {
                 service.Serve(

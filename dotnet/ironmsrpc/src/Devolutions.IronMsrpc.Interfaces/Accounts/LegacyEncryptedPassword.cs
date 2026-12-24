@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
-using System.Text;
 
 namespace Devolutions.IronMsrpc.Interfaces.Accounts;
 
@@ -37,7 +36,7 @@ public sealed class LegacyEncryptedPassword
         // Encrypted in place: nothing of the password stays there.
         var buffer = RandomNumberGenerator.GetBytes(PasswordSize);
         var length = sizeof(char) * password.Length;
-        Encoding.Unicode.GetBytes(password, buffer.AsSpan(BufferSize - length));
+        PasswordText.Write(password, buffer.AsSpan(BufferSize - length));
         BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(BufferSize), length);
         var oldHash = HashOf(oldPassword);
         try
@@ -78,7 +77,7 @@ public sealed class LegacyEncryptedPassword
                 return null;
             }
 
-            var password = Encoding.Unicode.GetString(clear, BufferSize - (int)length, (int)length);
+            var password = PasswordText.Read(clear.AsSpan(BufferSize - (int)length, (int)length));
             sent = CryptHash(OldHash, password, isEncrypting: false);
             return CryptographicOperations.FixedTimeEquals(sent, hash) ? password : null;
         }
@@ -93,7 +92,8 @@ public sealed class LegacyEncryptedPassword
     /// <summary><c>NTOWFv1</c>: MD4 over the characters of the password.</summary>
     internal static byte[] HashOf(string password)
     {
-        var bytes = Encoding.Unicode.GetBytes(password);
+        var bytes = new byte[sizeof(char) * password.Length];
+        PasswordText.Write(password, bytes);
         try
         {
             return Md4.HashData(bytes);

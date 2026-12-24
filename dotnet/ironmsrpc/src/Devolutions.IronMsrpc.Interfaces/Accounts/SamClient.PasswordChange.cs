@@ -1,3 +1,4 @@
+using Devolutions.IronMeta.Core;
 using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.Pdu;
 using static Devolutions.IronMsrpc.Interfaces.Accounts.SecurityAccountManager;
@@ -103,7 +104,7 @@ public sealed partial class SamClient
         {
             return (await GetPasswordRulesAsync(cancellationToken).ConfigureAwait(false)).MinimumLength;
         }
-        catch (RpcException)
+        catch (Exception e) when (e is RpcException or WireFormatException)
         {
             return null;
         }

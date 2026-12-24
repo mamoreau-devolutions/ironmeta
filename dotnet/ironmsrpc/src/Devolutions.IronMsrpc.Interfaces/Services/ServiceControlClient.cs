@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
-using System.Text;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.Ndr;
@@ -163,7 +162,7 @@ public abstract class ServiceObject : IAsyncDisposable
         }
 
         var bytes = new byte[(password.Length + 1) * 2];
-        Encoding.Unicode.GetBytes(password, bytes);
+        PasswordText.Write(password, bytes);
         if (key is not null)
         {
             var clear = bytes;

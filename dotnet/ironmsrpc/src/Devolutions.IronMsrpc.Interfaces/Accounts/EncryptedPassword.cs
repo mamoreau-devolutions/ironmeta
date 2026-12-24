@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
-using System.Text;
 using Devolutions.IronMsrpc.Ndr;
 using static Devolutions.IronMsrpc.Ndr.NdrType;
 
@@ -131,7 +130,7 @@ public sealed class EncryptedPassword
         try
         {
             BinaryPrimitives.WriteUInt16LittleEndian(clear, (ushort)(sizeof(char) * password.Length));
-            Encoding.Unicode.GetBytes(password, clear.AsSpan(sizeof(ushort)));
+            PasswordText.Write(password, clear.AsSpan(sizeof(ushort)));
             using var aes = Aes.Create();
             aes.Key = encryptionKey;
             var cipher = aes.EncryptCbc(clear, salt);
@@ -168,7 +167,7 @@ public sealed class EncryptedPassword
 
             var length = BinaryPrimitives.ReadUInt16LittleEndian(clear);
             return length % sizeof(char) == 0 && length <= ClearSize - sizeof(ushort)
-                ? Encoding.Unicode.GetString(clear, sizeof(ushort), length)
+                ? PasswordText.Read(clear.AsSpan(sizeof(ushort), length))
                 : null;
         }
         catch (CryptographicException)
