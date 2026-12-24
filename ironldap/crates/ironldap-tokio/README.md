@@ -98,6 +98,8 @@ The Tokio LDAP client on top of `ironldap-connector`:
 - `adws::AdwsClient`: Active Directory Web Services (port 9389), for a network that lets only that port through. It reads
   objects and searches with the same filters and entries as LDAP, with NTLM or Kerberos, and it
   creates, changes, renames and deletes objects with the requests of LDAP. Changes were tried on the test server only.
+  It also gives what takes many searches in LDAP: the nested members of a group, the groups of an account, names in another
+  form, the domain, the forest and its domain controllers (`group_members`, `domain`, ...).
 - `Client::send`: any request, with its responses as they come (`Exchange`), for proxies and operations
   without a method of their own.
 

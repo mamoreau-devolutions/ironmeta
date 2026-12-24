@@ -48,7 +48,7 @@ pub const ADDRESSING_FAULT: &str = "http://schemas.xmlsoap.org/ws/2004/08/addres
 pub const ACTION_RELEASE: &str = "http://schemas.xmlsoap.org/ws/2004/09/enumeration/Release";
 
 const SCHEMA: &str = "http://www.w3.org/2001/XMLSchema";
-const SCHEMA_INSTANCE: &str = "http://www.w3.org/2001/XMLSchema-instance";
+pub(crate) const SCHEMA_INSTANCE: &str = "http://www.w3.org/2001/XMLSchema-instance";
 
 /// The services of a server. Each has its own address and its own session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

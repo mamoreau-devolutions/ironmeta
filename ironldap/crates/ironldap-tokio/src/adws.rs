@@ -10,6 +10,14 @@ use std::hash::BuildHasher as _;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ironldap_adws::actions::{
+    Action, AuthorizationGroups, DirectGroups, GetAuthorizationGroups, GetDirectGroups, GetDomain,
+    GetDomainControllers, GetForest, GetGroupMembers, GroupMembers, TranslateNames,
+};
+pub use ironldap_adws::actions::{
+    ActionError, DomainControllerInfo, DomainInfo, ForestInfo, GroupInfo, GroupKind, GroupScope, NameFormat,
+    OperationMasterRole, PrincipalInfo, TranslatedName,
+};
 pub use ironldap_adws::operations::{Object, Page, Service};
 use ironldap_adws::operations::{
     create, delete, enumerate, get, modify, pull, read_context, read_created, read_object, read_page, release, rename,
@@ -20,7 +28,8 @@ use ironldap_adws::soap::Message;
 pub use ironldap_adws::soap::{DirectoryError, Fault};
 pub use ironldap_adws::{self as protocol, AdwsError};
 use ironldap_connector::{Credentials, CurrentLogon, LimitExceeded, Negotiation, ResultLimits, SaslOptions};
-use ironldap_pdu::{AddRequest, Control, ModifyDnRequest, ModifyRequest, SearchRequest};
+use ironldap_pdu::ad::OptionalFeature;
+use ironldap_pdu::{AddRequest, Control, Filter, ModifyDnRequest, ModifyRequest, SearchRequest, SearchScope};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::config::KdcProxyOptions;
@@ -87,6 +96,8 @@ pub struct AdwsClient {
     resource: Option<Session>,
     factory: Option<Session>,
     enumeration: Option<Session>,
+    accounts: Option<Session>,
+    topology: Option<Session>,
     message_ids: MessageIds,
 }
 
@@ -101,6 +112,8 @@ impl AdwsClient {
             resource: None,
             factory: None,
             enumeration: None,
+            accounts: None,
+            topology: None,
             message_ids: MessageIds::default(),
         })
     }
@@ -158,6 +171,129 @@ impl AdwsClient {
         let request = create(&to, &id, self.config.directory_port, request, controls)?;
         let (response, _) = exchange(&self.config, Service::ResourceFactory, &mut self.factory, &request).await?;
         Ok(read_created(&response)?)
+    }
+
+    /// Runs a custom action ([`protocol::actions`]) and gives its answer.
+    pub async fn run<A: Action>(&mut self, action: &A) -> Result<A::Response> {
+        let to = A::SERVICE.address(&self.config.host, self.config.port);
+        let request = action.to_message(&to, &self.message_ids.next(), self.config.directory_port);
+        let slot = match A::SERVICE {
+            Service::TopologyManagement => &mut self.topology,
+            _ => &mut self.accounts,
+        };
+        let (response, _) = exchange(&self.config, A::SERVICE, slot, &request).await?;
+        Ok(A::read_response(&response)?)
+    }
+
+    /// The members of a group: users, computers and groups, also those that have it as primary group. With `recursive`,
+    /// the members of the groups in it too, instead of these groups. `partition` is the DN of its naming context.
+    ///
+    /// A domain controller gives no more than 5000 members.
+    pub async fn group_members(&mut self, partition: &str, group: &str, recursive: bool) -> Result<Vec<PrincipalInfo>> {
+        let action = GetGroupMembers {
+            group: group.to_owned(),
+            partition: partition.to_owned(),
+            recursive,
+        };
+        let GroupMembers { members } = self.run(&action).await?;
+        Ok(members)
+    }
+
+    /// The groups that an account is a direct member of, with its primary group. `partition` is the DN of its naming
+    /// context.
+    pub async fn direct_groups(&mut self, partition: &str, principal: &str) -> Result<Vec<GroupInfo>> {
+        let action = GetDirectGroups {
+            partition: partition.to_owned(),
+            principal: principal.to_owned(),
+            ..GetDirectGroups::default()
+        };
+        let DirectGroups { groups } = self.run(&action).await?;
+        Ok(groups)
+    }
+
+    /// The security groups that an account is a member of, directly or through others. `partition` is the DN of its naming
+    /// context.
+    pub async fn authorization_groups(&mut self, partition: &str, principal: &str) -> Result<Vec<GroupInfo>> {
+        let action = GetAuthorizationGroups {
+            partition: partition.to_owned(),
+            principal: principal.to_owned(),
+        };
+        let AuthorizationGroups { groups } = self.run(&action).await?;
+        Ok(groups)
+    }
+
+    /// Gives names in another form, one result for each, in the same order.
+    pub async fn translate_names(
+        &mut self,
+        names: Vec<String>,
+        offered: NameFormat,
+        desired: NameFormat,
+    ) -> Result<Vec<TranslatedName>> {
+        let count = names.len();
+        let action = TranslateNames {
+            desired,
+            offered,
+            names,
+        };
+        let results = self.run(&action).await?.results;
+        if results.len() != count {
+            return Err(Error::Protocol("a name has no translation".to_owned()));
+        }
+        Ok(results)
+    }
+
+    /// The domain of the server.
+    pub async fn domain(&mut self) -> Result<DomainInfo> {
+        Ok(self.run(&GetDomain {}).await?.domain)
+    }
+
+    /// The forest of the server.
+    pub async fn forest(&mut self) -> Result<ForestInfo> {
+        Ok(self.run(&GetForest {}).await?.forest)
+    }
+
+    /// The domain controllers of the domain of the server.
+    pub async fn domain_controllers(&mut self) -> Result<Vec<DomainControllerInfo>> {
+        let names = ["defaultNamingContext", "configurationNamingContext"].map(str::to_owned);
+        let root = self.get("", &names, &[]).await?;
+        let [domain, configuration] = names.map(|name| {
+            let value = root.entry.attribute(&name)?.values.first()?;
+            String::from_utf8(value.clone()).ok()
+        });
+        let (Some(domain), Some(configuration)) = (domain, configuration) else {
+            return Err(Error::Protocol("the server has no domain".to_owned()));
+        };
+        let of_domain = Filter::and([
+            Filter::eq("objectClass", "nTDSDSA"),
+            Filter::eq("msDS-HasDomainNCs", domain),
+        ]);
+        let search = SearchRequest::new(
+            format!("CN=Sites,{configuration}"),
+            SearchScope::WholeSubtree,
+            of_domain,
+        )
+        .with_attributes(["cn"]);
+        let found = self.search(&search, None, Vec::new()).await?.collect().await?;
+        let settings = found.into_iter().map(|object| object.entry.object_name).collect();
+        Ok(self.run(&GetDomainControllers { settings }).await?.controllers)
+    }
+
+    /// The optional features of the forest, and where they are enabled.
+    pub async fn optional_features(&mut self) -> Result<Vec<OptionalFeature>> {
+        let name = "configurationNamingContext".to_owned();
+        let root = self.get("", core::slice::from_ref(&name), &[]).await?;
+        let configuration = root.entry.attribute(&name).and_then(|a| a.values.first());
+        let configuration = configuration
+            .and_then(|value| core::str::from_utf8(value).ok())
+            .ok_or_else(|| Error::Protocol("the server has no configuration of a forest".to_owned()))?;
+        let search = self
+            .search(&OptionalFeature::request(configuration), None, Vec::new())
+            .await?;
+        let found = search.collect().await?;
+        Ok(found
+            .iter()
+            .filter_map(|object| OptionalFeature::from_entry(&object.entry))
+            .collect())
     }
 
     /// Starts a search. The base, the scope, the filter and the attributes of `search` are used; the base may be a GUID

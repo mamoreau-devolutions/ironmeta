@@ -303,6 +303,11 @@ A change names each value as text or as bytes, which LDAP does not: the client s
 when the attribute is written with the option `;binary`. A Put that replaces the relative DN, with the parent or without it, is a
 Modify DN. The client never sends a request again by itself: after a lost answer it cannot know whether the change was made.
 
+The custom actions (`ironldap_adws::actions`) go to `AccountManagement` and `TopologyManagement`. Each is a type that is an
+`Action`, with the type of its answer; one table of fields makes both its reader and its writer, in the order of the
+protocol. They name the directory of the server in a header of their own, and their faults have another form
+(`Fault::action_error`). Optional features are not among them: they are entries of the configuration, which a search reads.
+
 ## The test server in `ironldap-server`
 
 The directory is a `BTreeMap` from normalized DN (RDNs lower-cased, spaces dropped) to the entry, shared by

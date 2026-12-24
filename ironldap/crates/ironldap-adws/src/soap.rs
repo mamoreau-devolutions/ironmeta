@@ -4,6 +4,7 @@ use core::fmt;
 
 use ironldap_core::{DecodeError, DecodeResult};
 
+use crate::actions::ActionError;
 use crate::xml::{Element, Node, XmlStr};
 
 /// SOAP 1.2.
@@ -171,6 +172,13 @@ impl Fault {
         }
     }
 
+    /// Why a custom action was refused ([MS-ADCAP] 2.2.4.6); `None` for a fault of something else.
+    ///
+    /// [MS-ADCAP]: https://learn.microsoft.com/openspecs/windows_protocols/ms-adcap/
+    pub fn action_error(&self) -> Option<ActionError> {
+        crate::actions::action_error(self.detail.as_ref()?)
+    }
+
     /// `namespace` is that of the subcode.
     pub fn to_element(&self, namespace: &str) -> Element {
         let value = |text: String| soap("Value").with_text(text);
@@ -191,15 +199,21 @@ impl Fault {
         fault
     }
 
-    /// The error of the directory, when it is one ([MS-ADDM] 2.6).
+    /// The error of the directory, when it is one ([MS-ADDM] 2.6, [MS-ADCAP] 2.2.4.7).
     ///
     /// [MS-ADDM]: https://learn.microsoft.com/openspecs/windows_protocols/ms-addm/
+    /// [MS-ADCAP]: https://learn.microsoft.com/openspecs/windows_protocols/ms-adcap/
     pub fn directory_error(&self) -> Option<DirectoryError> {
-        let error = self
-            .detail
-            .as_ref()?
-            .child(AD, "FaultDetail")?
-            .child(AD, "DirectoryError")?;
+        let detail = self.detail.as_ref()?;
+        let Some(error) = detail
+            .child(AD, "FaultDetail")
+            .and_then(|fault| fault.child(AD, "DirectoryError"))
+        else {
+            return match self.action_error()? {
+                ActionError::Directory(error) => Some(error),
+                _ => None,
+            };
+        };
         let text = |name| error.child(AD, name).map(|value| value.text().trim().to_owned());
         Some(DirectoryError {
             result_code: text("ErrorCode").and_then(|code| code.parse().ok()),

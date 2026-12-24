@@ -1093,6 +1093,7 @@ impl crate::ModifyRequest {
 }
 
 pub use crate::domains::{AccountName, DomainTrust, ForestDomain, TrustAttributes};
+pub use crate::features::{OptionalFeature, OptionalFeatureFlags};
 pub use crate::logon::LogonIdentity;
 pub use crate::managed_password::{AccountPassword, LapsEncryptedPassword, LapsPassword, ManagedPassword};
 pub use crate::netlogon::{DomainControllerFlags, NetlogonResponse};

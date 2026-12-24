@@ -8,7 +8,7 @@ use ironldap_connector::{Bind, BindStep, ResultLimits, ResultTally, RootDse, req
 use ironldap_pdu::ad::{
     AccountName, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, DomainTrust, ForestDomain,
     LDAP_SERVER_RANGE_OPTION_OID, LapsEncryptedPassword, LapsPassword, LogonIdentity, ManagedPassword,
-    NetlogonResponse, Principal, PrincipalKind, Site, SiteLink, SiteTopology,
+    NetlogonResponse, OptionalFeature, Principal, PrincipalKind, Site, SiteLink, SiteTopology,
 };
 use ironldap_pdu::controls::PagedResults;
 use ironldap_pdu::extended::{BatchResponse, TtlRefreshResponse};
@@ -788,6 +788,18 @@ impl Client {
             )));
         }
         Ok(domains)
+    }
+
+    /// The optional features of the forest, and where they are enabled.
+    pub async fn optional_features(&self) -> Result<Vec<OptionalFeature>> {
+        let Some(configuration) = self.root_dse().await?.configuration_naming_context else {
+            return Ok(Vec::new());
+        };
+        let search = self
+            .search(OptionalFeature::request(&configuration), Vec::new())
+            .await?;
+        let (entries, _) = search.collect().await?;
+        Ok(entries.iter().filter_map(OptionalFeature::from_entry).collect())
     }
 
     /// The trusts of the domain of this domain controller, inside its forest and outside: whose accounts can be used

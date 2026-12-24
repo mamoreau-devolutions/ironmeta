@@ -76,10 +76,26 @@ pub fn adws(data: &[u8]) {
             let _ = ironldap_adws::operations::read_context(&message);
             let _ = ironldap_adws::operations::read_page(&message);
             let _ = ironldap_adws::operations::read_created(&message);
+            custom_action::<ironldap_adws::actions::GetGroupMembers>(&message);
+            custom_action::<ironldap_adws::actions::GetDirectGroups>(&message);
+            custom_action::<ironldap_adws::actions::TranslateNames>(&message);
+            custom_action::<ironldap_adws::actions::GetDomain>(&message);
+            custom_action::<ironldap_adws::actions::GetForest>(&message);
+            custom_action::<ironldap_adws::actions::GetDomainControllers>(&message);
+            custom_action::<ironldap_adws::actions::GetVersion>(&message);
             if let Err(error) = ironldap_adws::operations::read_object(&message) {
                 let _ = error.to_string();
             }
         }
+    }
+}
+
+/// Reads the message as a request and as an answer.
+fn custom_action<A: ironldap_adws::actions::Action>(message: &ironldap_adws::soap::Message) {
+    let _ = ironldap_adws::actions::directory_port(message);
+    let _ = A::from_message(message);
+    if let Err(error) = A::read_response(message) {
+        let _ = error.to_string();
     }
 }
 

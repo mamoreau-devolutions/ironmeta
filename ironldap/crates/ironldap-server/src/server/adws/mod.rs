@@ -1,8 +1,14 @@
 //! Active Directory Web Services over the same directory: each request becomes one of LDAP.
 
+mod actions;
+
 use std::collections::HashMap;
 use std::io;
 
+use ironldap_adws::actions::{
+    self as custom, Action, ActionError, CUSTOM_ACTIONS, GetAuthorizationGroups, GetDirectGroups, GetDomain,
+    GetDomainControllers, GetDomainResponse, GetForest, GetForestResponse, GetGroupMembers, GetVersion, TranslateNames,
+};
 use ironldap_adws::operations::{
     AD_DATA_FAULT, ADDRESSING_FAULT, DIRECTORY_ACCESS, ENUMERATION, Object, Page, Service, Syntax, TRANSFER,
 };
@@ -22,6 +28,7 @@ use ironldap_pdu::{
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 
+use self::actions::Topology;
 use super::{Connection, GUID_ATTRIBUTE, Server, accept, invalid_data};
 use crate::dn;
 
@@ -118,7 +125,7 @@ struct Session<'a> {
 
 impl Server {
     /// Accepts connections of Active Directory Web Services until the listener fails. It has Get, Put,
-    /// Create, Delete, Enumerate, Pull and Release, for the users of the directory with NTLM or Kerberos.
+    /// Create, Delete, Enumerate, Pull and Release, and the custom actions that read, for the users of the directory with NTLM or Kerberos.
     pub async fn listen_adws(&self, listener: TcpListener) -> io::Result<()> {
         loop {
             let (stream, peer) = accept(&listener).await?;
@@ -223,21 +230,88 @@ impl Session<'_> {
         }
     }
 
+    /// Runs a custom action.
+    fn act(&self, message: &Message) -> Result<Message, Refusal> {
+        /// Answers `message` when it is an `A`.
+        fn run<A: Action>(
+            message: &Message,
+            action: impl FnOnce(A) -> Result<A::Response, ActionError>,
+        ) -> Option<Result<Message, Refusal>> {
+            let request = A::from_message(message).transpose()?;
+            let response = request
+                .and_then(|request| custom::directory_port(message).map(|port| (request, port)))
+                .map_err(|error| ActionError::Other(error.to_string()))
+                .and_then(|(request, port)| {
+                    if port != PORT {
+                        return Err(ActionError::Argument {
+                            name: "Server".to_owned(),
+                            message: "The server has no such directory.".to_owned(),
+                        });
+                    }
+                    action(request)
+                });
+            Some(match response {
+                Ok(response) => Ok(A::respond(message, &response)),
+                Err(error) => Err(Refusal {
+                    fault: Box::new(A::fault(&error)),
+                    namespace: CUSTOM_ACTIONS,
+                    action: AD_DATA_FAULT,
+                }),
+            })
+        }
+
+        let answer = self.connection.server.read(|directory| {
+            let topology = Topology { directory };
+            if self.service == Service::AccountManagement {
+                run(message, |request: GetGroupMembers| topology.group_members(&request))
+                    .or_else(|| run(message, |request: GetDirectGroups| topology.direct_groups(&request)))
+                    .or_else(|| {
+                        run(message, |request: GetAuthorizationGroups| {
+                            topology.authorization_groups(&request)
+                        })
+                    })
+                    .or_else(|| {
+                        run(
+                            message,
+                            |request: TranslateNames| Ok(topology.translate_names(&request)),
+                        )
+                    })
+            } else {
+                run(message, |_: GetDomain| {
+                    topology.domain().map(|domain| GetDomainResponse { domain })
+                })
+                .or_else(|| {
+                    run(message, |_: GetForest| {
+                        topology.forest().map(|forest| GetForestResponse { forest })
+                    })
+                })
+                .or_else(|| {
+                    run(message, |request: GetDomainControllers| {
+                        topology.domain_controllers(&request)
+                    })
+                })
+                // It is of the service, not of a directory.
+                .or_else(|| {
+                    let request = GetVersion::from_message(message).transpose()?;
+                    let answer = request.map(|_| GetVersion::respond(message, &actions::version()));
+                    Some(answer.map_err(Refusal::invalid))
+                })
+            }
+        });
+        answer.unwrap_or_else(|| Err(no_action()))
+    }
+
     fn answer(&mut self, message: &Message) -> Result<Message, Refusal> {
+        if matches!(self.service, Service::AccountManagement | Service::TopologyManagement) {
+            return self.act(message);
+        }
         let request = Request::read(message).map_err(Refusal::invalid)?;
         let request = request.filter(|request| match request {
             Request::Get(_) | Request::Put(_) | Request::Delete(_) => self.service == Service::Resource,
             Request::Create(_) => self.service == Service::ResourceFactory,
             _ => self.service == Service::Enumeration,
         });
-        let request = request.ok_or_else(|| {
-            Refusal::new(
-                ADDRESSING,
-                ADDRESSING_FAULT,
-                "ActionNotSupported",
-                "The service does not have this action.",
-            )
-        })?;
+        let request = request.ok_or_else(no_action)?;
         if directory_port(message).map_err(Refusal::invalid)? != PORT {
             return Err(Refusal::new(
                 AD,
@@ -499,6 +573,15 @@ impl Session<'_> {
         }
         pull_response(message, &page, syntax_of(&page.objects)).map_err(Refusal::invalid)
     }
+}
+
+fn no_action() -> Refusal {
+    Refusal::new(
+        ADDRESSING,
+        ADDRESSING_FAULT,
+        "ActionNotSupported",
+        "The service does not have this action.",
+    )
 }
 
 fn no_context() -> Refusal {

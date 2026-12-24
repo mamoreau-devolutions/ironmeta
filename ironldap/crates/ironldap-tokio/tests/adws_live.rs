@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use ironldap_connector::{Credentials, SspiBackend, SspiPackage};
 use ironldap_pdu::{Filter, SearchRequest, SearchScope, ValueRange};
-use ironldap_tokio::adws::{AdwsClient, AdwsConfig, AdwsError, Object};
+use ironldap_tokio::adws::{ActionError, AdwsClient, AdwsConfig, AdwsError, GroupKind, NameFormat, Object};
 use ironldap_tokio::{Auth, Client, ClientConfig, Error};
 
 fn config(package: SspiPackage) -> Option<AdwsConfig> {
@@ -189,4 +189,110 @@ async fn tells_why_it_is_refused() {
         matches!(error, Error::Adws(AdwsError::Refused(0x8009_030C | 0))),
         "{error:?}"
     );
+}
+
+/// The custom actions, against what LDAP says of the same objects.
+#[tokio::test]
+async fn runs_custom_actions() {
+    let Some(config) = config(SspiPackage::Ntlm) else {
+        return;
+    };
+    let host = config.host.clone();
+    let mut client = AdwsClient::new(config).unwrap();
+    let partition = naming_context(&mut client).await;
+
+    let domain = client.domain().await.unwrap();
+    assert_eq!(
+        (domain.dn.as_str(), domain.class.as_str()),
+        (partition.as_str(), "domainDNS")
+    );
+    let same = |other: &String| other.eq_ignore_ascii_case(&host);
+    assert!(domain.controllers.iter().any(same));
+    assert!(domain.sid.is_some() && domain.netbios_name.is_some() && domain.level > 0);
+    let forest = client.forest().await.unwrap();
+    assert!(forest.domains.contains(domain.dns_root.as_ref().unwrap()), "{forest:?}");
+    assert!(!forest.sites.is_empty() && forest.global_catalogs.iter().any(same));
+
+    let controllers = client.domain_controllers().await.unwrap();
+    assert_eq!(
+        controllers.len(),
+        domain.controllers.len() + domain.read_only_controllers.len()
+    );
+    let own = controllers
+        .iter()
+        .find(|dc| dc.host_name.as_ref().is_some_and(same))
+        .unwrap();
+    assert!(own.is_enabled && own.ldap_port == 389 && own.site.is_some(), "{own:?}");
+    assert!(own.partitions.contains(&partition));
+
+    let features = client.optional_features().await.unwrap();
+    assert!(features.iter().any(|feature| feature.name == "Recycle Bin Feature"));
+
+    // Domain Admins, whose name depends on the language of the domain.
+    let mut sid = domain.sid.clone().unwrap();
+    sid[1] += 1;
+    sid.extend(512_u32.to_le_bytes());
+    let search = SearchRequest::new(
+        &partition,
+        SearchScope::WholeSubtree,
+        Filter::eq("objectSid", sid.clone()),
+    );
+    let found = client
+        .search(&search, None, Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let admins = &found[0].entry.object_name;
+    let members = client.group_members(&partition, admins, true).await.unwrap();
+    assert!(
+        members
+            .iter()
+            .all(|member| member.class != "group" && member.sid.is_some())
+    );
+    let member = &members[0];
+    let groups = client.authorization_groups(&partition, &member.dn).await.unwrap();
+    assert!(
+        groups
+            .iter()
+            .any(|group| group.dn == *admins && group.sid.as_ref() == Some(&sid) && group.kind == GroupKind::Security)
+    );
+    let direct = client.direct_groups(&partition, &member.dn).await.unwrap();
+    assert!(!direct.is_empty());
+
+    let canonical = client
+        .translate_names(
+            vec![member.dn.clone()],
+            NameFormat::DistinguishedName,
+            NameFormat::CanonicalName,
+        )
+        .await
+        .unwrap();
+    let name = canonical[0].name.clone().unwrap();
+    let nobody = format!("{}/nobody of this name", domain.dns_root.as_ref().unwrap());
+    let back = client
+        .translate_names(
+            vec![name, nobody],
+            NameFormat::CanonicalName,
+            NameFormat::DistinguishedName,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (back[0].result, back[0].name.as_deref()),
+        (0, Some(member.dn.as_str())),
+        "{back:?}"
+    );
+    assert_eq!((back[1].result, &back[1].name), (2, &None), "{back:?}");
+
+    let error = client
+        .group_members(&partition, &format!("CN=nobody,{partition}"), false)
+        .await
+        .unwrap_err();
+    let Error::Adws(AdwsError::Fault(fault)) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(fault.subcode, "GetADGroupMemberFault");
+    assert!(matches!(fault.action_error(), Some(ActionError::Other(_))), "{fault:?}");
 }
