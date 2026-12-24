@@ -27,4 +27,5 @@ What cannot be read is a `WireFormatException`; what could not be read back as i
 
 ## Tests
 
-`dotnet test irongpo/Devolutions.IronGpo.slnx --artifacts-path ../target/dotnet/irongpo`, from `dotnet/`.
+`dotnet test irongpo/Devolutions.IronGpo.slnx --artifacts-path ../target/dotnet/irongpo`, from `dotnet/`. With
+`IRONGPO_TEST_POLICIES` set to a copy of the folder `Policies` in SYSVOL, its files are read and written too.

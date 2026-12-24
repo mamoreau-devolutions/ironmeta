@@ -14,3 +14,6 @@ There is no client yet: whoever uses the crate reads and writes the attributes o
 ```sh
 cargo test -p irongpo-core
 ```
+
+With `IRONGPO_TEST_POLICIES` set to a copy of the folder `Policies` in SYSVOL, the tests also read and write its files, and
+expect the same bytes.

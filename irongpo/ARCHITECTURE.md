@@ -20,7 +20,8 @@ The join of the two protocols belongs in `irongpo-tokio`, and nowhere else: neit
   the versions are apart, and `Versions::apart` shows an interrupted change. `repair` makes a version that is new in both
   places. A change of one side does not hide that the other side is apart.
 - **The order of the links.** The last link of `gPLink` has the order 1 and is the strongest of its container, enforced or
-  not. MS-GPOL can be read in another way for enforced links in one container; this is the order that Windows shows.
+  not. MS-GPOL can be read in another way for enforced links in one container; this is the order that Windows shows (compared with
+  `Get-GPInheritance`, for links that are not enforced).
 - **WMI filters and conditional access entries** need the computer or a domain controller. The result says so, and never that
   the policy applies.
 - **The access check is our own**, a small one: two rights and the entries that can decide about them. It keeps the core
