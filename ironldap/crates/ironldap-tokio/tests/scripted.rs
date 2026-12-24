@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ironldap_connector::{Credentials, Direction, SspiPackage, Verdict};
-use ironldap_pdu::controls::PagedResults;
+use ironldap_pdu::controls::{PAGED_RESULTS_OID, PagedResults};
 use ironldap_pdu::extended::NOTICE_OF_DISCONNECTION_OID;
 use ironldap_pdu::{
     BindResponse, Control, ExtendedRequest, ExtendedResponse, Filter, LdapMessage, LdapResult, PartialAttribute,
@@ -655,6 +655,42 @@ async fn rebind_given_up() {
     assert!(matches!(error, Ok(Err(Error::Closed(_)))), "{error:?}");
 }
 
+/// A range that ends at the largest number has nothing after it.
+#[tokio::test]
+async fn the_last_range_of_all() {
+    let (client, mut server) = connect().await;
+    let serve = async {
+        for returned in ["member;range=0-1", "member;range=2-4294967295"] {
+            let id = server.recv().await.message_id;
+            let entry = ProtocolOp::SearchResultEntry(SearchResultEntry {
+                object_name: String::from("CN=g,DC=example,DC=com"),
+                attributes: vec![PartialAttribute::new(returned, ["CN=a", "CN=b"])],
+            });
+            server.send(id, entry, Vec::new()).await;
+            server.send(id, done(), Vec::new()).await;
+        }
+    };
+    let reading = client.read_all_values("CN=g,DC=example,DC=com", "member", None);
+    let (values, ()) = tokio::join!(tokio::time::timeout(Duration::from_secs(5), reading), serve);
+    assert_eq!(values.expect("it asks for more").unwrap().len(), 4);
+}
+
+/// A page whose control cannot be read ends the search: going on would give its entries again.
+#[tokio::test]
+async fn page_with_an_unreadable_control() {
+    let (client, mut server) = connect().await;
+    let mut paged = client.search_paged(search_request(), 2, Vec::new());
+    let answer = async {
+        let id = server.recv().await.message_id;
+        let control = Control::new(PAGED_RESULTS_OID, false, Some(vec![1, 2, 3]));
+        server.send(id, done(), vec![control]).await;
+    };
+    let (item, ()) = tokio::join!(paged.next(), answer);
+    assert!(matches!(item, Err(Error::Decode(_))), "{item:?}");
+    let next = tokio::time::timeout(Duration::from_secs(1), paged.next()).await;
+    assert!(matches!(next, Ok(Ok(None))), "{next:?}");
+}
+
 /// Values that do not go on where the last ones ended would be missing or there twice.
 #[tokio::test]
 async fn ranges_that_do_not_follow() {
@@ -846,42 +882,6 @@ async fn relay_sends_what_came_before_a_reset() {
     }
 }
 
-/// One side closes its connection, and the other does not take what is left for it: the relay ends.
-#[tokio::test]
-async fn relay_ends_with_a_peer_that_does_not_read() {
-    for from_server in [false, true] {
-        let (mut client, mut server, relay) = relay(proxy_config(), |_: Direction, _: &LdapMessage| Verdict::Forward);
-        let bytes = encode_vec(&LdapMessage::new(1, entry(&"x".repeat(20_000)))).unwrap();
-        // The other one stays open.
-        let from = if from_server { &mut server } else { &mut client };
-        from.write_all(&bytes).await.unwrap();
-        from.shutdown().await.unwrap();
-        let ended = tokio::time::timeout(PATIENCE, relay).await.expect("the relay goes on");
-        assert!(ended.unwrap().is_err());
-    }
-}
-
-/// A client that takes nothing of its responses for the idle time is closed, as an idle one is.
-#[tokio::test]
-async fn terminated_client_that_does_not_read() {
-    let (client, end) = tokio::io::duplex(1024);
-    let (upstream, server) = tokio::io::duplex(1024);
-    let mut config = proxy_config();
-    config.max_idle_time = Some(Duration::from_secs(1));
-    let serving = tokio::spawn(async move {
-        let accept = |_: &ironldap_pdu::BindRequest| Ok(());
-        let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
-        terminate_streams(end, upstream, &config, accept, forward).await
-    });
-    let mut server = Server {
-        stream: server,
-        buf: Vec::new(),
-    };
-    let mut client = Server {
-        stream: client,
-        buf: Vec::new(),
-    };
-    let root_dse = SearchRequest::new("", SearchScope::BaseObject, Filter::present("objectClass"));
 /// What came before a message that the relay cannot read still gets to the other side, also from the same read.
 #[tokio::test]
 async fn relay_sends_what_came_before_an_unreadable_message() {
@@ -971,6 +971,42 @@ async fn relay_sends_what_came_before_a_failed_write() {
     }
 }
 
+/// One side closes its connection, and the other does not take what is left for it: the relay ends.
+#[tokio::test]
+async fn relay_ends_with_a_peer_that_does_not_read() {
+    for from_server in [false, true] {
+        let (mut client, mut server, relay) = relay(proxy_config(), |_: Direction, _: &LdapMessage| Verdict::Forward);
+        let bytes = encode_vec(&LdapMessage::new(1, entry(&"x".repeat(20_000)))).unwrap();
+        // The other one stays open.
+        let from = if from_server { &mut server } else { &mut client };
+        from.write_all(&bytes).await.unwrap();
+        from.shutdown().await.unwrap();
+        let ended = tokio::time::timeout(PATIENCE, relay).await.expect("the relay goes on");
+        assert!(ended.unwrap().is_err());
+    }
+}
+
+/// A client that takes nothing of its responses for the idle time is closed, as an idle one is.
+#[tokio::test]
+async fn terminated_client_that_does_not_read() {
+    let (client, end) = tokio::io::duplex(1024);
+    let (upstream, server) = tokio::io::duplex(1024);
+    let mut config = proxy_config();
+    config.max_idle_time = Some(Duration::from_secs(1));
+    let serving = tokio::spawn(async move {
+        let accept = |_: &ironldap_pdu::BindRequest| Ok(());
+        let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
+        terminate_streams(end, upstream, &config, accept, forward).await
+    });
+    let mut server = Server {
+        stream: server,
+        buf: Vec::new(),
+    };
+    let mut client = Server {
+        stream: client,
+        buf: Vec::new(),
+    };
+    let root_dse = SearchRequest::new("", SearchScope::BaseObject, Filter::present("objectClass"));
     client.send(1, ProtocolOp::SearchRequest(root_dse), Vec::new()).await;
     let id = server.recv().await.message_id;
     server.send(id, entry(&"x".repeat(20_000)), Vec::new()).await;

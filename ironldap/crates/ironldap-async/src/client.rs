@@ -523,9 +523,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
                 )));
             }
             values.extend(found.values.iter().cloned());
-            match returned.high {
+            match returned.high.and_then(|high| high.checked_add(1)) {
                 None => return Ok(values),
-                Some(high) => low = high.saturating_add(1),
+                Some(next) => low = next,
             }
         }
     }

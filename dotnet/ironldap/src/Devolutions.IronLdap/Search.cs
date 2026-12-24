@@ -306,14 +306,17 @@ public sealed class LdapPagedSearch : IAsyncEnumerable<SearchItem>, IDisposable
             _current = null;
             Pages++;
             var isSuccess = Response?.Result.IsSuccess == true;
+
+            // Over also when the control cannot be read: this page would come again.
+            _isOver = true;
             var page = isSuccess ? Response!.Controls.Find<PagedResults>() : null;
             if (page is { HasMore: true })
             {
                 _cookie = page.Cookie;
+                _isOver = false;
                 continue;
             }
 
-            _isOver = true;
             if (isSuccess && page is null && _cookie.Length > 0)
             {
                 // The first page may lack it: Active Directory pages everything but its rootDSE.

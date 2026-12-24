@@ -152,6 +152,25 @@ async fn ranges_that_do_not_follow() {
     }
 }
 
+/// A range that ends at the largest number has nothing after it.
+#[tokio::test]
+async fn the_last_range_of_all() {
+    let (client_side, mut server) = tokio::io::duplex(64 * 1024);
+    let mut client = Client::new(Compat(client_side));
+    let serve = async {
+        let id = recv(&mut server).await.message_id;
+        let entry = SearchResultEntry {
+            object_name: String::from("CN=g,DC=example,DC=com"),
+            attributes: vec![PartialAttribute::new("member;range=0-4294967295", ["CN=a"])],
+        };
+        send(&mut server, id, ProtocolOp::SearchResultEntry(entry)).await;
+        send(&mut server, id, ProtocolOp::SearchResultDone(LdapResult::success())).await;
+    };
+    let reading = client.read_all_values("CN=g,DC=example,DC=com", "member", None);
+    let (values, ()) = tokio::join!(tokio::time::timeout(Duration::from_secs(5), reading), serve);
+    assert_eq!(values.expect("it asks for more").unwrap().len(), 1);
+}
+
 /// A server whose rootDSE has no end.
 #[tokio::test]
 async fn endless_root_dse() {

@@ -601,9 +601,9 @@ impl Client {
                 )));
             }
             values.extend(found.values.iter().cloned());
-            match returned.high {
+            match returned.high.and_then(|high| high.checked_add(1)) {
                 None => return Ok(values),
-                Some(high) => low = high.saturating_add(1),
+                Some(next) => low = next,
             }
         }
     }
@@ -1125,15 +1125,21 @@ impl PagedSearch {
                     self.current.insert(search)
                 }
             };
-            if let Some(item) = search.next_within(tally).await? {
-                return Ok(Some(item));
+            match search.next_within(tally).await {
+                Ok(Some(item)) => return Ok(Some(item)),
+                Ok(None) => {}
+                Err(error) => {
+                    self.finished = search.pending.is_none();
+                    return Err(error);
+                }
             }
             self.last_page = search.done().cloned();
             let done = &self.last_page;
             self.current = None;
             self.pages += 1;
             let response: Option<PagedResults> = match done {
-                Some(done) => find_control(&done.controls)?,
+                // Without its cookie, the search would start again.
+                Some(done) => find_control(&done.controls).inspect_err(|_| self.finished = true)?,
                 None => None,
             };
             match response {

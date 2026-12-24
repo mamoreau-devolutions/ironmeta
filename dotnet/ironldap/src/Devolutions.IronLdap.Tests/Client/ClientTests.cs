@@ -116,6 +116,20 @@ public class ClientTests
         await Assert.ThrowsAsync<LdapProtocolException>(() => Soon(searching));
     }
 
+    /// <summary>A page whose control cannot be read ends the search: going on would give its entries again.</summary>
+    [Fact]
+    public async Task APageWithAnUnreadableControl()
+    {
+        var (client, server) = await ScriptedServer.ConnectAsync();
+        await using var closing = client;
+        using var paged = client.SearchPaged(Everything);
+        var reading = paged.ReadAsync().AsTask();
+        var id = await server.ReceiveAsync<SearchRequest>();
+        await server.SendAsync(id, Done, new Control(ControlOids.PagedResults, false, [1, 2, 3]));
+        await Assert.ThrowsAsync<LdapFormatException>(() => Soon(reading));
+        Assert.Null(await paged.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(1)));
+    }
+
     /// <summary>What a search found before an error, such as the size limit, is not lost.</summary>
     [Fact]
     public async Task PartialResults()
