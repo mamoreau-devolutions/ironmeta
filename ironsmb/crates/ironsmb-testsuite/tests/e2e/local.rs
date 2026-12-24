@@ -702,7 +702,12 @@ pub(crate) async fn closes_though_the_caller_leaves(
     client.echo().await.expect("the connection goes on");
 
     let limit = tokio::time::Instant::now() + Duration::from_secs(5);
-    while let Err(error) = other.open(&path, &alone).await {
+    loop {
+        let error = match other.open(&path, &alone).await {
+            // Not dropped: that closes it in the background, after what the caller does next.
+            Ok(file) => break file.close().await.expect("close"),
+            Err(error) => error,
+        };
         assert_eq!(error.status(), Some(NtStatus::SHARING_VIOLATION), "{closing}: {error}");
         assert!(
             tokio::time::Instant::now() < limit,
