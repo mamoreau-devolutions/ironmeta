@@ -205,13 +205,29 @@ public sealed class SecurityBackendTests : IDisposable
     {
         Skip.IfNot(OperatingSystem.IsWindows(), "only Windows has its SSPI");
         await using var host = new DcomHost();
-        var connecting = WmiClient.ConnectAsync(host.Client with
+        var network = new Watched();
+        var options = host.Client with
         {
             Credential = new NetworkCredential("alice@nowhere.invalid", "s3cret!"),
             Authentication = SecurityPackage.Kerberos,
             Backend = SecurityBackend.System,
-        });
-        Assert.False(connecting.IsCompleted);
+            Connector = network,
+        };
+
+        // The network does not wait, so all that ends on another thread was given to it by the login. The caller has a thread
+        // of its own, which nothing else runs on.
+        var (caller, connecting) = await Task.Factory.StartNew(
+            () =>
+            {
+                var task = WmiClient.ConnectAsync(options);
+                ((IAsyncResult)task).AsyncWaitHandle.WaitOne();
+                return (Environment.CurrentManagedThreadId, task);
+            },
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+        Assert.NotNull(network.ClosedOn);
+        Assert.NotEqual(caller, network.ClosedOn);
         var error = await Assert.ThrowsAsync<SecurityContextException>(() => connecting);
         Assert.False(WmiQueryClient.IsUnavailable(error));
     }
@@ -312,6 +328,24 @@ public sealed class SecurityBackendTests : IDisposable
         {
             Connections++;
             return server.ConnectAsync(host, port, cancellationToken);
+        }
+    }
+
+    /// <summary>A connection that is there at once and has no data, and the thread that closes it.</summary>
+    private sealed class Watched : IStreamConnector
+    {
+        public int? ClosedOn { get; private set; }
+
+        public ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken = default) =>
+            new(new ConnectedStream(new Stream(this)));
+
+        private sealed class Stream(Watched owner) : MemoryStream
+        {
+            protected override void Dispose(bool disposing)
+            {
+                owner.ClosedOn ??= Environment.CurrentManagedThreadId;
+                base.Dispose(disposing);
+            }
         }
     }
 
