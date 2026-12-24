@@ -722,19 +722,17 @@ ndr_struct! {
     }
 }
 
-ndr_struct! {
-    /// The `[out]` parameters of `R_DhcpAuditLogGetParams`.
-    #[derive(Debug, Clone, PartialEq, Eq, Default)]
-    pub struct AuditLog {
-        /// The folder on the server.
-        pub folder: Option<WideString>,
-        /// After how many events the server looks at the disk.
-        pub disk_check_interval: u32,
-        /// In megabytes.
-        pub max_size: u32,
-        /// In megabytes.
-        pub min_space_on_disk: u32,
-    }
+/// Where the audit log is, and its limits: what `R_DhcpAuditLogGetParams` gives.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AuditLog {
+    /// The folder on the server.
+    pub folder: Option<WideString>,
+    /// After how many events the server looks at the disk.
+    pub disk_check_interval: u32,
+    /// In megabytes.
+    pub max_size: u32,
+    /// In megabytes.
+    pub min_space_on_disk: u32,
 }
 
 ndr_struct! {

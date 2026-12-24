@@ -105,6 +105,24 @@ fn page_bytes() {
     );
 }
 
+/// The parameters are not a structure: the folder is complete before the numbers.
+#[test]
+fn audit_log_bytes() {
+    let log = AuditLog {
+        folder: Some("C:".into()),
+        disk_check_interval: 50,
+        max_size: 70,
+        min_space_on_disk: 20,
+    };
+    check_reply(
+        &AuditLogResponse::from(log),
+        "00000200 03000000 00000000 03000000 4300 3A00 0000 0000
+         32000000 46000000 14000000 00000000",
+        "0000020000000000 0300000000000000 0000000000000000 0300000000000000 4300 3A00 0000 0000
+         32000000 46000000 14000000 00000000",
+    );
+}
+
 /// The values of the union have different alignments.
 #[test]
 fn option_value_bytes() {

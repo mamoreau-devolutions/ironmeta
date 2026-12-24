@@ -116,6 +116,59 @@ impl<T: NdrEncode + NdrDecode + Default> Reply for ValueResponse<T> {
     }
 }
 
+/// The response of [`GetAuditLog`]. Its values are parameters of their own, not a structure: the text of the folder
+/// comes before the numbers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditLogResponse {
+    pub value: AuditLog,
+    pub status: u32,
+}
+
+impl From<AuditLog> for AuditLogResponse {
+    fn from(value: AuditLog) -> Self {
+        Self {
+            value,
+            status: error::SUCCESS,
+        }
+    }
+}
+
+impl Reply for AuditLogResponse {
+    fn status(&self) -> u32 {
+        self.status
+    }
+
+    fn failure(status: u32) -> Self {
+        Self {
+            value: AuditLog::default(),
+            status,
+        }
+    }
+
+    fn encode(&self, syntax: NdrSyntax) -> EncodeResult<Vec<u8>> {
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&self.value.folder)?;
+        e.write_value(&self.value.disk_check_interval)?;
+        e.write_value(&self.value.max_size)?;
+        e.write_value(&self.value.min_space_on_disk)?;
+        e.write_value(&self.status)?;
+        Ok(e.into_inner())
+    }
+
+    fn decode(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<Self> {
+        let mut d = NdrDecoder::new(syntax, stub);
+        Ok(Self {
+            value: AuditLog {
+                folder: d.read_value()?,
+                disk_check_interval: d.read_value()?,
+                max_size: d.read_value()?,
+                min_space_on_disk: d.read_value()?,
+            },
+            status: d.read_value()?,
+        })
+    }
+}
+
 /// The response of an enumeration: some elements, and where the next ones are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageResponse<T, H = u32> {
@@ -253,7 +306,7 @@ methods! {
     } -> ValueResponse<Option<SizedArray<ServerAttribute>>>;
     /// Windows Server 2008 R2 and later.
     GetStatistics = DHCPSRV2 81 "R_DhcpGetMibInfoV5" {} -> ValueResponse<Option<MibInfo>>;
-    GetAuditLog = DHCPSRV2 33 "R_DhcpAuditLogGetParams" { flags: u32 } -> ValueResponse<AuditLog>;
+    GetAuditLog = DHCPSRV2 33 "R_DhcpAuditLogGetParams" { flags: u32 } -> AuditLogResponse;
     GetBindings = DHCPSRV2 40 "R_DhcpGetServerBindingInfo" {
         flags: u32,
     } -> ValueResponse<Option<SizedArray<Binding>>>;
