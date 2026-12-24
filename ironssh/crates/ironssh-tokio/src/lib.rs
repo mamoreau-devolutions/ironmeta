@@ -18,6 +18,7 @@ mod sftp;
 mod signer;
 mod socks;
 mod stream;
+mod tcp;
 #[cfg(windows)]
 mod windows_keys;
 mod x11;
@@ -30,15 +31,17 @@ pub use agent::{Agent, AgentIdentity};
 pub use config_file::{expand_home, load_ssh_config, local_user};
 pub use error::{TokioError, TokioResult};
 pub use ironssh_connector::{
-    AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, CurrentUser, HostConfig, HostKey, HostKeyPolicy,
-    KerberosSettings, KeyFileFormat, KnownHostStatus, KnownHosts, MatchContext, NegotiatedAlgorithms, Prompt,
-    SshConfig, SshConfigWarning, SspiBackend, UserCertificateOptions, UserKey, UserKeyKind, Zeroizing, host_name,
+    AlgorithmKind, Algorithms, AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, CurrentUser, HostConfig,
+    HostKey, HostKeyPolicy, KerberosSettings, KeyFileFormat, KnownAlgorithm, KnownHostStatus, KnownHosts, MatchContext,
+    NegotiatedAlgorithms, Prompt, PublicKeyFormat, SshConfig, SshConfigWarning, SspiBackend, UserCertificateOptions,
+    UserKey, UserKeyKind, Zeroizing, host_name,
 };
 pub use login::{ConnectOptions, HostKeyQuestion, PromptQuestion};
 use std::net::SocketAddr;
 
 pub use ironssh_connector::{MIT_MAGIC_COOKIE, X11Cookie};
-use ironssh_pdu::{ChannelRequestKind, ChannelType, PtyRequest, TerminalModes};
+use ironssh_pdu::{ChannelRequestKind, ChannelType};
+pub use ironssh_pdu::{PtyRequest, TerminalModes};
 pub use ironssh_sftp::extensions::{Limits, StatVfs};
 pub use ironssh_sftp::{FileAttributes, NameEntry, OpenFlags, SftpPath, StatusCode};
 pub use outbound_proxy::{CommandStream, OutboundProxy, OutboundProxyKind, ProxiedStream, ProxyCommand};
@@ -48,6 +51,7 @@ pub use scp::{ScpEntry, ScpOptions, ScpReceiver, ScpSender, ScpTimes};
 pub use sftp::{SftpClient, SftpFile};
 pub use signer::Signer;
 pub use stream::ChannelStream;
+pub use tcp::AddressOrder;
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::sync::{mpsc, oneshot, watch};
 #[cfg(windows)]
@@ -141,8 +145,10 @@ impl Client {
     /// [`ConnectOptions::timeout`].
     pub async fn connect_with(addr: impl ToSocketAddrs, options: ConnectOptions) -> TokioResult<Self> {
         let timer = options.start_timer();
-        let stream = timer.run(async { Ok(TcpStream::connect(addr).await?) }).await?;
-        stream.set_nodelay(true)?;
+        let (order, keepalive) = (options.address_order, options.tcp_keepalive);
+        let stream = timer
+            .run(async { Ok(tcp::connect(addr, order, keepalive).await?) })
+            .await?;
         Self::start(stream, options, timer).await
     }
 
@@ -716,14 +722,33 @@ impl Channel {
     /// `term` (such as `xterm-256color`) and no terminal modes. Call before [`shell`](Self::shell) or
     /// [`exec`](Self::exec).
     pub async fn request_pty(&mut self, term: &str, width: u32, height: u32) -> TokioResult<()> {
-        self.require(ChannelRequestKind::Pty(PtyRequest {
+        self.request_pty_with(PtyRequest {
             term: term.to_owned(),
             width_chars: width,
             height_rows: height,
-            width_pixels: 0,
-            height_pixels: 0,
-            modes: TerminalModes::default(),
-        }))
+            ..PtyRequest::default()
+        })
+        .await
+    }
+
+    /// [`request_pty`](Self::request_pty) with everything there is to say, such as the terminal modes.
+    pub async fn request_pty_with(&mut self, request: PtyRequest) -> TokioResult<()> {
+        self.require(ChannelRequestKind::Pty(request)).await
+    }
+
+    /// Sends a break of `length` to the terminal of the session ([RFC 4335]), as to a serial console. The server may use
+    /// another length; `Ok(false)` when it cannot send one.
+    ///
+    /// [RFC 4335]: https://www.rfc-editor.org/rfc/rfc4335
+    pub async fn send_break(&mut self, length: core::time::Duration) -> TokioResult<bool> {
+        let millis = u32::try_from(length.as_millis()).unwrap_or(u32::MAX);
+        self.request(
+            ChannelRequestKind::Other {
+                name: "break".to_owned(),
+                data: millis.to_be_bytes().to_vec(),
+            },
+            true,
+        )
         .await
     }
 

@@ -251,6 +251,9 @@ internal sealed class ClassicalKex(string name, HashAlgorithmName hash, KeyAgree
 
     public override bool IsSupported => agreement.IsSupported;
 
+    /// <summary>The size of the group of Diffie-Hellman over a finite field; null on a curve.</summary>
+    public int? GroupBits => (agreement as ModpGroup)?.Bits;
+
     public override KexClient CreateClient() => new Client(this, agreement.Generate());
 
     private protected override (byte[] PublicKey, SharedSecret Secret) ServerExchange(ReadOnlySpan<byte> clientPublicKey)

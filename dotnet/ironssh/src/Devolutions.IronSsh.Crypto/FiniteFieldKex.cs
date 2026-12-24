@@ -163,13 +163,16 @@ internal sealed class ModpGroup : KeyAgreement
 internal sealed class GroupExchangeKex(string name, HashAlgorithmName hash, int minBits, int preferredBits) : KexMethod(name, hash)
 {
     /// <summary>Old Cisco devices fail when asked for more.</summary>
-    private const int MaxBits = 4096;
+    internal const int MaxBits = 4096;
 
     private static readonly ModpGroup[] s_groups = [ModpGroup.Group1, ModpGroup.Group14, ModpGroup.Group16, ModpGroup.Group18];
 
     public override bool IsPostQuantum => false;
 
     public override bool IsSupported => true;
+
+    /// <summary>The same, with another smallest group.</summary>
+    public GroupExchangeKex WithMinimum(int bits) => new(Name, Hash, bits, Math.Max(preferredBits, bits));
 
     public override KexClient CreateClient() => new Client(this, new KexDhGexRequest((uint)minBits, (uint)preferredBits, MaxBits));
 

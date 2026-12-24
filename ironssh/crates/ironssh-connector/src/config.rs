@@ -129,7 +129,53 @@ impl Default for Algorithms {
     }
 }
 
+/// What an algorithm is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AlgorithmKind {
+    Kex,
+    HostKey,
+    Cipher,
+    Mac,
+    Compression,
+}
+
+/// An algorithm that this library has, for a list to choose from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KnownAlgorithm {
+    pub kind: AlgorithmKind,
+    pub name: &'static str,
+    /// Whether [`Algorithms::default`] offers it.
+    pub is_default: bool,
+}
+
 impl Algorithms {
+    /// Every algorithm of this library, by kind and then in order of preference. All are secure: there is no SHA-1 and no CBC.
+    /// The host key algorithms with certificates are not listed: they are offered by themselves, when an authority is trusted
+    /// for the host.
+    pub fn known() -> Vec<KnownAlgorithm> {
+        let defaults = Self::default();
+        [
+            (AlgorithmKind::Kex, KexMethod::NAMES, &defaults.kex),
+            (AlgorithmKind::HostKey, HOST_KEY_ALGORITHMS, &defaults.host_key),
+            (AlgorithmKind::Cipher, CIPHERS, &defaults.ciphers),
+            (AlgorithmKind::Mac, MACS, &defaults.macs),
+            (
+                AlgorithmKind::Compression,
+                crate::compression::ALL_COMPRESSION,
+                &defaults.compression,
+            ),
+        ]
+        .into_iter()
+        .flat_map(|(kind, names, defaults)| {
+            names.iter().map(move |&name| KnownAlgorithm {
+                kind,
+                name,
+                is_default: defaults.iter().any(|default| default == name),
+            })
+        })
+        .collect()
+    }
+
     /// Puts `zlib@openssh.com` first, as OpenSSH's `Compression yes`, keeping `none` as a fallback: the
     /// traffic after the login is compressed when the peer supports it.
     pub fn prefer_compression(&mut self) {
@@ -261,5 +307,46 @@ impl Config {
             max_channels: 256,
             update_host_keys: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ironssh_pdu::{Decode as _, KexInit, ReadCursor};
+
+    use super::*;
+    use crate::ClientConnector;
+
+    #[test]
+    fn known_algorithms() {
+        let known = Algorithms::known();
+        let config = Config::new(Credentials::password("user", ""), HostKeyPolicy::AcceptAny);
+        let mut client = ClientConnector::new(config).unwrap();
+        // The identification line, then the packet in the clear: its length, that of the padding, and the message.
+        let output = client.take_output();
+        let packet = &output[output.iter().position(|&byte| byte == b'\n').unwrap() + 1..];
+        let end = packet.len() - usize::from(packet[4]);
+        let offer = KexInit::decode(&mut ReadCursor::new(&packet[5..end])).unwrap();
+        for (kind, offered) in [
+            (AlgorithmKind::Kex, &offer.kex_algorithms),
+            (AlgorithmKind::HostKey, &offer.server_host_key_algorithms),
+            (AlgorithmKind::Cipher, &offer.encryption_algorithms_client_to_server),
+            (AlgorithmKind::Mac, &offer.mac_algorithms_client_to_server),
+            (
+                AlgorithmKind::Compression,
+                &offer.compression_algorithms_client_to_server,
+            ),
+        ] {
+            let offered: Vec<&str> = offered
+                .iter()
+                .filter(|&name| ![EXT_INFO_C, KEX_STRICT_C].contains(&name))
+                .collect();
+            let defaults = known
+                .iter()
+                .filter(|algorithm| algorithm.kind == kind && algorithm.is_default);
+            assert_eq!(defaults.map(|algorithm| algorithm.name).collect::<Vec<_>>(), offered);
+        }
+        let others = known.iter().filter(|algorithm| !algorithm.is_default);
+        assert_eq!(others.map(|algorithm| algorithm.name).collect::<Vec<_>>(), ["zlib"]);
     }
 }

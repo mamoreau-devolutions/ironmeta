@@ -14,7 +14,7 @@ use picky::hash::HashAlgorithm;
 use picky::key::PublicKey;
 use picky::signature::{SignatureAlgorithm, SignatureError};
 
-use crate::{CryptoError, CryptoResult, KexHash};
+use crate::{CryptoError, CryptoResult, KexHash, PublicKeyFormat};
 
 /// Ed25519 keys and signatures.
 pub const SSH_ED25519: &str = "ssh-ed25519";
@@ -379,6 +379,26 @@ impl HostKey {
         format!("SHA256:{digest}")
     }
 
+    /// The fingerprint with SHA-1, as some old tools show it: `SHA1:` and base64. SHA-1 is broken: do not decide on it alone.
+    pub fn fingerprint_sha1(&self) -> String {
+        use base64::Engine as _;
+        let digest = HashAlgorithm::SHA1.digest(&self.public_key);
+        let digest = base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest);
+        format!("SHA1:{digest}")
+    }
+
+    /// The old form of the fingerprint, `MD5:` and hexadecimal. MD5 is broken: do not decide on it alone.
+    pub fn fingerprint_md5(&self) -> String {
+        let digest = HashAlgorithm::MD5.digest(&self.public_key);
+        let digits: Vec<String> = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        format!("MD5:{}", digits.join(":"))
+    }
+
+    /// The plain key as a file, with `comment` where the format has a place for it.
+    pub fn to_public_file(&self, format: PublicKeyFormat, comment: &str) -> CryptoResult<String> {
+        crate::key_file::public_file(&self.public_key, self.key_type(), format, comment)
+    }
+
     /// The RSA modulus size in bits, for an RSA key.
     pub fn rsa_bits(&self) -> Option<usize> {
         match self.key {
@@ -721,6 +741,31 @@ mod tests {
     fn fingerprint() {
         let key = host_key();
         assert_eq!(key.fingerprint_sha256(), KexHash::Sha256.digest(key.blob()));
+        assert_eq!(key.fingerprint_sha1().len(), 5 + 27);
+        assert_eq!(key.fingerprint_md5().split(':').count(), 17);
+    }
+
+    #[test]
+    fn public_files() {
+        let key = HostKey::parse(&encode_ed25519_public_key(&[7; 32])).unwrap();
+        let encoded = "AAAAC3NzaC1lZDI1NTE5AAAAIAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH";
+        let file = |format, comment: &str| key.to_public_file(format, comment).unwrap();
+        assert_eq!(
+            file(PublicKeyFormat::OpenSsh, "a\nb"),
+            format!("ssh-ed25519 {encoded}BwcH a b\n")
+        );
+        assert_eq!(
+            file(PublicKeyFormat::Rfc4716, &"é".repeat(40)),
+            format!(
+                "---- BEGIN SSH2 PUBLIC KEY ----\nComment: \"{}\\\n{}\"\n{encoded}\nBwcH\n---- END SSH2 PUBLIC KEY ----\n",
+                "é".repeat(30),
+                "é".repeat(10)
+            )
+        );
+        assert_eq!(
+            file(PublicKeyFormat::Pem, "x"),
+            "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEABwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=\n-----END PUBLIC KEY-----\n"
+        );
     }
 
     #[test]

@@ -1,7 +1,11 @@
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSsh.Connector;
+using Devolutions.IronSsh.Crypto;
+using Devolutions.IronSsh.Native;
+using Devolutions.IronSsh.Pdu;
 using Devolutions.IronSsh.Server;
 using Xunit;
 
@@ -10,6 +14,97 @@ namespace Devolutions.IronSsh.Tests.Client;
 /// <summary>The handshake of SOCKS, the <c>DISPLAY</c> variable, configuration files, and options.</summary>
 public class SmallTests
 {
+    /// <summary>Those marked are what a default connection offers, in that order.</summary>
+    [Fact]
+    public void KnownAlgorithms()
+    {
+        var known = KnownAlgorithm.List(NativeAlgorithms.Default);
+        using var client = new ClientConnector(ClientFixture.Options().Config);
+
+        // The identification line, then the packet in the clear: its length, that of the padding, and the message.
+        var output = client.TakeOutput().AsSpan();
+        var packet = output[(output.IndexOf((byte)'\n') + 1)..];
+        var offer = (KexInit)KexInit.Decode(packet[5..^packet[4]]);
+        foreach (var (kind, offered) in new[]
+        {
+            (AlgorithmKind.Kex, offer.KexAlgorithms.Where(name => !name.StartsWith("ext-", StringComparison.Ordinal) && !name.StartsWith("kex-", StringComparison.Ordinal))),
+            (AlgorithmKind.HostKey, offer.ServerHostKeyAlgorithms),
+            (AlgorithmKind.Cipher, offer.EncryptionClientToServer),
+            (AlgorithmKind.Mac, offer.MacClientToServer),
+            (AlgorithmKind.Compression, offer.CompressionClientToServer),
+        })
+        {
+            Assert.Equal(
+                offered, known.Where(algorithm => algorithm.Kind == kind && algorithm.IsDefault).Select(algorithm => algorithm.Name));
+        }
+
+        Assert.DoesNotContain(known, algorithm => algorithm.IsDefault && algorithm.IsWeak);
+        foreach (var name in new[] { "ssh-rsa", "3des-cbc", "hmac-sha1", "diffie-hellman-group1-sha1" })
+        {
+            Assert.True(Assert.Single(known, algorithm => algorithm.Name == name).IsWeak);
+        }
+
+        Assert.False(known.Single(algorithm => algorithm.Name == "diffie-hellman-group14-sha256").IsWeak);
+        Assert.Equal(known.Count, known.DistinctBy(algorithm => (algorithm.Kind, algorithm.Name)).Count());
+    }
+
+    [Fact]
+    public void SmallestGroup()
+    {
+        var algorithms = NativeAlgorithms.Default.WithLegacy().WithSmallestGroup(3072);
+        Assert.NotNull(algorithms.FindKexMethod("ecdh-sha2-nistp256"));
+        Assert.Null(algorithms.FindKexMethod("diffie-hellman-group14-sha256"));
+        Assert.NotNull(algorithms.FindKexMethod("diffie-hellman-group16-sha512"));
+        Assert.Equal((3072u, 3072u), Ask("diffie-hellman-group-exchange-sha256"));
+        Assert.Equal((3072u, 3072u), Ask("diffie-hellman-group-exchange-sha1"));
+        algorithms = NativeAlgorithms.Default.WithLegacy().WithSmallestGroup(1024);
+        Assert.Equal((1024u, 3072u), Ask("diffie-hellman-group-exchange-sha256"));
+        Assert.NotNull(algorithms.FindKexMethod("diffie-hellman-group1-sha1"));
+        Assert.Throws<ArgumentOutOfRangeException>(() => algorithms.WithSmallestGroup(512));
+
+        (uint, uint) Ask(string name)
+        {
+            using var client = algorithms.FindKexMethod(name)!.CreateClient();
+            var request = KexDhGexRequest.Decode(client.GetFirstMessage());
+            return (request.Min, request.Preferred);
+        }
+    }
+
+    [Fact]
+    public void AddressOrders()
+    {
+        IPAddress[] system = [.. new[] { "::1", "192.0.2.1", "::2", "192.0.2.2" }.Select(IPAddress.Parse)];
+        Assert.Equal(system, DirectConnector.Sort(system, AddressOrder.System));
+        Assert.Equal([system[1], system[3], system[0], system[2]], DirectConnector.Sort(system, AddressOrder.Ipv4First));
+        Assert.Equal([system[0], system[2], system[1], system[3]], DirectConnector.Sort(system, AddressOrder.Ipv6First));
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData(0, false)]
+    [InlineData(20, true)]
+    public async Task TcpKeepAlive(int? seconds, bool isOn)
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var connector = new DirectConnector
+        {
+            AddressOrder = AddressOrder.Ipv6First,
+            KeepAlive = seconds is { } value ? TimeSpan.FromSeconds(value) : null,
+        };
+        using var socket = await connector.OpenAsync("127.0.0.1", port, default);
+        Assert.True(socket.NoDelay);
+        Assert.Equal(isOn, (int)socket.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive)! != 0);
+        if (isOn)
+        {
+            Assert.Equal(20, socket.GetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime));
+        }
+
+        await using var stream = (await connector.ConnectAsync("127.0.0.1", port)).Stream;
+        Assert.Throws<ArgumentOutOfRangeException>(() => new DirectConnector { KeepAlive = TimeSpan.FromMilliseconds(5) });
+    }
+
     [Theory]
     [InlineData("0502020005010003076578616d706c6501bb", 5, "example", 443, "0500")]
     [InlineData("050100050100010a0000010016", 5, "10.0.0.1", 22, "0500")]

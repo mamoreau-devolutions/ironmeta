@@ -357,7 +357,7 @@ internal static class PrivateKeyFileWriter
             ? value
             : throw new SshCryptoException(SshCryptoError.InvalidUserKey, "a component of the key is not positive");
 
-    private static (string Oid, int Length) GetCurve(string type) => type switch
+    internal static (string Oid, int Length) GetCurve(string type) => type switch
     {
         "ecdsa-sha2-nistp256" => ("1.2.840.10045.3.1.7", 32),
         "ecdsa-sha2-nistp384" => ("1.3.132.0.34", 48),

@@ -46,6 +46,16 @@ public sealed class HostKey
         "MD5:" + BitConverter.ToString(System.Security.Cryptography.MD5.HashData(PublicKeyBlob)).Replace('-', ':').ToLowerInvariant();
 
     /// <summary>
+    /// The fingerprint with SHA-1, <c>SHA1:</c> and unpadded base64, as some old tools show it. SHA-1 is broken: do not decide on
+    /// it alone.
+    /// </summary>
+    public string Sha1Fingerprint =>
+        "SHA1:" + Convert.ToBase64String(System.Security.Cryptography.SHA1.HashData(PublicKeyBlob)).TrimEnd('=');
+
+    /// <summary>The plain key as a file, with <paramref name="comment"/> where the format has a place for it.</summary>
+    public string Export(PublicKeyFormat format, string comment = "") => PublicKeyFile.Write(this, format, comment);
+
+    /// <summary>
     /// The fingerprint of the plain key as OpenSSH shows it, <c>SHA256:</c> and unpadded base64.
     /// </summary>
     public string Fingerprint => GetFingerprint(PublicKeyBlob);

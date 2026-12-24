@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use base64::Engine as _;
-use ironssh_crypto::{HostKey, KeyFileFormat, UserKey, UserKeyKind};
+use ironssh_crypto::{HostKey, KeyFileFormat, PublicKeyFormat, UserKey, UserKeyKind};
 
 const KEY_TYPES: [(&str, &str); 6] = [
     ("ed25519", ""),
@@ -417,6 +417,32 @@ fn written_files() {
         UserKeyKind::Rsa { bits: 4096 },
     ] {
         let key = UserKey::generate(kind).unwrap().with_comment("user@host");
+        let public = HostKey::parse(key.public_key_blob()).unwrap();
+        for (format, name) in [(PublicKeyFormat::Rfc4716, "RFC4716"), (PublicKeyFormat::Pem, "PKCS8")] {
+            // As for the private keys.
+            if (kind, format) == (UserKeyKind::Ed25519, PublicKeyFormat::Pem) {
+                continue;
+            }
+            save(
+                "public",
+                &public.to_public_file(format, &"a comment, ".repeat(9)).unwrap(),
+            );
+            let line = output(&keygen.program, &["-i", "-m", name, "-f", "public"]);
+            assert_eq!(blob(&line), key.public_key_blob(), "{kind:?} {name}");
+        }
+        save("public", &public.to_public_file(PublicKeyFormat::OpenSsh, "").unwrap());
+        for (hash, fingerprint) in [
+            ("sha256", public.fingerprint()),
+            ("sha1", public.fingerprint_sha1()),
+            ("md5", public.fingerprint_md5()),
+        ] {
+            let shown = output(&keygen.program, &["-l", "-E", hash, "-f", "public"]);
+            assert_eq!(shown.split(' ').nth(1).unwrap(), fingerprint);
+        }
+        if let (Some(openssl), UserKeyKind::Ed25519) = (&openssl, kind) {
+            save("public", &public.to_public_file(PublicKeyFormat::Pem, "").unwrap());
+            output(openssl, &["pkey", "-pubin", "-in", "public", "-noout"]);
+        }
         for format in [KeyFileFormat::OpenSsh, KeyFileFormat::Pkcs8, KeyFileFormat::Pem] {
             if (kind, format) == (UserKeyKind::Ed25519, KeyFileFormat::Pem) {
                 continue;

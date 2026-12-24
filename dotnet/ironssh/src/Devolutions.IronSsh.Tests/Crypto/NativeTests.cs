@@ -351,6 +351,48 @@ public class NativeTests
         }
     }
 
+    [Fact]
+    public void PublicFiles()
+    {
+        byte[] blob = [0, 0, 0, 11, .. "ssh-ed25519"u8, 0, 0, 0, 32, .. Enumerable.Repeat((byte)7, 32)];
+        var key = HostKey.Parse(blob, Algorithms);
+        const string Encoded = "AAAAC3NzaC1lZDI1NTE5AAAAIAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH";
+        Assert.Equal($"ssh-ed25519 {Encoded}BwcH a b\n", key.Export(PublicKeyFormat.OpenSsh, "a\nb"));
+        Assert.Equal(
+            $"---- BEGIN SSH2 PUBLIC KEY ----\nComment: \"{new string('é', 30)}\\\n{new string('é', 10)}\"\n{Encoded}\nBwcH\n"
+                + "---- END SSH2 PUBLIC KEY ----\n",
+            key.Export(PublicKeyFormat.Rfc4716, new string('é', 40)));
+        Assert.Equal(
+            "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEABwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=\n-----END PUBLIC KEY-----\n",
+            key.Export(PublicKeyFormat.Pem, "x"));
+    }
+
+    [SkippableFact]
+    public void PublicFilesWithOpenSsh()
+    {
+        using var keygen = new Keygen();
+        foreach (var key in GenerateKeys())
+        {
+            using (key)
+            {
+                var plain = HostKey.Parse(key.PublicKeyBlob, Algorithms);
+                foreach (var (format, name) in new[] { (PublicKeyFormat.Rfc4716, "RFC4716"), (PublicKeyFormat.Pem, "PKCS8") })
+                {
+                    // ssh-keygen only reads Ed25519 keys in PEM when it was built for that, and the one of Windows not even its own.
+                    if (format != PublicKeyFormat.Pem || (key.KeyType.Name != "ssh-ed25519" && !OperatingSystem.IsWindows()))
+                    {
+                        keygen.Write("public", plain.Export(format, string.Concat(Enumerable.Repeat("a comment, ", 9))));
+                        var line = keygen.Run("-i", "-m", name, "-f", "public");
+                        Assert.Equal(key.PublicKeyBlob, Convert.FromBase64String(line.Split(' ')[1].Trim()));
+                    }
+                }
+
+                keygen.Write("public", plain.Export(PublicKeyFormat.OpenSsh));
+                Assert.Equal(plain.Sha1Fingerprint, keygen.Run("-l", "-E", "sha1", "-f", "public").Split(' ')[1]);
+            }
+        }
+    }
+
     private static IEnumerable<UserKey> GenerateKeys() =>
         Algorithms.KeyTypes.Select(type => type.Name == "ssh-rsa"
             ? UserKey.GenerateRsa(2048, "a comment: with a colon")

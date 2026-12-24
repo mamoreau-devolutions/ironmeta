@@ -17,6 +17,9 @@ connector; `Client` and `Channel` are handles that talk to it.
   `keyboard-interactive` (`on_prompts`), an agent, and the time that connecting and logging in may take (`timeout`, 30 s by
   default, for every way to connect). The time stands still while the application or the agent is asked. To record an accepted
   key: `KnownHosts::remember`.
+- `Algorithms::known` gives every algorithm, with those of a default connection marked. `ConnectOptions::address_order` tries IPv4 or
+  IPv6 first, and `tcp_keepalive` turns on the keepalive of TCP. `HostKey::to_public_file` writes public keys as OpenSSH, RFC 4716
+  or PEM. `Channel::request_pty_with` takes terminal modes, and `Channel::send_break` sends a break.
 - `Agent`, a client of an SSH agent (`Agent::connect_default`: `SSH_AUTH_SOCK`, or on Windows the OpenSSH
   agent's `\\.\pipe\openssh-ssh-agent`; `Agent::connect_pageant` on Windows: PuTTY's agent, by its pipe or its window;
   any stream with `Agent::new`). `Agent::from_signer` does the same for keys that sign in this process: `Pkcs11Keys`, a

@@ -9,7 +9,8 @@ use std::collections::VecDeque;
 use futures_channel::{mpsc, oneshot};
 use futures_util::StreamExt as _;
 use ironssh_connector::sspi::{self, NetworkRequest};
-use ironssh_pdu::{ChannelRequestKind, ChannelType, PtyRequest, TerminalModes};
+use ironssh_pdu::{ChannelRequestKind, ChannelType};
+pub use ironssh_pdu::{PtyRequest, TerminalModes};
 
 pub use driver::{Connection, connect};
 pub use error::{Error, Result};
@@ -397,14 +398,33 @@ impl Channel {
     /// Asks for a pseudo-terminal (`pty-req`) of `width` columns and `height` rows, with the `TERM` value
     /// `term` and no terminal modes. Call before [`shell`](Self::shell) or [`exec`](Self::exec).
     pub async fn request_pty(&mut self, term: &str, width: u32, height: u32) -> Result<()> {
-        self.require(ChannelRequestKind::Pty(PtyRequest {
+        self.request_pty_with(PtyRequest {
             term: term.to_owned(),
             width_chars: width,
             height_rows: height,
-            width_pixels: 0,
-            height_pixels: 0,
-            modes: TerminalModes::default(),
-        }))
+            ..PtyRequest::default()
+        })
+        .await
+    }
+
+    /// [`request_pty`](Self::request_pty) with everything there is to say, such as the terminal modes.
+    pub async fn request_pty_with(&mut self, request: PtyRequest) -> Result<()> {
+        self.require(ChannelRequestKind::Pty(request)).await
+    }
+
+    /// Sends a break of `length` to the terminal of the session ([RFC 4335]), as to a serial console. The server may use
+    /// another length; `Ok(false)` when it cannot send one.
+    ///
+    /// [RFC 4335]: https://www.rfc-editor.org/rfc/rfc4335
+    pub async fn send_break(&mut self, length: core::time::Duration) -> Result<bool> {
+        let millis = u32::try_from(length.as_millis()).unwrap_or(u32::MAX);
+        self.request(
+            ChannelRequestKind::Other {
+                name: "break".to_owned(),
+                data: millis.to_be_bytes().to_vec(),
+            },
+            true,
+        )
         .await
     }
 

@@ -8,7 +8,7 @@ use ironssh_connector::{ClientConnector, Config, ConnectorError, Credentials, Ev
 use ironssh_connector::{KnownHostStatus, Zeroizing};
 use tokio::time::Instant;
 
-use crate::{Agent, TokioError, TokioResult};
+use crate::{AddressOrder, Agent, TokioError, TokioResult};
 
 type Answer<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type Callback<Q, T> = Box<dyn FnMut(Q) -> Answer<T> + Send>;
@@ -45,6 +45,8 @@ pub struct PromptQuestion {
 pub struct ConnectOptions {
     pub(crate) config: Config,
     pub(crate) agent: Option<Agent>,
+    pub(crate) address_order: AddressOrder,
+    pub(crate) tcp_keepalive: Option<Duration>,
     pub(crate) callbacks: Callbacks,
     limit: Option<Duration>,
 }
@@ -76,7 +78,25 @@ impl ConnectOptions {
             agent: None,
             callbacks: Callbacks::default(),
             limit: Some(Self::DEFAULT_TIMEOUT),
+            address_order: AddressOrder::System,
+            tcp_keepalive: None,
         }
+    }
+
+    /// Whether the IPv4 or the IPv6 addresses of the host are tried first.
+    #[must_use]
+    pub fn address_order(mut self, order: AddressOrder) -> Self {
+        self.address_order = order;
+        self
+    }
+
+    /// Has the system check the TCP connection after this time without traffic, and again as often, for routers that forget
+    /// idle connections. `None`, the default, and zero for never. [`Config::keepalive_interval`] is the one of SSH, which also
+    /// notices a server that no longer answers.
+    #[must_use]
+    pub fn tcp_keepalive(mut self, interval: impl Into<Option<Duration>>) -> Self {
+        self.tcp_keepalive = interval.into();
+        self
     }
 
     /// How long connecting and logging in may take, without the time spent in the callbacks and in the agent; `None` for no

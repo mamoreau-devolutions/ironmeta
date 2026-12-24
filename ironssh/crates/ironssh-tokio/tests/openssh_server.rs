@@ -20,8 +20,8 @@ use std::time::Duration;
 use ironssh_tokio::proxy::Upstream;
 use ironssh_tokio::{
     Agent, AuthMethodKind, ChannelEvent, Client, Config, ConnectOptions, ConnectorError, Credentials, FileAttributes,
-    HostKeyPolicy, KnownHostStatus, KnownHosts, OpenFlags, ScpEntry, ScpOptions, ScpReceiver, ScpSender, SftpPath,
-    StatusCode, TokioError, TokioResult, UserCertificateOptions, UserKey,
+    HostKeyPolicy, KnownHostStatus, KnownHosts, OpenFlags, PtyRequest, ScpEntry, ScpOptions, ScpReceiver, ScpSender,
+    SftpPath, StatusCode, TerminalModes, TokioError, TokioResult, UserCertificateOptions, UserKey,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
@@ -941,6 +941,34 @@ async fn files() {
 }
 
 // ---- Sessions ----
+
+/// The terminal gets the modes that were asked for, and a break.
+#[tokio::test]
+async fn terminal_modes_and_break() {
+    let Some(server) = Sshd::start("", async |_| {}).await else {
+        return;
+    };
+    let client = server.login().await;
+    let mut channel = client.open_session().await.unwrap();
+    // No ECHO, and Ctrl+X as VINTR.
+    let request = PtyRequest {
+        term: "xterm".to_owned(),
+        width_chars: 90,
+        height_rows: 30,
+        modes: TerminalModes {
+            modes: vec![(53, 0), (1, 24)],
+        },
+        ..PtyRequest::default()
+    };
+    limited(channel.request_pty_with(request)).await.unwrap();
+    limited(channel.exec("stty -a; read line")).await.unwrap();
+    assert!(limited(channel.send_break(Duration::from_millis(500))).await.unwrap());
+    channel.write(b"\n").await.unwrap();
+    let output = String::from_utf8(limited(channel.collect()).await.unwrap().stdout).unwrap();
+    for part in ["rows 30; columns 90;", "intr = ^X;", " -echo "] {
+        assert!(output.contains(part), "{output}");
+    }
+}
 
 /// Files and directories both ways, with OpenSSH's `scp` on the server.
 #[tokio::test]

@@ -936,6 +936,82 @@ impl UserKey {
     }
 }
 
+/// The format of a public key file, for [`HostKey::to_public_file`](crate::HostKey::to_public_file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PublicKeyFormat {
+    /// The line of `authorized_keys`.
+    OpenSsh,
+    /// `SSH2 PUBLIC KEY` ([RFC 4716]), as commercial servers and PuTTY use it.
+    ///
+    /// [RFC 4716]: https://www.rfc-editor.org/rfc/rfc4716
+    Rfc4716,
+    /// `PUBLIC KEY`, as OpenSSL uses it. It has no comment.
+    Pem,
+}
+
+/// `blob` is a valid plain key of this type.
+pub(crate) fn public_file(blob: &[u8], key_type: &str, format: PublicKeyFormat, comment: &str) -> CryptoResult<String> {
+    // It is one line of the file.
+    let comment = comment.replace(char::is_control, " ");
+    let comment = comment.trim();
+    match format {
+        PublicKeyFormat::OpenSsh => {
+            let space = if comment.is_empty() { "" } else { " " };
+            Ok(format!("{key_type} {}{space}{comment}\n", BASE64.encode(blob)))
+        }
+        PublicKeyFormat::Rfc4716 => {
+            let mut file = "---- BEGIN SSH2 PUBLIC KEY ----\n".to_owned();
+            if !comment.is_empty() {
+                // Lines have at most 72 bytes; a backslash continues one.
+                let mut len = 0;
+                for character in format!("Comment: \"{comment}\"").chars() {
+                    if len + character.len_utf8() > 71 {
+                        file.push_str("\\\n");
+                        len = 0;
+                    }
+                    file.push(character);
+                    len += character.len_utf8();
+                }
+                file.push('\n');
+            }
+            file.push_str(&in_lines(blob));
+            file.push_str("---- END SSH2 PUBLIC KEY ----\n");
+            Ok(file)
+        }
+        PublicKeyFormat::Pem => {
+            let mut src = ReadCursor::new(blob);
+            src.read_string()?;
+            let mut algorithm = Zeroizing::new(Vec::new());
+            // The number of unused bits, none, comes first.
+            let mut key = vec![0];
+            if key_type == SSH_RSA {
+                write_der(&mut algorithm, OBJECT_IDENTIFIER, RSA_ENCRYPTION);
+                write_der(&mut algorithm, NULL, &[]);
+                let exponent = src.read_string()?;
+                let mut numbers = Zeroizing::new(Vec::new());
+                write_der(&mut numbers, INTEGER, src.read_string()?);
+                write_der(&mut numbers, INTEGER, exponent);
+                key.extend_from_slice(&sequence(&numbers));
+            } else if key_type == SSH_ED25519 {
+                write_der(&mut algorithm, OBJECT_IDENTIFIER, ED25519);
+                key.extend_from_slice(src.read_string()?);
+            } else {
+                let (oid, ..) = CURVES
+                    .iter()
+                    .find(|(_, name, _)| *name == key_type)
+                    .ok_or_else(|| CryptoError::unsupported(key_type))?;
+                write_der(&mut algorithm, OBJECT_IDENTIFIER, EC_PUBLIC_KEY);
+                write_der(&mut algorithm, OBJECT_IDENTIFIER, oid);
+                src.read_string()?;
+                key.extend_from_slice(src.read_string()?);
+            }
+            let mut fields = sequence(&algorithm);
+            write_der(&mut fields, BIT_STRING, &key);
+            Ok(to_pem("PUBLIC KEY", "", &sequence(&fields)).to_string())
+        }
+    }
+}
+
 fn sequence(fields: &[u8]) -> Secret {
     let mut file = Zeroizing::new(Vec::new());
     write_der(&mut file, SEQUENCE, fields);

@@ -2195,6 +2195,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "sha2",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "windows-sys 0.61.2",

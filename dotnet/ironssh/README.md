@@ -30,6 +30,10 @@ await using var sftp = await client.OpenSftpAsync();
 await client.UploadWithScpAsync("folder", "/srv", new ScpOptions { Recursive = true, Preserve = true });
 ```
 
+`KnownAlgorithm.List` gives every algorithm, with those of a default connection marked, and `SshAlgorithms.WithSmallestGroup` sets the
+smallest Diffie-Hellman group. `DirectConnector`, as the `StreamConnector` of the options, tries IPv4 or IPv6 first and turns on the
+keepalive of TCP. `HostKey.Export` writes public keys as OpenSSH, RFC 4716 or PEM.
+
 `SshAgent.ConnectAsync` finds OpenSSH's agent, and `SshAgent.ConnectPageantAsync` PuTTY's on Windows, by its pipe or its window.
 `X509KeyAgent` logs in with the RSA and ECDSA keys of certificates, such as those of the user's store, where Windows puts those of a
 smart card, and `Pkcs11Agent` with those of a token, through the PKCS#11 library of its maker. The server gets the plain public key,

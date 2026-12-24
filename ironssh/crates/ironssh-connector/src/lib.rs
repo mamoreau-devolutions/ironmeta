@@ -17,11 +17,13 @@ mod user_cert;
 mod x11;
 
 pub use client::{AUTH_AGENT_CHANNEL, AUTH_AGENT_REQUEST, ChannelId, ClientConnector, Event, bound_port};
-pub use config::{Algorithms, AuthMethodKind, Config, Credentials, HostKeyPolicy};
+pub use config::{AlgorithmKind, Algorithms, AuthMethodKind, Config, Credentials, HostKeyPolicy, KnownAlgorithm};
 pub use error::{ConnectorError, ConnectorResult};
 pub use forwards::RemoteForwards;
 pub use hostkeys::{HOSTKEYS, HOSTKEYS_PROVE};
-pub use ironssh_crypto::{HostKey, KexMethod, KeyFileFormat, UserCertificateOptions, UserKey, UserKeyKind};
+pub use ironssh_crypto::{
+    HostKey, KexMethod, KeyFileFormat, PublicKeyFormat, UserCertificateOptions, UserKey, UserKeyKind,
+};
 pub use ironssh_pdu::userauth::Prompt;
 pub use kerberos::{
     AsyncNetworkClient, CurrentUser, KdcClient, KerberosAcceptor, KerberosAcceptorSettings, KerberosContext,

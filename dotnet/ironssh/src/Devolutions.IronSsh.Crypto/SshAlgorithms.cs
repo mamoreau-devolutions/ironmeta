@@ -76,6 +76,29 @@ public sealed record SshAlgorithms
     };
 
     /// <summary>
+    /// The same without Diffie-Hellman in groups of fewer bits, 1024 to 4096, and with this size as the smallest that a server
+    /// may choose. Otherwise that is 2048, or 1024 for the method with SHA-1. It does not add methods: see
+    /// <see cref="WithLegacy"/>.
+    /// </summary>
+    public SshAlgorithms WithSmallestGroup(int bits)
+    {
+        if (bits is < 1024 or > GroupExchangeKex.MaxBits)
+        {
+            throw new ArgumentOutOfRangeException(nameof(bits), bits, $"1024 to {GroupExchangeKex.MaxBits} bits.");
+        }
+
+        return this with
+        {
+            KexMethods =
+            [
+                .. KexMethods
+                    .Where(method => (method as ClassicalKex)?.GroupBits is not { } size || size >= bits)
+                    .Select(method => method is GroupExchangeKex exchange ? exchange.WithMinimum(bits) : method),
+            ],
+        };
+    }
+
+    /// <summary>
     /// Reads the private key files that .NET cannot, such as OpenSSH's with a passphrase and PuTTY's: null to refuse them.
     /// </summary>
     public PrivateKeyConverter? PrivateKeyConverter { get; init; }
