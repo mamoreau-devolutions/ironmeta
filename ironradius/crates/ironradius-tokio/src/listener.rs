@@ -4,7 +4,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use ironradius_core::{Code, MAX_PACKET_LEN, MessageAuthenticator, RADSEC_SECRET, Received, Request, Response, Secret};
+use ironradius_core::{Code, MessageAuthenticator, RADSEC_SECRET, Received, Request, Response, Secret};
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
@@ -227,13 +227,15 @@ impl<H: Handler> Listener<H> {
         let socket = Arc::new(socket);
         let remembered = Arc::new(Mutex::new(Remembered::default()));
         let mut tasks = JoinSet::new();
-        let mut buffer = vec![0; MAX_PACKET_LEN];
+        // No datagram is longer. Windows would report each one as an error.
+        let mut buffer = vec![0; 0x1_0000];
         let mut failures = 0;
         loop {
             while tasks.try_join_next().is_some() {}
             let (len, address) = match socket.recv_from(&mut buffer).await {
                 Ok(received) => received,
-                // Windows reports here that an answer reached nobody, or that a packet was too long.
+                // Windows reports here that an answer reached nobody.
+                Err(error) if is_passing(&error) => continue,
                 Err(error) if failures < 100 => {
                     tracing::debug!(%error, "RADIUS socket");
                     failures += 1;
@@ -335,6 +337,11 @@ impl<H: Handler> Listener<H> {
             while connections.try_join_next().is_some() {}
             let (tcp, address) = match listener.accept().await {
                 Ok(accepted) => accepted,
+                Err(error) if is_passing(&error) => {
+                    tracing::warn!(%error, "RADIUS connection not accepted");
+                    sleep(Duration::from_millis(10)).await;
+                    continue;
+                }
                 Err(error) if failures < 100 => {
                     tracing::debug!(%error, "RADIUS listener");
                     failures += 1;
@@ -423,6 +430,23 @@ impl<H: Handler> Listener<H> {
         while tasks.join_next().await.is_some() {}
         Ok(())
     }
+}
+
+/// Whether an error says nothing about the socket itself: a client is gone, or there are too many open files. Clients can cause
+/// as many as they like.
+fn is_passing(error: &io::Error) -> bool {
+    use io::ErrorKind;
+
+    let too_many_files: &[i32] = if cfg!(windows) { &[10024] } else { &[23, 24] };
+    matches!(
+        error.kind(),
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::Interrupted
+    ) || error.raw_os_error().is_some_and(|code| too_many_files.contains(&code))
 }
 
 async fn send(socket: &UdpSocket, answer: &[u8], address: SocketAddr) {

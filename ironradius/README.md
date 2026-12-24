@@ -1,8 +1,8 @@
 # ironradius
 
 A Rust implementation of RADIUS, the protocol that network devices and applications use to have a server check their logins,
-often one that asks for a second factor. The protocol is sans-I/O, and the Tokio driver is a thin layer on top. A C# port is
-planned under `dotnet/ironradius`.
+often one that asks for a second factor. The protocol is sans-I/O, and the Tokio driver is a thin layer on top. Its C# peer is
+in [`dotnet/ironradius`](../dotnet/ironradius).
 
 ## Implemented
 
@@ -53,7 +53,8 @@ cargo test -p ironradius-core -p ironradius-tokio -p ironradius-server -p ironra
 ```
 
 The packets are checked with the examples of the RFCs, and the client, the listener and the proxy against each other and
-against servers that forge their answers. They were not tried with another implementation yet.
+against servers that forge their answers. The C# port runs against them too. They
+were not tried with an implementation of others yet.
 
 [RFC 2548]: https://www.rfc-editor.org/rfc/rfc2548
 [RFC 2759]: https://www.rfc-editor.org/rfc/rfc2759

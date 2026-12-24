@@ -597,6 +597,17 @@ async fn hostile_clients() {
     for len in [0, 1, 19, 20, 4096, 6000] {
         attacker.send_to(&vec![1; len], address).await.unwrap();
     }
+    // Windows reports each packet that is too long, and each answer that reached nobody. That does not end the server.
+    for _ in 0..110 {
+        attacker.send_to(&[1; 6000], address).await.unwrap();
+        sleep(Duration::from_millis(70)).await;
+    }
+    let gone = UdpSocket::bind((LOCALHOST, 0)).await.unwrap();
+    for number in 0..150 {
+        let status = Request::new(Code::STATUS_SERVER).seal(number, &SECRET.into()).unwrap();
+        gone.send_to(status.bytes(), address).await.unwrap();
+    }
+    drop(gone);
     let client = impatient(vec![udp(address.port())]);
     client.account(AccountingStatus::Start, "1", &[]).await.unwrap();
     client.authenticate("alice", &password, &[]).await.unwrap_err();
