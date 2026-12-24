@@ -171,7 +171,7 @@ impl HttpSecurity {
 
     #[cfg(windows)]
     fn system(credentials: &Credentials, target: String) -> Result<Self> {
-        use system_sspi::{Context, CurrentUser, Identity, Options, Package, Protection};
+        use system_sspi::{Context, CurrentUser, Identity, KdcProxy, Options, Package, Protection};
 
         let user;
         let identity = if !credentials.username.is_empty() {
@@ -194,7 +194,8 @@ impl HttpSecurity {
             AuthPackage::Kerberos => (Package::Kerberos, "Kerberos", Protocol::Kerberos),
             AuthPackage::Negotiate => (Package::Negotiate, "Negotiate", Protocol::Spnego),
         };
-        let options = Options::new(Protection::IntegrityAndPrivacy);
+        let kdc_proxy = credentials.kdc_url.as_deref().map(KdcProxy::from_url).transpose();
+        let options = Options::new(Protection::IntegrityAndPrivacy).with_kdc_proxy(kdc_proxy.map_err(system_error)?);
         let context = Context::new(identity, package, &target, options).map_err(system_error)?;
         Ok(Self {
             engine: Engine::System(Box::new(context)),
@@ -259,13 +260,13 @@ impl HttpSecurity {
 
     /// One step of the exchange, with KDC requests sent by `kdc` (which may await).
     ///
-    /// The library of Windows does not use `kdc`: it talks to the KDC itself, and blocks the thread until it answers. Where
+    /// The library of Windows does not use `kdc`: it talks to the KDC or its proxy itself, and blocks the thread until it answers. Where
     /// that matters, run the step on a thread that may wait.
     pub async fn step_async(&mut self, server_token: Option<&[u8]>, kdc: &mut impl KdcSender) -> Result<Vec<u8>> {
         let mut input = self.input(server_token);
         let (context, credentials) = match &mut self.engine {
             Engine::Portable { context, credentials } => (context, credentials),
-            // It finds the KDC by itself.
+            // It asks the KDC, or its proxy, by itself.
             #[cfg(windows)]
             Engine::System(context) => {
                 if server_token.is_none() {

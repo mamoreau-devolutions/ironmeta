@@ -150,6 +150,43 @@ mod windows {
         }
     }
 
+    /// The machine trusts no certificate of this one, so its first message is all there is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn windows_asks_the_kdc_proxy() {
+        const TLS_HANDSHAKE: u8 = 22;
+        let config = || ServerConfig::with_user("alice", "s3cret!");
+        let winrm = WinRmServer::start(config(), Repository::new()).await.unwrap();
+        let dcom = WmiDcomServer::start(config(), Repository::new()).await.unwrap();
+        for transport in [WmiTransport::WinRm, WmiTransport::Dcom] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let first_byte = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tokio::io::AsyncReadExt::read_u8(&mut stream).await.unwrap()
+            });
+            // A realm that nobody asked for yet, as Windows remembers what became of it.
+            let user = format!("alice@r{}-{port}.example.com", std::process::id());
+            let credentials = Credentials::new(user, "s3cret!")
+                .with_package(AuthPackage::Kerberos)
+                .with_backend(SspiBackend::System)
+                .with_kdc_url(format!("https://127.0.0.1:{port}/KdcProxy"));
+            // Windows asks for no ticket when the server has an address only.
+            let result = query(
+                WinRmConnector::http(&winrm.address().to_string(), credentials.clone())
+                    .with_spn("HTTP/server.example.com"),
+                DcomClient::new("server.example.com", credentials).with_connector(dcom.connector()),
+                transport,
+            );
+            assert!(result.await.is_err(), "{transport:?}");
+            let asked = tokio::time::timeout(core::time::Duration::from_secs(30), first_byte).await;
+            assert_eq!(
+                asked.expect("the proxy is asked").unwrap(),
+                TLS_HANDSHAKE,
+                "{transport:?}"
+            );
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_windows_server() {
         let Some((server, account)) = lab() else { return };

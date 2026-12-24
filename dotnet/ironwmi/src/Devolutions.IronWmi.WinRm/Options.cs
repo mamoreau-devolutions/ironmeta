@@ -133,7 +133,7 @@ public sealed record WinRmOptions
     /// <summary>
     /// The security library of all the connections, which also encrypts the messages: by default, that of Windows for
     /// <see cref="UseCurrentUser"/>, and the portable one of <see cref="SecurityContextFactory"/> for an account. What the chosen
-    /// one cannot do, such as <see cref="KdcUrl"/> for that of Windows, is an error when a connection authenticates. A credential
+    /// one cannot do, such as a <see cref="KdcUrl"/> that is not of a KDC proxy for that of Windows, is an error when a connection authenticates. A credential
     /// or a KDC that comes with a connection is for the portable one: see <see cref="ClientSecurityOptions.For"/>.
     /// </summary>
     /// <remarks>

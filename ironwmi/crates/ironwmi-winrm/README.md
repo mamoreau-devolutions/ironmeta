@@ -7,7 +7,7 @@ the certificate thumbprint the gateway token pins). It spawns no task and uses n
 runs on any executor and in a browser (`wasm32-unknown-unknown`, see `ironwmi-web`).
 
 - Authentication: NTLM, Kerberos or Negotiate through sspi-rs or, by choice, the SSPI of Windows, with WinRM
-  message encryption over HTTP. The latter finds the KDC itself and blocks the thread meanwhile. sspi-rs's KDC
+  message encryption over HTTP. The latter finds the KDC itself, or asks a KDC proxy (an `https://` URL, whose certificate the machine trusts), and blocks the thread meanwhile. sspi-rs's KDC
   requests go through a [`KdcSender`]: a KDC proxy (MS-KKDCP) POSTed with `fetch` in a browser, or a blocking
   sspi-rs network client natively ([`Blocking`]).
 - Operations: WQL queries, associators and references, get, invoke (typed with class definitions), create,
