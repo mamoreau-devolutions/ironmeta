@@ -55,7 +55,7 @@ pub mod token_type {
 }
 
 /// A decoded server token.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Token {
     /// New result set metadata.
     ColMetaData(Arc<[ColumnMetadata]>),
@@ -81,6 +81,33 @@ pub enum Token {
     TabName(Vec<Vec<String>>),
     ColInfo(Vec<ColInfo>),
     DataClassification(DataClassification),
+}
+
+/// With the size of an SSPI token only.
+impl core::fmt::Debug for Token {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::ColMetaData(value) => f.debug_tuple("ColMetaData").field(value).finish(),
+            Self::Row(value) => f.debug_tuple("Row").field(value).finish(),
+            Self::Done(value) => f.debug_tuple("Done").field(value).finish(),
+            Self::DoneProc(value) => f.debug_tuple("DoneProc").field(value).finish(),
+            Self::DoneInProc(value) => f.debug_tuple("DoneInProc").field(value).finish(),
+            Self::EnvChange(value) => f.debug_tuple("EnvChange").field(value).finish(),
+            Self::Error(value) => f.debug_tuple("Error").field(value).finish(),
+            Self::Info(value) => f.debug_tuple("Info").field(value).finish(),
+            Self::LoginAck(value) => f.debug_tuple("LoginAck").field(value).finish(),
+            Self::FeatureExtAck(value) => f.debug_tuple("FeatureExtAck").field(value).finish(),
+            Self::FedAuthInfo(value) => f.debug_tuple("FedAuthInfo").field(value).finish(),
+            Self::Order(value) => f.debug_tuple("Order").field(value).finish(),
+            Self::ReturnStatus(value) => f.debug_tuple("ReturnStatus").field(value).finish(),
+            Self::ReturnValue(value) => f.debug_tuple("ReturnValue").field(value).finish(),
+            Self::SessionState(value) => f.debug_tuple("SessionState").field(value).finish(),
+            Self::TabName(value) => f.debug_tuple("TabName").field(value).finish(),
+            Self::ColInfo(value) => f.debug_tuple("ColInfo").field(value).finish(),
+            Self::DataClassification(value) => f.debug_tuple("DataClassification").field(value).finish(),
+            Self::Sspi(token) => write!(f, "Sspi({} bytes)", token.len()),
+        }
+    }
 }
 
 /// Stateful token stream decoder.
@@ -409,5 +436,12 @@ mod tests {
         expected.push(Token::SessionState(session_state));
         expected.push(Token::DoneProc(Done::default()));
         assert_eq!(decode_all(dst.as_slice()), expected);
+    }
+
+    #[test]
+    fn debug_hides_the_sspi_token() {
+        let text = format!("{:?}", Token::Sspi(vec![211, 212, 213]));
+        assert_eq!(text, "Sspi(3 bytes)");
+        assert_eq!(format!("{:?}", Token::ReturnStatus(7)), "ReturnStatus(7)");
     }
 }

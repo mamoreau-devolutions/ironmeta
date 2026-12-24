@@ -29,10 +29,20 @@ async fn main() -> ExitCode {
 }
 
 /// The command line.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 struct Arguments {
     connection: Option<String>,
     query: Option<String>,
+}
+
+/// Without the connection string: it holds a password.
+impl core::fmt::Debug for Arguments {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Arguments")
+            .field("connection", &self.connection.as_ref().map(|_| "***"))
+            .field("query", &self.query)
+            .finish()
+    }
 }
 
 impl Arguments {
@@ -238,5 +248,14 @@ mod tests {
         let result = run_script(&mut client, &b"SELECT 1\nGO\nSELECT 2\nGO\n"[..]).await;
         assert!(result.is_err());
         server.await.unwrap();
+    }
+
+    #[test]
+    fn debug_hides_the_connection_string() {
+        let arguments = Arguments::parse(["Server=db;Password=secret".to_owned()])
+            .unwrap()
+            .unwrap();
+        let text = format!("{arguments:?}");
+        assert!(text.contains("connection") && !text.contains("secret"), "{text}");
     }
 }

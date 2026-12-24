@@ -186,8 +186,17 @@ enum State {
     SendLogin,
     WaitLoginResponse,
     WaitFedAuthToken,
-    SendFedAuthToken(Vec<u8>),
+    SendFedAuthToken(FedAuthMessage),
     Connected,
+}
+
+/// A FEDAUTH_TOKEN message, whose `Debug` output is its size.
+struct FedAuthMessage(Vec<u8>);
+
+impl core::fmt::Debug for FedAuthMessage {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} bytes", self.0.len())
+    }
 }
 
 /// Sans-I/O client connector.
@@ -380,7 +389,7 @@ impl ClientConnector {
             (State::WaitPreLogin, Some(payload)) => self.on_prelogin_response(payload, network).await?,
             (State::SendLogin, None) => self.send_login(network).await?,
             (State::WaitLoginResponse, Some(payload)) => self.on_login_response(payload, network).await?,
-            (State::SendFedAuthToken(payload), None) => (
+            (State::SendFedAuthToken(FedAuthMessage(payload)), None) => (
                 State::WaitLoginResponse,
                 Step::Send(OutgoingMessage {
                     ty: PacketType::FedAuthToken,
@@ -440,7 +449,7 @@ impl ClientConnector {
             payload.extend_from_slice(&nonce);
         }
 
-        self.state = State::SendFedAuthToken(payload);
+        self.state = State::SendFedAuthToken(FedAuthMessage(payload));
         Ok(())
     }
 
@@ -1141,5 +1150,16 @@ mod tests {
             panic!("expected a connection");
         };
         assert_eq!(result.packet_size, 8000);
+    }
+
+    #[test]
+    fn debug_hides_the_federated_token() {
+        let mut connector = ClientConnector::new(Config::default(), "db", 1433);
+        connector.state = State::WaitFedAuthToken;
+        connector.provide_fed_auth_token("secret").unwrap();
+        let text = format!("{connector:?}");
+        // As UTF-16.
+        assert!(!text.contains("115, 0, 101, 0, 99, 0"), "{text}");
+        assert!(text.contains("SendFedAuthToken"), "{text}");
     }
 }

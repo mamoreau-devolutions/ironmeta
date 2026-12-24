@@ -197,7 +197,7 @@ impl<F: FnMut(&LoginRequest) -> LoginDecision> Authenticator for F {
 }
 
 /// The answer to a [`LoginRequest`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum LoginDecision {
     Accept,
     /// Reject the login with this error (usually 18456, class 14), then close the connection.
@@ -208,6 +208,19 @@ pub enum LoginDecision {
     SspiContinue(Vec<u8>),
     /// Accept, sending this last SSPI token (a Kerberos AP-REP, the end of SPNEGO) with the login response.
     AcceptWithToken(Vec<u8>),
+}
+
+/// With the sizes of the tokens only.
+impl fmt::Debug for LoginDecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Accept => f.write_str("Accept"),
+            Self::Reject(message) => f.debug_tuple("Reject").field(message).finish(),
+            Self::Route(routing) => f.debug_tuple("Route").field(routing).finish(),
+            Self::SspiContinue(token) => write!(f, "SspiContinue({} bytes)", token.len()),
+            Self::AcceptWithToken(token) => write!(f, "AcceptWithToken({} bytes)", token.len()),
+        }
+    }
 }
 
 /// A completed login.
@@ -838,5 +851,16 @@ mod tests {
         }
         // ERROR, not FEDAUTHINFO.
         assert_eq!(sent.first(), Some(&0xAA));
+    }
+
+    #[test]
+    fn debug_hides_the_tokens_of_a_decision() {
+        for decision in [
+            LoginDecision::SspiContinue(vec![211, 212, 213]),
+            LoginDecision::AcceptWithToken(vec![211, 212, 213]),
+        ] {
+            let text = format!("{decision:?}");
+            assert!(text.contains("(3 bytes)") && !text.contains("211"), "{text}");
+        }
     }
 }

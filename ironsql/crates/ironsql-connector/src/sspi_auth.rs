@@ -31,12 +31,21 @@ const DEFAULT_KDC_PORT: u16 = 88;
 const MAX_KDC_REPLY: usize = 1024 * 1024;
 
 /// Outcome of one `InitializeSecurityContext` call.
-#[derive(Debug)]
 pub struct SspiOutput {
     /// Token to send to the server; may be empty.
     pub token: Vec<u8>,
     /// `true` when the security context is complete on the client side.
     pub complete: bool,
+}
+
+/// Without the token: it proves who the user is.
+impl core::fmt::Debug for SspiOutput {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SspiOutput")
+            .field("token_len", &self.token.len())
+            .field("complete", &self.complete)
+            .finish()
+    }
 }
 
 struct Context<P: SspiImpl> {
@@ -521,5 +530,15 @@ mod tests {
         let out = session.step(None).expect("first NTLM round");
         assert!(!out.complete);
         assert!(out.token.starts_with(b"NTLMSSP\0"));
+    }
+
+    #[test]
+    fn debug_hides_the_token() {
+        let output = SspiOutput {
+            token: vec![211, 212, 213],
+            complete: false,
+        };
+        let text = format!("{output:?}");
+        assert!(text.contains("token_len: 3") && !text.contains("211"), "{text}");
     }
 }

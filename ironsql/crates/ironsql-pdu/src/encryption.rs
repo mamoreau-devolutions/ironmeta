@@ -47,7 +47,7 @@ impl EncryptionType {
 }
 
 /// A column encryption key, encrypted with one column master key (`EncryptionKeyValue`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct EncryptionKeyValue {
     pub encrypted_key: Vec<u8>,
     /// The key store provider: `MSSQL_CERTIFICATE_STORE`, `AZURE_KEY_VAULT`, ...
@@ -56,6 +56,18 @@ pub struct EncryptionKeyValue {
     pub key_path: String,
     /// How the column encryption key is encrypted: `RSA_OAEP`.
     pub algorithm: String,
+}
+
+/// With the size of the key only.
+impl core::fmt::Debug for EncryptionKeyValue {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("EncryptionKeyValue")
+            .field("encrypted_key_len", &self.encrypted_key.len())
+            .field("key_store_name", &self.key_store_name)
+            .field("key_path", &self.key_path)
+            .field("algorithm", &self.algorithm)
+            .finish()
+    }
 }
 
 /// A column encryption key and its encrypted values (`EK_INFO`).
@@ -560,5 +572,21 @@ mod tests {
         assert_eq!(keys, vec![Arc::clone(&key)]);
         assert_eq!(CryptoMetadata::decode(&mut src, true, &keys).unwrap(), metadata);
         assert!(src.is_empty());
+    }
+
+    #[test]
+    fn debug_hides_the_encrypted_key() {
+        let value = EncryptionKeyValue {
+            encrypted_key: vec![211, 212, 213],
+            key_store_name: String::from("MSSQL_CERTIFICATE_STORE"),
+            key_path: String::from("CurrentUser/My/aa"),
+            algorithm: String::from("RSA_OAEP"),
+        };
+        let text = format!("{value:?}");
+        assert!(
+            text.contains("encrypted_key_len: 3") && text.contains("CurrentUser/My/aa"),
+            "{text}"
+        );
+        assert!(!text.contains("211"), "{text}");
     }
 }
