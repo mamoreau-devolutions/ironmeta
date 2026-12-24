@@ -28,7 +28,7 @@ use wasm_bindgen::prelude::*;
 /// The largest KDC proxy reply accepted; Kerberos replies are a few kilobytes.
 const MAX_REPLY: usize = 1024 * 1024;
 
-fn error(message: impl core::fmt::Display) -> JsValue {
+pub(crate) fn error(message: impl core::fmt::Display) -> JsValue {
     JsValue::from(js_sys::Error::new(&message.to_string()))
 }
 
@@ -326,6 +326,11 @@ impl WmiDcomSession {
         Ok(WmiDcomRefresher {
             refresher: Rc::new(RefCell::new(Some(refresher))),
         })
+    }
+
+    /// The virtual machines of the server. The session is on the namespace `root\virtualization\v2`.
+    pub fn hyperv(&self) -> crate::WmiHyperV {
+        crate::WmiHyperV::new(&self.client)
     }
 
     /// The names of the classes of the namespace, or of the subclasses of `superclass` (`shallow`: only the

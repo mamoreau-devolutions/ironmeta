@@ -59,6 +59,10 @@ const TEST_CONTEXT: &str = r#"<CLASS NAME="Test_Context">
 </METHOD>
 </CLASS>"#;
 
+#[path = "../../ironwmi-tokio/tests/common/hyperv.rs"]
+#[expect(dead_code, reason = "the tests of ironwmi-tokio use the rest")]
+mod hyperv;
+
 const WIN32_SERVICE: &str = r#"<CLASS NAME="Win32_Service">
 <PROPERTY NAME="Name" TYPE="string"><QUALIFIER NAME="key" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PROPERTY>
 <PROPERTY NAME="State" TYPE="string"></PROPERTY>
@@ -169,7 +173,11 @@ async fn main() {
         .await
         .unwrap();
     let (dcom_events, dcom_raised) = mpsc::unbounded_channel();
-    let dcom = WmiDcomServer::start(config(), repository(dcom_events)).await.unwrap();
+    let mut objects = repository(dcom_events);
+    hyperv::add_to(&mut objects, &hyperv::Calls::default());
+    // Its jobs are done when a client asks.
+    objects.replace(hyperv::NAMESPACE, hyperv::job("7", "100"));
+    let dcom = WmiDcomServer::start(config(), objects).await.unwrap();
     raise_events(dcom.repository(), dcom_raised);
     let jmux = JmuxForwarder::start(DCOM_HOST, dcom.address(), Some(TOKEN.to_owned()))
         .await

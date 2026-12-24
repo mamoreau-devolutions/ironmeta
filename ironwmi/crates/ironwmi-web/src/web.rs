@@ -444,7 +444,7 @@ async fn open(url: &str) -> Result<WebSocket, JsValue> {
     }
 }
 
-fn set(object: &Object, key: &str, value: &JsValue) {
+pub(crate) fn set(object: &Object, key: &str, value: &JsValue) {
     let _ = Reflect::set(object, &JsValue::from_str(key), value);
 }
 

@@ -114,6 +114,12 @@ pub(crate) type Calls = Arc<Mutex<Vec<String>>>;
 
 pub(crate) fn repository(calls: &Calls) -> Repository {
     let mut repository = Repository::new();
+    add_to(&mut repository, calls);
+    repository
+}
+
+/// Adds the machines and their classes to `repository`, and what the clients call to `calls`.
+pub(crate) fn add_to(repository: &mut Repository, calls: &Calls) {
     let classes = [
         (
             "Msvm_ComputerSystem",
@@ -385,5 +391,4 @@ pub(crate) fn repository(calls: &Calls) -> Repository {
         );
     }
     repository.add(NAMESPACE, job("3", "0"));
-    repository
 }

@@ -55,6 +55,11 @@ DCOM:
   `startDeleteInstance(path)` are the semisynchronous stand-in, returning a `WmiDcomPendingCall` at once whose
   `poll(timeoutMs)` resolves to `{ done: false }` or `{ done: true, value }` (the object, the path of the
   instance a put wrote, or null; then `close()`);
+- Hyper-V: `WmiDcomSession.hyperv()`, of a session on `root\virtualization\v2`, has `machines()` with what a list shows,
+  `request(id, action, onProgress)` (`start`, `turnOff`, `save`, `pause`, `reset`), `shutDown(id, force, reason)` and
+  `restart(id, force, reason)` through the system of the machine, `thumbnail(id, width, height)` (for the `ImageData` of a
+  canvas), `checkpoints(id)` in the order of their tree, `createCheckpoint(id, name, onProgress)`, `applyCheckpoint`,
+  `deleteCheckpoint` and `renameCheckpoint`;
 - administration: `WmiDcomBackupRestore.connect(options)` (its own JMUX connection) with `backup(file)`,
   `restore(file)` (ends every session), `pause()`, `resume()` (when `isExtended`) and `close()`; paths are
   the server's and the calls need an administrator.

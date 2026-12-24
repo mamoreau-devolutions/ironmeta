@@ -15,7 +15,7 @@
 
 use ironwmi_web::{ConnectOptions, DcomConnectOptions, WinRmSession, WmiDcomPendingCall, WmiDcomSession};
 use js_sys::{Array, JSON, Object, Reflect};
-use wasm_bindgen::JsValue;
+use wasm_bindgen::{JsCast as _, JsValue};
 use wasm_bindgen_test::wasm_bindgen_test;
 
 const USER: &str = "alice";
@@ -365,8 +365,8 @@ async fn dcom_events(session: &WmiDcomSession) {
         .await
         .unwrap();
     let received = wait_for_target("dcom.exe", || async { events.next(10, 500).await.unwrap() }).await;
-    // The process this test created before subscribing, then this one.
-    assert_eq!(received, ["notepad.exe", "dcom.exe"]);
+    // Not the process that this test created before.
+    assert_eq!(received, ["dcom.exe"]);
     events.close().await.unwrap();
 }
 
@@ -493,6 +493,59 @@ async fn winrm_through_jet_fwd_tcp() {
     session.close().await.unwrap();
 }
 
+/// The virtual machines of the server.
+async fn dcom_hyperv() {
+    let mut options = DcomConnectOptions::new(
+        env("IRONWMI_WEB_TEST_JMUX").unwrap(),
+        env("IRONWMI_WEB_TEST_DCOM").unwrap(),
+        format!("TEST\\{USER}"),
+        PASSWORD.to_owned(),
+    );
+    options.set_package("ntlm".to_owned());
+    options.set_namespace("root\\virtualization\\v2".to_owned());
+    let session = WmiDcomSession::connect(options).await.expect("connect");
+    let hyperv = session.hyperv();
+
+    let machines = hyperv.machines().await.unwrap();
+    let machine = machines.get(0);
+    let id = text(&machine, "id").unwrap();
+    assert_eq!(text(&machine, "name").as_deref(), Some("web <1>"));
+    assert!(get(&machine, "uptime").as_f64().is_some());
+
+    let seen = Array::new();
+    let push = js_sys::Function::new_with_args("status", "this.push(status)").bind0(&seen);
+    hyperv
+        .request(id.clone(), "start".to_owned(), Some(push))
+        .await
+        .unwrap();
+    assert_eq!(get(&seen.get(0), "percentComplete").as_f64(), Some(100.0));
+    assert!(hyperv.request(id.clone(), "explode".to_owned(), None).await.is_err());
+    // It is off.
+    assert!(hyperv.shut_down(id.clone(), false, None).await.is_err());
+
+    let picture = hyperv.thumbnail(id.clone(), 2, 2).await.unwrap();
+    if !picture.is_null() {
+        let size = |name| get(&picture, name).as_f64().unwrap();
+        let data = get(&picture, "data").unchecked_into::<js_sys::Uint8ClampedArray>();
+        assert_eq!(f64::from(data.length()), size("width") * size("height") * 4.0);
+    }
+    let checkpoints = hyperv.checkpoints(id.clone()).await.unwrap();
+    assert_eq!(get(&checkpoints.get(0), "depth").as_f64(), Some(0.0));
+    let checkpoint = text(&checkpoints.get(0), "id").unwrap();
+    hyperv
+        .rename_checkpoint(id.clone(), checkpoint, "b & c".to_owned())
+        .await
+        .unwrap();
+    assert!(
+        hyperv
+            .delete_checkpoint(id, "none".to_owned(), false, None)
+            .await
+            .is_err()
+    );
+    session.close().await.unwrap();
+    assert!(hyperv.machines().await.is_err());
+}
+
 /// DCOM through `/jet/jmux`: queries, a get, method calls, the class definitions (which equal WinRM's),
 /// instances created, changed and deleted, semisynchronous calls, a refresher and events.
 #[wasm_bindgen_test]
@@ -555,6 +608,7 @@ async fn dcom_through_jet_jmux() {
     dcom_refresher(&session).await;
     dcom_events(&session).await;
     dcom_context(&session).await;
+    dcom_hyperv().await;
     assert!(session.ping().await.unwrap());
     session.close().await.unwrap();
 }

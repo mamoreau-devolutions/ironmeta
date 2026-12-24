@@ -5,6 +5,8 @@ mod context;
 #[cfg(target_arch = "wasm32")]
 mod dcom;
 #[cfg(target_arch = "wasm32")]
+mod hyperv;
+#[cfg(target_arch = "wasm32")]
 mod schema;
 #[cfg_attr(
     not(any(target_arch = "wasm32", test)),
@@ -18,6 +20,8 @@ mod web;
 pub use dcom::{
     DcomConnectOptions, WmiDcomBackupRestore, WmiDcomEvents, WmiDcomPendingCall, WmiDcomRefresher, WmiDcomSession,
 };
+#[cfg(target_arch = "wasm32")]
+pub use hyperv::WmiHyperV;
 #[cfg(target_arch = "wasm32")]
 pub use web::{ConnectOptions, WinRmEvents, WinRmSession};
 
