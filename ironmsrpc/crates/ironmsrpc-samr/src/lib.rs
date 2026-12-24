@@ -2,6 +2,8 @@
 
 #[cfg(feature = "tokio")]
 mod client;
+#[cfg(feature = "tokio")]
+mod logon;
 mod password;
 #[cfg(feature = "tokio")]
 mod search;
@@ -13,6 +15,8 @@ mod tests;
 #[cfg(feature = "tokio")]
 pub use client::{DisplayPages, SamClient};
 pub use ironmsrpc_ndr::{RpcSid, RpcUnicodeString};
+#[cfg(feature = "tokio")]
+pub use logon::AccountGroups;
 pub use password::{EncryptedPassword, UserPassword};
 #[cfg(feature = "tokio")]
 pub use search::{AccountKinds, AccountSearch, AccountSearchFailure, FoundAccount};

@@ -590,3 +590,43 @@ async fn find_accounts(pipes: &Pipes, level: AuthLevel) {
     lsa.into_rpc().close().await.unwrap();
     sam.into_rpc().close().await.unwrap();
 }
+
+/// The groups of the first administrator of a computer, whose name depends on the language, and of the user of the tests.
+#[tokio::test(flavor = "multi_thread")]
+async fn groups_of_accounts() {
+    let Some(lab) = Lab::from_env() else {
+        return;
+    };
+    let pipes = lab.pipes(AuthPackage::Ntlm).await.expect("IPC$");
+    let sam = connect_samr(&pipes, AuthLevel::NONE).await;
+    let config = BindConfig::new(vec![LSARPC]).with_auth_level(AuthLevel::NONE);
+    let lsa = LsaClient::new(pipes.connect(ironmsrpc_lsa::PIPE, config).await.expect("lsarpc"));
+
+    let access = access::SAM_SERVER_CONNECT | access::SAM_SERVER_ENUMERATE_DOMAINS | access::SAM_SERVER_LOOKUP_DOMAIN;
+    let server = sam.connect(access).await.expect("SamrConnect");
+    let domains = sam.enumerate_domains(&server).await.expect("the domains");
+    let computer = domains.iter().find(|d| *d != "Builtin").expect("the account domain");
+    let sid = sam.lookup_domain(&server, computer).await.expect("its SID");
+    let domain = sam
+        .open_domain(&server, &sid, access::DOMAIN_LOOKUP)
+        .await
+        .expect("the domain");
+    let named = sam.lookup_ids(&domain, &[RID_ADMINISTRATOR]).await.expect("the name");
+    let name = format!(r"{computer}\{}", named.first().expect("a name").name);
+    let account = sam
+        .account_groups(&name)
+        .await
+        .expect("the groups")
+        .expect("the account");
+    assert_eq!(account.sid, sid.with_rid(RID_ADMINISTRATOR));
+    let sids: Vec<String> = account.group_sids.iter().map(ToString::to_string).collect();
+    for expected in ["S-1-5-32-544", "S-1-5-32-545", "S-1-5-114"] {
+        assert!(sids.iter().any(|sid| sid == expected), "{expected} in {sids:?}");
+    }
+
+    // The user of the tests is of the domain, unless this is its controller.
+    let identity = sam.logon_identity(&lsa).await.expect("the login");
+    let (_, domain) = lsa.get_user_name().await.expect("the user");
+    let is_local = domain.is_some_and(|d| d.eq_ignore_ascii_case(computer));
+    assert_eq!(identity.is_some(), is_local);
+}

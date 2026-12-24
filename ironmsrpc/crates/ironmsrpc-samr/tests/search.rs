@@ -222,6 +222,47 @@ impl Computer {
                 let is_pc1 = name.0.as_deref() == Some("PC1");
                 e.write_value(&Some(if is_pc1 { pc1() } else { builtin() })).unwrap();
             }
+            OPNUM_LOOKUP_NAMES_IN_DOMAIN => {
+                let _count: u32 = d.read_value()?;
+                let names: ConformantVaryingArray<RpcUnicodeString> = d.read_value()?;
+                let name = names.items[0].0.clone().unwrap();
+                let same = |other: &RpcUnicodeString| other.0.as_deref().unwrap().eq_ignore_ascii_case(&name);
+                let user = state.users.iter().find(|u| same(&u.name));
+                let group = state.groups.iter().find(|g| same(&g.name));
+                let found = user
+                    .map(|u| (u.rid, sid_type::USER))
+                    .or_else(|| group.map(|g| (g.rid, sid_type::GROUP)));
+                let status = if found.is_some() { 0 } else { status::NONE_MAPPED };
+                let (rid, kind) = found.unzip();
+                e.write_value(&ulongs(rid.into_iter().collect())).unwrap();
+                e.write_value(&ulongs(kind.into_iter().collect())).unwrap();
+                e.write_value(&status).unwrap();
+                return Ok(Some(e.into_inner()));
+            }
+            OPNUM_GET_GROUPS_FOR_USER => {
+                e.write_value(&Some(GetGroupsBuffer {
+                    membership_count: 1,
+                    groups: Some(vec![GroupMembership {
+                        relative_id: 513,
+                        attributes: 7,
+                    }]),
+                }))
+                .unwrap();
+            }
+            OPNUM_GET_ALIAS_MEMBERSHIP => {
+                let sids: SidArray = d.read_value()?;
+                assert!(sids.count <= 1024, "more than a request takes");
+                let sids: Vec<RpcSid> = sids.sids.unwrap().into_iter().map(|s| s.sid.unwrap()).collect();
+                let members = [
+                    (1100, "PC1", contoso().with_rid(2000)),
+                    (1100, "PC1", pc1().with_rid(1001)),
+                    (544, "Builtin", pc1().with_rid(1001)),
+                    (545, "Builtin", RpcSid::new(5, vec![11])),
+                    (546, "Builtin", pc1().with_rid(501)),
+                ];
+                let aliases = members.into_iter().filter(|m| m.1 == opened && sids.contains(&m.2));
+                e.write_value(&ulongs(aliases.map(|m| m.0).collect())).unwrap();
+            }
             OPNUM_LOOKUP_IDS_IN_DOMAIN => {
                 let _count: u32 = d.read_value()?;
                 let rids: ConformantVaryingArray<u32> = d.read_value()?;
@@ -317,8 +358,8 @@ impl Service for Computer {
     }
 }
 
-/// A policy that knows a user and a computer of a domain, and a group of no domain.
-struct Policy;
+/// A policy that knows a user and a computer of a domain, and a group of no domain; and who asks.
+struct Policy(&'static str);
 
 impl Policy {
     fn accounts() -> [(&'static str, RpcSid, u16); 3] {
@@ -364,6 +405,12 @@ impl Service for Policy {
             }
             ironmsrpc_lsa::OPNUM_CLOSE => {
                 e.write_value(&ContextHandle::default()).unwrap();
+                true
+            }
+            ironmsrpc_lsa::OPNUM_GET_USER_NAME => {
+                let (domain, user) = self.0.split_once('\\').unwrap();
+                e.write_value(&Some(RpcUnicodeString::from(user))).unwrap();
+                e.write_value(&Some(Some(RpcUnicodeString::from(domain)))).unwrap();
                 true
             }
             ironmsrpc_lsa::OPNUM_LOOKUP_NAMES3 => {
@@ -740,7 +787,7 @@ async fn reports_what_is_refused() {
 #[tokio::test]
 async fn finds_the_accounts_of_other_domains() {
     let sam = connect_sam(&Computer::new(100)).await;
-    let lsa = LsaClient::new(connect(Arc::new(Policy)).await);
+    let lsa = LsaClient::new(connect(Arc::new(Policy(r"PC1\admin"))).await);
     let all = AccountKinds::ALL;
     for (text, kinds, expected) in [
         (r"contoso\CAROL", all, Some(r"CONTOSO\carol")),
@@ -773,4 +820,60 @@ async fn finds_the_accounts_of_other_domains() {
         (Some("CONTOSO"), "lookup")
     );
     assert!(matches!(failure.error, Error::Protocol(_)));
+}
+
+/// The user logs in to a connection of its own; an administrator reads the groups.
+#[tokio::test]
+async fn groups_of_a_login() {
+    let computer = Computer::new(10);
+    let sam = connect_sam(&computer).await;
+    let log_in = async |user| {
+        let lsa = LsaClient::new(connect(Arc::new(Policy(user))).await);
+        sam.logon_identity(&lsa).await.unwrap()
+    };
+
+    let alice = log_in(r"pc1\ALICE").await.unwrap();
+    assert_eq!((alice.name.as_str(), alice.domain.as_str()), ("alice", "PC1"));
+    assert_eq!(alice.sid, pc1().with_rid(1001));
+    let sids = |account: &AccountGroups| account.group_sids.iter().map(RpcSid::to_string).collect::<Vec<_>>();
+    let everyone = ["S-1-5-21-1-2-3-513", "S-1-1-0", "S-1-5-113"];
+    let authenticated = ["S-1-5-11", "S-1-5-15"];
+    let expected = [
+        everyone.as_slice(),
+        &authenticated,
+        &["S-1-5-21-1-2-3-1100", "S-1-5-32-544", "S-1-5-32-545", "S-1-5-114"],
+    ];
+    assert_eq!(sids(&alice), expected.concat());
+    let bob = log_in(r"PC1\bob").await.unwrap();
+    let expected = [everyone.as_slice(), &authenticated, &["S-1-5-32-545"]];
+    assert_eq!(sids(&bob), expected.concat());
+
+    // Nobody, whoever they said they are, and a user of a domain with the name of one of the computer.
+    for nobody in [
+        r"PC1\Guest",
+        r"NT AUTHORITY\ANONYMOUS LOGON",
+        r"\alice",
+        r"CONTOSO\alice",
+        r"PC1\None",
+        r"Builtin\alice",
+    ] {
+        assert_eq!(log_in(nobody).await, None, "{nobody}");
+    }
+    let guest = sam.account_groups("guest").await.unwrap().unwrap();
+    assert_eq!(sids(&guest), [everyone.as_slice(), &["S-1-5-32-546"]].concat());
+    assert_eq!(sam.account_groups(r".\alice").await.unwrap(), Some(alice));
+    assert_eq!(sam.account_groups("nobody").await.unwrap(), None);
+
+    // The groups of a domain, too many for a request.
+    let mut sids: Vec<RpcSid> = (3000..5000).map(|rid| contoso().with_rid(rid)).collect();
+    assert!(sam.local_groups(&sids).await.unwrap().is_empty());
+    sids.extend([contoso().with_rid(2000), RpcSid::new(5, vec![11])]);
+    let groups = sam.local_groups(&sids).await.unwrap();
+    assert_eq!(groups, [pc1().with_rid(1100), builtin().with_rid(545)]);
+
+    // A refusal is no login without groups. No handle stays open.
+    assert!(computer.0.lock().unwrap().handles.is_empty());
+    computer.deny(&["PC1 user 1001"]);
+    assert!(is_denied(&sam.account_groups("alice").await.unwrap_err()));
+    assert!(computer.0.lock().unwrap().handles.is_empty());
 }

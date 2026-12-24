@@ -160,7 +160,7 @@ anything unless configured:
 | `ironmsrpc-async` | runtime-agnostic client over `futures` I/O (any executor, browser WebSockets), endpoint mapper, RPC over HTTP (direct or through an RPC proxy), JMUX client for Devolutions Gateway |
 | `ironmsrpc-web` | WebAssembly bindings for browsers: binds over a gateway WebSocket or JMUX channel, Kerberos through a KDC proxy with `fetch` |
 | `ironmsrpc-scmr` | [MS-SCMR] `svcctl`: enumerate and query services, create, configure (with their account), start, control and delete them, restart them with those that depend on them, read and write their security |
-| `ironmsrpc-samr` | [MS-SAMR] `samr`: domains and their policies, users, groups and aliases, lookups, memberships both ways; find accounts by a part of their names or by SID; create, change and delete users, groups and aliases, set passwords, change members |
+| `ironmsrpc-samr` | [MS-SAMR] `samr`: domains and their policies, users, groups and aliases, lookups, memberships both ways; the groups of a login with a local account; find accounts by a part of their names or by SID; create, change and delete users, groups and aliases, set passwords, change members |
 | `ironmsrpc-lsa` | [MS-LSAT]/[MS-LSAD] `lsarpc`: domain information, name and SID translation, accounts and trusts, privileges; grant and revoke account rights, account objects |
 | `ironmsrpc-srvs` | [MS-SRVS] `srvsvc`: shares (also added, with their permissions and limit of users, and deleted), server information, time of day, sessions, connections, open files, closing them |
 | `ironmsrpc-wkst` | [MS-WKST] `wkssvc`, read-only: workstation information, logged-on users, transports, join status, computer names |

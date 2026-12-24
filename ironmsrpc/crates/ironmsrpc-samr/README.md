@@ -39,6 +39,19 @@ for account in &search.accounts {
 }
 ```
 
+`SamClient::logon_identity` is the check of a login with a local account, and gives the SIDs of all its groups. The user
+logs in to a connection of its own, which fails with a wrong password; another account reads the groups, because Windows
+lets only administrators read the accounts of another computer. The guest account and an anonymous connection are nobody.
+
+```rust,ignore
+let user = LsaClient::new(RpcClient::connect_pipe(&ipc_of_the_user, ironmsrpc_lsa::PIPE, binder).await?);
+let Some(account) = sam.logon_identity(&user).await? else { return Err("not an account of this computer") };
+let is_administrator = account.group_sids.iter().any(|sid| sid.to_string() == "S-1-5-32-544");
+```
+
+For an account of a domain, a domain controller has the groups (`ironldap`, `Client::logon_identity`), and
+`SamClient::local_groups` says which groups of this computer they are in.
+
 `SamClient::set_password` sets the password of an account without the old one. The protocol encrypts it with the
 session key of SMB, so it needs the named pipe, in an SMB session that is neither anonymous nor a guest's. Only the
 AES encryption (`UserInternal7Information`) is here: Windows has it since its updates of July 2021, and the older one
