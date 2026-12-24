@@ -15,6 +15,7 @@
   <ItemGroup>
     <!-- Whom a test impersonates. -->
     <Compile Include="..\..\..\common\src\Devolutions.IronMeta.Common.Tests\WindowsUser.cs" LinkBase="Common" />
+    <Compile Include="..\..\..\common\src\Devolutions.IronMeta.Common.Tests\WindowsProtection.cs" LinkBase="Common" />
   </ItemGroup>
 
   <ItemGroup>

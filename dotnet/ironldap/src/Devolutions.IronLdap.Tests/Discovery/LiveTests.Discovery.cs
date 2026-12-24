@@ -3,12 +3,14 @@ using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Security.Principal;
 using System.Text;
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
 using Devolutions.IronLdap.Server;
 using Devolutions.IronLdap.Tests.Discovery;
 using Devolutions.IronLdap.Tests.Server;
+using Devolutions.IronMeta.Common.Tests;
 using Devolutions.IronMeta.Security;
 using Xunit;
 
@@ -126,8 +128,6 @@ public partial class LiveTests
         await using var client = await LdapClient.ConnectAsync(Options with { Authentication = Ntlm() });
         var rootDse = await client.ReadRootDseAsync();
         var sid = ActiveDirectory.SidString(await SidAsync(client))!;
-        var json = Encoding.Unicode.GetBytes(
-            """{"n":"Administrator","t":"1d8161b41c41cde","p":"A6a3#7%eb!5"}""" + "\0");
         DpapiNgOptions Dpapi(Uri kdc, X509Certificate2Collection? authorities = null, DpapiNgProxy? proxy = null) => new()
         {
             Server = rootDse.DnsHostName!,
@@ -137,14 +137,7 @@ public partial class LiveTests
             Proxy = proxy,
         };
         var direct = Dpapi(new Uri($"tcp://{Host}:88"));
-        var blob = await DpapiNg.ProtectAsync(json, sid, direct);
-        var value = new byte[16 + blob.Length];
-        BinaryPrimitives.WriteInt32LittleEndian(value.AsSpan(8), blob.Length);
-        blob.CopyTo(value, 16);
-        const string Computer = $"CN=PC,{TestServer.Base}";
-        await using var server = TestServer.Start(null, TestServer.Directory().Put(
-            Computer,
-            new PartialAttribute(LapsEncryptedPassword.AttributeName, [value])));
+        await using var server = StartLaps(("PC", await DpapiNg.ProtectAsync(LapsJson, sid, direct)));
         await using var reader = await server.ConnectAsync(TestServer.Simple);
 
         using var certificates = new Certificates();
@@ -161,8 +154,8 @@ public partial class LiveTests
         {
             var requests = kdcProxy.Requests;
             var password = await reader.ReadLapsPasswordAsync(
-                Computer, (encrypted, stop) => DpapiNg.UnprotectAsync(encrypted, options, stop));
-            Assert.Equal(("Administrator", "A6a3#7%eb!5"), (password!.AccountName, password.Password));
+                Computer("PC"), (encrypted, stop) => DpapiNg.UnprotectAsync(encrypted, options, stop));
+            Assert.Equal(LapsAccount, (password!.AccountName, password.Password));
             Assert.Equal(options != direct, kdcProxy.Requests > requests);
         }
 
@@ -170,6 +163,73 @@ public partial class LiveTests
         Assert.Equal(2, tunnel.Ports.Count);
         Assert.Equal(135, tunnel.Ports.First());
         Assert.NotEqual(135, tunnel.Ports.Last());
+    }
+
+    /// <summary>
+    /// The same by Windows, without giving it a password: on a computer of the domain (<c>IRONLDAP_TEST_IN_DOMAIN=1</c>), as
+    /// another logon session with the account. The secret is for a group, as that of Windows LAPS.
+    /// </summary>
+    [SkippableFact]
+    public async Task EncryptedLapsPasswordAsTheCurrentUser()
+    {
+        Skip.If(Variable("IRONLDAP_TEST_IN_DOMAIN") != "1", "needs a computer of the domain");
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new SkipException("only Windows has a current user");
+        }
+
+        await using var client = await LdapClient.ConnectAsync(Options with { Authentication = Ntlm() });
+        var sid = ActiveDirectory.SidString(await SidAsync(client))!;
+        var domain = sid[..sid.LastIndexOf('-')];
+        if (Variable("IRONLDAP_TEST_CURRENT_USER") is not null)
+        {
+            await ReadAsync();
+            return;
+        }
+
+        using var token = WindowsUser.LogOn(NetworkAccount.Get()!);
+        await WindowsIdentity.RunImpersonatedAsync(token, ReadAsync);
+
+        async Task ReadAsync()
+        {
+            await using var server = StartLaps(
+                ("DomainUsers", Protect($"{domain}-513")), ("DomainControllers", Protect($"{domain}-516")));
+            await using var reader = await server.ConnectAsync(TestServer.Simple);
+            var password = await reader.ReadLapsPasswordAsync(
+                Computer("DomainUsers"), (blob, stop) => DpapiNg.UnprotectAsCurrentUserAsync(blob, stop));
+            Assert.Equal(LapsAccount, (password!.AccountName, password.Password));
+            var error = await Assert.ThrowsAsync<DpapiNgException>(() => reader.ReadLapsPasswordAsync(
+                Computer("DomainControllers"), (blob, stop) => DpapiNg.UnprotectAsCurrentUserAsync(blob, stop)));
+            Assert.Equal(DpapiNgError.AccessDenied, error.Error);
+        }
+
+        static byte[] Protect(string sid) => OperatingSystem.IsWindows()
+            ? WindowsProtection.Protect($"SID={sid}", LapsJson)
+            : throw new PlatformNotSupportedException();
+    }
+
+    private static (string, string) LapsAccount => ("Administrator", "A6a3#7%eb!5");
+
+    /// <summary>What Windows LAPS encrypts, for <see cref="LapsAccount"/>.</summary>
+    private static byte[] LapsJson => Encoding.Unicode.GetBytes(
+        """{"n":"Administrator","t":"1d8161b41c41cde","p":"A6a3#7%eb!5"}""" + "\0");
+
+    private static string Computer(string name) => $"CN={name},{TestServer.Base}";
+
+    /// <summary>A directory of computers with an encrypted password.</summary>
+    private static TestServer StartLaps(params (string Name, byte[] Blob)[] computers)
+    {
+        var directory = TestServer.Directory();
+        foreach (var (name, blob) in computers)
+        {
+            var value = new byte[16 + blob.Length];
+            BinaryPrimitives.WriteInt32LittleEndian(value.AsSpan(8), blob.Length);
+            blob.CopyTo(value, 16);
+            directory = directory.Put(
+                Computer(name), new PartialAttribute(LapsEncryptedPassword.AttributeName, [value]));
+        }
+
+        return TestServer.Start(null, directory);
     }
 
     /// <summary>A window to select a user, in one domain and in the forest.</summary>

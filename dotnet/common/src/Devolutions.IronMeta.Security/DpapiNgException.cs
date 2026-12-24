@@ -13,7 +13,10 @@ public enum DpapiNgError
     /// <summary>What was given is not a DPAPI-NG blob.</summary>
     InvalidBlob,
 
-    /// <summary>The account is valid, but the secret is not for it.</summary>
+    /// <summary>
+    /// The account is valid, but the secret is not for it. For <see cref="DpapiNg.UnprotectAsCurrentUserAsync"/>, also that
+    /// Windows can reach no domain controller, which it does not tell apart.
+    /// </summary>
     AccessDenied,
 
     /// <summary>The user name or the password was refused; but see <see cref="Other"/>.</summary>

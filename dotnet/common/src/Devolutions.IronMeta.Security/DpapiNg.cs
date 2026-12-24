@@ -1,5 +1,6 @@
 using System.Formats.Asn1;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using Devolutions.IronMeta.Security.Native;
 
 namespace Devolutions.IronMeta.Security;
@@ -31,6 +32,57 @@ public static class DpapiNg
         }
 
         return RunAsync(blob, options, NativeDpapi.Unprotect, cancellationToken);
+    }
+
+    /// <summary>
+    /// Decrypts a blob as the current Windows user, without a password: Windows does it (<c>NCryptUnprotectSecret</c>), and asks
+    /// nothing of the user.
+    /// </summary>
+    /// <returns>The secret, for the caller to clear.</returns>
+    /// <remarks>
+    /// <para>
+    /// The user is the one of the thread that makes this call: the one it impersonates, or that of the process. The domain has
+    /// to know that user, or their account for the network when they were logged on with <c>runas /netonly</c>.
+    /// </para>
+    /// <para>
+    /// Windows finds a domain controller of its own domain and connects to it, so neither a gateway nor a KDC proxy can be in
+    /// between: that is for <see cref="UnprotectAsync"/>, with an account and its password. It also keeps keys that it already
+    /// has, which work without a domain controller.
+    /// </para>
+    /// <para>Cancelling is as in <see cref="UnprotectAsync"/>.</para>
+    /// </remarks>
+    /// <exception cref="PlatformNotSupportedException">This is not Windows.</exception>
+    /// <exception cref="DpapiNgException">
+    /// <see cref="DpapiNgError.AccessDenied"/> when the secret is not for this user. Windows gives the same error when it can
+    /// reach no domain controller, as on a machine outside of a domain.
+    /// </exception>
+    public static Task<byte[]> UnprotectAsCurrentUserAsync(
+        ReadOnlyMemory<byte> blob, CancellationToken cancellationToken = default)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new PlatformNotSupportedException("only Windows can decrypt as its current user");
+        }
+
+        if (!IsBlob(blob.Span))
+        {
+            throw new DpapiNgException(DpapiNgError.InvalidBlob, "this is not a DPAPI-NG blob");
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var user = WindowsIdentity.GetCurrent(ifImpersonating: true);
+        return RunAsync(
+            blob,
+            copy =>
+            {
+                using (user)
+                {
+                    return OperatingSystem.IsWindows()
+                        ? WindowsDpapi.Unprotect(copy, user)
+                        : throw new PlatformNotSupportedException();
+                }
+            },
+            cancellationToken);
     }
 
     /// <summary>Encrypts a secret for a user or a group (<c>NCryptProtectSecret</c>).</summary>
@@ -94,24 +146,33 @@ public static class DpapiNg
         }
     }
 
-    private static async Task<byte[]> RunAsync(
+    private static Task<byte[]> RunAsync(
         ReadOnlyMemory<byte> input,
         DpapiNgOptions options,
         Func<byte[], NativeDpapi.Parameters, byte[]> call,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken) => RunAsync(
+            input,
+            copy =>
+            {
+                using var parameters = new NativeDpapi.Parameters(options, cancellationToken);
+                return call(copy, parameters);
+            },
+            cancellationToken);
+
+    private static async Task<byte[]> RunAsync(
+        ReadOnlyMemory<byte> input, Func<byte[], byte[]> call, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
         // The call may outlive this method, so it has its own copy. Its own thread too: it blocks for as long as the network. It
-        // needs nothing of a user whom the caller impersonates.
+        // starts as the process: only a call for the current user needs whom the caller impersonates.
         var copy = input.ToArray();
         var native = ProcessUser.RunAsync(() => Task.Factory.StartNew(
             () =>
             {
                 try
                 {
-                    using var parameters = new NativeDpapi.Parameters(options, cancellationToken);
-                    return call(copy, parameters);
+                    return call(copy);
                 }
                 finally
                 {

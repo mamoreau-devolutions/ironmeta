@@ -25,7 +25,7 @@ To test binds as the current Windows user where Windows does not let the tests a
 user (`runas /netonly`) with `IRONLDAP_TEST_CURRENT_USER=1`. Those of `SecurityBackendTests`, on the test server, then run too.
 
 On a computer of the domain, `IRONLDAP_TEST_IN_DOMAIN=1` has the discovery test find the domain by its short name with what
-Windows knows alone.
+Windows knows alone, and an encrypted LAPS password decrypted by Windows as the current user.
 
 The interop tests run the same commands with the C# and Rust tools, on the C# and Rust servers and through both proxies, and
 compare what they print. They need the Rust programs:
@@ -135,6 +135,9 @@ certificates trusted by thumbprint. `AdapterTests` has a test for each need of t
 - `LapsPassword` reads `msLAPS-Password`. `LapsEncryptedPassword` gives the blob of `msLAPS-EncryptedPassword`, for
   `DpapiNg.UnprotectAsync` of `Devolutions.IronMeta.Security`; `LapsPassword.ParseDecrypted` reads the result.
   `LdapClient.ReadLapsPasswordAsync` does all of it, from the name of the computer to the clear password.
+  Without a password to give, on a Windows computer of the domain, `DpapiNg.UnprotectAsCurrentUserAsync` has Windows decrypt
+  it as the current user, or the one that the caller impersonates with `WindowsIdentity.RunImpersonatedAsync`. Windows then
+  connects to a domain controller itself: use the other one through Devolutions Gateway or a KDC proxy.
   This is tested with blobs that the tests encrypt themselves, for a real domain in the live one, which asks for the key
   directly, with a KDC proxy, and through a tunnel like that of Devolutions Gateway: no value that Windows LAPS stored has
   been read.

@@ -290,7 +290,8 @@ public sealed class LdapClient : IAsyncDisposable
     /// <param name="computerName">The distinguished name of the computer.</param>
     /// <param name="decrypt">
     /// Decrypts the blob: <c>DpapiNg.UnprotectAsync</c> of <c>Devolutions.IronMeta.Security</c>, with the options that
-    /// say how to reach a domain controller. Its result is cleared.
+    /// say how to reach a domain controller, or <c>DpapiNg.UnprotectAsCurrentUserAsync</c>, which needs no password on a
+    /// Windows computer of the domain. Its result is cleared.
     /// </param>
     /// <param name="cancellationToken">Cancels the operation.</param>
     /// <remarks>The clear one is as visible as the connection: use TLS, or a bind that encrypts.</remarks>
