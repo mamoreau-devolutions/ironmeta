@@ -27,12 +27,14 @@ rustls-native-certs = "0.8"
 picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
-# The DNS servers of the system.
+# The DNS servers of the system, and the domains it knows.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_Networking_ActiveDirectory",
     "Win32_Networking_WinSock",
 ] }
 

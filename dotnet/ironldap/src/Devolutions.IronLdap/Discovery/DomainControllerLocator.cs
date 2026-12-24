@@ -21,7 +21,9 @@ public sealed class LdapServerNotFoundException : IOException
 
     private static string Describe(string what, IReadOnlyList<(string Server, Exception Error)> failures) =>
         failures.Count == 0
-            ? $"DNS has no domain controller for {what}"
+            ? what.Contains('.', StringComparison.Ordinal)
+                ? $"DNS has no domain controller for {what}"
+                : $"no domain with the short name {what} is known here: use its DNS name"
             : $"no usable server for {what}: "
                 + string.Join("; ", failures.Select(failure => $"{failure.Server}: {failure.Error.Message}"));
 }
@@ -72,11 +74,22 @@ public sealed class DomainControllerLocator
     public TimeSpan AttemptTimeout { get; init; } = TimeSpan.FromSeconds(10);
 
     /// <summary>
+    /// The DNS names of domains whose controllers may know a domain that is given by its short name (NetBIOS): the domain
+    /// itself, one of its forest, or one that has a trust with it. None by default.
+    /// </summary>
+    public IReadOnlyList<string> KnownDomains { get; init; } = [];
+
+    /// <summary>
+    /// What else knows the short names of domains: Windows itself by default there, nothing elsewhere. Null for nothing.
+    /// </summary>
+    public IShortNameResolver? ShortNames { get; init; } =
+        OperatingSystem.IsWindows() ? new WindowsShortNameResolver() : null;
+
+    /// <summary>
     /// The names of the controllers of a domain, in the order to try them (RFC 2782): by priority, then at random by
     /// weight. Those of <paramref name="siteName"/> come first. Empty when DNS has none.
     /// </summary>
-    /// <param name="domain">The DNS name of the domain. For its short name, see
-    /// <see cref="LdapClient.PingAsync"/>.</param>
+    /// <param name="domain">The DNS name of the domain. For its short name, see <see cref="FindDomainAsync"/>.</param>
     /// <param name="siteName">A site, or null.</param>
     /// <param name="cancellationToken">Cancels the queries.</param>
     public async Task<IReadOnlyList<string>> FindAsync(
@@ -117,8 +130,129 @@ public sealed class DomainControllerLocator
     }
 
     /// <summary>
-    /// Connects to a controller of the domain that <see cref="LdapClientOptions.ServerName"/> names, and binds as the
-    /// options say. Each connection has the controller's own name as its server name.
+    /// The DNS name of the domain that <see cref="LdapClientOptions.ServerName"/> names: a name without a dot is a short one
+    /// (NetBIOS), such as <c>CORP</c>, and another is a DNS name already.
+    /// </summary>
+    /// <remarks>
+    /// It asks, in this order, until one knows: the controllers of <see cref="KnownDomains"/> for the name of their own domain;
+    /// <see cref="ShortNames"/>; the same controllers for the other domains of their forest and those that they trust, for
+    /// which it binds as the options say, if they do; and DNS, as there are domains without a dot in their DNS name. A
+    /// password that a controller refuses ends the search.
+    /// </remarks>
+    /// <exception cref="LdapServerNotFoundException">Nothing knows the domain.</exception>
+    public async Task<string> FindDomainAsync(LdapClientOptions options, CancellationToken cancellationToken = default)
+    {
+        Check(options);
+        var name = options.ServerName.TrimEnd('.');
+        if (name.Contains('.', StringComparison.Ordinal))
+        {
+            return name;
+        }
+
+        // Before anything that waits, after which this may run on another thread.
+        using var user = CurrentUser.CaptureFor(options.Authentication);
+        options = options with
+        {
+            Authentication = options.Authentication?.As(user),
+
+            // A global catalog does not show the names of the domains.
+            Port = options.Port is 3268 or 3269 ? null : options.Port,
+        };
+
+        // Any controller will do for a question.
+        var asking = new DomainControllerLocator
+        {
+            Resolver = Resolver,
+            SiteName = SiteName,
+            AttemptTimeout = AttemptTimeout,
+        };
+        var failures = new List<(string, Exception)>();
+        var reachable = new List<string>();
+        foreach (var known in KnownDomains)
+        {
+            try
+            {
+                var controller = await asking.LocateAsync(options with { ServerName = known }, cancellationToken)
+                    .ConfigureAwait(false);
+                if (controller.Description.FindDnsDomain(name) is { Length: > 0 } domain)
+                {
+                    return domain;
+                }
+
+                reachable.Add(known);
+            }
+            catch (IOException e)
+            {
+                failures.Add((known, e));
+            }
+        }
+
+        try
+        {
+            if (ShortNames is { } resolver
+                && await resolver.ResolveAsync(name, cancellationToken).ConfigureAwait(false) is { Length: > 0 } domain)
+            {
+                return domain.TrimEnd('.');
+            }
+        }
+        catch (IOException e)
+        {
+            failures.Add((name, e));
+        }
+
+        if (options.Authentication is not null)
+        {
+            foreach (var known in reachable)
+            {
+                var isBound = false;
+                try
+                {
+                    await using var client = await asking
+                        .ConnectAsync(options with { ServerName = known }, cancellationToken)
+                        .ConfigureAwait(false);
+                    isBound = true;
+                    var domains = await client.GetForestDomainsAsync(cancellationToken).ConfigureAwait(false);
+                    if (domains.FirstOrDefault(domain => domain.IsNamed(name)) is { } inForest)
+                    {
+                        return inForest.DnsName;
+                    }
+
+                    // A domain of Windows NT has no other name.
+                    var trusts = await client.GetDomainTrustsAsync(cancellationToken).ConfigureAwait(false);
+                    if (trusts.FirstOrDefault(trust =>
+                        name.Equals(trust.NetbiosName, StringComparison.OrdinalIgnoreCase)
+                        && trust.Partner.Contains('.', StringComparison.Ordinal)) is { } trusted)
+                    {
+                        return trusted.Partner;
+                    }
+                }
+                catch (Exception e) when (IsUnreachable(e)
+                    || (isBound && e is LdapResultException or LdapProtocolException))
+                {
+                    failures.Add((known, e));
+                }
+            }
+        }
+
+        try
+        {
+            if ((await FindAsync(name, null, cancellationToken).ConfigureAwait(false)).Count > 0)
+            {
+                return name;
+            }
+        }
+        catch (IOException e)
+        {
+            failures.Add((name, e));
+        }
+
+        throw new LdapServerNotFoundException(name, failures);
+    }
+
+    /// <summary>
+    /// Connects to a controller of the domain that <see cref="LdapClientOptions.ServerName"/> names, by its DNS name or its
+    /// short one (<see cref="FindDomainAsync"/>), and binds as the options say. Each connection has the controller's own
+    /// name as its server name.
     /// </summary>
     /// <exception cref="LdapServerNotFoundException">DNS names no controller, or none works.</exception>
     public async Task<LdapClient> ConnectAsync(LdapClientOptions options, CancellationToken cancellationToken = default)
@@ -128,14 +262,14 @@ public sealed class DomainControllerLocator
         // Before anything that waits, after which this may run on another thread.
         using var user = CurrentUser.CaptureFor(options.Authentication);
         options = options with { Authentication = options.Authentication?.As(user) };
-        var domain = options.ServerName.TrimEnd('.');
+        var domain = await FindDomainAsync(options, cancellationToken).ConfigureAwait(false);
         var controllers = await FindAsync(domain, SiteName, cancellationToken).ConfigureAwait(false);
         return await ConnectAsync(options, controllers, domain, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
     /// Finds the controller that <see cref="ConnectAsync(LdapClientOptions, CancellationToken)"/> would use, without a
-    /// bind: what <c>DsGetDcName</c> does. It keeps nothing from one call to the next, so each looks again, as with
+    /// bind (but see <see cref="FindDomainAsync"/> for a short name): what <c>DsGetDcName</c> does. It keeps nothing from one call to the next, so each looks again, as with
     /// <c>DS_FORCE_REDISCOVERY</c>: a caller that keeps the answer calls this again once the controller does not answer
     /// any more.
     /// </summary>
@@ -145,7 +279,7 @@ public sealed class DomainControllerLocator
         CancellationToken cancellationToken = default)
     {
         Check(options);
-        var domain = options.ServerName.TrimEnd('.');
+        var domain = await FindDomainAsync(options, cancellationToken).ConfigureAwait(false);
         var controllers = await FindAsync(domain, SiteName, cancellationToken).ConfigureAwait(false);
         var (client, name, ping) =
             await FindUsableAsync(options, controllers, domain, cancellationToken).ConfigureAwait(false);

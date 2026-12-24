@@ -51,6 +51,19 @@ public partial class LiveTests
         var located = await locator.LocateAsync(options with { ServerName = ping.DnsDomainName });
         Assert.Equal(located.Name, located.Description.DnsHostName, ignoreCase: true);
         Assert.Equal(ping.DnsForestName, located.Description.DnsForestName);
+
+        // By its short name: from Windows on a computer of the domain, or else from the domain itself.
+        var byShortName = new DomainControllerLocator
+        {
+            Resolver = locator.Resolver,
+            KnownDomains = Environment.GetEnvironmentVariable("IRONLDAP_TEST_IN_DOMAIN") == "1"
+                ? []
+                : [ping.DnsDomainName],
+        };
+        var fromShortName = await byShortName.LocateAsync(options with { ServerName = Domain });
+        Assert.Equal(ping.DnsDomainName, fromShortName.Description.DnsDomainName, ignoreCase: true);
+        await Assert.ThrowsAsync<LdapServerNotFoundException>(() => byShortName.LocateAsync(
+            options with { ServerName = "IRONLDAPNONE", Authentication = Ntlm() }));
         foreach (var connection in new[] { options, StartTls, Ldaps })
         {
             foreach (var authentication in new[] { Ntlm(), await KerberosAsync($"tcp://{Host}:88") })

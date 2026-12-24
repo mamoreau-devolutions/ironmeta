@@ -3344,6 +3344,24 @@ async fn domain_controller_discovery() {
     assert!(located.name.eq_ignore_ascii_case(&located.description.dns_host_name));
     assert_eq!(located.description.dns_forest_name, ping.dns_forest_name);
 
+    // By its short name: from Windows on a computer of the domain, or else from the domain itself.
+    let in_domain = std::env::var("IRONLDAP_TEST_IN_DOMAIN").is_ok_and(|value| value == "1");
+    let by_short_name = DomainControllerLocator {
+        known_domains: if in_domain {
+            Vec::new()
+        } else {
+            vec![ping.dns_domain_name.clone()]
+        },
+        ..locator.clone()
+    };
+    let mut short = config.clone();
+    short.host = ping.netbios_domain_name.clone();
+    let located = by_short_name.locate(&short).await.unwrap();
+    assert_eq!(located.description.dns_domain_name, ping.dns_domain_name);
+    short.host = String::from("IRONLDAPNONE");
+    let error = by_short_name.locate(&short).await.unwrap_err();
+    assert!(matches!(error, ironldap_tokio::Error::NoServer { .. }), "{error}");
+
     // Kerberos with TLS: the service has the controller's name, not the domain's.
     config.tls = TlsMode::Ldaps;
     config.tls_options.trust_server_certificate = true;

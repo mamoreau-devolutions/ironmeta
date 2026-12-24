@@ -39,6 +39,11 @@ The Tokio LDAP client on top of `ironldap-connector`:
   `connect_to` takes a list of servers instead. `locate` finds the same controller without a bind, as `DsGetDcName`
   does; nothing is cached, so each call looks again. `DnsResolver` asks the DNS servers of the system (Windows, or
   `/etc/resolv.conf`) or given ones; `SrvResolver` is the trait for another resolver.
+  The domain may also be given by its short name (NetBIOS), one without a dot: `find_domain` finds its DNS name, and
+  `connect` and `locate` use it. Windows knows the domains of the computer's forest and those it trusts
+  (`DsGetDcName`). Elsewhere, or on a computer outside of the domain, give `known_domains`: their controllers know their
+  own short name, and, for an account that may read it, the domains of their forest and those they trust.
+  `ShortNameResolver` is the trait for another source.
 - `Client::find_principals_by_name`: the account of an exact name, `DOMAIN\user`, `user@domain` or `user`;
   `Client::forest_domains`: the domains of the forest with both of their names; `Client::domain_trusts`: the trusts of a
   domain, inside the forest and outside. `ForestDomain::of_entry` tells the domain of an account found on a global

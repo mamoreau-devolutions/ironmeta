@@ -16,7 +16,7 @@ use ironldap_pdu::{Filter, LdapUrl, ResultCode, SearchRequest, SearchScope};
 use ironldap_server::{Directory, Server, ServerConfig};
 use ironldap_tokio::{
     Auth, Client, ClientConfig, Connector, DnsResolver, DomainControllerLocator, Error, ReferralFollower, Resolving,
-    SrvResolver, TlsMode,
+    ResolvingName, ShortNameResolver, SrvResolver, TlsMode,
 };
 use picky::hash::HashAlgorithm;
 use picky::key::{EcCurve, PrivateKey};
@@ -701,4 +701,124 @@ async fn dns_through_a_connector() {
     };
     assert_eq!(resolver.resolve(SERVICE).await.unwrap().len(), 1);
     assert_eq!(*calls.lock().unwrap(), ["192.0.2.1:53"]);
+}
+
+/// What a system knows, and what it was asked.
+struct Names(Mutex<Vec<String>>);
+
+impl ShortNameResolver for Names {
+    fn resolve<'a>(&'a self, short_name: &'a str) -> ResolvingName<'a> {
+        self.0.lock().unwrap().push(short_name.to_owned());
+        Box::pin(core::future::ready(Ok(
+            (short_name == "SYSTEM").then(|| String::from("system.test."))
+        )))
+    }
+}
+
+/// A domain by its short name: from a known domain, from the system, from the directory of a known domain, then from DNS.
+#[tokio::test]
+async fn short_names() {
+    const CONFIGURATION: &str = "CN=Configuration,DC=example,DC=com";
+    let trust = |partner: &'static str, flat: &'static str| {
+        (
+            format!("CN={partner},CN=System,{BASE}"),
+            [
+                ("objectClass", vec!["trustedDomain"]),
+                ("trustPartner", vec![partner]),
+                ("flatName", vec![flat]),
+            ],
+        )
+    };
+    let mut directory = Directory::new()
+        .with_naming_context(BASE, [("objectClass", vec!["domain"])])
+        .with_naming_context(CONFIGURATION, [("objectClass", vec!["configuration"])])
+        .with_entry(ADMIN, [("userPassword", vec![PASSWORD])])
+        .with_entry(format!("CN=System,{BASE}"), [("objectClass", vec!["container"])])
+        .with_entry(
+            format!("CN=Partitions,{CONFIGURATION}"),
+            [("objectClass", vec!["crossRefContainer"])],
+        )
+        .with_entry(
+            format!("CN=CHILD,CN=Partitions,{CONFIGURATION}"),
+            [
+                ("objectClass", vec!["crossRef"]),
+                ("dnsRoot", vec!["child.example.com"]),
+                ("nETBIOSName", vec!["CHILD"]),
+                ("nCName", vec!["DC=child,DC=example,DC=com"]),
+                ("systemFlags", vec!["3"]),
+            ],
+        );
+    for (dn, attributes) in [trust("partner.test", "PARTNER"), trust("OLDNT", "OLDNT")] {
+        directory = directory.with_entry(dn, attributes);
+    }
+    let known = ServerConfig {
+        netlogon: Some(ping("dc.example.com", CLOSEST)),
+        ..ServerConfig::default()
+    };
+    let child = NetlogonResponse {
+        dns_domain_name: String::from("child.example.com"),
+        netbios_domain_name: String::from("CHILD"),
+        ..ping("dc.child.example.com", CLOSEST)
+    };
+    let network = Network::default();
+    network.add("dc.example.com", Host::Server(Box::new(Server::new(directory, known))));
+    network.add("dc.child.example.com", Host::Server(Box::new(server(Some(child)))));
+    let mut locator = locator([
+        (SERVICE, Some(vec![record("dc.example.com", 0, 0)])),
+        (
+            "_ldap._tcp.dc._msdcs.child.example.com",
+            Some(vec![record("dc.child.example.com", 0, 0)]),
+        ),
+        ("_ldap._tcp.dc._msdcs.single", Some(vec![record("dc.single", 0, 0)])),
+    ]);
+    let names = Arc::new(Names(Mutex::default()));
+    locator.known_domains = ["gone.example.com", "example.com"].map(String::from).into();
+    locator.short_names = Some(Arc::<Names>::clone(&names));
+    // What the controller must be does not matter for those that are only asked.
+    locator.required = DomainControllerFlags::CLOSEST_SITE;
+    let at = |name: &str| ClientConfig {
+        host: name.to_owned(),
+        ..network.config()
+    };
+    assert_eq!(locator.find_domain(&at("example")).await.unwrap(), "example.com");
+    assert_eq!(locator.find_domain(&at("any.test.")).await.unwrap(), "any.test");
+    assert!(names.0.lock().unwrap().is_empty());
+    assert_eq!(locator.find_domain(&at("SYSTEM")).await.unwrap(), "system.test");
+    let catalog = at("child").with_port(3268);
+    assert_eq!(locator.find_domain(&catalog).await.unwrap(), "child.example.com");
+    assert_eq!(locator.find_domain(&at("partner")).await.unwrap(), "partner.test");
+    assert_eq!(locator.find_domain(&at("single")).await.unwrap(), "single");
+    assert!(!network.calls().contains(&String::from("dc.example.com:3268")));
+
+    // The whole way, with one controller for the question and another for the answer.
+    let client = locator.connect(&at("CHILD")).await.unwrap();
+    assert_eq!(
+        client.ping(None).await.unwrap().unwrap().dns_host_name,
+        "dc.child.example.com"
+    );
+    assert_eq!(locator.locate(&at("Child")).await.unwrap().name, "dc.child.example.com");
+
+    // Unknown, or not known without an account: the error says so, and why a known domain was of no use.
+    for config in [at("OLDNT"), at("NOBODY"), at("CHILD").with_auth(Auth::None)] {
+        let error = locator.find_domain(&config).await.unwrap_err();
+        assert!(
+            matches!(&error, Error::NoServer { failures, .. }
+                if failures.len() == 1 && failures[0].0 == "gone.example.com"),
+            "{error:?}"
+        );
+    }
+
+    // A refused password is not tried elsewhere.
+    network.calls();
+    let error = locator
+        .connect(&at("CHILD").with_auth(simple("wrong")))
+        .await
+        .unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS));
+    assert!(!network.calls().contains(&String::from("dc.child.example.com:389")));
+
+    locator.known_domains.clear();
+    locator.short_names = None;
+    let error = locator.locate(&at("NOBODY")).await.unwrap_err();
+    assert!(error.to_string().contains("short name NOBODY"), "{error}");
 }

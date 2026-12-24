@@ -1,5 +1,6 @@
 using System.Net.Security;
 using System.Security.Authentication;
+using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
 using Devolutions.IronLdap.Server;
 using Devolutions.IronLdap.Tests.Client;
@@ -383,6 +384,121 @@ public class LocatorTests
         Assert.Equal(["a:1389", "b:1389"], connector.Calls);
     }
 
+    /// <summary>
+    /// A domain by its short name: from a known domain, from the system, from the directory of a known domain, then from DNS.
+    /// </summary>
+    [Fact]
+    public async Task ShortNames()
+    {
+        const string Configuration = $"CN=Configuration,{TestServer.Base}";
+        var directory = TestServer.Directory()
+            .PutNamingContext(Configuration, new PartialAttribute("objectClass", "configuration"))
+            .Put($"CN=Partitions,{Configuration}", new PartialAttribute("objectClass", "crossRefContainer"))
+            .Put($"CN=System,{TestServer.Base}", new PartialAttribute("objectClass", "container"))
+            .Put(
+                $"CN=CHILD,CN=Partitions,{Configuration}",
+                new("objectClass", "crossRef"),
+                new("dnsRoot", "child.example.com"),
+                new("nETBIOSName", "CHILD"),
+                new("nCName", $"DC=child,{TestServer.Base}"),
+                new("systemFlags", "3"));
+        foreach (var (partner, flat) in new[] { ("partner.test", "PARTNER"), ("OLDNT", "OLDNT") })
+        {
+            directory.Put(
+                $"CN={partner},CN=System,{TestServer.Base}",
+                new("objectClass", "trustedDomain"),
+                new("trustPartner", partner),
+                new("flatName", flat));
+        }
+
+        var known = new LdapServer(directory, new LdapServerOptions { Netlogon = Ping("dc.example.com") });
+        var other = Server(Ping("dc.child.example.com") with
+        {
+            DnsDomainName = "child.example.com",
+            NetBiosDomainName = "CHILD",
+        });
+        await using var connector = new MemoryConnector(host => host switch
+        {
+            "dc.example.com" => known,
+            "dc.child.example.com" => other,
+            _ => null,
+        });
+        var asked = new List<string>();
+        var locator = new DomainControllerLocator
+        {
+            Resolver = new Records
+            {
+                [Service] = [Record("dc.example.com")],
+                ["_ldap._tcp.dc._msdcs.child.example.com"] = [Record("dc.child.example.com")],
+                ["_ldap._tcp.dc._msdcs.single"] = [Record("dc.single")],
+            },
+            AttemptTimeout = Ample,
+            KnownDomains = ["gone.example.com", "example.com"],
+            ShortNames = new Names(name =>
+            {
+                asked.Add(name);
+                return name == "SYSTEM" ? "system.test." : null;
+            }),
+
+            // What the controller must be does not matter for those that are only asked.
+            Required = DomainControllerFlags.ClosestSite,
+        };
+        var options = Options with { Connector = connector };
+        Task<string> Find(string name, LdapClientOptions options) =>
+            locator.FindDomainAsync(options with { ServerName = name });
+        Assert.Equal("example.com", await Find("example", options));
+        Assert.Equal("any.test", await Find("any.test.", options));
+        Assert.Empty(asked);
+        Assert.Equal("system.test", await Find("SYSTEM", options));
+        Assert.Equal("child.example.com", await Find("child", options with { Port = 3268 }));
+        Assert.Equal("partner.test", await Find("partner", options));
+        Assert.Equal("single", await Find("single", options));
+        Assert.DoesNotContain("dc.example.com:3268", connector.Calls);
+
+        // The whole way, with one controller for the question and another for the answer.
+        await using (var client = await locator.ConnectAsync(options with { ServerName = "CHILD" }))
+        {
+            Assert.Equal("dc.child.example.com", (await client.PingAsync())!.DnsHostName);
+        }
+
+        var located = await locator.LocateAsync(options with { ServerName = "Child" });
+        Assert.Equal("dc.child.example.com", located.Name);
+
+        // Unknown, or not known without an account: the error says so, and why a known domain was of no use.
+        foreach (var (name, without) in new[] { ("OLDNT", false), ("NOBODY", false), ("CHILD", true) })
+        {
+            var error = await Assert.ThrowsAsync<LdapServerNotFoundException>(
+                () => Find(name, without ? options with { Authentication = null } : options));
+            Assert.Equal("gone.example.com", Assert.Single(error.Failures).Server);
+        }
+
+        var nothing = new DomainControllerLocator { Resolver = new Records(), ShortNames = null };
+        var unknown = await Assert.ThrowsAsync<LdapServerNotFoundException>(
+            () => nothing.LocateAsync(options with { ServerName = "NOBODY" }));
+        Assert.Contains("short name NOBODY", unknown.Message, StringComparison.Ordinal);
+
+        // A refused password is not tried elsewhere.
+        connector.Calls.Clear();
+        await Assert.ThrowsAsync<LdapResultException>(() => locator.ConnectAsync(options with
+        {
+            ServerName = "CHILD",
+            Authentication = LdapAuthentication.Simple(TestServer.Admin, "wrong"),
+        }));
+        Assert.DoesNotContain("dc.child.example.com:389", connector.Calls);
+    }
+
+    /// <summary>Windows, asked for a domain that does not exist: nothing, not an error.</summary>
+    [SkippableFact]
+    public async Task ShortNameUnknownToWindows()
+    {
+        var resolver = new DomainControllerLocator().ShortNames;
+        Skip.If(resolver is null, "Windows only");
+        foreach (var name in new[] { "IRONLDAPNONE", "a-name-longer-than-NetBIOS-has" })
+        {
+            Assert.Null(await resolver.ResolveAsync(name));
+        }
+    }
+
     /// <summary>The referrals of Active Directory name domains, not servers.</summary>
     [Fact]
     public async Task ReferralToADomain()
@@ -404,6 +520,13 @@ public class LocatorTests
         await follower.ConnectAsync(LdapUrl.Parse("ldap://child.example.com/DC=child,DC=example,DC=com"));
         await follower.ConnectAsync(LdapUrl.Parse("ldap://host.example.com/"));
         Assert.Equal(["dc.child.example.com:389", "host.example.com:389"], connector.Calls);
+    }
+
+    /// <summary>What a system knows.</summary>
+    private sealed class Names(Func<string, string?> find) : IShortNameResolver
+    {
+        public ValueTask<string?> ResolveAsync(string shortName, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult(find(shortName));
     }
 
     /// <summary>DNS as a dictionary.</summary>

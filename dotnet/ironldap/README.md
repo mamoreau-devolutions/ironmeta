@@ -24,6 +24,9 @@ The live tests run against a domain controller when `IRONLDAP_TEST_SERVER`, `IRO
 To test binds as the current Windows user where Windows does not let the tests act as another one, start them as the test
 user (`runas /netonly`) with `IRONLDAP_TEST_CURRENT_USER=1`. Those of `SecurityBackendTests`, on the test server, then run too.
 
+On a computer of the domain, `IRONLDAP_TEST_IN_DOMAIN=1` has the discovery test find the domain by its short name with what
+Windows knows alone.
+
 The interop tests run the same commands with the C# and Rust tools, on the C# and Rust servers and through both proxies, and
 compare what they print. They need the Rust programs:
 
@@ -114,6 +117,11 @@ names, and an overload of `ConnectAsync` takes a list of servers instead of a do
   is cached, so each call looks again, as with `DS_FORCE_REDISCOVERY`.
 - `LdapClient.PingAsync` is the ping alone: the names of the domain and of the controller, its roles, the client's site.
   `NetlogonResponse.FindDnsDomain` gives the DNS name for a NetBIOS one.
+- The domain may also be given by its short name (NetBIOS), one without a dot: `FindDomainAsync` finds its DNS name, and
+  `ConnectAsync` and `LocateAsync` use it. Windows knows the domains of the computer's forest and those it trusts
+  (`DsGetDcName`). Elsewhere, or on a computer outside of the domain, give `KnownDomains`: their controllers know their own
+  short name, and, for an account that may read it, the domains of their forest and those they trust. `IShortNameResolver`
+  takes another source.
 
 ### Synchronous applications
 

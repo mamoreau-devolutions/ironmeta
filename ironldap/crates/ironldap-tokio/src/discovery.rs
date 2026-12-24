@@ -12,6 +12,7 @@ use ironldap_pdu::ResultCode;
 use ironldap_pdu::ad::{DomainControllerFlags, NetlogonResponse};
 use ironldap_pdu::dns::SrvRecord;
 
+use crate::short_name::{ShortNameResolver, SystemShortNames};
 use crate::srv::{DnsResolver, SrvResolver, random};
 use crate::{Auth, Client, ClientConfig, Error, Result, transport};
 
@@ -36,6 +37,12 @@ pub struct DomainControllerLocator {
     /// [`ClientConfig::connect_timeout`], which is that of the bind here. Nothing limits the time of all of them: with
     /// many controllers out of reach, give the whole call a timeout.
     pub attempt_timeout: Duration,
+    /// The DNS names of domains whose controllers may know a domain that is given by its short name (NetBIOS): the
+    /// domain itself, one of its forest, or one that has a trust with it. None by default.
+    pub known_domains: Vec<String>,
+    /// What else knows the short names of domains: the system by default, of which only Windows knows any. `None` for
+    /// nothing.
+    pub short_names: Option<Arc<dyn ShortNameResolver>>,
 }
 
 impl Default for DomainControllerLocator {
@@ -45,6 +52,8 @@ impl Default for DomainControllerLocator {
             site_name: None,
             required: DomainControllerFlags::empty(),
             attempt_timeout: Duration::from_secs(10),
+            known_domains: Vec::new(),
+            short_names: Some(Arc::new(SystemShortNames)),
         }
     }
 }
@@ -55,6 +64,7 @@ impl fmt::Debug for DomainControllerLocator {
             .field("site_name", &self.site_name)
             .field("required", &self.required)
             .field("attempt_timeout", &self.attempt_timeout)
+            .field("known_domains", &self.known_domains)
             .finish_non_exhaustive()
     }
 }
@@ -77,8 +87,8 @@ enum Failure {
 }
 
 impl DomainControllerLocator {
-    /// The names of the controllers of a domain (its DNS name; for its short name, see [`Client::ping`]), in the
-    /// order to try them ([RFC 2782]): by priority, then at random by weight. Those of `site_name` come first. Empty
+    /// The names of the controllers of a domain (its DNS name; for its short name, see
+    /// [`Self::find_domain`]), in the order to try them ([RFC 2782]): by priority, then at random by weight. Those of `site_name` come first. Empty
     /// when DNS has none.
     ///
     /// [RFC 2782]: https://www.rfc-editor.org/rfc/rfc2782
@@ -116,22 +126,104 @@ impl DomainControllerLocator {
         Ok(found)
     }
 
-    /// Connects to a controller of the domain that [`ClientConfig::host`] names, and binds as `config` says. The
+    /// The DNS name of the domain that [`ClientConfig::host`] names: a name without a dot is a short one (NetBIOS), such
+    /// as `CORP`, and another is a DNS name already.
+    ///
+    /// It asks, in this order, until one knows: the controllers of [`Self::known_domains`] for the name of their own
+    /// domain; [`Self::short_names`]; the same controllers for the other domains of their forest and those that they
+    /// trust, for which it binds as `config` says, if it does; and DNS, as there are domains without a dot in their DNS
+    /// name. A password that a controller refuses ends the search. [`Error::NoServer`] when nothing knows the domain.
+    pub async fn find_domain(&self, config: &ClientConfig) -> Result<String> {
+        let name = config.host.trim_end_matches('.');
+        if name.contains('.') || name.is_empty() {
+            return Ok(name.to_owned());
+        }
+        // Before anything that waits, after which this may run on another thread.
+        let mut config = config.for_current_user()?;
+        if matches!(config.port, Some(3268 | 3269)) {
+            // A global catalog does not show the names of the domains.
+            config.port = None;
+        }
+        // Any controller will do for a question.
+        let asking = Self {
+            required: DomainControllerFlags::empty(),
+            ..self.clone()
+        };
+        let at = |domain: &str| ClientConfig {
+            host: domain.to_owned(),
+            ..config.clone()
+        };
+        let mut failures = Vec::new();
+        let mut reachable = Vec::new();
+        for known in &self.known_domains {
+            match asking.locate_in(&at(known), known.trim_end_matches('.')).await {
+                Ok(controller) => match controller.description.find_dns_domain(name) {
+                    Some(domain) if !domain.is_empty() => return Ok(domain.to_owned()),
+                    _ => reachable.push(known),
+                },
+                Err(error) if is_unavailable(&error) => failures.push((known.clone(), error)),
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some(resolver) = &self.short_names {
+            match resolver.resolve(name).await {
+                Ok(Some(domain)) if !domain.is_empty() => return Ok(domain.trim_end_matches('.').to_owned()),
+                Ok(_) => {}
+                Err(error) => failures.push((name.to_owned(), error.into())),
+            }
+        }
+        if !matches!(config.auth, Auth::None) {
+            for known in reachable {
+                let domain = known.trim_end_matches('.');
+                let connected = async {
+                    let controllers = asking.find(domain, asking.site_name.as_deref()).await?;
+                    asking.connect_among(&at(known), controllers, Some(domain)).await
+                };
+                let error = match connected.await {
+                    Ok(client) => match domain_known_to(&client, name).await {
+                        Ok(Some(domain)) => return Ok(domain),
+                        Ok(None) => continue,
+                        Err(error) => error,
+                    },
+                    Err(error) if is_unavailable(&error) => error,
+                    Err(error) => return Err(error),
+                };
+                failures.push((known.clone(), error));
+            }
+        }
+        match self.find(name, None).await {
+            Ok(controllers) if !controllers.is_empty() => return Ok(name.to_owned()),
+            Ok(_) => {}
+            Err(error) => failures.push((name.to_owned(), error)),
+        }
+        Err(Error::NoServer {
+            wanted: name.to_owned(),
+            failures,
+        })
+    }
+
+    /// Connects to a controller of the domain that [`ClientConfig::host`] names, by its DNS name or its short one
+    /// ([`Self::find_domain`]), and binds as `config` says. The
     /// connection has the controller's own name as its host. [`Error::NoServer`] when DNS names no controller, or
     /// none works.
     pub async fn connect(&self, config: &ClientConfig) -> Result<Client> {
         // Before anything that waits, after which this may run on another thread.
         let config = &config.for_current_user()?;
-        let domain = config.host.trim_end_matches('.');
-        let controllers = self.find(domain, self.site_name.as_deref()).await?;
-        self.connect_among(config, controllers, Some(domain)).await
+        let domain = self.find_domain(config).await?;
+        let controllers = self.find(&domain, self.site_name.as_deref()).await?;
+        self.connect_among(config, controllers, Some(&domain)).await
     }
 
-    /// Finds the controller that [`Self::connect`] would use, without a bind: what `DsGetDcName` does. It keeps
+    /// Finds the controller that [`Self::connect`] would use, without a bind (but see [`Self::find_domain`] for a
+    /// short name): what `DsGetDcName` does. It keeps
     /// nothing from one call to the next, so each looks again, as with `DS_FORCE_REDISCOVERY`: a caller that keeps
     /// the answer calls this again once the controller does not answer any more.
     pub async fn locate(&self, config: &ClientConfig) -> Result<DomainController> {
-        let domain = config.host.trim_end_matches('.');
+        let domain = self.find_domain(config).await?;
+        self.locate_in(config, &domain).await
+    }
+
+    async fn locate_in(&self, config: &ClientConfig, domain: &str) -> Result<DomainController> {
         let controllers = self.find(domain, self.site_name.as_deref()).await?;
         let (_, name, ping) = self.find_usable(config, controllers, Some(domain)).await?;
         let description = ping.ok_or_else(|| Error::Protocol(String::from("no answer to the LDAP ping")))?;
@@ -266,6 +358,30 @@ impl DomainControllerLocator {
 /// The name of the SRV records of the controllers of a site.
 fn site_service(domain: &str, site: &str) -> String {
     format!("_ldap._tcp.{site}._sites.dc._msdcs.{domain}")
+}
+
+/// Whether an error says that no server of a domain can be talked to.
+fn is_unavailable(error: &Error) -> bool {
+    matches!(error, Error::NoServer { .. }) || is_unreachable(error)
+}
+
+/// The DNS name of the domain with this short name, in the forest of a domain controller or among those that its domain
+/// trusts.
+async fn domain_known_to(client: &Client, name: &str) -> Result<Option<String>> {
+    let domains = client.forest_domains().await?;
+    if let Some(domain) = domains.into_iter().find(|domain| domain.is_named(name)) {
+        return Ok(Some(domain.dns_name));
+    }
+    // A domain of Windows NT has no other name.
+    let trusts = client.domain_trusts().await?;
+    let trusted = trusts.into_iter().find(|trust| {
+        trust.partner.contains('.')
+            && trust
+                .netbios_name
+                .as_ref()
+                .is_some_and(|flat| flat.eq_ignore_ascii_case(name))
+    });
+    Ok(trusted.map(|trust| trust.partner))
 }
 
 /// Whether an error says that the server cannot be talked to, not that it refused something or was refused.

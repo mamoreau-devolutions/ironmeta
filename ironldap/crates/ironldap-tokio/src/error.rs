@@ -75,6 +75,12 @@ impl fmt::Display for Error {
             Self::LimitExceeded(e) => e.fmt(f),
             Self::Closed(reason) => write!(f, "connection closed: {reason}"),
             Self::Timeout => f.write_str("the operation timed out"),
+            Self::NoServer { wanted, failures } if failures.is_empty() && !wanted.contains('.') => {
+                write!(
+                    f,
+                    "no domain with the short name {wanted} is known here: use its DNS name"
+                )
+            }
             Self::NoServer { wanted, failures } if failures.is_empty() => {
                 write!(f, "DNS has no domain controller for {wanted}")
             }

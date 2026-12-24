@@ -77,7 +77,8 @@ Live tests run against an Active Directory domain controller:
   the Windows SSPI library (and as the current Windows user when `IRONLDAP_TEST_CURRENT_USER` is set), Kerberos
   through a real KDC proxy (when `IRONLDAP_TEST_KDC_PROXY`, its URL, and `IRONLDAP_TEST_KDC_PROXY_CA`, its CA, are
   set), rebinds and fast binds; a paged search of the domain's users, ranged values, referrals, search scoping and
-  the global catalog; and, on objects the tests create and delete, password changes, resets and policy hints,
+  the global catalog; the discovery of controllers, also by the short name of the domain (with what Windows knows alone
+  when `IRONLDAP_TEST_IN_DOMAIN` is `1`, on a computer of the domain); and, on objects the tests create and delete, password changes, resets and policy hints,
   DirSync, change notifications, attribute scoped queries, extended DNs, expected entry counts, dynamic objects,
   permissive modifies, verify name and DN input, tree deletes (and the extended one), DirSync EX, set owner, the
   restore of deleted objects, search and update statistics, quotas, batch requests (with their rollback) and the
