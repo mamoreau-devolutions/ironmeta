@@ -4,6 +4,7 @@ mod access;
 #[doc(hidden)]
 pub mod arguments;
 mod call_result;
+mod dfs;
 mod error;
 mod features;
 mod hyperv;
@@ -13,6 +14,7 @@ mod objects;
 mod overview;
 mod query;
 mod refresher;
+mod replication;
 #[doc(hidden)]
 pub mod row;
 mod shares;
@@ -20,6 +22,7 @@ mod storage;
 
 pub use access::{RowClient, RowError};
 pub use call_result::{CallResult, Poll};
+pub use dfs::{DfsFolder, DfsKind, DfsNamespace, DfsNamespaces, DfsPriority, DfsSettings, DfsTarget};
 pub use error::{Error, Result};
 pub use features::{FeatureChange, FeatureKind, FeatureRequest, FeatureState, FeatureStatus, Features, ServerFeature};
 pub use hyperv::{
@@ -33,6 +36,11 @@ pub use objects::{DeleteClass, DeleteInstance, ExecMethod, GetObject, InstanceEn
 pub use overview::{InstalledUpdate, RestartReason, ServerOverview, StoppedService};
 pub use query::{EnumeratorControl, NotificationQuery, Page, Query, QueryEnumeration, SmartEnumeration};
 pub use refresher::{Added, RefreshEntry, RefreshMode, RefreshTarget, Refreshed, RefresherState};
+pub use replication::{
+    BacklogFile, ReplicatedFolder, ReplicatedFolderState, Replication, ReplicationConnection,
+    ReplicationConnectionState, ReplicationGroup, ReplicationMember, ReplicationService, ReplicationServiceState,
+    VersionVector,
+};
 pub use row::{Row, RowValue};
 pub use shares::{NewShare, Share, ShareAccess, ShareChanges, ShareOpenFile, ShareRight, ShareSession, Shares};
 pub use storage::{

@@ -32,9 +32,15 @@ pub use ironmsrpc_tokio::dcom::DcomClient;
 pub use ironmsrpc_tokio::pdu::AuthLevel;
 pub use ironwmi_connector::RowClient;
 pub use ironwmi_connector::{
+    BacklogFile, ReplicatedFolder, ReplicatedFolderState, Replication, ReplicationConnection,
+    ReplicationConnectionState, ReplicationGroup, ReplicationMember, ReplicationService, ReplicationServiceState,
+    VersionVector,
+};
+pub use ironwmi_connector::{
     Checkpoint, CheckpointKind, HyperV, MachineAction, MachineChange, MachineError, MachineSummary, MachineWatch, OFF,
     RUNNING, Thumbnail, VirtualMachine,
 };
+pub use ironwmi_connector::{DfsFolder, DfsKind, DfsNamespace, DfsNamespaces, DfsPriority, DfsSettings, DfsTarget};
 pub use ironwmi_connector::{
     Disk, FormatOptions, NewLetter, NewPartition, Partition, PartitionStyle, Storage, StorageHealth, Volume,
 };

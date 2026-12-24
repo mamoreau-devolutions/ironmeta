@@ -45,6 +45,12 @@ internal sealed class ServerClasses(string ns)
         _ => "-",
     };
 
+    /// <summary>
+    /// Writes a call down, as <c>name Method First=1 Second=a+b Third={Inner=2}</c>, without the arguments that have no value.
+    /// </summary>
+    public void Record(string name, string method, Instance input) =>
+        Calls.Enqueue($"{name} {method} {Members(input)}".TrimEnd());
+
     /// <summary>A server of one transport, with a client on the namespace <c>root\cimv2</c>.</summary>
     public async Task<ServerHost> StartAsync(WmiTransport transport)
     {
@@ -65,6 +71,19 @@ internal sealed class ServerClasses(string ns)
         Assert.Equal(transport, client.Transport);
         return new(winRm, dcom, client);
     }
+
+    private static string Members(Instance value) => string.Join(' ', value.Properties
+        .Where(p => p.Value is not Value.NullValue)
+        .OrderBy(p => p.Name, StringComparer.Ordinal)
+        .Select(p => $"{p.Name}={Written(p.Value)}"));
+
+    private static string Written(Value value) => value switch
+    {
+        Value.TextValue text => text.Content,
+        Value.ArrayValue array => string.Join('+', array.Items.Select(Written)),
+        Value.InstanceValue instance => $"{{{Members(instance.Instance)}}}",
+        _ => throw new ArgumentException($"{value}"),
+    };
 
     private static string Flag(string name) =>
         $"""<QUALIFIER NAME="{name}" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER>""";

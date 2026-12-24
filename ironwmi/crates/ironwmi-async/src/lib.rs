@@ -12,9 +12,15 @@ pub use error::{Error, Result};
 pub use hyperv::{Clock, WithClock};
 pub use ironmsrpc_async::dcom::{Connect, DcomClient, JmuxConnect, MakeBinder};
 pub use ironwmi_connector::{
+    BacklogFile, ReplicatedFolder, ReplicatedFolderState, Replication, ReplicationConnection,
+    ReplicationConnectionState, ReplicationGroup, ReplicationMember, ReplicationService, ReplicationServiceState,
+    VersionVector,
+};
+pub use ironwmi_connector::{
     Checkpoint, CheckpointKind, HyperV, JobStatus, Jobs, MachineAction, MachineError, MachineSummary, OFF, RUNNING,
     RowError, Thumbnail, VirtualMachine,
 };
+pub use ironwmi_connector::{DfsFolder, DfsKind, DfsNamespace, DfsNamespaces, DfsPriority, DfsSettings, DfsTarget};
 pub use ironwmi_connector::{
     Disk, FormatOptions, NewLetter, NewPartition, Partition, PartitionStyle, Storage, StorageHealth, Volume,
 };

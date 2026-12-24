@@ -228,3 +228,54 @@ async fn use_share(client: &mut WmiQueryClient, name: &str, folder: &str) -> Res
     assert_eq!(changed.folder, share.folder);
     Ok(())
 }
+
+/// With `IRONWMI_TEST_DFS=1`, for a server that has DFS.
+#[tokio::test(flavor = "multi_thread")]
+async fn dfs() {
+    if env("IRONWMI_TEST_DFS").as_deref() != Some("1") {
+        return;
+    }
+    for mut client in clients().await {
+        println!("{:?}", client.transport());
+        let mut dfs = client.dfs_namespaces();
+        for namespace in dfs.list().await.expect("namespaces") {
+            println!("{:?} {:?}", namespace.kind, namespace.settings);
+            let same = dfs.named(&namespace.path).await.expect("the namespace");
+            assert_eq!(same.path, namespace.path);
+            for target in dfs.targets(&namespace).await.expect("targets") {
+                println!("  root {:?} {}", target.priority, target.is_online);
+            }
+            for folder in dfs.folders(&namespace).await.expect("folders") {
+                let targets = dfs.folder_targets(&folder).await.expect("targets");
+                let access = dfs.access(&folder).await.expect("access");
+                println!("  folder with {} targets, {} accounts", targets.len(), access.len());
+                assert!(!targets.is_empty() && targets.iter().all(|target| target.namespace_path == folder.path));
+            }
+        }
+        let mut replication = client.replication();
+        let service = replication.service().await.expect("service").expect("running");
+        println!("{:?} since {:?}", service.state, service.started);
+        let groups = replication.groups().await.expect("groups");
+        let members = replication.members().await.expect("members");
+        let connections = replication.connections().await.expect("connections");
+        println!(
+            "{} groups, {} members, {} connections",
+            groups.len(),
+            members.len(),
+            connections.len()
+        );
+        for folder in replication.folders().await.expect("folders") {
+            let vector = replication.version_vector(&folder).await.expect("version vector");
+            let backlog = replication.backlog(&folder, &vector).await;
+            println!(
+                "  {} {:?}, {} octets, backlog {backlog:?}",
+                folder.name,
+                folder.state,
+                vector.0.len()
+            );
+            let files = replication.backlog_files(&folder, &vector).await;
+            println!("  {:?}", files.map(|files| files.len()));
+        }
+        client.close().await.expect("close");
+    }
+}

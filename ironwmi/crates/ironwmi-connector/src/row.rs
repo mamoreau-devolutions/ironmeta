@@ -106,6 +106,25 @@ impl Row {
         number.and_then(|n| T::try_from(n).ok()).unwrap_or_default()
     }
 
+    /// Whether the property `name` is true.
+    pub(crate) fn flag(&self, name: &str) -> bool {
+        matches!(self.get(name), Some(CimValue::Boolean(true)))
+    }
+
+    /// The date-time of the property `name`.
+    pub(crate) fn date(&self, name: &str) -> Option<ironwmi_wmio::Timestamp> {
+        self.get(name).and_then(CimValue::as_date_time)?.timestamp()
+    }
+
+    /// The texts of the array of the property `name`.
+    pub(crate) fn texts(&self, name: &str) -> Vec<String> {
+        match self.get(name) {
+            Some(CimValue::Array(items)) => items.iter().filter_map(CimValue::as_str).map(str::to_owned).collect(),
+            Some(CimValue::String(text)) => vec![text.clone()],
+            _ => Vec::new(),
+        }
+    }
+
     /// The `ReturnValue` of the output of a method.
     #[doc(hidden)]
     pub fn return_value(&self) -> Option<i64> {
