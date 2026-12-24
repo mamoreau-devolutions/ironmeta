@@ -149,6 +149,30 @@ await pool.OpenAsync();
   packages refuse pools over them. With what it needs it is large, 44 MB to download for itself alone, and
   `Microsoft.Management.Infrastructure.Runtime.Win` among it has a license of Microsoft's own.
 
+### Sessions for PowerShell's own commands
+
+`RemoteSession.Open`, in the same package, makes a `PSSession` of any transport: `Enter-PSSession -Session`,
+`Invoke-Command -Session` and completion use it as they use their own. This works in the installed `pwsh` too, 7.6 or later,
+which loads the assemblies with `Add-Type -Path` or as a module:
+
+```powershell
+function Open-Session {
+    [CmdletBinding()] param($Transport, $ComputerName)
+    [Devolutions.IronPosh.Automation.RemoteSession]::Open($Transport, $ComputerName, $PSCmdlet)
+}
+$session = Open-Session ([Devolutions.IronPosh.WinRm.WinRmShellTransport]::new($options)) 'server'
+Enter-PSSession -Session $session
+```
+
+- Through a gateway, the options have a `WebSocketConnector`. It asks the application for an address and a token for each
+  connection, on any thread: this has to be compiled code, and not a script block.
+- An application with a console of its own implements `IHostSupportsInteractiveSession` for `Enter-PSSession`, or gives the
+  runspace of the session to its `PushRunspace` itself.
+- PowerShell looks for native libraries in a folder for the platform beside the assembly: put `DevolutionsSspi.dll` into
+  `win-x64`, and `libDevolutionsSspi.so` into `linux-x64` as `DevolutionsSspi.so`.
+- `Copy-Item -ToSession` and `-FromSession` work; `Disconnect-PSSession` and `Connect-PSSession` do not.
+- [Session.ps1](src/Devolutions.IronPosh.Automation.Tests/Session.ps1) does all this for the tests.
+
 ## Server
 
 `WinRmShellService` offers sessions in WinRM shells, to be served by ironwmi's `WinRmServer`, which has the accounts, TLS

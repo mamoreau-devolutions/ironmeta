@@ -50,10 +50,16 @@ internal sealed class Tunnel : IAsyncDisposable
             throw new InvalidOperationException("no more tokens");
         }
 
+        return ValueTask.FromResult(new WebSocketTunnel { Url = new Uri(NewUrl(host, port)) });
+    });
+
+    /// <summary>An address with a new token, for a client in another program.</summary>
+    public string NewUrl(string host, int port)
+    {
         var token = Guid.NewGuid().ToString("N");
         _tokens[token] = Target ?? (host, port);
-        return ValueTask.FromResult(new WebSocketTunnel { Url = new Uri($"ws://{_address}?token={token}") });
-    });
+        return $"ws://{_address}?token={token}";
+    }
 
     /// <summary>Drops the connections to the server.</summary>
     public void Cut()
