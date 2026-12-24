@@ -126,7 +126,8 @@ public class TerminalServicesLiveTests
     [SkippableFact]
     public async Task ReadsConnections()
     {
-        var ids = await ReadUserSessionsAsync();
+        // A disconnected session has none: ERROR_NOT_CONNECTED.
+        var ids = await ReadUserSessionsAsync(isActive: true);
         await using var rpc = await ConnectManagerAsync();
         var client = new RemoteConnectionClient(rpc);
         foreach (var id in ids)

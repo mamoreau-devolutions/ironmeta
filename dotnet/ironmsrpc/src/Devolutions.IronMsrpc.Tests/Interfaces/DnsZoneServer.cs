@@ -36,6 +36,12 @@ internal sealed class DnsZoneServer
 
         /// <summary>More data, and none in the page.</summary>
         Empty,
+
+        /// <summary>The children of a page come twice, but for its last one.</summary>
+        Repeat,
+
+        /// <summary>After the last child comes the first one alone, then all again.</summary>
+        Back,
     }
 
     public RpcService Service { get; }
@@ -247,13 +253,18 @@ internal sealed class DnsZoneServer
             .Where(c => start is null || string.CompareOrdinal(c, start) is var order
                 && (order > 0 || (order == 0 && Paging == PagingMode.From)))
             .ToList();
-        if (left.Count == 0 && Paging == PagingMode.Cycle)
+        if (left.Count == 0 && Paging is (PagingMode.Cycle or PagingMode.Back))
         {
-            left = [.. children];
+            left = Paging == PagingMode.Back ? [children.Min!] : [.. children];
         }
 
-        var isMore = left.Count > PageSize || Paging is PagingMode.Stuck or PagingMode.Cycle;
+        var isMore = left.Count > PageSize || Paging is PagingMode.Stuck or PagingMode.Cycle or PagingMode.Back;
         nodes.AddRange(left.Take(PageSize).Select(c => stored.Node(node, c, request.RecordType)));
+        if (Paging == PagingMode.Repeat)
+        {
+            nodes.InsertRange(nodes.Count - 1, nodes.Where(n => !n.Name.IsZoneRoot).SkipLast(1).ToList());
+        }
+
         return new DnsEnumRecordsResponse { Nodes = nodes, Status = isMore ? DnsError.MoreData : DnsError.Success };
     }
 

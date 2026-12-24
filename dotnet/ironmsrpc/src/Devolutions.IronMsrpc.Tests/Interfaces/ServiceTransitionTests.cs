@@ -92,6 +92,24 @@ public class ServiceTransitionTests
         Assert.Single(server.Handles);
     }
 
+    /// <summary>A service that runs and takes no stop never will: the time limit is not waited for.</summary>
+    [Fact]
+    public async Task AServiceThatNeverTakesAStop()
+    {
+        var server = new ServiceManagerServer(new("a"), new("b", "a") { TakesNoStop = true }, new("c", "a"));
+        await using var test = await ConnectAsync(server);
+        foreach (var call in (Func<Task>[])[
+            () => test.Manager.StopServiceAsync("a", Limit), () => test.Manager.RestartServiceAsync("a", Limit)])
+        {
+            var error = await Assert.ThrowsAsync<RpcException>(() => call().WaitAsync(TimeSpan.FromSeconds(20)));
+            Assert.Equal((RpcError.Status, ServiceError.CannotAcceptControl), (error.Error, error.Status));
+            Assert.All(server.Services.Values, s => Assert.Equal(ServiceState.Running, s.Status.State));
+        }
+
+        Assert.Equal(["stop c", "start c", "stop c", "start c"], server.Log);
+        Assert.Single(server.Handles);
+    }
+
     [Fact]
     public async Task NothingStopsWithoutTheRights()
     {

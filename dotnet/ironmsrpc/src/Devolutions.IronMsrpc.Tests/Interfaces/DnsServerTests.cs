@@ -177,6 +177,46 @@ public class DnsServerTests
         });
     }
 
+    /// <summary>A name that comes again is not listed again, nor what is below it.</summary>
+    [Fact]
+    public async Task NamesThatComeAgain()
+    {
+        await using var rpc = await ConnectAsync(NdrSyntax.Ndr20);
+        var dns = new DnsClient(rpc);
+        await FillAsync(dns);
+        var expected = Names(await dns.GetRecordsAsync(Zone, new("@", RecordScope.Subtree))).Order().ToList();
+        _server.Paging = PagingMode.Repeat;
+        Assert.Equal(expected, Names(await dns.GetRecordsAsync(Zone, new("@", RecordScope.Subtree))).Order());
+
+        // A page without a new name is the end, whatever name it ends with.
+        _server.Paging = PagingMode.Back;
+        var pages = 0;
+        await Assert.ThrowsAsync<WireFormatException>(async () =>
+        {
+            await foreach (var _ in dns.GetRecordPagesAsync(Zone, new("")))
+            {
+                pages++;
+            }
+        });
+        Assert.Equal(2, pages);
+    }
+
+    [Fact]
+    public async Task ALargeZone()
+    {
+        await using var rpc = await ConnectAsync(NdrSyntax.Ndr20);
+        var dns = new DnsClient(rpc);
+        await FillAsync(dns);
+        foreach (var number in Enumerable.Range(0, 3000))
+        {
+            _server.Zones[Zone].Nodes.Add($"n{number}.sub", [Host(1)]);
+        }
+
+        // The 13 that were there too.
+        var found = await dns.GetRecordsAsync(Zone, new("@", RecordScope.Subtree));
+        Assert.Equal(3013, found.Count);
+    }
+
     /// <summary>What the server does not have, and stubs that are malformed on either side.</summary>
     [Theory]
     [MemberData(nameof(Syntaxes))]

@@ -73,7 +73,7 @@ internal sealed class ServiceManagerServer
             return ServiceError.AccessDenied;
         }
 
-        if (service.Status.State != ServiceState.Running || service.BusyControls-- > 0)
+        if (service.Status.State != ServiceState.Running || service.TakesNoStop || service.BusyControls-- > 0)
         {
             return ServiceError.CannotAcceptControl;
         }
@@ -141,7 +141,12 @@ internal sealed class ServiceManagerServer
 
         public string[] DependsOn => dependsOn;
 
-        public ServiceStatus Status { get; private set; } = new() { State = ServiceState.Running };
+        public ServiceStatus Status
+        {
+            // SERVICE_ACCEPT_STOP, which a service has only while it runs.
+            get => field with { ControlsAccepted = field.State == ServiceState.Running && !TakesNoStop ? 1u : 0 };
+            private set;
+        } = new() { State = ServiceState.Running };
 
         /// <summary>How many polls see a change that goes on.</summary>
         public int Polls { get; set; } = 2;
@@ -155,6 +160,9 @@ internal sealed class ServiceManagerServer
         public bool CannotBeOpened { get; init; }
 
         public bool CannotBeStopped { get; init; }
+
+        /// <summary>Whether it runs without ever taking a stop, and says so.</summary>
+        public bool TakesNoStop { get; init; }
 
         /// <summary>Whether it stops again right after its start.</summary>
         public bool FailsToRun { get; set; }

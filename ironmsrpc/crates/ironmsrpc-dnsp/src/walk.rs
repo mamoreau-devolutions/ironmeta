@@ -83,8 +83,8 @@ struct Current {
     node: DnsText,
     /// The last child of the page before.
     start: Option<DnsText>,
-    /// Every `start` so far, in lower case: a server that comes back to one would never end.
-    starts: HashSet<Vec<u8>>,
+    /// The names of the children so far, in lower case: a server that comes back to them would never end.
+    names: HashSet<Vec<u8>>,
     /// The node itself came with its parent.
     only_children: bool,
 }
@@ -94,7 +94,7 @@ impl Current {
         Self {
             node,
             start: None,
-            starts: HashSet::new(),
+            names: HashSet::new(),
             only_children,
         }
     }
@@ -103,6 +103,8 @@ impl Current {
 /// The pages of an enumeration, one call for each: see [`DnsClient::record_pages`].
 ///
 /// A node comes before what is below it. What is below may come before the next page of the siblings of the node.
+/// The names of the children of a node are kept until its last page: one that comes again is left out, and a page that
+/// ends with one, while more should follow, is an error.
 #[derive(Debug)]
 pub struct RecordPages<'a, T: Transport> {
     client: &'a DnsClient<T>,
@@ -171,14 +173,12 @@ impl<'a, T: Transport> RecordPages<'a, T> {
             )
             .await?;
         let mut nodes = response.nodes;
-        // The specification does not say whether a page starts with the child that it was asked to go on from.
-        if let Some(start) = &current.start {
-            nodes.retain(|node| !node.name.is_zone_root() && !node.name.is_same_name(start));
-        }
+        let lower = |name: &DnsText| name.as_bytes().to_ascii_lowercase();
         let mut next = None;
         if response.status == error::MORE_DATA {
             let last = nodes.last().map(|node| node.name.clone()).unwrap_or_default();
-            if last.is_zone_root() || !current.starts.insert(last.as_bytes().to_ascii_lowercase()) {
+            // From a name that came before, the same would come again.
+            if last.is_zone_root() || current.names.contains(&lower(&last)) {
                 return Err(Error::Protocol(format!(
                     "the enumeration of {} in {} does not advance",
                     current.node, self.zone
@@ -186,6 +186,15 @@ impl<'a, T: Transport> RecordPages<'a, T> {
             }
             next = Some(last);
         }
+        // The specification does not say whether a page starts with the child that it was asked to go on from.
+        let is_first = current.start.is_none();
+        nodes.retain(|node| {
+            if node.name.is_zone_root() {
+                is_first
+            } else {
+                current.names.insert(lower(&node.name))
+            }
+        });
 
         let mut below = Vec::new();
         let mut found = Vec::with_capacity(nodes.len());

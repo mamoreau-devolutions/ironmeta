@@ -213,6 +213,7 @@ public sealed class DnsClient(RpcClient rpc)
     /// </summary>
     /// <remarks>
     /// A node comes before what is below it. What is below may come before the next page of the siblings of the node.
+    /// The names of the children of a node are kept until its last page: one that comes again is left out.
     /// </remarks>
     public IAsyncEnumerable<IReadOnlyList<ZoneNode>> GetRecordPagesAsync(
         DnsText zone, RecordQuery query, CancellationToken cancellationToken = default)

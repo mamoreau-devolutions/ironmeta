@@ -39,6 +39,10 @@ enum Paging {
     Cycle,
     /// More data, and none in the page.
     Empty,
+    /// The children of a page come twice, but for its last one.
+    Repeat,
+    /// After the last child comes the first one alone, then all again.
+    Back,
     /// Bytes that are no nodes.
     Broken,
 }
@@ -318,11 +322,16 @@ impl State {
             .collect();
         if left.is_empty() && self.paging == Paging::Cycle {
             left = children.iter().collect();
+        } else if left.is_empty() && self.paging == Paging::Back {
+            left = children.iter().take(1).collect();
         }
         let mut status = error::SUCCESS;
-        if left.len() > PAGE || matches!(self.paging, Paging::Stuck | Paging::Cycle) {
+        if left.len() > PAGE || matches!(self.paging, Paging::Stuck | Paging::Cycle | Paging::Back) {
             left.truncate(PAGE);
             status = error::MORE_DATA;
+        }
+        if self.paging == Paging::Repeat {
+            nodes.extend(left.iter().rev().skip(1).map(|label| entry(label)));
         }
         nodes.extend(left.into_iter().map(|label| entry(label)));
         EnumRecordsResponse { nodes, status }
@@ -609,6 +618,33 @@ async fn records(dns: &DnsClient<impl Transport>, state: &Mutex<State>) {
         assert!(matches!(error, Error::Protocol(_)), "{error}");
         assert!(pages.next().await.unwrap().is_none());
     }
+
+    // A name that comes again is not listed again, nor what is below it.
+    state.lock().unwrap().paging = Paging::Repeat;
+    let subtree = RecordQuery::new("@", RecordScope::Subtree);
+    let mut found = names(&dns.records(ZONE, subtree.clone()).await.unwrap());
+    found.sort_unstable();
+    assert_eq!(found, all);
+
+    // A page without a new name is the end, whatever name it ends with.
+    state.lock().unwrap().paging = Paging::Back;
+    let mut pages = dns.record_pages(ZONE, level.clone());
+    assert!(pages.next().await.unwrap().is_some());
+    assert!(pages.next().await.unwrap().is_some());
+    assert!(matches!(pages.next().await, Err(Error::Protocol(_))));
+
+    // A large zone comes whole.
+    let small = {
+        let mut state = state.lock().unwrap();
+        state.paging = Paging::After;
+        let nodes = &mut state.zones.get_mut(ZONE).unwrap().nodes;
+        let small = nodes.clone();
+        nodes.extend((0..3000).map(|number| (format!("n{number}.sub"), vec![address(1)])));
+        small
+    };
+    assert_eq!(dns.records(ZONE, subtree).await.unwrap().len(), all.len() + 3000);
+    state.lock().unwrap().zones.get_mut(ZONE).unwrap().nodes = small;
+
     state.lock().unwrap().paging = Paging::Broken;
     assert!(matches!(dns.records(ZONE, level.clone()).await, Err(Error::Decode(_))));
     state.lock().unwrap().paging = Paging::After;

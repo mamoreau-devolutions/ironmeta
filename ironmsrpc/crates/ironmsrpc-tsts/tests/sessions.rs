@@ -144,6 +144,21 @@ impl Service for Fake {
                 });
                 return Ok(encode_enum_result(syntax, &sessions, 0).unwrap());
             }
+            (TERMSRV_ENUMERATION, GetEnumResultExRequest::OPNUM) => {
+                let sessions = self.sessions().map(|(session_id, state, text, _)| {
+                    SessionInfoEx::Level1(SessionLevel1 {
+                        session_id,
+                        state,
+                        name: text.into(),
+                    })
+                    .into()
+                });
+                let response = GetEnumResultExResponse {
+                    sessions: Some(sessions.into_iter().collect()),
+                    status: 0,
+                };
+                return Ok(response.encode(syntax).unwrap());
+            }
             (TERMSRV_SESSION, OPNUM_GET_SESSION_INFORMATION) => {
                 let (information, status) = self.information(id());
                 both(&mut e, &information, status);
@@ -301,6 +316,7 @@ async fn reads_everything_when_closing_fails() {
     let interfaces = vec![TERMSRV_ENUMERATION, TERMSRV_SESSION];
     let client = TerminalServicesClient::new(connect(case, PIPE, interfaces).await.unwrap());
     assert_eq!(client.sessions().await.unwrap().len(), 5);
+    assert_eq!(client.filtered_sessions(&[], 1).await.unwrap().len(), 5);
 
     let read = read(case).await;
     assert_eq!(failures(&read), []);

@@ -45,6 +45,9 @@ internal sealed class ServiceTransition
     /// <summary>What is left of a failed restart must not hold the caller for longer than this.</summary>
     private static readonly TimeSpan RecoveryTimeout = TimeSpan.FromSeconds(30);
 
+    /// <summary><c>SERVICE_ACCEPT_STOP</c> of <see cref="ServiceStatus.ControlsAccepted"/>.</summary>
+    private const uint AcceptStop = 1;
+
     private static readonly TimeSpan RecoveryPause = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan ShortestPause = TimeSpan.FromMilliseconds(50);
     private static readonly TimeSpan LongestPause = TimeSpan.FromSeconds(1);
@@ -304,6 +307,17 @@ internal sealed class ServiceTransition
             Status: ServiceError.ServiceNotActive or ServiceError.CannotAcceptControl,
         })
         {
+            // It takes no control while it changes state, or it never takes this one.
+            if (e.Status == ServiceError.CannotAcceptControl
+                && await service.GetStatusAsync(_cancellationToken).ConfigureAwait(false) is
+                {
+                    State: ServiceState.Running,
+                } status
+                && (status.ControlsAccepted & AcceptStop) == 0)
+            {
+                throw;
+            }
+
             return false;
         }
     }

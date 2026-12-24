@@ -112,14 +112,12 @@ internal sealed class RecordPages
             Selection(current.IsOnlyChildren),
             cancellationToken).ConfigureAwait(false);
 
-        // The specification does not say whether a page starts with the child that it was asked to go on from.
-        var nodes = current.Start is { } start
-            ? [.. response.Nodes.Where(n => !n.Name.IsZoneRoot && !n.Name.IsSameName(start))]
-            : response.Nodes;
+        var isFirst = current.Start is null;
         if (response.Status == DnsError.MoreData)
         {
-            var last = nodes.Count > 0 ? nodes[^1].Name : DnsText.Empty;
-            if (last.IsZoneRoot || !current.Starts.Add(last))
+            // From a name that came before, the same would come again.
+            var last = response.Nodes.Count > 0 ? response.Nodes[^1].Name : DnsText.Empty;
+            if (last.IsZoneRoot || current.Names.Contains(last))
             {
                 throw new WireFormatException($"the enumeration of {current.Node} in {_zone} does not advance");
             }
@@ -128,6 +126,9 @@ internal sealed class RecordPages
             _pending.Push(current);
         }
 
+        // The specification does not say whether a page starts with the child that it was asked to go on from.
+        IReadOnlyList<DnsNode> nodes =
+            [.. response.Nodes.Where(n => n.Name.IsZoneRoot ? isFirst : current.Names.Add(n.Name))];
         var found = new List<ZoneNode>(nodes.Count);
         var below = new List<Current>();
         foreach (var node in nodes)
@@ -181,7 +182,7 @@ internal sealed class RecordPages
         /// <summary>The last child of the page before.</summary>
         public DnsText? Start { get; set; }
 
-        /// <summary>Every start so far: a server that comes back to one would never end.</summary>
-        public HashSet<DnsText> Starts { get; } = new(DnsText.NameComparer);
+        /// <summary>The children so far: a server that comes back to them would never end.</summary>
+        public HashSet<DnsText> Names { get; } = new(DnsText.NameComparer);
     }
 }
