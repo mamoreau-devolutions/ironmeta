@@ -117,7 +117,7 @@ internal sealed class Tool
                 "rmdir" => tree.DeleteDirectoryAsync(path, cancellationToken),
                 "mv" or "rename" => tree.RenameAsync(path, args.SecondPath!, cancellationToken: cancellationToken),
                 "watch" => WatchAsync(tree, args, cancellationToken),
-                _ => throw new UsageException($"unknown command {args.Command}"),
+                _ => throw new UsageException("unknown command"),
             });
         },
         cancellationToken);

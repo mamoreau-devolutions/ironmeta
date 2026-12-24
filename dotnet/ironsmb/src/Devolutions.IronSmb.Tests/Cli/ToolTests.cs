@@ -190,10 +190,11 @@ public class ArgumentsTests
     [InlineData("unknown option --password...", "--password=secret")]
     [InlineData("unknown option -p...", "-psecret")]
     [InlineData("unknown option -p...", "-p=secret")]
-    [InlineData("one argument too many", "-p", "my", "secret")]
+    [InlineData("one argument too many", "ls", "-p", "my", "secret")]
+    [InlineData("unknown command", "-p", "my", "secret", "ls")]
     public async Task ErrorsDoNotShowTheValueOfAnOption(string message, params string[] args)
     {
-        var (code, _, error) = await ToolTests.RunAsync(["ls", @"\\files\data", "-u", "me", .. args]);
+        var (code, _, error) = await ToolTests.RunAsync(["-u", "me", .. args, @"\\files\data"]);
         Assert.Equal(2, code);
         Assert.Equal($"error: {message}", error.Split('\n')[0].TrimEnd());
         Assert.DoesNotContain("secret", error.Replace(Arguments.Usage, "", StringComparison.Ordinal));

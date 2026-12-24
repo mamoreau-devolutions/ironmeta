@@ -159,7 +159,7 @@ internal sealed class Arguments
             "get" or "put" or "mv" or "rename" => true,
             "info" or "shares" or "resolve" or "ls" or "dir" or "stat" or "cat" or "mkdir" or "rm" or "del" or "rmdir"
                 or "watch" => false,
-            _ => throw new UsageException($"unknown command {command}"),
+            _ => throw new UsageException("unknown command"),
         };
         if (positional.Count != (takesSecond ? 3 : 2))
         {
