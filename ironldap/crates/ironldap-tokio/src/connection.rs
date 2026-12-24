@@ -393,7 +393,10 @@ pub(crate) async fn blocking<T: Send + 'static>(
 }
 
 /// Runs `f`, on the blocking pool when it may block.
-async fn on_blocking_pool<T: Send + 'static>(may_block: bool, f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+pub(crate) async fn on_blocking_pool<T: Send + 'static>(
+    may_block: bool,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
     #[cfg(all(test, windows))]
     let f = tests::held_up(f);
     if !may_block {

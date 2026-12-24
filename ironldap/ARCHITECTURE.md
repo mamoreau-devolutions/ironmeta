@@ -19,8 +19,9 @@ ironldap (meta) ──► ironldap-tokio ──► ironldap-connector ──► 
   SASL security layer once bound, StartTLS, and the rootDSE.
 - `ironldap-tokio`: transports (TCP, TLS, StartTLS upgrade), message ID multiplexing, search result
   streaming and paged searches.
-- `ironldap-adws`: the lower layers of Active Directory Web Services, which speak SOAP on port 9389: \[MC-NMF\] records,
-  \[MS-NNS\] frames, and binary XML with the string tables of a session. No I/O and no SOAP operations yet.
+- `ironldap-adws`: Active Directory Web Services, which speak SOAP on port 9389: \[MC-NMF\] records, \[MS-NNS\] frames,
+  binary XML with the string tables of a session, the opening of a session on both sides, and the operations that read.
+  No I/O. Below, [how a session goes](#active-directory-web-services).
 - `ironldap-server`: an in-memory server to test clients end to end.
 
 ## BER in `ironldap-core`
@@ -274,6 +275,28 @@ bind binds it (`Client::rebind`) or opens it bound; when that fails, the client'
 Directory's `InitRecvTimeout` and `MaxConnIdleTime` do.
 A client that takes nothing of its responses for `max_idle_time` is closed too. A relay stops reading a client that
 does not read the refusals the proxy sends it, and ends when one side closes and the other takes nothing for 5 s.
+
+## Active Directory Web Services
+
+`ironldap-adws` has the protocol, and `ironldap_tokio::adws` the client. A session goes through these steps:
+
+1. The client sends the preamble: the address of a service (the *via*), the binary encoding with a string table, and the
+   request to protect the stream. The server accepts, still in clear.
+2. The two sides exchange SPNEGO tokens in handshake frames. `Negotiation` of `ironldap-connector` makes those of the client,
+   and `Acceptor` those of a server. A server that refuses says so with a handshake error, whose HRESULT is big-endian.
+3. From then on every record is in data frames: a four-byte little-endian length and what `EncryptMessage` gives, the token
+   then the data, as in a SASL buffer. The client ends the preamble, and the server acknowledges it.
+4. Each message is a record with a SOAP envelope. Its new strings come before it, and later messages refer to them, so the
+   messages of a session must be made and read in order (`Channel`).
+
+A session is with one service: Get goes to `Resource`, Enumerate and Pull to `Enumeration`. The context of a search belongs to
+its session. The client keeps one session of each, and drops one whose request was given up, so that a late answer does not
+go to the next request.
+
+An object is given as a `SearchResultEntry`, with the values that LDAP has: a domain controller gives times and numbers as
+the text of LDAP, and SIDs, GUIDs and security descriptors as bytes. Unlike LDAP, an attribute name that the schema
+does not have is an error, and a search has a fault for each LDAP error (`Fault::directory_error`). The DN is an attribute of
+its own there, which each request asks for.
 
 ## The test server in `ironldap-server`
 

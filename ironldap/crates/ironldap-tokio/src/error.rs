@@ -1,6 +1,7 @@
 use core::fmt;
 use std::io;
 
+use ironldap_adws::AdwsError;
 use ironldap_connector::{ConnectorError, LimitExceeded};
 use ironldap_pdu::{Control, DecodeError, EncodeError, LdapResult, ResultCode};
 
@@ -41,6 +42,8 @@ pub enum Error {
         /// The servers tried, in order, and why each was not used.
         failures: Vec<(String, Error)>,
     },
+    /// Active Directory Web Services refused an operation or a session, or did not follow the protocol.
+    Adws(AdwsError),
     /// The configuration is invalid.
     Config(String),
 }
@@ -104,6 +107,7 @@ impl fmt::Display for Error {
                 }
                 Ok(())
             }
+            Self::Adws(e) => e.fmt(f),
             Self::Config(reason) => write!(f, "invalid configuration: {reason}"),
         }
     }
@@ -114,6 +118,7 @@ impl core::error::Error for Error {
         match self {
             Self::Io(e) => Some(e),
             Self::Connector(e) => Some(e),
+            Self::Adws(e) => Some(e),
             Self::Decode(e) => Some(e),
             Self::Encode(e) => Some(e),
             Self::LimitExceeded(e) => Some(e),

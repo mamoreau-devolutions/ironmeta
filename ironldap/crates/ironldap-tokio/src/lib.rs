@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+pub mod adws;
 mod client;
 mod config;
 mod connection;

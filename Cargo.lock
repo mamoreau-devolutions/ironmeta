@@ -1332,6 +1332,7 @@ dependencies = [
 name = "ironldap-tokio"
 version = "0.1.0"
 dependencies = [
+ "ironldap-adws",
  "ironldap-connector",
  "ironldap-pdu",
  "picky",

@@ -91,6 +91,8 @@ The Tokio LDAP client on top of `ironldap-connector`:
   can be anything (a gateway's WebSocket); `proxy::relay_streams` and `proxy::terminate_streams` also take the
   server stream from the caller (a gateway's outbound connection), so nothing is dialed: the proxy runs StartTLS
   or the LDAPS handshake over it as configured, and `Client::connect_over` does the same for a client.
+- `adws::AdwsClient`: Active Directory Web Services (port 9389), for a network that lets only that port through. It reads
+  objects and searches with the same filters and entries as LDAP, with NTLM or Kerberos. It does not write yet.
 - `Client::send`: any request, with its responses as they come (`Exchange`), for proxies and operations
   without a method of their own.
 
