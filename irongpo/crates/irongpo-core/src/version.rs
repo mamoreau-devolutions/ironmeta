@@ -37,6 +37,24 @@ impl Sides {
     pub const fn is_empty(self) -> bool {
         !self.machine && !self.user
     }
+
+    pub(crate) const fn set(&mut self, side: Side) {
+        match side {
+            Side::Machine => self.machine = true,
+            Side::User => self.user = true,
+        }
+    }
+}
+
+impl fmt::Display for Sides {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match (self.machine, self.user) {
+            (true, true) => "machine and user",
+            (true, false) => "machine",
+            (false, true) => "user",
+            (false, false) => "none",
+        })
+    }
 }
 
 impl From<Side> for Sides {

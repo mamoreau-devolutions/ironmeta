@@ -33,6 +33,27 @@ impl PolicyFiles {
         &self.files
     }
 
+    /// Writes or deletes a file. One that is there keeps its name, which may differ in case.
+    pub(crate) fn set(&mut self, path: &str, data: Option<Vec<u8>>) {
+        let at = self
+            .files
+            .iter()
+            .position(|file| file.path.to_lowercase() == path.to_lowercase());
+        match (at, data) {
+            (Some(at), Some(data)) => {
+                if let Some(file) = self.files.get_mut(at) {
+                    file.data = data;
+                }
+            }
+            (Some(at), None) => drop(self.files.remove(at)),
+            (None, Some(data)) => self.files.push(PolicyFile {
+                path: path.to_owned(),
+                data,
+            }),
+            (None, None) => {}
+        }
+    }
+
     /// The folders, also those without files.
     pub fn folders(&self) -> &[String] {
         &self.folders

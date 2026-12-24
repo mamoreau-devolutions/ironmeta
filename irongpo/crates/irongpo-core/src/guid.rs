@@ -13,6 +13,10 @@ impl Guid {
         Self(digits.to_be_bytes())
     }
 
+    pub(crate) const fn to_bytes(self) -> [u8; 16] {
+        self.0
+    }
+
     /// From the bytes that a security descriptor has.
     pub const fn from_le_bytes(bytes: [u8; 16]) -> Self {
         let [a, b, c, d, e, f, g, h, rest @ ..] = bytes;

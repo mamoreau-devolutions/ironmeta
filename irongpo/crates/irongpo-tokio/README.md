@@ -55,6 +55,44 @@ loopback processing from the policies of the computer, or from the caller.
 - The files of a policy are read only from where the policies of the domain are. A `gPCFileSysPath` that leads elsewhere is not
   followed.
 
+## Changes
+
+`Client::plan` makes a `Plan` from the present state of the domain: the steps, which can be shown (`Display`, one line for
+each), and warnings. Nothing changes until `Client::apply` gets it.
+
+```rust,no_run
+# use irongpo_tokio::{Client, core::*};
+# async fn example(client: &Client, settings: RegistryPolicy) -> Result<(), Box<dyn std::error::Error>> {
+let (id, plan) = client.plan().create("Example")?;
+client.apply(&plan).await?;
+
+let mut edit = client.plan().edit(id).await?;
+edit.set_registry(Side::Machine, &settings)?;
+let plan = edit.plan()?;
+println!("{plan}");
+if let Err(interrupted) = client.apply(&plan).await {
+    // Later, also from another connection to the same domain controller.
+    client.resume(&plan, interrupted.done).await?;
+}
+client.apply(&client.plan().link("OU=Staff,DC=example,DC=com", id, 1).await?).await?;
+# Ok(())
+# }
+```
+
+- **Policies:** `create`, `edit`, `rename`, `set_disabled` for a half, `set_permission` for security filtering and delegation,
+  `delete`.
+- **Links:** `link`, `unlink`, `move_link`, `set_link_enforced`, `set_link_disabled`, `set_blocks_inheritance`, and
+  `change_links` for anything else.
+- **Somebody else's changes are not overwritten.** A change of the directory names the old value, and the directory refuses it
+  when it is another one (`Error::Changed`). Only for permissions the directory cannot do so: they are read again just before.
+- **The default policies** of the domain and of the domain controllers are never deleted. A change of one, or of the link that
+  makes it work, is `Error::Refused` without `Planner::allow_default_policies`.
+- **`Client::problems`** finds what an interruption, or another tool, left: versions that are apart, a `gpt.ini` that is
+  missing or cannot be read, files with other permissions than their policy, files without a policy, links to nothing.
+  `Planner::repair` has a plan for each. While domain controllers copy a change, it looks the same: look twice before a repair.
+- The files get their permissions from those of the policy, each file for itself, because a file server does not pass them on.
+- Links in other domains are not seen, and stay when a policy is deleted.
+
 ## Backups
 
 A backup has all attributes of the policy, all its files, and where it was linked. `write_backup` makes a new folder with
@@ -63,7 +101,7 @@ does not read it. File permissions are not in it, as those in SYSVOL follow from
 
 ## Tests
 
-`tests/policies.rs` runs against the test servers of ironldap and ironsmb. `tests/live.rs` reads the policies of a real
+`tests/policies.rs` and `tests/changes.rs` run against the test servers of ironldap and ironsmb. `tests/live.rs` reads the policies of a real
 domain, changes nothing, and is skipped unless these are set:
 
 | Variable | |

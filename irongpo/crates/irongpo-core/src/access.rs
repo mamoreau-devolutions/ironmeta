@@ -7,8 +7,8 @@ use crate::{Error, Guid, Result};
 /// The security identifier of an account or a group.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Sid {
-    authority: u64,
-    parts: Vec<u32>,
+    pub(crate) authority: u64,
+    pub(crate) parts: Vec<u32>,
 }
 
 impl Sid {
@@ -126,18 +126,18 @@ fn evaluate(descriptor: &[u8], sids: &HashSet<Sid>, right: Right) -> Option<Acce
 #[derive(Clone, Copy)]
 pub(crate) struct Form {
     pub(crate) is_grant: bool,
-    has_object: bool,
+    pub(crate) has_object: bool,
     pub(crate) has_condition: bool,
 }
 
 /// An entry of an access list.
 pub(crate) struct Entry<'a> {
-    kind: u8,
+    pub(crate) kind: u8,
     pub(crate) flags: u8,
     /// `None` for one that neither grants nor denies, or is not known.
     pub(crate) form: Option<Form>,
     /// From the access mask on.
-    contents: &'a [u8],
+    pub(crate) contents: &'a [u8],
 }
 
 pub(crate) struct Body {
@@ -270,6 +270,13 @@ pub(crate) fn acl(descriptor: &[u8]) -> Option<(Option<Entries<'_>>, Option<Sid>
         _ => None,
     };
     Some((list, owner))
+}
+
+/// The group of a self-relative security descriptor.
+pub(crate) fn group(descriptor: &[u8]) -> Option<Sid> {
+    let offset = u32::from_le_bytes(*descriptor.chunk_at(8)?);
+    let offset = usize::try_from(offset).ok().filter(|offset| *offset != 0)?;
+    Sid::from_bytes(descriptor.get(offset..)?)
 }
 
 trait Chunk {

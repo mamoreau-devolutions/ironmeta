@@ -21,6 +21,10 @@ pub enum Error {
     NoFiles(String),
     /// A policy with more files, or larger ones, than are read.
     TooLarge(String),
+    /// Somebody else changed this object since the plan was made: make another one.
+    Changed(String),
+    /// It is not done without more, for this reason.
+    Refused(String),
 }
 
 impl fmt::Display for Error {
@@ -34,6 +38,8 @@ impl fmt::Display for Error {
             Self::Controller(reason) => write!(f, "domain controller: {reason}"),
             Self::NoFiles(reason) => write!(f, "the files of the policy cannot be read: {reason}"),
             Self::TooLarge(what) => write!(f, "too large: {what}"),
+            Self::Changed(dn) => write!(f, "{dn} was changed by somebody else"),
+            Self::Refused(reason) => write!(f, "refused: {reason}"),
         }
     }
 }

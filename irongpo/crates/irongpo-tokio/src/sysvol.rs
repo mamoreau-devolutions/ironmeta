@@ -1,6 +1,7 @@
-//! What is read from SYSVOL.
+//! What is read from SYSVOL and written there.
 
 use irongpo_core::{MAX_FILE, PolicyFile, PolicyFiles};
+use ironsmb_tokio::pdu::fscc::{AccessMask, FileAttributes, SecurityInformation};
 use ironsmb_tokio::{OpenOptions, Session, Tree};
 
 use crate::{Error, Result};
@@ -97,4 +98,85 @@ pub(crate) async fn read_folder(tree: &Tree, folder: &str) -> Result<PolicyFiles
         waiting.extend(below.into_iter().rev());
     }
     Ok(PolicyFiles::new(files, folders)?)
+}
+
+/// Writes a file, and has the server put it on its disk: the next step counts on it.
+pub(crate) async fn write_file(tree: &Tree, path: &str, data: &[u8]) -> Result<()> {
+    let options = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .directory(false);
+    let file = tree.open(path, &options).await?;
+    let mut result = file.write_all_at(0, data).await;
+    if result.is_ok() {
+        result = file.flush().await;
+    }
+    let closed = file.close().await;
+    Ok(result.and(closed)?)
+}
+
+/// The access list of a folder.
+pub(crate) async fn security(tree: &Tree, path: &str) -> Result<Vec<u8>> {
+    let options = OpenOptions::new().access(AccessMask::READ_CONTROL).directory(true);
+    let file = tree.open(path, &options).await?;
+    let result = file.security(SecurityInformation::DACL).await;
+    let closed = file.close().await;
+    let descriptor = result?;
+    closed?;
+    Ok(descriptor)
+}
+
+/// Replaces the access list. A link is not followed.
+pub(crate) async fn set_security(tree: &Tree, path: &str, is_folder: bool, descriptor: Vec<u8>) -> Result<()> {
+    let options = OpenOptions::new()
+        .access(AccessMask::READ_CONTROL | AccessMask::WRITE_DAC)
+        .directory(is_folder)
+        .link(true);
+    let file = tree.open(path, &options).await?;
+    let result = file.set_security(SecurityInformation::DACL, descriptor).await;
+    let closed = file.close().await;
+    Ok(result.and(closed)?)
+}
+
+/// What is already so.
+pub(crate) fn unless_missing(result: ironsmb_tokio::Result<()>) -> Result<()> {
+    match result {
+        Err(error) if !error.is_not_found() => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) struct Item {
+    /// Below the share.
+    pub(crate) path: String,
+    pub(crate) is_folder: bool,
+}
+
+/// All that is in a folder, each folder before what is in it. It does not go into links, which lead elsewhere. A folder that is
+/// not there is empty.
+pub(crate) async fn list(tree: &Tree, folder: &str) -> Result<Vec<Item>> {
+    let mut items = Vec::new();
+    let mut waiting = vec![(folder.to_owned(), 0)];
+    while let Some((place, depth)) = waiting.pop() {
+        if depth > MAX_DEPTH {
+            return Err(Error::TooLarge(format!("the folders of {folder}")));
+        }
+        let entries = match tree.list_directory(&place).await {
+            Err(error) if error.is_not_found() => continue,
+            entries => entries?,
+        };
+        for entry in entries {
+            if items.len() >= MAX_FILES {
+                return Err(Error::TooLarge(format!("the number of files of {folder}")));
+            }
+            let path = format!(r"{place}\{}", entry.file_name);
+            let is_folder = entry.is_directory();
+            if is_folder && !entry.file_attributes.contains(FileAttributes::REPARSE_POINT) {
+                waiting.push((path.clone(), depth + 1));
+            }
+            items.push(Item { path, is_folder });
+        }
+    }
+    Ok(items)
 }

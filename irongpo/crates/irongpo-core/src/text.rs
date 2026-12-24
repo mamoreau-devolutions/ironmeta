@@ -65,3 +65,9 @@ impl Encoding {
         }
     }
 }
+
+/// Text to show, when it is some.
+pub(crate) fn text_of(value: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(value).ok()?;
+    (!text.chars().any(char::is_control)).then_some(text)
+}

@@ -93,6 +93,8 @@ async fn policies_of_a_real_domain() {
         }
         None => 0,
     };
+    let problems = client.problems().await.unwrap();
+    println!("{} problems: {problems:?}", problems.len());
     println!(
         "{} policies with {files} files; {} containers with links; {of_user} apply to the user, {of_computer} to the computer",
         found.policies.len(),

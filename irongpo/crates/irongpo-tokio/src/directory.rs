@@ -28,6 +28,15 @@ fn text<'a>(entry: &'a SearchResultEntry, attribute: &str) -> Option<&'a str> {
     std::str::from_utf8(entry.attribute(attribute)?.first_value()?).ok()
 }
 
+/// Changes only the access list.
+pub(crate) fn access_list_flag() -> Result<Vec<Control>> {
+    let flags = SdFlags {
+        flags: SecurityInformation::DACL,
+    };
+    let control = Control::from_value(&flags, true).map_err(ironldap_tokio::Error::from)?;
+    Ok(vec![control])
+}
+
 /// Asks for the owner, the group and the access list. Without this, the directory gives the descriptor only to those who may
 /// also see what it audits.
 fn security_flags() -> Result<Vec<Control>> {
@@ -70,6 +79,14 @@ impl Directory {
             Err(error) => return Err(error.into()),
         };
         Ok(found.into_iter().next())
+    }
+
+    /// The security descriptor of an object.
+    pub(crate) async fn security(&self, dn: &str) -> Result<Vec<u8>> {
+        const NAME: &str = "nTSecurityDescriptor";
+        let entry = self.entry(dn, None, &[NAME], true).await?;
+        let descriptor = entry.and_then(|entry| Some(entry.attribute(NAME)?.first_value()?.to_vec()));
+        descriptor.ok_or_else(|| Error::NotFound(format!("permissions of {dn}")))
     }
 
     pub(crate) fn policies_dn(&self) -> String {

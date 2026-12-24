@@ -5,11 +5,11 @@ Group Policy: what a policy is made of, in Active Directory and in SYSVOL, and w
 | Crate | |
 | --- | --- |
 | [`irongpo-core`](crates/irongpo-core) | The files (`gpt.ini`, `registry.pol`, `GptTmpl.inf`, `scripts.ini`), the attributes, the versions, and the order of the policies that apply, permissions, and our backup format. No I/O and no dependencies |
-| [`irongpo-tokio`](crates/irongpo-tokio) | Reads the policies of a domain over LDAP and SMB, from one domain controller: list, settings, links, what applies to a computer or a user, and backups |
+| [`irongpo-tokio`](crates/irongpo-tokio) | The policies of a domain over LDAP and SMB, from one domain controller: list, settings, links, what applies to a computer or a user, backups, and changes, each as a plan that can be shown, resumed and repaired |
 
 The C# port is in [`dotnet/irongpo`](../dotnet/irongpo).
 
-The client only reads yet. See [ARCHITECTURE.md](ARCHITECTURE.md) for what comes next.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the decisions, and for what is not here.
 
 ```sh
 cargo test -p irongpo-core -p irongpo-tokio
