@@ -55,7 +55,7 @@ use tokio::sync::mpsc;
 
 use crate::client::Unsent;
 use crate::config::{Auth, ClientConfig, TlsMode};
-use crate::connection::{MAX_MESSAGE_LEN, Setup};
+use crate::connection::{LAST_READ, MAX_MESSAGE_LEN, Setup};
 use crate::transport::{self, BoxedStream as Boxed};
 use crate::{Client, Error, Exchange, Result, last_writes, tls};
 
@@ -295,12 +295,26 @@ async fn run_with<F: MessageFilter>(client: Boxed, server: Boxed, config: &Proxy
     );
     let (mut client, mut server) = (Side::new(client), Side::new(server));
     let mut server_first = false;
+    // Why one side could not be written to.
+    let mut broken: Option<io::Error> = None;
     loop {
+        // Once a side is gone, how long to wait for more of what it sent before; the other gets the time of a side that
+        // is left for good.
+        let limit = match (client.is_gone, server.is_gone) {
+            (false, false) => None,
+            (true, _) if server.outgoing.len() < MAX_UNSENT => Some(LAST_READ),
+            (_, true) if client.outgoing.len() < MAX_UNSENT => Some(LAST_READ),
+            _ => Some(last_writes::PATIENCE),
+        };
         // Each side is read while the other is written to: with both waiting for their data to be read, nothing would
         // move again. A side whose data the other does not take is not read further.
         let read = core::future::poll_fn(|cx| {
-            let _ = client.poll_send(cx)?;
-            let _ = server.poll_send(cx)?;
+            for from_server in [false, true] {
+                let side = if from_server { &mut server } else { &mut client };
+                if let Err(error) = side.poll_send(cx) {
+                    return Poll::Ready((from_server, Event::Broken(error)));
+                }
+            }
             for from_server in [server_first, !server_first] {
                 let (from, to) = if from_server {
                     (&mut server, &client)
@@ -308,16 +322,33 @@ async fn run_with<F: MessageFilter>(client: Boxed, server: Boxed, config: &Proxy
                     (&mut client, &server)
                 };
                 // The proxy answers some requests itself: a client that does not read these answers is not read either.
-                if to.outgoing.len() < MAX_UNSENT
+                if !to.is_gone
+                    && to.outgoing.len() < MAX_UNSENT
                     && from.own < MAX_UNSENT
                     && let Poll::Ready(read) = from.poll_read(cx)
                 {
-                    return Poll::Ready(io::Result::Ok((from_server, read)));
+                    return Poll::Ready((from_server, Event::Read(read)));
                 }
             }
             Poll::Pending
         });
-        let (from_server, read) = read.await?;
+        let (from_server, event) = match limit {
+            Some(limit) => tokio::time::timeout(limit, read)
+                .await
+                .unwrap_or((server.is_gone, Event::Read(Ok(0)))),
+            None => read.await,
+        };
+        let read = match event {
+            Event::Read(read) => read,
+            Event::Broken(error) if broken.is_none() => {
+                // What this side sent before still goes to the other, as the server's last answers or why it leaves.
+                let side = if from_server { &mut server } else { &mut client };
+                side.leave();
+                broken = Some(error);
+                continue;
+            }
+            Event::Broken(error) => return Err(broken.unwrap_or(error).into()),
+        };
         // The other side goes first next, so that neither keeps it waiting.
         server_first = !from_server;
         let len = match read {
@@ -326,7 +357,7 @@ async fn run_with<F: MessageFilter>(client: Boxed, server: Boxed, config: &Proxy
                 // What this side sent last still goes to the other, however its connection ended.
                 let to = if from_server { &mut client } else { &mut server };
                 to.close().await?;
-                return Ok(ended.map(|_| ())?);
+                return Ok(broken.map_or_else(|| ended.map(|_| ()), Err)?);
             }
         };
         let outputs = if from_server {
@@ -344,12 +375,12 @@ async fn run_with<F: MessageFilter>(client: Boxed, server: Boxed, config: &Proxy
         };
         for output in outputs {
             match output {
-                Output::ToServer(bytes) => server.outgoing.extend(bytes),
+                Output::ToServer(bytes) => server.push(bytes),
                 Output::ToClient(bytes) => {
-                    if !from_server {
+                    if !from_server && !client.is_gone {
                         client.own += bytes.len();
                     }
-                    client.outgoing.extend(bytes);
+                    client.push(bytes);
                 }
                 Output::SaslLayer => tracing::debug!("a SASL security layer hides the messages from here on"),
                 Output::Close => {
@@ -357,6 +388,9 @@ async fn run_with<F: MessageFilter>(client: Boxed, server: Boxed, config: &Proxy
                     return to_client.and(to_server);
                 }
                 Output::StartTls { upstream } => {
+                    if let Some(error) = broken {
+                        return Err(error.into());
+                    }
                     let limit = config.upstream.connect_timeout;
                     client.send_all(limit).await?;
                     server.send_all(limit).await?;
@@ -376,7 +410,18 @@ async fn run_with<F: MessageFilter>(client: Boxed, server: Boxed, config: &Proxy
                 }
             }
         }
+        if let Err(error) = relay.check() {
+            let _ = tokio::join!(client.close(), server.close());
+            return Err(error.into());
+        }
     }
+}
+
+/// What happens to a side of a relay.
+enum Event {
+    Read(io::Result<usize>),
+    /// It takes nothing more.
+    Broken(io::Error),
 }
 
 /// How much data for one side of a relay may wait before the other is not read any more.
@@ -390,6 +435,8 @@ struct Side {
     /// At most how much of `outgoing` answers this side's own requests.
     own: usize,
     is_flushed: bool,
+    /// Set once it could not be written to: only what it sent before counts.
+    is_gone: bool,
 }
 
 /// Waits for what the client must take, no longer than `limit`.
@@ -410,7 +457,22 @@ impl Side {
             outgoing: VecDeque::new(),
             own: 0,
             is_flushed: true,
+            is_gone: false,
         }
+    }
+
+    fn push(&mut self, bytes: Vec<u8>) {
+        if !self.is_gone {
+            self.outgoing.extend(bytes);
+        }
+    }
+
+    /// Writes nothing more to it.
+    fn leave(&mut self) {
+        self.outgoing.clear();
+        self.own = 0;
+        self.is_flushed = true;
+        self.is_gone = true;
     }
 
     fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
@@ -447,6 +509,9 @@ impl Side {
 
     /// Writes all that waits, then ends the connection once the peer has it.
     async fn close(&mut self) -> Result<()> {
+        if self.is_gone {
+            return Ok(());
+        }
         if last_writes::close(&mut self.stream, self.outgoing.make_contiguous()).await {
             Ok(())
         } else {

@@ -1,4 +1,6 @@
+using System.Runtime.ExceptionServices;
 using Devolutions.IronLdap.Pdu;
+using Devolutions.IronMeta.Core;
 
 namespace Devolutions.IronLdap.Connector;
 
@@ -134,6 +136,9 @@ public sealed class Relay
     private readonly Dictionary<int, Pending> _pending = [];
     private Mode _mode;
 
+    /// <summary>Why nothing more can be relayed, once the driver has what came before.</summary>
+    private ExceptionDispatchInfo? _failure;
+
     public Relay(IMessageFilter filter, RelayOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(filter);
@@ -176,13 +181,22 @@ public sealed class Relay
     /// <summary>The requests waiting for their final response.</summary>
     internal IReadOnlyCollection<int> PendingRequests => _pending.Keys;
 
-    /// <summary>Handles bytes read from the client.</summary>
+    /// <summary>
+    /// Handles bytes read from the client. When a message cannot be relayed, what came before it is returned if there
+    /// is any, and <see cref="ThrowIfFailed"/> then throws.
+    /// </summary>
     public IReadOnlyList<RelayOutput> FromClient(ReadOnlySpan<byte> bytes) =>
         Receive(Direction.ClientToServer, bytes);
 
-    /// <summary>Handles bytes read from the server.</summary>
+    /// <summary>Handles bytes read from the server, as <see cref="FromClient"/> does.</summary>
     public IReadOnlyList<RelayOutput> FromServer(ReadOnlySpan<byte> bytes) =>
         Receive(Direction.ServerToClient, bytes);
+
+    /// <summary>
+    /// Throws when a message could not be relayed: call it once the outputs of <see cref="FromClient"/> or
+    /// <see cref="FromServer"/> are handled. The connections must then close.
+    /// </summary>
+    public void ThrowIfFailed() => _failure?.Throw();
 
     /// <summary>The driver ran the handshakes of <see cref="RelayOutput.StartTls"/>: messages flow again.</summary>
     public void TlsStarted()
@@ -243,7 +257,23 @@ public sealed class Relay
 
     private List<RelayOutput> Receive(Direction direction, ReadOnlySpan<byte> bytes)
     {
+        ThrowIfFailed();
         List<RelayOutput> output = [];
+        try
+        {
+            Receive(direction, bytes, output);
+        }
+        catch (WireFormatException e) when (output.Count > 0 && _mode != Mode.StartingTls)
+        {
+            // When TLS starts, no handshake takes place over what must not be there.
+            _failure = ExceptionDispatchInfo.Capture(e);
+        }
+
+        return output;
+    }
+
+    private void Receive(Direction direction, ReadOnlySpan<byte> bytes, List<RelayOutput> output)
+    {
         if (_mode == Mode.Opaque)
         {
             if (!bytes.IsEmpty)
@@ -251,7 +281,7 @@ public sealed class Relay
                 output.Add(Pass(direction, bytes.ToArray()));
             }
 
-            return output;
+            return;
         }
 
         if (_mode == Mode.StartingTls && direction == Direction.ClientToServer && !bytes.IsEmpty)
@@ -267,7 +297,7 @@ public sealed class Relay
             {
                 if (buffer.IsEmpty)
                 {
-                    return output;
+                    return;
                 }
 
                 // A SASL buffer starts with its length, whose first byte is 0 for any buffer under 16 MiB.
@@ -282,7 +312,7 @@ public sealed class Relay
                     _mode = Mode.Opaque;
                     output.Add(new RelayOutput.SaslLayer());
                     output.Add(Pass(direction, buffer.TakeAll()));
-                    return output;
+                    return;
                 }
 
                 // No layer: the bind ran on TLS, or without integrity.
@@ -291,7 +321,7 @@ public sealed class Relay
 
             if (!LdapMessage.TryGetLength(buffer.Span, out var length))
             {
-                return output;
+                return;
             }
 
             if (length > _options.MaxMessageLength)
@@ -301,7 +331,7 @@ public sealed class Relay
 
             if (buffer.Count < length)
             {
-                return output;
+                return;
             }
 
             var frame = buffer.Span[..(int)length].ToArray();
@@ -318,7 +348,7 @@ public sealed class Relay
 
             if (output.Count > 0 && output[^1] is RelayOutput.Close)
             {
-                return output;
+                return;
             }
 
             if (_mode == Mode.StartingTls)
@@ -332,7 +362,7 @@ public sealed class Relay
                 // The server may still answer earlier requests, up to its StartTLS response.
                 if (direction == Direction.ClientToServer || (output.Count > 0 && output[^1] is RelayOutput.StartTls))
                 {
-                    return output;
+                    return;
                 }
             }
         }

@@ -882,6 +882,95 @@ async fn terminated_client_that_does_not_read() {
         buf: Vec::new(),
     };
     let root_dse = SearchRequest::new("", SearchScope::BaseObject, Filter::present("objectClass"));
+/// What came before a message that the relay cannot read still gets to the other side, also from the same read.
+#[tokio::test]
+async fn relay_sends_what_came_before_an_unreadable_message() {
+    for from_server in [false, true] {
+        let (mut client, mut server, relay) = relay(proxy_config(), |_: Direction, _: &LdapMessage| Verdict::Forward);
+        let (from, stream) = if from_server {
+            (&mut server, client)
+        } else {
+            (&mut client, server)
+        };
+        let mut bytes = encode_vec(&LdapMessage::new(1, entry("a"))).unwrap();
+        bytes.extend([4, 0]);
+        from.write_all(&bytes).await.unwrap();
+        let mut to = Server {
+            stream,
+            buf: Vec::new(),
+        };
+        let received = tokio::time::timeout(PATIENCE, to.recv()).await.unwrap();
+        assert_eq!(received.message_id, 1);
+        drop(to);
+        let ended = tokio::time::timeout(PATIENCE, relay).await.expect("the relay goes on");
+        assert!(ended.unwrap().is_err());
+    }
+}
+
+/// A connection that takes nothing more.
+struct Deaf(DuplexStream);
+
+impl AsyncRead for Deaf {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Deaf {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+        Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// A side that leaves is found out by a write to it: what it sent last still gets to the other, however slowly that one
+/// reads.
+#[tokio::test]
+async fn relay_sends_what_came_before_a_failed_write() {
+    for from_server in [false, true] {
+        let (client, proxy_client) = tokio::io::duplex(1024);
+        let (proxy_server, server) = tokio::io::duplex(1024 * 1024);
+        let (mut from, mut stream) = (server, client);
+        // The side that leaves sent this, and the other one writes to it.
+        let count = 100;
+        for id in 1..=count {
+            let bytes = encode_vec(&LdapMessage::new(id, entry(&"x".repeat(2000)))).unwrap();
+            from.write_all(&bytes).await.unwrap();
+        }
+        drop(from);
+        stream
+            .write_all(&encode_vec(&LdapMessage::new(200, done())).unwrap())
+            .await
+            .unwrap();
+        let relay = tokio::spawn(async move {
+            let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
+            if from_server {
+                relay_streams(proxy_client, Deaf(proxy_server), &proxy_config(), forward).await
+            } else {
+                relay_streams(Deaf(proxy_server), proxy_client, &proxy_config(), forward).await
+            }
+        });
+        let mut to = Server {
+            stream,
+            buf: Vec::new(),
+        };
+        for id in 1..=count {
+            let received = tokio::time::timeout(PATIENCE, to.recv()).await.unwrap();
+            assert_eq!(received.message_id, id);
+        }
+        drop(to);
+        let ended = tokio::time::timeout(PATIENCE, relay).await.expect("the relay goes on");
+        assert!(matches!(ended.unwrap(), Err(Error::Io(_))));
+    }
+}
+
     client.send(1, ProtocolOp::SearchRequest(root_dse), Vec::new()).await;
     let id = server.recv().await.message_id;
     server.send(id, entry(&"x".repeat(20_000)), Vec::new()).await;

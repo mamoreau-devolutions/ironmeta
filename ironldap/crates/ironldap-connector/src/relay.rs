@@ -153,6 +153,8 @@ pub struct Relay<F> {
     server: ReceiveBuffer,
     pending: HashMap<u32, Pending>,
     mode: Mode,
+    /// Why nothing more can be relayed, once the driver has what came before.
+    failure: Option<ConnectorError>,
 }
 
 impl<F: MessageFilter> Relay<F> {
@@ -164,6 +166,7 @@ impl<F: MessageFilter> Relay<F> {
             server: ReceiveBuffer::default(),
             pending: HashMap::new(),
             mode: Mode::Messages,
+            failure: None,
         }
     }
 
@@ -180,12 +183,13 @@ impl<F: MessageFilter> Relay<F> {
         self.mode == Mode::Opaque
     }
 
-    /// Handles bytes read from the client.
+    /// Handles bytes read from the client. When a message cannot be relayed, what came before it is returned if there
+    /// is any, and [`check`](Self::check) then fails.
     pub fn from_client(&mut self, bytes: &[u8]) -> ConnectorResult<Vec<Output>> {
         self.receive(Direction::ClientToServer, bytes)
     }
 
-    /// Handles bytes read from the server.
+    /// Handles bytes read from the server, as [`from_client`](Self::from_client) does.
     pub fn from_server(&mut self, bytes: &[u8]) -> ConnectorResult<Vec<Output>> {
         self.receive(Direction::ServerToClient, bytes)
     }
@@ -203,13 +207,30 @@ impl<F: MessageFilter> Relay<F> {
         Ok(())
     }
 
+    /// Fails when a message could not be relayed: call it once the outputs of [`from_client`](Self::from_client) or
+    /// [`from_server`](Self::from_server) are handled. The connections must then close.
+    pub fn check(&mut self) -> ConnectorResult<()> {
+        self.failure.take().map_or(Ok(()), Err)
+    }
+
     fn receive(&mut self, direction: Direction, bytes: &[u8]) -> ConnectorResult<Vec<Output>> {
+        self.check()?;
         let mut out = Vec::new();
+        match self.relay(direction, bytes, &mut out) {
+            Ok(()) => {}
+            // No handshake starts over what must not be there.
+            Err(error) if out.is_empty() || self.mode == Mode::StartingTls => return Err(error),
+            Err(error) => self.failure = Some(error),
+        }
+        Ok(out)
+    }
+
+    fn relay(&mut self, direction: Direction, bytes: &[u8], out: &mut Vec<Output>) -> ConnectorResult<()> {
         if self.mode == Mode::Opaque {
             if !bytes.is_empty() {
                 out.push(pass(direction, bytes.to_vec()));
             }
-            return Ok(out);
+            return Ok(());
         }
         if self.mode == Mode::StartingTls && direction == Direction::ClientToServer && !bytes.is_empty() {
             return Err(ConnectorError::protocol("the client sent data before TLS started"));
@@ -233,7 +254,7 @@ impl<F: MessageFilter> Relay<F> {
                         out.push(Output::SaslLayer);
                         let rest = core::mem::take(self.buffer(direction).tail());
                         out.push(pass(direction, rest));
-                        return Ok(out);
+                        return Ok(());
                     }
                 }
             }
@@ -254,11 +275,11 @@ impl<F: MessageFilter> Relay<F> {
             buffer.consume(len);
             let message: LdapMessage = decode_exact(&frame).map_err(ConnectorError::Decode)?;
             match direction {
-                Direction::ClientToServer => self.request(message, frame, &mut out)?,
-                Direction::ServerToClient => self.response(message, frame, &mut out)?,
+                Direction::ClientToServer => self.request(message, frame, out)?,
+                Direction::ServerToClient => self.response(message, frame, out)?,
             }
             if out.last() == Some(&Output::Close) {
-                return Ok(out);
+                return Ok(());
             }
             if self.mode == Mode::StartingTls {
                 // Nothing else may come before TLS: the client waits for the StartTLS response.
@@ -271,7 +292,7 @@ impl<F: MessageFilter> Relay<F> {
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     fn buffer(&mut self, direction: Direction) -> &mut ReceiveBuffer {

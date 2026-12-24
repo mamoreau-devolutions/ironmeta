@@ -252,6 +252,59 @@ public class RelayTests
         Assert.True(proxy.IsCompleted, "the relay goes on");
     }
 
+    /// <summary>
+    /// What came before a message that the relay cannot read still gets to the other side, also from the same read.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SendsWhatCameBeforeAnUnreadableMessage(bool isServer)
+    {
+        var (client, clientEnd) = Duplex.Create();
+        var (serverEnd, server) = Duplex.Create();
+        var proxy = new LdapProxy(new LdapProxyOptions { Upstream = new() { ServerName = "dc.example.com" } })
+            .RelayAsync(clientEnd, new ConnectedStream(serverEnd));
+        var (from, to) = isServer ? (server, client) : (client, server);
+        await from.WriteAsync((byte[])[.. new LdapMessage(1, new DelRequest(Base)).Encode(), 4, 0]);
+        Assert.Equal(1, await new ScriptedServer(to).ReceiveAsync<DelRequest>());
+        await to.DisposeAsync();
+        await from.DisposeAsync();
+        await Assert.ThrowsAsync<LdapFormatException>(() => proxy.WaitAsync(ScriptedServer.Patience));
+    }
+
+    /// <summary>
+    /// A side that leaves is found out by a write to it: what it sent last still gets to the other, however slowly that
+    /// one reads.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SendsWhatCameBeforeAFailedWrite(bool isServer)
+    {
+        const int Count = 100;
+        var (near, nearEnd) = Duplex.Create(4096);
+        var (farEnd, far) = Duplex.Create(1024 * 1024);
+        var value = new PartialAttribute("jpegPhoto", [new byte[4000]]);
+        for (var id = 1; id <= Count; id++)
+        {
+            await new ScriptedServer(far).SendAsync(id, new AddRequest(Base, [value]));
+        }
+
+        await far.DisposeAsync();
+        var receiver = new ScriptedServer(near);
+        await receiver.SendAsync(200, new DelRequest(Base));
+        var deaf = new Deaf(farEnd);
+        var proxy = new LdapProxy(new LdapProxyOptions { Upstream = new() { ServerName = "dc.example.com" } })
+            .RelayAsync(isServer ? nearEnd : deaf, new ConnectedStream(isServer ? deaf : nearEnd));
+        for (var id = 1; id <= Count; id++)
+        {
+            Assert.Equal(id, await receiver.ReceiveAsync<AddRequest>());
+        }
+
+        await near.DisposeAsync();
+        await Assert.ThrowsAsync<IOException>(() => proxy.WaitAsync(ScriptedServer.Patience));
+    }
+
     /// <summary>What a side sent before its connection was reset still reaches the other, however slowly it reads.</summary>
     [Theory]
     [InlineData(false)]
@@ -317,5 +370,13 @@ public class RelayTests
                 : proxy.RelayAsync(end);
             await Assert.ThrowsAsync<LdapProtocolException>(() => serving.WaitAsync(ScriptedServer.Patience));
         }
+    }
+
+    /// <summary>A connection that takes nothing more.</summary>
+    private sealed class Deaf(Stream inner) : DelegatingStream(inner)
+    {
+        public override ValueTask WriteAsync(
+            ReadOnlyMemory<byte> buffer,
+            CancellationToken cancellationToken = default) => throw new IOException("broken pipe");
     }
 }
