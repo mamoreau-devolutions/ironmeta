@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>IIS administration over DCOM (MC-IISA): application pools and their accounts, sites, virtual directories, any configuration section.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronMsrpc.Iis.Server" />
+    <InternalsVisibleTo Include="Devolutions.IronMsrpc.Iis.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Devolutions.IronMsrpc.Dcom\Devolutions.IronMsrpc.Dcom.csproj" />
+  </ItemGroup>
+
+</Project>

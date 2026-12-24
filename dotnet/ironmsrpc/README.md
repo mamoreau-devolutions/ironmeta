@@ -12,6 +12,7 @@ Windows services. It follows the Rust crates layer by layer; see [the porting ru
 | `Devolutions.IronMsrpc` | `ironmsrpc-async`, `ironmsrpc-tokio` | done: concurrent and streaming calls over TCP or any `Stream`, endpoint resolution, RPC over HTTP (v1, and v2 straight to a server or through an RPC proxy) |
 | `Devolutions.IronMsrpc.NamedPipes` | `ironmsrpc-async`, `ironmsrpc-tokio` (feature `smb`) | done: calls over the named pipes of [ironsmb](../ironsmb/README.md) |
 | `Devolutions.IronMsrpc.Dcom` | `ironmsrpc-dcom`, `ironmsrpc-tokio` (`dcom`) | done: object references, activation, ORPC, `IRemUnknown`, `IObjectExporter`, the client and its pings, the server's side of the messages |
+| `Devolutions.IronMsrpc.Iis`, `.Iis.Server`, `.Iis.Tests` | `ironmsrpc-iisa` | done: IIS administration over DCOM: application pools, sites, virtual directories, the accounts that they use and their passwords, start, stop and recycle, any configuration section; a test server |
 | `Devolutions.IronMsrpc.Interfaces` | the interface crates | done, a namespace for each: `TerminalServices` (`ironmsrpc-tsts`: all of MS-TSTS, that is sessions, their enumeration and notifications, connections, listeners, virtual IP addresses, shadowing and the legacy `IcaApi` with its typed information classes), `Accounts` (`ironmsrpc-samr`), `RemoteShutdown` (`ironmsrpc-rsp`), `TaskScheduler` (`ironmsrpc-tsch`), `Services` (`ironmsrpc-scmr`), `Registry` (`ironmsrpc-rrp`), `Shares` (`ironmsrpc-srvs`), `EventLog` (`ironmsrpc-even`), `WindowsEvents` (`ironmsrpc-even6`), `Printing` (`ironmsrpc-rprn`), `SecurityPolicy` (`ironmsrpc-lsa`), `Workstation` (`ironmsrpc-wkst`), `DirectoryReplication` (`ironmsrpc-drsr`), `DirectoryRoles` (`ironmsrpc-dssp`), `Netlogon` (`ironmsrpc-nrpc`), `GroupKeys` (`ironmsrpc-gkdi`: the messages of MS-GKDI, for servers and proxies), `DnsServer` (`ironmsrpc-dnsp`). For the rules of a proxy, an `InterfaceOperations` has the operations that read and those that act: `Operations` of `ServiceControl`, `RemoteRegistry`, `ServerService`, `EventLogService`, `WindowsEventService`, `PrintSystem`, `GroupKeyDistribution` and `DnsServerManagement`, and `TerminalServicesOperations` |
 | `Devolutions.IronMsrpc.Server` | `ironmsrpc-server`, the server side of `ironmsrpc-tokio` | done: services over TCP, RPC over HTTP, an RPC proxy, named pipes or any `Stream`, authentication, streaming calls, the endpoint mapper, DCOM |
 | `Devolutions.IronMsrpc.Proxy` | `ironmsrpc-proxy` | done: a filtering relay, credential injection, a policy of interfaces, operations and DCOM classes |
@@ -29,6 +30,8 @@ the account logs in through the SSPI of Windows. Those of `Services` also need
 disconnects and logs off a session needs `IRONMSRPC_TEST_SESSION_CLIENT`: the name of the client computer of a Remote Desktop
 session that was opened for it. Those that clear an event log need `IRONMSRPC_TEST_EVENT_LOG`: the name of the log to clear.
 The one of `DnsServer` that makes a zone of its own, changes it and deletes it needs `IRONMSRPC_TEST_DNS_CHANGES=1`.
+Those of `Iis` need `IRONMSRPC_TEST_IIS_SERVER`, a server with IIS, instead of `IRONMSRPC_TEST_SERVER`; with
+`IRONMSRPC_TEST_IIS_CHANGES=1`, one also changes its configuration in the memory of the server, without a commit.
 
 With `IRONMSRPC_TEST_GATEWAY`, such as `ws://127.0.0.1:7171`, they all go through that Devolutions Gateway, whose configuration
 must have `disable_token_validation`. With `IRONMSRPC_TEST_GATEWAY_INJECTION=1` too, only the gateway gets the account: the
@@ -88,6 +91,29 @@ var hresult = await login.CallAsync(opnum: 3, e => e.WriteValue(NdrType.U32, 1u)
 ```
 
 `QueryInterfaceAsync` and `UnmarshalAsync` give other interfaces and objects. Disposing a `ComObject` releases it.
+
+### IIS
+
+`IisAdmin` of `Devolutions.IronMsrpc.Iis` finds the accounts that a web server uses, and gives them a new password:
+
+```csharp
+await using var iis = await IisAdmin.OpenAsync(dcom, cancellationToken);
+var uses = (await iis.GetIdentitiesAsync(cancellationToken)).Where(used => used.UserName == account).ToList();
+foreach (var used in uses)
+{
+    await iis.SetPasswordAsync(used.Place, password, cancellationToken);
+}
+
+await iis.CommitAsync(cancellationToken);
+foreach (var pool in uses.Select(used => used.Place).OfType<IdentityPlace.Pool>())
+{
+    await iis.RecyclePoolAsync(pool.Name, cancellationToken);
+}
+```
+
+Changes wait at the server until `CommitAsync`; starting, stopping and recycling happen at once. `IisAdmin.Manager` reads and
+changes any section. A server gives passwords in clear to its administrators: `AppHostValue.Content` has the text, and
+`ToString` does not show it.
 
 ## Describing an interface
 

@@ -3,6 +3,9 @@
   <Project Path="src/Devolutions.IronMsrpc.Server/Devolutions.IronMsrpc.Server.csproj" />
   <Project Path="src/Devolutions.IronMsrpc.Interfaces/Devolutions.IronMsrpc.Interfaces.csproj" />
   <Project Path="src/Devolutions.IronMsrpc.Dcom/Devolutions.IronMsrpc.Dcom.csproj" />
+  <Project Path="src/Devolutions.IronMsrpc.Iis/Devolutions.IronMsrpc.Iis.csproj" />
+  <Project Path="src/Devolutions.IronMsrpc.Iis.Server/Devolutions.IronMsrpc.Iis.Server.csproj" />
+  <Project Path="src/Devolutions.IronMsrpc.Iis.Tests/Devolutions.IronMsrpc.Iis.Tests.csproj" />
   <Project Path="src/Devolutions.IronMsrpc/Devolutions.IronMsrpc.csproj" />
   <Project Path="src/Devolutions.IronMsrpc.NamedPipes/Devolutions.IronMsrpc.NamedPipes.csproj" />
   <Project Path="src/Devolutions.IronMsrpc.Connector/Devolutions.IronMsrpc.Connector.csproj" />

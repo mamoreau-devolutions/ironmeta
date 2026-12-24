@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>A test server of IIS administration over DCOM (MC-IISA), over a configuration in memory.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Devolutions.IronMsrpc.Iis\Devolutions.IronMsrpc.Iis.csproj" />
+    <ProjectReference Include="..\Devolutions.IronMsrpc.Server\Devolutions.IronMsrpc.Server.csproj" />
+  </ItemGroup>
+
+</Project>
