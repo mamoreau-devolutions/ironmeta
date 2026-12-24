@@ -43,6 +43,8 @@ The join of the two protocols belongs in `irongpo-tokio`, and nowhere else: neit
   ignore it.
 - **A restore says what it does not know.** An account or a path of the old domain that has no place in the map is kept and named,
   not dropped or guessed: a right that vanishes in silence is worse than a SID that nobody has.
+- **A proxy for one policy only reads.** Two filters made from one identifier cannot be about two policies. A filter for changes would
+  have to look at values: whoever writes `gPCFileSysPath` or the version decides what computers load.
 - **Permissions of files are computed, not copied**, from the entries of the policy that are for the whole object. "Apply Group
   Policy" and entries for one property have no meaning for a file. A problem is reported when the folder gives other rights
   than that. On a real domain this is what `IsAclConsistent` of Windows says too, also of the two default policies, which a new

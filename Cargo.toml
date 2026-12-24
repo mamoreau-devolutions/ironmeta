@@ -46,6 +46,7 @@ ironsmb-connector = { path = "ironsmb/crates/ironsmb-connector", version = "0.1.
 ironsmb-tokio = { path = "ironsmb/crates/ironsmb-tokio", version = "0.1.0", default-features = false }
 ironsmb-async = { path = "ironsmb/crates/ironsmb-async", version = "0.1.0" }
 ironsmb-server = { path = "ironsmb/crates/ironsmb-server", version = "0.1.0" }
+ironsmb-proxy = { path = "ironsmb/crates/ironsmb-proxy", version = "0.1.0", default-features = false }
 ironsmb = { path = "ironsmb/crates/ironsmb", version = "0.1.0", default-features = false }
 
 # == ironmsrpc == #

@@ -1,0 +1,32 @@
+[package]
+name = "irongpo-proxy"
+version = "0.1.0"
+readme = "README.md"
+description = "Limits the clients of an LDAP and an SMB proxy to reading one group policy"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["group-policy", "active-directory", "gpo", "sysvol", "proxy"]
+categories = ["network-programming"]
+
+[lib]
+doctest = false
+
+[dependencies]
+irongpo-core = { workspace = true } # public
+ironldap-connector = { workspace = true } # public
+ironldap-pdu = { workspace = true }
+ironsmb-proxy = { workspace = true } # public
+
+[dev-dependencies]
+irongpo-tokio = { path = "../irongpo-tokio" }
+ironldap-server = { workspace = true }
+ironsmb-proxy = { workspace = true, features = ["tokio"] }
+ironsmb-server = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util"] }
+
+[lints]
+workspace = true
