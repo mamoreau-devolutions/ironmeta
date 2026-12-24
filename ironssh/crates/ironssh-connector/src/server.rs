@@ -26,7 +26,8 @@ use ironssh_pdu::{
     VersionLine, encode_vec, read_version_line,
 };
 use ironssh_pdu::{
-    GlobalRequest, RawMessage, UserauthGssapiMic, UserauthGssapiResponse, UserauthGssapiToken, gssapi_mic_data, msg,
+    GlobalRequest, RawMessage, Size, UserauthGssapiMic, UserauthGssapiResponse, UserauthGssapiToken, gssapi_mic_data,
+    msg,
 };
 
 use crate::hostkeys;
@@ -98,8 +99,8 @@ const LOCAL_MAX_PACKET: u32 = 32 * 1024;
 /// `SSH_EXTENDED_DATA_STDERR`.
 const EXTENDED_DATA_STDERR: u32 = 1;
 
-/// What the test server accepts.
-#[derive(Debug, Clone)]
+/// What the test server accepts. `Debug` prints the users that have a password, not the passwords.
+#[derive(Clone)]
 pub struct ServerConfig {
     pub software_version: String,
     /// The host key (Ed25519, ECDSA or RSA); [`Self::extra_host_keys`] are offered for key exchange too.
@@ -196,6 +197,72 @@ pub struct ServerConfig {
     pub rekey_after_bytes: Option<u64>,
 }
 
+impl core::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Self {
+            passwords,
+            software_version,
+            host_key,
+            keyboard_interactive,
+            auth_methods,
+            authorized_keys,
+            trusted_user_ca_keys,
+            kerberos,
+            kerberos_principals,
+            direct_tcpip_targets,
+            direct_streamlocal_targets,
+            allow_tcpip_forward,
+            allow_streamlocal_forward,
+            allow_agent_forwarding,
+            allow_x11_forwarding,
+            delegate,
+            auto_window_adjust,
+            algorithms,
+            extra_host_keys,
+            announce_host_keys,
+            host_certificates,
+            max_channels,
+            max_auth_tries,
+            login_slots,
+            max_forwards,
+            login_grace_time,
+            rekey_after_bytes,
+        } = self;
+        f.debug_struct("ServerConfig")
+            .field(
+                "passwords_of",
+                &passwords.iter().map(|(user, _)| user).collect::<Vec<_>>(),
+            )
+            .field("software_version", software_version)
+            .field("host_key", host_key)
+            .field("keyboard_interactive", keyboard_interactive)
+            .field("auth_methods", auth_methods)
+            .field("authorized_keys", authorized_keys)
+            .field("trusted_user_ca_keys", trusted_user_ca_keys)
+            .field("kerberos", kerberos)
+            .field("kerberos_principals", kerberos_principals)
+            .field("direct_tcpip_targets", direct_tcpip_targets)
+            .field("direct_streamlocal_targets", direct_streamlocal_targets)
+            .field("allow_tcpip_forward", allow_tcpip_forward)
+            .field("allow_streamlocal_forward", allow_streamlocal_forward)
+            .field("allow_agent_forwarding", allow_agent_forwarding)
+            .field("allow_x11_forwarding", allow_x11_forwarding)
+            .field("delegate", delegate)
+            .field("auto_window_adjust", auto_window_adjust)
+            .field("algorithms", algorithms)
+            .field("extra_host_keys", extra_host_keys)
+            .field("announce_host_keys", announce_host_keys)
+            .field("host_certificates", host_certificates)
+            .field("max_channels", max_channels)
+            .field("max_auth_tries", max_auth_tries)
+            .field("login_slots", login_slots)
+            .field("max_forwards", max_forwards)
+            .field("login_grace_time", login_grace_time)
+            .field("rekey_after_bytes", rekey_after_bytes)
+            .finish()
+    }
+}
+
 impl ServerConfig {
     pub fn new(host_key: UserKey) -> Self {
         Self {
@@ -277,8 +344,8 @@ impl core::fmt::Debug for AuthAttempt {
     }
 }
 
-/// Something the client did.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Something the client did. `Debug` prints the size of the data of channels, and no X11 cookie.
+#[derive(Clone, PartialEq, Eq)]
 pub enum ServerEvent {
     /// A key exchange finished.
     KeyExchangeDone,
@@ -387,6 +454,55 @@ pub enum ServerEvent {
     Eof(ChannelId),
     /// Both sides closed the channel.
     Closed(ChannelId),
+}
+
+impl core::fmt::Debug for ServerEvent {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        ironssh_pdu::debug_variants!(
+            self, f,
+            {
+                Self::Data { channel, data } => f
+                    .debug_struct("Data")
+                    .field("channel", channel)
+                    .field("data", &Size(data))
+                    .finish(),
+                Self::ExtendedData { channel, data_type_code, data } => f
+                    .debug_struct("ExtendedData")
+                    .field("channel", channel)
+                    .field("data_type_code", data_type_code)
+                    .field("data", &Size(data))
+                    .finish(),
+                Self::X11ForwardingRequested {
+                    channel, single_connection, auth_protocol, auth_cookie: _, screen_number,
+                } => f
+                    .debug_struct("X11ForwardingRequested")
+                    .field("channel", channel)
+                    .field("single_connection", single_connection)
+                    .field("auth_protocol", auth_protocol)
+                    .field("screen_number", screen_number)
+                    .finish_non_exhaustive(),
+            }
+            unit: [KeyExchangeDone]
+            tuple: [Shell, AgentForwardingRequested, ChannelConfirmed, ChannelRefused, Eof, Closed]
+            fields: [
+                Authenticated { user, method },
+                Exec { channel, command },
+                SessionRequest { channel, request },
+                Subsystem { channel, name },
+                TcpipForward { address, port },
+                CancelTcpipForward { address, port },
+                StreamlocalForward { socket_path },
+                CancelStreamlocalForward { socket_path },
+                AuthRequest { user, attempt },
+                ChannelOpenRequest { channel, channel_type },
+                ChannelRequest { channel, request, want_reply },
+                GlobalRequest { request, want_reply },
+                ChannelRequestResult { channel, success },
+                DirectTcpip { channel, host, port },
+                DirectStreamlocal { channel, socket_path },
+            ]
+        )
+    }
 }
 
 enum Kex {
@@ -2308,6 +2424,43 @@ mod tests {
                 sent += 1;
             }
             assert!(range.contains(&sent), "{sent} requests");
+        }
+    }
+
+    #[test]
+    fn debug_output_has_no_secrets() {
+        let mut config = ServerConfig::new(UserKey::generate_ed25519().unwrap());
+        config.passwords = vec![("alice".to_owned(), "hunter2".to_owned())];
+        let shown = format!("{config:?}");
+        assert!(shown.contains("alice") && !shown.contains("hunter2"), "{shown}");
+
+        let data = b"hunter2".to_vec();
+        for shown in [
+            format!(
+                "{:?}",
+                ServerEvent::Data {
+                    channel: ChannelId(0),
+                    data: data.clone()
+                }
+            ),
+            format!(
+                "{:?}",
+                ServerEvent::X11ForwardingRequested {
+                    channel: ChannelId(0),
+                    single_connection: false,
+                    auth_protocol: "MIT-MAGIC-COOKIE-1".to_owned(),
+                    auth_cookie: "hunter2".to_owned(),
+                    screen_number: 0,
+                }
+            ),
+            format!(
+                "{:?}",
+                crate::Event::GssapiStep {
+                    server_token: Some(data)
+                }
+            ),
+        ] {
+            assert!(!shown.contains("hunter2") && !shown.contains("104, 117"), "{shown}");
         }
     }
 }

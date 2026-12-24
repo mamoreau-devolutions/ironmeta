@@ -1,13 +1,29 @@
 //! Helpers shared by the message codecs.
 
-use ironssh_core::{DecodeError, DecodeResult, EncodeResult, Mpint, NameList, ReadCursor, WriteBuf};
+use core::fmt::{Debug, Formatter};
+
+use ironssh_core::{DecodeError, DecodeResult, EncodeResult, Mpint, NameList, ReadCursor, Size, WriteBuf};
 
 /// A field of an SSH message, read and written with its [RFC 4251] encoding.
 ///
 /// [RFC 4251]: https://www.rfc-editor.org/rfc/rfc4251#section-5
-pub(crate) trait WireField: Sized {
+pub(crate) trait WireField: Sized + Debug {
     fn read(src: &mut ReadCursor<'_>) -> DecodeResult<Self>;
     fn write(&self, dst: &mut WriteBuf) -> EncodeResult<()>;
+
+    /// The field in the `Debug` output of a message.
+    fn show(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        self.fmt(f)
+    }
+}
+
+/// Prints a field with [`WireField::show`].
+pub(crate) struct Shown<'a, T>(pub(crate) &'a T);
+
+impl<T: WireField> Debug for Shown<'_, T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        self.0.show(f)
+    }
 }
 
 impl WireField for bool {
@@ -51,6 +67,11 @@ impl WireField for Vec<u8> {
 
     fn write(&self, dst: &mut WriteBuf) -> EncodeResult<()> {
         dst.write_string(self)
+    }
+
+    /// Tokens and what goes over channels are secret, so no bytes are shown.
+    fn show(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        Size(self).fmt(f)
     }
 }
 
@@ -117,7 +138,7 @@ macro_rules! ssh_message {
         }
     ) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, PartialEq, Eq, Default)]
+        #[derive(Clone, PartialEq, Eq, Default)]
         pub struct $name {
             $( $(#[$fmeta])* pub $field: $ty, )*
         }
@@ -125,6 +146,14 @@ macro_rules! ssh_message {
         impl $name {
             pub const NUMBER: u8 = $number;
             const NAME: &'static str = stringify!($name);
+        }
+
+        impl core::fmt::Debug for $name {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.debug_struct(Self::NAME)
+                    $( .field(stringify!($field), &$crate::wire::Shown(&self.$field)) )*
+                    .finish()
+            }
         }
 
         impl ironssh_core::Encode for $name {

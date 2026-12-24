@@ -9,7 +9,7 @@
 
 use core::fmt;
 
-use ironssh_core::{Decode, DecodeResult, Encode, EncodeError, EncodeResult, NameList, ReadCursor, WriteBuf};
+use ironssh_core::{Decode, DecodeResult, Encode, EncodeError, EncodeResult, NameList, ReadCursor, Size, WriteBuf};
 
 use crate::msg;
 use crate::wire::{expect_number, read_text, ssh_message};
@@ -42,8 +42,9 @@ impl fmt::Debug for PasswordAuth {
     }
 }
 
-/// The method of `SSH_MSG_USERAUTH_REQUEST` and its method specific fields.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The method of `SSH_MSG_USERAUTH_REQUEST` and its method specific fields. `Debug` prints no password and no data of an unknown
+/// method.
+#[derive(Clone, PartialEq, Eq)]
 pub enum AuthMethod {
     /// `none`: asks for the list of methods that can continue.
     None,
@@ -83,6 +84,29 @@ pub enum AuthMethod {
         name: String,
         data: Vec<u8>,
     },
+}
+
+impl fmt::Debug for AuthMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        ironssh_core::debug_variants!(
+            self, f,
+            {
+                Self::Other { name, data } => f
+                    .debug_struct("Other")
+                    .field("name", name)
+                    .field("data", &Size(data))
+                    .finish(),
+            }
+            unit: [None]
+            tuple: [Password]
+            fields: [
+                PublicKey { algorithm, public_key, signature },
+                HostBased { algorithm, host_key, client_host_name, client_user_name, signature },
+                GssapiWithMic { mechanisms },
+                KeyboardInteractive { language_tag, submethods },
+            ]
+        )
+    }
 }
 
 impl AuthMethod {

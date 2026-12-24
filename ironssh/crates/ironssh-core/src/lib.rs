@@ -1,10 +1,12 @@
 #![doc = include_str!("../README.md")]
 
 mod cursor;
+mod debug;
 mod error;
 mod types;
 
 pub use cursor::{ReadCursor, WriteBuf};
+pub use debug::Size;
 pub use error::{DecodeError, DecodeErrorKind, DecodeResult, EncodeError, EncodeResult};
 pub use types::{Mpint, NameList};
 

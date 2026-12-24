@@ -1,6 +1,6 @@
 //! Any SSH message: the payload of a binary packet.
 
-use ironssh_core::{Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteBuf, decode_exact};
+use ironssh_core::{Decode, DecodeResult, Encode, EncodeResult, ReadCursor, Size, WriteBuf, decode_exact};
 
 use crate::{
     ChannelClose, ChannelData, ChannelEof, ChannelExtendedData, ChannelFailure, ChannelOpen, ChannelOpenConfirmation,
@@ -9,12 +9,21 @@ use crate::{
     UserauthFailure, UserauthRequest, msg,
 };
 
-/// A message whose meaning depends on context (key exchange or authentication method) or is unknown.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A message whose meaning depends on context (key exchange or authentication method) or is unknown. `Debug` does not print the data.
+#[derive(Clone, PartialEq, Eq)]
 pub struct RawMessage {
     pub number: u8,
     /// The payload after the message number.
     pub data: Vec<u8>,
+}
+
+impl core::fmt::Debug for RawMessage {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RawMessage")
+            .field("number", &self.number)
+            .field("data", &Size(&self.data))
+            .finish()
+    }
 }
 
 impl RawMessage {
@@ -376,5 +385,72 @@ mod tests {
         );
         roundtrip(&message, Some(&[192, 1, 2]));
         assert!(Message::decode_payload(&[]).unwrap_err().is_incomplete());
+    }
+
+    /// What a login, a session or a program's input may hold: sizes only.
+    #[test]
+    fn debug_output_has_no_secrets() {
+        use crate::{AuthMethod, ChannelRequestKind, UserauthGssapiToken, UserauthInfoResponse};
+
+        let secret = b"hunter2".to_vec();
+        let answers = encode_vec(&UserauthInfoResponse {
+            responses: vec!["hunter2".to_owned()],
+        })
+        .unwrap();
+        let request = |request| {
+            Message::ChannelRequest(ChannelRequest {
+                recipient_channel: 0,
+                want_reply: false,
+                request,
+            })
+        };
+        let mut buffer = WriteBuf::new();
+        buffer.write_slice(&secret);
+        for shown in [
+            format!("{:?}", Message::decode_payload(&answers).unwrap()),
+            format!("{:?}", UserauthGssapiToken { token: secret.clone() }),
+            format!(
+                "{:?}",
+                AuthMethod::Other {
+                    name: "token".to_owned(),
+                    data: secret.clone()
+                }
+            ),
+            format!(
+                "{:?}",
+                Message::ChannelData(ChannelData {
+                    recipient_channel: 0,
+                    data: secret.clone()
+                })
+            ),
+            format!(
+                "{:?}",
+                request(ChannelRequestKind::X11 {
+                    single_connection: false,
+                    auth_protocol: "MIT-MAGIC-COOKIE-1".to_owned(),
+                    auth_cookie: "hunter2".to_owned(),
+                    screen_number: 0,
+                })
+            ),
+            format!(
+                "{:?}",
+                request(ChannelRequestKind::Env {
+                    name: "TOKEN".to_owned(),
+                    value: "hunter2".to_owned(),
+                })
+            ),
+            format!("{:?}", ReadCursor::new(&secret)),
+            format!("{buffer:?}"),
+            format!(
+                "{:?}",
+                crate::Packet {
+                    payload: &secret,
+                    padding: &[],
+                    mac: &[],
+                }
+            ),
+        ] {
+            assert!(!shown.contains("hunter2") && !shown.contains("104, 117"), "{shown}");
+        }
     }
 }

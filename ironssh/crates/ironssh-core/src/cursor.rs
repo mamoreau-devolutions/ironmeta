@@ -1,4 +1,4 @@
-use crate::{DecodeError, DecodeResult, EncodeError, EncodeResult, Mpint, NameList};
+use crate::{DecodeError, DecodeResult, EncodeError, EncodeResult, Mpint, NameList, Size};
 
 /// A read cursor over a borrowed byte slice.
 ///
@@ -7,10 +7,19 @@ use crate::{DecodeError, DecodeResult, EncodeError, EncodeResult, Mpint, NameLis
 /// exhausted.
 ///
 /// [RFC 4251]: https://www.rfc-editor.org/rfc/rfc4251#section-5
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct ReadCursor<'a> {
     inner: &'a [u8],
     pos: usize,
+}
+
+impl core::fmt::Debug for ReadCursor<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ReadCursor")
+            .field("inner", &Size(self.inner))
+            .field("pos", &self.pos)
+            .finish()
+    }
 }
 
 impl<'a> ReadCursor<'a> {
@@ -141,9 +150,15 @@ impl<'a> ReadCursor<'a> {
 }
 
 /// A growable write buffer with the SSH (big-endian) encoders.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct WriteBuf {
     inner: Vec<u8>,
+}
+
+impl core::fmt::Debug for WriteBuf {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("WriteBuf").field(&Size(&self.inner)).finish()
+    }
 }
 
 impl WriteBuf {

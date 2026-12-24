@@ -30,7 +30,7 @@ fn protocol_error(reason: impl Into<String>) -> Error {
 fn unexpected(response: Response) -> Error {
     match response {
         Response::Status { code, message, .. } => Error::Sftp { code, message },
-        other => protocol_error(format!("unexpected response {other:?}")),
+        other => protocol_error(format!("unexpected {}", other.name())),
     }
 }
 
@@ -597,5 +597,18 @@ impl Drop for SftpFile {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(core::mem::take(&mut self.handle));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An answer of the wrong type ended up whole in the error, with the data of a file in it.
+    #[test]
+    fn an_unexpected_answer_is_not_shown() {
+        let error = unexpected(Response::Data(b"hunter2".to_vec())).to_string();
+        assert!(error.contains("SSH_FXP_DATA"), "{error}");
+        assert!(!error.contains("104, 117"), "{error}");
     }
 }

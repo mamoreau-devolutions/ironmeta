@@ -383,6 +383,7 @@ public class ModuleTests
             new ServerConfig(key) { Passwords = [new UserSecret("alice", Secret)] },
             new ServerEvent.AuthRequest("alice", new AuthAttempt.Password(Secret)),
             new ServerEvent.AuthRequest("alice", new AuthAttempt.KeyboardInteractive([Secret])),
+            new ServerEvent.ChannelRequest(new ChannelId(0), new ChannelRequestKind.Env("TOKEN", Secret), WantReply: false),
         ];
         foreach (var value in values)
         {

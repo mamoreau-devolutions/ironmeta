@@ -643,7 +643,7 @@ fn data_or_eof(response: Response) -> TokioResult<Option<Vec<u8>>> {
 fn unexpected(response: Response) -> TokioError {
     match response {
         Response::Status { code, message, .. } => status_error(code, message),
-        other => protocol_error(format!("unexpected response {other:?}")),
+        other => protocol_error(format!("unexpected {}", other.name())),
     }
 }
 

@@ -10,7 +10,7 @@ use ironssh_pdu::{
     AuthMethod, ChannelClose, ChannelData, ChannelEof, ChannelFailure, ChannelOpen, ChannelOpenConfirmation,
     ChannelOpenFailure, ChannelOpenFailureReason, ChannelRequest, ChannelRequestKind, ChannelType, ChannelWindowAdjust,
     DecodeErrorKind, Disconnect, DisconnectReason, GlobalRequest, GlobalRequestKind, Identification, KexEcdhReply,
-    KexInit, Message, NameList, PasswordAuth, ServiceRequest, Unimplemented, UserauthFailure, UserauthGssapiMic,
+    KexInit, Message, NameList, PasswordAuth, ServiceRequest, Size, Unimplemented, UserauthFailure, UserauthGssapiMic,
     UserauthGssapiResponse, UserauthGssapiToken, UserauthInfoRequest, UserauthInfoResponse, UserauthRequest,
     VersionLine, encode_vec, gssapi_mic_data, msg, read_version_line,
 };
@@ -35,8 +35,8 @@ const MAX_PREAMBLE: usize = 64 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ChannelId(pub u32);
 
-/// Something that happened on the connection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Something that happened on the connection. `Debug` prints the sizes of tokens and channel data.
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Event {
     /// A key exchange finished; the first one comes before authentication starts.
@@ -134,6 +134,47 @@ pub enum Event {
     HostKeys {
         keys: Vec<Vec<u8>>,
     },
+}
+
+impl core::fmt::Debug for Event {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        ironssh_pdu::debug_variants!(
+            self, f,
+            {
+                Self::ChannelData { channel, data } => f
+                    .debug_struct("ChannelData")
+                    .field("channel", channel)
+                    .field("data", &Size(data))
+                    .finish(),
+                Self::ChannelExtendedData { channel, data_type, data } => f
+                    .debug_struct("ChannelExtendedData")
+                    .field("channel", channel)
+                    .field("data_type", data_type)
+                    .field("data", &Size(data))
+                    .finish(),
+                Self::GssapiStep { server_token } => f
+                    .debug_struct("GssapiStep")
+                    .field("server_token", &server_token.as_deref().map(Size))
+                    .finish(),
+            }
+            unit: [KeyExchangeDone, Authenticated]
+            tuple: [Banner, ChannelOpened, ChannelEof, ChannelClosed, AgentChannelOpened]
+            fields: [
+                ChannelOpenFailed { channel, reason, description },
+                ChannelRequestResult { channel, success },
+                ExitStatus { channel, status },
+                ExitSignal { channel, signal, core_dumped, message },
+                SignRequest { public_key, algorithm, data },
+                GlobalRequestResult { success, data },
+                X11ChannelOpened { channel, originator_address, originator_port },
+                ForwardedChannelOpened {
+                    channel, connected_address, connected_port, originator_address, originator_port,
+                },
+                ForwardedStreamlocalOpened { channel, socket_path },
+                HostKeys { keys },
+            ]
+        )
+    }
 }
 
 /// What a forwarding request asked the server to listen on.

@@ -496,6 +496,18 @@ pub enum Response {
 }
 
 impl Response {
+    /// The name of the packet type, to show in an error: `Debug` also prints the data.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Status { .. } => "SSH_FXP_STATUS",
+            Self::Handle(_) => "SSH_FXP_HANDLE",
+            Self::Data(_) => "SSH_FXP_DATA",
+            Self::Name(_) => "SSH_FXP_NAME",
+            Self::Attrs(_) => "SSH_FXP_ATTRS",
+            Self::ExtendedReply(_) => "SSH_FXP_EXTENDED_REPLY",
+        }
+    }
+
     /// The whole packet (length, type, id, fields), for test servers.
     pub fn encode_packet(&self, id: u32) -> EncodeResult<Vec<u8>> {
         use packet_type as t;

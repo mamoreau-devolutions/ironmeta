@@ -2,7 +2,7 @@
 //!
 //! [RFC 4254]: https://www.rfc-editor.org/rfc/rfc4254#section-6
 
-use ironssh_core::{Decode, DecodeError, DecodeResult, Encode, EncodeResult, ReadCursor, WriteBuf};
+use ironssh_core::{Decode, DecodeError, DecodeResult, Encode, EncodeResult, ReadCursor, Size, WriteBuf};
 
 use crate::msg;
 use crate::wire::expect_number;
@@ -85,8 +85,9 @@ pub struct PtyRequest {
     pub modes: TerminalModes,
 }
 
-/// The request of `SSH_MSG_CHANNEL_REQUEST` and its request specific fields.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The request of `SSH_MSG_CHANNEL_REQUEST` and its request specific fields. `Debug` does not print the X11
+/// cookie, the values of variables, nor the data of unknown requests.
+#[derive(Clone, PartialEq, Eq)]
 pub enum ChannelRequestKind {
     Pty(PtyRequest),
     X11 {
@@ -134,6 +135,43 @@ pub enum ChannelRequestKind {
         name: String,
         data: Vec<u8>,
     },
+}
+
+impl core::fmt::Debug for ChannelRequestKind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        ironssh_core::debug_variants!(
+            self, f,
+            {
+                Self::X11 { single_connection, auth_protocol, auth_cookie: _, screen_number } => f
+                    .debug_struct("X11")
+                    .field("single_connection", single_connection)
+                    .field("auth_protocol", auth_protocol)
+                    .field("screen_number", screen_number)
+                    .finish_non_exhaustive(),
+                Self::Env { name, value } => f
+                    .debug_struct("Env")
+                    .field("name", name)
+                    .field("value", &Size(value.as_bytes()))
+                    .finish(),
+                Self::Other { name, data } => f
+                    .debug_struct("Other")
+                    .field("name", name)
+                    .field("data", &Size(data))
+                    .finish(),
+            }
+            unit: [Shell]
+            tuple: [Pty]
+            fields: [
+                Exec { command },
+                Subsystem { name },
+                WindowChange { width_chars, height_rows, width_pixels, height_pixels },
+                XonXoff { client_can_do },
+                Signal { signal_name },
+                ExitStatus { exit_status },
+                ExitSignal { signal_name, core_dumped, error_message, language_tag },
+            ]
+        )
+    }
 }
 
 impl ChannelRequestKind {

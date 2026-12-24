@@ -14,7 +14,7 @@
 //!
 //! [RFC 4253]: https://www.rfc-editor.org/rfc/rfc4253#section-6
 
-use ironssh_core::{DecodeError, DecodeResult, EncodeError, EncodeResult, ReadCursor, WriteBuf};
+use ironssh_core::{DecodeError, DecodeResult, EncodeError, EncodeResult, ReadCursor, Size, WriteBuf};
 
 /// Size of the `packet_length` field.
 pub const PACKET_LENGTH_SIZE: usize = 4;
@@ -124,13 +124,23 @@ impl Default for Framing {
     }
 }
 
-/// A decoded packet, borrowing from the input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A decoded packet, borrowing from the input. `Debug` prints sizes only.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Packet<'a> {
     pub payload: &'a [u8],
     pub padding: &'a [u8],
     /// The MAC bytes, unchecked.
     pub mac: &'a [u8],
+}
+
+impl core::fmt::Debug for Packet<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Packet")
+            .field("payload", &Size(self.payload))
+            .field("padding", &Size(self.padding))
+            .field("mac", &Size(self.mac))
+            .finish()
+    }
 }
 
 /// Reads the `packet_length` field at the start of `src`.

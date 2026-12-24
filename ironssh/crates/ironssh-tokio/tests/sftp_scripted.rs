@@ -259,3 +259,13 @@ async fn a_read_answered_with_another_size_fails() {
         file.read(0, 10).await.expect_err("another size");
     }
 }
+
+/// An answer of the wrong type ended up whole in the error, with the data of a file in it.
+#[tokio::test]
+async fn an_unexpected_answer_is_not_shown() {
+    let (stream, _requests) = spawn(|_| Response::Data(b"hunter2".to_vec()));
+    let client = SftpClient::start_on(stream).await.expect("start");
+    let error = client.stat("/f").await.expect_err("data for attributes").to_string();
+    assert!(error.contains("SSH_FXP_DATA"), "{error}");
+    assert!(!error.contains("104, 117"), "{error}");
+}

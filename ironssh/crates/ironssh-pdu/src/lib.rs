@@ -23,7 +23,7 @@ pub use ext_info::{ExtInfo, Extension};
 pub use global::{GlobalRequest, GlobalRequestKind, RequestSuccess};
 pub use ironssh_core::{
     Decode, DecodeError, DecodeErrorKind, DecodeResult, Encode, EncodeError, EncodeResult, Mpint, NameList, ReadCursor,
-    WriteBuf, decode_exact, encode_vec,
+    Size, WriteBuf, debug_variants, decode_exact, encode_vec,
 };
 pub use kex::{KexDhInit, KexDhReply, KexEcdhInit, KexEcdhReply, KexInit};
 pub use message::{Message, RawMessage};

@@ -94,7 +94,6 @@ impl NetworkClient for KdcNetworkClient {
 }
 
 /// An HTTP POST of a Kerberos message.
-#[derive(Debug)]
 pub(crate) struct Post {
     pub(crate) host: String,
     pub(crate) port: u16,

@@ -124,10 +124,16 @@ public abstract record ChannelRequestKind
         }
     }
 
-    /// <summary><c>env</c>.</summary>
+    /// <summary><c>env</c>. Printing it shows only the size of the value.</summary>
     public sealed record Env(string Variable, string Value) : ChannelRequestKind
     {
         public override string Name => EnvName;
+
+        protected override bool PrintMembers(StringBuilder builder)
+        {
+            builder.Append(Variable).Append(", ").Append(Value.Length).Append(" characters");
+            return true;
+        }
     }
 
     /// <summary><c>shell</c>.</summary>
