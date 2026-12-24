@@ -9,8 +9,9 @@ use core::time::Duration;
 use std::time::SystemTime;
 
 use ironldap_core::{DecodeError, DecodeResult};
+use zeroize::Zeroizing;
 
-use crate::ad;
+use crate::{SearchResultEntry, ad};
 
 const HEADER_LEN: usize = 16;
 
@@ -119,13 +120,13 @@ impl LapsEncryptedPassword {
 /// Windows functions, and must not go through a `String`. The `Debug` output has none.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ManagedPassword {
-    /// The password, without the null that ends it.
-    pub current: Vec<u8>,
+    pub current: AccountPassword,
     /// The one before, which may still be in use; `None` when there is none.
-    pub previous: Option<Vec<u8>>,
+    pub previous: Option<AccountPassword>,
     /// After how long to read the password again.
     pub query_interval: Duration,
-    /// For how long the password stays the same.
+    /// For how long the password stays the same. Longer than `query_interval` in the last minutes of a password, when
+    /// `current` is already the next one.
     pub unchanged_interval: Duration,
 }
 
@@ -146,7 +147,7 @@ impl ManagedPassword {
         let password = |offset: usize| {
             let (units, _) = body(offset)?.as_chunks::<2>();
             let end = units.iter().position(|unit| *unit == [0, 0])?;
-            Some(units[..end].as_flattened().to_vec())
+            Some(AccountPassword(Zeroizing::new(units[..end].as_flattened().to_vec())))
         };
         let interval = |offset: usize| {
             let units = u64::from_le_bytes(*body(offset)?.first_chunk()?);
@@ -163,6 +164,59 @@ impl ManagedPassword {
             query_interval: interval(offset(12)).ok_or_else(out_of_bounds)?,
             unchanged_interval: interval(offset(14)).ok_or_else(out_of_bounds)?,
         })
+    }
+
+    /// Reads the attribute of `entry`, and wipes it. `None` when the entry does not have it.
+    pub fn from_entry(entry: SearchResultEntry) -> DecodeResult<Option<Self>> {
+        let mut attributes = entry.attributes.into_iter();
+        let Some(attribute) = attributes.find(|a| a.attr_type.eq_ignore_ascii_case(Self::ATTRIBUTE)) else {
+            return Ok(None);
+        };
+        let values: Vec<_> = attribute.values.into_iter().map(Zeroizing::new).collect();
+        values.first().map(|value| Self::decode(value)).transpose()
+    }
+
+    /// The passwords, in the order to try them: in its last minutes, the one in use is `previous`
+    /// ([MS-ADTS] 3.1.1.4.5.39).
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    pub fn in_order(&self) -> impl Iterator<Item = &AccountPassword> {
+        let is_next = self.unchanged_interval > self.query_interval;
+        let (before, after) = if is_next {
+            (self.previous.as_ref(), None)
+        } else {
+            (None, self.previous.as_ref())
+        };
+        before.into_iter().chain([&self.current]).chain(after)
+    }
+}
+
+/// A password that Active Directory made: random UTF-16 code units, which are nearly never valid text. Wiped when dropped,
+/// and not in the `Debug` output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AccountPassword(Zeroizing<Vec<u8>>);
+
+impl AccountPassword {
+    /// The password in UTF-16LE, without a null at the end: what the NT hash is made from, for NTLM.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The password as text, with U+FFFD in the place of each lone surrogate. Windows makes the AES keys of Kerberos
+    /// from this, so it is a password for Kerberos, but not for NTLM.
+    pub fn to_text(&self) -> Zeroizing<String> {
+        let units = || self.0.as_chunks::<2>().0.iter().map(|unit| u16::from_le_bytes(*unit));
+        let chars = || char::decode_utf16(units()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER));
+        // The exact capacity, so that no copy stays behind in memory.
+        let mut text = Zeroizing::new(String::with_capacity(chars().map(char::len_utf8).sum()));
+        text.extend(chars());
+        text
+    }
+}
+
+impl fmt::Debug for AccountPassword {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AccountPassword")
     }
 }
 
@@ -368,12 +422,19 @@ mod tests {
         value[32..40].copy_from_slice(&864_000_000_000_u64.to_le_bytes());
         value[40..48].copy_from_slice(&36_000_000_000_u64.to_le_bytes());
         let decoded = ManagedPassword::decode(&value).unwrap();
-        assert_eq!(decoded.current, current);
-        assert_eq!(decoded.previous.as_deref(), Some(&[0x42, 0][..]));
+        assert_eq!(decoded.current.as_bytes(), current);
+        assert_eq!(*decoded.current.to_text(), "\u{FFFD}A");
+        assert_eq!(decoded.previous.as_ref().unwrap().as_bytes(), [0x42, 0]);
+        let order = |password: &ManagedPassword| password.in_order().map(|p| p.as_bytes().len()).collect::<Vec<_>>();
+        assert_eq!(order(&decoded), [4, 2]);
         assert_eq!(decoded.query_interval, Duration::from_secs(86_400));
         assert_eq!(decoded.unchanged_interval, Duration::from_secs(3_600));
+        // The last minutes of a password: the next one is there, and not in use.
+        value[40..48].copy_from_slice(&864_000_000_001_u64.to_le_bytes());
+        assert_eq!(order(&ManagedPassword::decode(&value).unwrap()), [2, 4]);
         value[10] = 0;
-        assert_eq!(ManagedPassword::decode(&value).unwrap().previous, None);
+        let decoded = ManagedPassword::decode(&value).unwrap();
+        assert_eq!((decoded.previous.is_none(), order(&decoded)), (true, vec![4]));
         for (index, wrong) in [(0, 2), (4, 47), (8, 0), (8, 47), (12, 41), (14, 8)] {
             let mut bad = value;
             bad[index] = wrong;

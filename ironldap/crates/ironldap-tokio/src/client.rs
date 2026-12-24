@@ -7,8 +7,8 @@ use std::time::Duration;
 use ironldap_connector::{Bind, BindStep, ResultLimits, ResultTally, RootDse, request_refusal};
 use ironldap_pdu::ad::{
     AccountName, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, DomainTrust, ForestDomain,
-    LDAP_SERVER_RANGE_OPTION_OID, LapsEncryptedPassword, LapsPassword, LogonIdentity, NetlogonResponse, Principal,
-    PrincipalKind,
+    LDAP_SERVER_RANGE_OPTION_OID, LapsEncryptedPassword, LapsPassword, LogonIdentity, ManagedPassword,
+    NetlogonResponse, Principal, PrincipalKind,
 };
 use ironldap_pdu::controls::PagedResults;
 use ironldap_pdu::extended::{BatchResponse, TtlRefreshResponse};
@@ -753,6 +753,24 @@ impl Client {
         };
         let plaintext = decrypt(LapsEncryptedPassword::decode(encrypted)?.blob).await?;
         Ok(Some(LapsPassword::parse_decrypted(&plaintext)?))
+    }
+
+    /// The password of the group managed service account whose entry is `account`. `None` when the entry has none, or does
+    /// not show it to this account.
+    ///
+    /// The connection must be encrypted, with TLS or a bind that encrypts, or Active Directory does not give it.
+    /// [`ManagedAccount`](crate::ManagedAccount) logs in with it, and reads it again when it changes.
+    pub async fn read_managed_password(&self, account: &str) -> Result<Option<ManagedPassword>> {
+        if !self.is_tls() && !self.has_sasl_layer() {
+            return Err(Error::Config(String::from(
+                "a managed password is read on an encrypted connection only",
+            )));
+        }
+        let request = SearchRequest::new(account, SearchScope::BaseObject, Filter::present("objectClass"))
+            .with_attributes([ManagedPassword::ATTRIBUTE]);
+        let (entries, _) = self.search(request, Vec::new()).await?.collect().await?;
+        let password = entries.into_iter().next().map(ManagedPassword::from_entry);
+        Ok(password.transpose()?.flatten())
     }
 
     /// The domains of the forest, which every domain controller knows. None when the server has no configuration of a

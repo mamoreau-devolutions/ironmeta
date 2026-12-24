@@ -7,6 +7,7 @@ mod discovery;
 mod error;
 mod kdc_proxy;
 mod last_writes;
+mod managed_account;
 pub mod proxy;
 mod referral;
 mod short_name;
@@ -21,6 +22,7 @@ pub use config::{
 pub use discovery::{DomainController, DomainControllerLocator};
 pub use error::{Error, Result};
 pub use ironldap_connector::{LimitExceeded, ResultLimits};
+pub use managed_account::{LogOnError, ManagedAccount};
 pub use referral::{AddressMap, FollowedSearch, ReferralFollower};
 pub use short_name::{ResolvingName, ShortNameResolver, SystemShortNames};
 pub use srv::{DnsResolver, Resolving, SrvResolver};

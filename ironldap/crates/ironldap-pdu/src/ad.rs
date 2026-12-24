@@ -1094,7 +1094,7 @@ impl crate::ModifyRequest {
 
 pub use crate::domains::{AccountName, DomainTrust, ForestDomain, TrustAttributes};
 pub use crate::logon::LogonIdentity;
-pub use crate::managed_password::{LapsEncryptedPassword, LapsPassword, ManagedPassword};
+pub use crate::managed_password::{AccountPassword, LapsEncryptedPassword, LapsPassword, ManagedPassword};
 pub use crate::netlogon::{DomainControllerFlags, NetlogonResponse};
 pub use crate::principal::{Principal, PrincipalKind};
 pub(crate) use crate::values::file_time;

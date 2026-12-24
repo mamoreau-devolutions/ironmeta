@@ -17,6 +17,7 @@ doctest = false
 [dependencies]
 ironldap-core = { workspace = true } # public
 bitflags = "2" # public
+zeroize = { version = "1", features = ["alloc"] } # public
 
 [lints]
 workspace = true

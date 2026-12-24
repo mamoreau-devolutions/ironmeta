@@ -56,6 +56,9 @@ The Tokio LDAP client on top of `ironldap-connector`:
 - `Client::read_laps_password`: the password that Windows LAPS manages for a computer, from its attribute to the clear
   text. The application decrypts the blob of an encrypted one (DPAPI-NG): this crate has no function for it. No value
   that Windows LAPS stored has been read.
+- `ManagedAccount`: logs in as a group managed service account, with the password that `Client::read_managed_password` reads
+  over an encrypted connection. It keeps the password until Active Directory says to read it again, and wipes it. When a
+  login is refused, it tries the password before, then reads again: see [below](#group-managed-service-accounts).
 - `Client::find_principals`: the users, computers and groups that a typed name may mean, for a window to select one, in
   a domain or, on a global catalog, in the forest. Accounts local to a computer are not in the directory.
 - `ClientConfig::connector` opens the connections in place of TCP, for tunnels and gateways that must open several:
@@ -99,6 +102,45 @@ let config = ClientConfig::new("dc.example.com")
 let client = Client::connect(&config).await?;
 println!("{}", client.who_am_i().await?);
 ```
+
+## Group managed service accounts
+
+`ManagedAccount` gives the password to any client that logs in with Kerberos. Here, to SQL Server with `ironsql`:
+
+```rust,ignore
+use ironldap_tokio::connector::Credentials;
+use ironldap_tokio::pdu::ad::AccountPassword;
+use ironldap_tokio::{Auth, Client, ClientConfig, ManagedAccount};
+use ironsql_tokio::{connector, Config};
+
+// An account that may read the password; `Seal`, the default, encrypts what follows the bind.
+let reader = ClientConfig::new("dc.example.com").with_auth(Auth::Sasl(Credentials::new("EXAMPLE\\reader", password)));
+let account = ManagedAccount::new("CN=app,CN=Managed Service Accounts,DC=example,DC=com", async || {
+    Client::connect(&reader).await
+});
+
+let log_on = async |password: &AccountPassword| {
+    let credentials = connector::SspiCredentials {
+        package: connector::SspiPackage::Kerberos,
+        username: String::from("app$@EXAMPLE.COM"),
+        password: password.to_text().to_string(),
+        kdc_url: Some(String::from("tcp://dc.example.com:88")),
+        ..Default::default()
+    };
+    let credentials = connector::Credentials::Sspi(credentials);
+    ironsql_tokio::Client::connect(Config { credentials, ..config.clone() }).await
+};
+// A KDC refuses a wrong password this way.
+let is_refused = |error: &ironsql_tokio::Error| {
+    matches!(error, ironsql_tokio::Error::Connector(connector::ConnectorError::Sspi(e))
+        if e.error_type == sspi::ErrorKind::KdcInvalidRequest)
+};
+let client = account.log_on(log_on, is_refused).await?;
+```
+
+The password is random UTF-16, nearly never valid text. `AccountPassword::to_text` is right for Kerberos only, whose keys
+Windows makes from that text; NTLM hashes `AccountPassword::as_bytes`. Tested with a KDC and a server in the tests, whose
+passwords are invented, not with an account of Active Directory.
 
 [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
 [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/

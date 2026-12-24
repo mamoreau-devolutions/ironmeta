@@ -3,6 +3,7 @@
 //!
 //! [RFC 4120]: https://www.rfc-editor.org/rfc/rfc4120
 
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ironldap_server::KerberosService;
@@ -15,6 +16,7 @@ pub(crate) const PASSWORD: &str = "Correct horse 9 battery é";
 pub(crate) const SERVICE: &str = "ldap/server.example.com";
 
 const SERVICE_PASSWORD: &str = "Another 7 staple ü";
+const PREAUTHENTICATION_FAILED: u32 = 24;
 const PREAUTHENTICATION_REQUIRED: u32 = 25;
 const AES256: u32 = 18;
 /// The keys of the ticket-granting ticket and of its session, and the session key of the service's tickets.
@@ -29,6 +31,8 @@ pub(crate) struct ClientName(pub u32, pub &'static [&'static str]);
 pub(crate) struct TestKdc {
     realm: String,
     client: ClientName,
+    /// The user's password, which may change while this serves.
+    pub(crate) password: Arc<Mutex<String>>,
 }
 
 impl TestKdc {
@@ -36,6 +40,7 @@ impl TestKdc {
         Self {
             realm: realm.to_owned(),
             client,
+            password: Arc::new(Mutex::new(PASSWORD.to_owned())),
         }
     }
 
@@ -80,29 +85,35 @@ impl TestKdc {
 
     fn grant_ticket_granting(&self, preauthentication: Option<&[u8]>, service: &[u8], nonce: &[u8]) -> Vec<u8> {
         let salt = format!("{}{USER}", self.realm);
-        let key = KerberosService::aes256_key(PASSWORD, &salt).expect("key");
+        let key = KerberosService::aes256_key(&self.password.lock().expect("lock"), &salt).expect("key");
         let Some(timestamp) = preauthentication.and_then(|list| preauthentication_data(list, 2)) else {
             // An encrypted timestamp, with the salt of the user's key.
             let types = sequence(&[sequence(&[field(0, &integer(AES256)), field(1, &string(&salt))])]);
             let method = |number, value: &[u8]| sequence(&[field(1, &integer(number)), field(2, &tlv(0x04, value))]);
             let methods = sequence(&[method(19, &types), method(2, &[])]);
-            return application(
-                30,
-                &[
-                    field(0, &integer(5)),
-                    field(1, &integer(30)),
-                    field(4, &now(0)),
-                    field(5, &integer(0)),
-                    field(6, &integer(PREAUTHENTICATION_REQUIRED)),
-                    field(9, &string(&self.realm)),
-                    field(10, service),
-                    field(12, &tlv(0x04, &methods)),
-                ],
-            );
+            return self.refuse(PREAUTHENTICATION_REQUIRED, service, &methods);
         };
-        decrypt(&key, 1, timestamp).expect("the user's password");
+        if decrypt(&key, 1, timestamp).is_none() {
+            return self.refuse(PREAUTHENTICATION_FAILED, service, &sequence(&[]));
+        }
         let ticket = self.ticket(service, &TICKET_GRANTING_KEY, &SESSION_KEY);
         self.reply(11, 25, service, nonce, &ticket, &SESSION_KEY, &key, 3)
+    }
+
+    fn refuse(&self, code: u32, service: &[u8], methods: &[u8]) -> Vec<u8> {
+        application(
+            30,
+            &[
+                field(0, &integer(5)),
+                field(1, &integer(30)),
+                field(4, &now(0)),
+                field(5, &integer(0)),
+                field(6, &integer(code)),
+                field(9, &string(&self.realm)),
+                field(10, service),
+                field(12, &tlv(0x04, methods)),
+            ],
+        )
     }
 
     fn grant_service(&self, preauthentication: &[u8], service: &[u8], nonce: &[u8]) -> Vec<u8> {
