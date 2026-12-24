@@ -479,9 +479,9 @@ public class ProxyTests
         var display = new X11Display("127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port, null, 0);
         var serving = Task.Run(async () =>
         {
-            using var socket = await listener.AcceptTcpClientAsync();
+            using var socket = await listener.AcceptTcpClientAsync().WaitAsync(ClientFixture.Limit);
             using var received = new MemoryStream();
-            await socket.GetStream().CopyToAsync(received);
+            await socket.GetStream().CopyToAsync(received).WaitAsync(ClientFixture.Limit);
             Assert.Equal([.. real.CreateSetup(), .. "hello X"u8], received.ToArray());
             await socket.GetStream().WriteAsync("welcome\n"u8.ToArray());
         });
@@ -609,12 +609,15 @@ public class ProxyTests
     /// The proxy asks a silent server for signs of life, as the configuration of its login says; the client sees nothing of it.
     /// Without an answer, the connection ends.
     /// </summary>
-    [Fact]
-    public async Task Keepalives()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Keepalives(bool isSlow)
     {
         var clock = new ManualClock();
         var interval = TimeSpan.FromSeconds(10);
-        using var server = new CutStream(ClientFixture.Serve());
+        var stream = ClientFixture.Serve();
+        using var server = new CutStream(isSlow ? new LateFailureStream(stream, () => false) : stream);
         var proxy = new ProxyFixture
         {
             Clock = clock,
@@ -622,7 +625,7 @@ public class ProxyTests
                 server, ClientFixture.Options().Config with { KeepaliveInterval = interval, KeepaliveCountMax = 3 }),
         };
         await using var client = await proxy.ConnectAsync();
-        await server.KeepAliveAsync(clock, 20);
+        await server.KeepAliveAsync(clock, isSlow ? 5 : 20);
         Assert.Equal(("alive\n", 0u), await client.RunAsync("echo alive"));
         server.IsCut = true;
         var running = client.RunAsync("echo never");

@@ -190,6 +190,7 @@ internal sealed class SlowWrites(Stream inner, ManualClock clock, int millisecon
 internal sealed class CutStream(Stream inner) : StubbornStream(inner)
 {
     private int _reads;
+    private int _writes;
     private volatile bool _isCut;
 
     public bool IsCut
@@ -204,12 +205,20 @@ internal sealed class CutStream(Stream inner) : StubbornStream(inner)
         for (var i = 0; i < count; i++)
         {
             // Whoever reads again is done with the last answer.
-            var before = Volatile.Read(ref _reads);
+            var (before, written) = (Volatile.Read(ref _reads), Volatile.Read(ref _writes));
             await clock.AdvanceToNextAsync();
             var time = Stopwatch.StartNew();
+            var step = Stopwatch.StartNew();
             while (Volatile.Read(ref _reads) == before)
             {
                 Assert.True(time.Elapsed < ClientFixture.Limit, "no answer to a keepalive");
+                if (step.Elapsed > TimeSpan.FromSeconds(1) && Volatile.Read(ref _writes) == written)
+                {
+                    // It asked nothing, as its last write was not over yet, and waits for the next time.
+                    await clock.AdvanceToNextAsync();
+                    step.Restart();
+                }
+
                 await Task.Delay(1);
             }
         }
@@ -226,5 +235,11 @@ internal sealed class CutStream(Stream inner) : StubbornStream(inner)
         while (count != 0 && IsCut);
 
         return count;
+    }
+
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        Interlocked.Increment(ref _writes);
+        return base.WriteAsync(buffer, cancellationToken);
     }
 }

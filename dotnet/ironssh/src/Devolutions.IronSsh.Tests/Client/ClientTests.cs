@@ -143,18 +143,22 @@ public class ClientTests
         Assert.Equal("kept", await channel.StandardOutput.ReadToEndAsync());
     }
 
-    [Fact]
-    public async Task Keepalives()
+    /// <summary>When it <paramref name="isSlow"/>, the answer is there before the write of the question is over.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Keepalives(bool isSlow)
     {
         var clock = new ManualClock();
         var interval = TimeSpan.FromSeconds(10);
         var options = ClientFixture.Options() with { Clock = clock };
         options = options with { Config = options.Config with { KeepaliveInterval = interval, KeepaliveCountMax = 3 } };
-        var server = new CutStream(ClientFixture.Serve());
+        var serving = ClientFixture.Serve();
+        var server = new CutStream(isSlow ? new LateFailureStream(serving, () => false) : serving);
         await using (var client = await SshClient.ConnectAsync(server, options).WaitAsync(ClientFixture.Limit))
         {
             // For more of them than may stay without an answer.
-            await server.KeepAliveAsync(clock, 20);
+            await server.KeepAliveAsync(clock, isSlow ? 5 : 20);
             Assert.Equal(("alive\n", 0u), await client.RunAsync("echo alive"));
             await client.SendKeepaliveAsync().WaitAsync(ClientFixture.Limit);
         }
@@ -267,9 +271,9 @@ public class ClientTests
         var display = new X11Display("127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port, null, 0);
         var serving = Task.Run(async () =>
         {
-            using var socket = await listener.AcceptTcpClientAsync();
+            using var socket = await listener.AcceptTcpClientAsync().WaitAsync(ClientFixture.Limit);
             using var received = new MemoryStream();
-            await socket.GetStream().CopyToAsync(received);
+            await socket.GetStream().CopyToAsync(received).WaitAsync(ClientFixture.Limit);
             Assert.Equal([.. real.CreateSetup(), .. "hello X"u8], received.ToArray());
             await socket.GetStream().WriteAsync("welcome\n"u8.ToArray());
         });
