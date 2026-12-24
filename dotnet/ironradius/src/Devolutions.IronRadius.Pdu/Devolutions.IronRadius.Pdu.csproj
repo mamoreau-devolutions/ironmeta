@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>RADIUS packets, authenticators, password methods and the checks of both ends, without I/O.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- MD4, which .NET lacks and MS-CHAPv2 needs. -->
+    <Compile Include="..\..\..\ironsspi\src\Devolutions.IronSspi.Core\Crypto\LegacyCrypto.cs" Link="LegacyCrypto.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Core\Devolutions.IronMeta.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronRadius" />
+    <InternalsVisibleTo Include="Devolutions.IronRadius.Tests" />
+  </ItemGroup>
+
+</Project>

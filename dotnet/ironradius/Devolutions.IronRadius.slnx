@@ -1,0 +1,8 @@
+<Solution>
+  <Project Path="src/Devolutions.IronRadius.Cli/Devolutions.IronRadius.Cli.csproj" />
+  <Project Path="src/Devolutions.IronRadius.Pdu/Devolutions.IronRadius.Pdu.csproj" />
+  <Project Path="src/Devolutions.IronRadius.Proxy/Devolutions.IronRadius.Proxy.csproj" />
+  <Project Path="src/Devolutions.IronRadius.Server/Devolutions.IronRadius.Server.csproj" />
+  <Project Path="src/Devolutions.IronRadius/Devolutions.IronRadius.csproj" />
+  <Project Path="src/Devolutions.IronRadius.Tests/Devolutions.IronRadius.Tests.csproj" />
+</Solution>
