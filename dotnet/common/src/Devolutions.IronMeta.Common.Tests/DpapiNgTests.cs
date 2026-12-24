@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Net.Sockets;
 using System.Security.Principal;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronMeta.Security.Native;
@@ -50,8 +51,6 @@ public sealed class DpapiNgTests
         await Assert.ThrowsAsync<ArgumentException>(() => DpapiNg.ProtectAsync(new byte[1], "", Options()));
         await Assert.ThrowsAsync<NotSupportedException>(
             () => Unprotect(Options(kdcUrl: new Uri("udp://kdc.example.com:88"))));
-        await Assert.ThrowsAsync<NotSupportedException>(() => Unprotect(
-            Options(proxy: (_, _, _) => new("x"), proxyUrl: "https://gateway.example.com/jet/fwd/tcp")));
 
         static Task Unprotect(DpapiNgOptions options) => DpapiNg.UnprotectAsync(s_emptyBlob, options);
     }
@@ -78,53 +77,94 @@ public sealed class DpapiNgTests
             var error = await Assert.ThrowsAsync<DpapiNgException>(() => DpapiNg.ProtectAsync(
                 new byte[] { 1 },
                 Sid,
-                Options(proxy: (_, _, _) =>
+                Options(getUrl: (_, _) =>
                 {
                     asked.Add(OperatingSystem.IsWindows() ? WindowsUser.Current.Level : default);
                     throw new InvalidOperationException("no token today");
                 })));
-            Assert.Equal(DpapiNgError.NoProxyToken, error.Error);
+            Assert.Equal(DpapiNgError.NoConnectionUrl, error.Error);
             return 0;
         }
     }
 
     [Fact]
-    public async Task AsksTheApplicationForTheTokenOfTheProxy()
+    public async Task AsksTheApplicationWhereToConnect()
     {
         Uri? asked = null;
         var error = await Assert.ThrowsAsync<DpapiNgException>(() => DpapiNg.ProtectAsync(
             new byte[] { 1 },
             Sid,
-            Options(proxy: async (session, destination, _) =>
+            Options(getUrl: async (destination, _) =>
             {
                 await Task.Yield();
-                Assert.NotEqual(Guid.Empty, session);
                 asked = destination;
                 throw new InvalidOperationException("no token today");
             })));
-        Assert.Equal(DpapiNgError.NoProxyToken, error.Error);
+        Assert.Equal(DpapiNgError.NoConnectionUrl, error.Error);
         Assert.IsType<InvalidOperationException>(error.InnerException);
         Assert.Equal(new Uri("tcp://dc.example.com:135"), asked);
     }
 
     /// <summary>The library's first buffer has 2048 bytes: it calls again, but the application is asked only once.</summary>
     [Fact]
-    public async Task AsksOnceForALongToken()
+    public async Task AsksOnceForALongUrl()
     {
         var count = 0;
         var error = await Assert.ThrowsAsync<DpapiNgException>(() => DpapiNg.ProtectAsync(
             new byte[] { 1 },
             Sid,
             Options(
-                proxy: (_, _, _) =>
+                getUrl: (_, _) =>
                 {
                     count++;
-                    return new(new string('t', 5000));
-                },
-                proxyUrl: "ws://127.0.0.1:1/jet/fwd/tcp")));
+                    return new(new Uri($"ws://127.0.0.1:1/jet/fwd/tcp/x?token={new string('t', 5000)}"));
+                })));
         Assert.Equal(DpapiNgError.Other, error.Error);
         Assert.Equal(1, count);
         Assert.DoesNotContain("ttt", error.ToString(), StringComparison.Ordinal);
+    }
+
+    /// <summary>The name of the server does not resolve: only what the application gives is used to connect.</summary>
+    [Fact]
+    public async Task ConnectsToAnotherAddress()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var call = DpapiNg.ProtectAsync(
+            new byte[] { 1 },
+            Sid,
+            Options(getUrl: (_, _) => new(new Uri($"tcp://{listener.LocalEndpoint}"))));
+        using (var connection = await listener.AcceptTcpClientAsync().WaitAsync(TimeSpan.FromSeconds(30)))
+        {
+            // An RPC bind.
+            var header = new byte[3];
+            await connection.GetStream().ReadExactlyAsync(header).AsTask().WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Equal([5, 0, 11], header);
+        }
+
+        var error = await Assert.ThrowsAsync<DpapiNgException>(() => call.WaitAsync(TimeSpan.FromSeconds(60)));
+        Assert.Equal(DpapiNgError.Other, error.Error);
+    }
+
+    [Theory]
+    [InlineData("tcp://10.0.0.1:135", "tcp://10.0.0.1:135")]
+    [InlineData("tcp://[2001:db8::1]:49667/", "tcp://[2001:db8::1]:49667")]
+    [InlineData("wss://gateway.example.com/a%20b/c?token=x%3D&d", "wss://gateway.example.com/a%20b/c?token=x%3D&d")]
+    [InlineData("ws://b\u00FCcher.example:7171/", "ws://xn--bcher-kva.example:7171/")]
+    [InlineData("https://gateway.example.com/secret", null)]
+    [InlineData("tcp://dc.example.com", null)]
+    [InlineData("/secret", null)]
+    public void TakesTheUrlOfAConnection(string url, string? expected)
+    {
+        var uri = new Uri(url, UriKind.RelativeOrAbsolute);
+        if (expected is not null)
+        {
+            Assert.Equal(expected, NativeDpapi.Parameters.Format(uri));
+            return;
+        }
+
+        var error = Assert.Throws<NotSupportedException>(() => NativeDpapi.Parameters.Format(uri));
+        Assert.DoesNotContain("secret", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -132,11 +172,11 @@ public sealed class DpapiNgTests
     {
         using var source = new CancellationTokenSource();
         var isAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var release = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<Uri>(TaskCreationOptions.RunContinuationsAsynchronously);
         var call = DpapiNg.ProtectAsync(
             new byte[] { 1 },
             Sid,
-            Options(proxy: (_, _, _) =>
+            Options(getUrl: (_, _) =>
             {
                 isAsked.SetResult();
                 return new(release.Task);
@@ -235,13 +275,12 @@ public sealed class DpapiNgTests
     private static DpapiNgOptions Options(
         NetworkCredential? credential = null,
         Uri? kdcUrl = null,
-        Func<Guid, Uri, CancellationToken, ValueTask<string>>? proxy = null,
-        string proxyUrl = "wss://gateway.example.com/jet/fwd/tcp") =>
+        Func<Uri, CancellationToken, ValueTask<Uri>>? getUrl = null) =>
         new()
         {
             Server = "dc.example.com",
             Credential = credential ?? s_alice,
             KdcUrl = kdcUrl,
-            Proxy = proxy is null ? null : new DpapiNgProxy { Url = new Uri(proxyUrl), GetToken = proxy },
+            GetConnectionUrl = getUrl,
         };
 }

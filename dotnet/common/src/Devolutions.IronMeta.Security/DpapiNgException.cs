@@ -31,8 +31,11 @@ public enum DpapiNgError
     /// <summary>The clocks of this machine and of the KDC are too far apart.</summary>
     TimeSkew,
 
-    /// <summary>The application's <see cref="DpapiNgProxy.GetToken"/> failed: see the inner exception.</summary>
-    NoProxyToken,
+    /// <summary>
+    /// The application's <see cref="DpapiNgOptions.GetConnectionUrl"/> failed, or gave a URL that is not <c>wss://</c>,
+    /// <c>ws://</c> or <c>tcp://</c>: see the inner exception.
+    /// </summary>
+    NoConnectionUrl,
 }
 
 /// <summary>A secret could not be protected or unprotected. The message never contains it.</summary>

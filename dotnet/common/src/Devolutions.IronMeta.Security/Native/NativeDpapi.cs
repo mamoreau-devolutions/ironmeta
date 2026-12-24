@@ -14,34 +14,27 @@ internal static unsafe class NativeDpapi
     private const uint InternalError = 0x8009002D;
     private const uint AccessDenied = 0x80070005;
 
-    /// <summary>
-    /// The call that runs on this thread. The library's callback has no argument of ours, but runs on the thread of the call.
-    /// </summary>
-    [ThreadStatic]
-    private static Parameters? s_current;
-
     internal static byte[] Unprotect(byte[] blob, Parameters parameters)
     {
         byte* output = null;
         uint length = 0;
         var outputPointer = &output;
         var lengthPointer = &length;
-        s_current = parameters;
         try
         {
             fixed (byte* input = blob)
             {
                 // A lambda cannot capture the pointer of a fixed statement, but its address does not change here.
                 var pointer = input;
-                var status = parameters.Run(() => NativeSspi.DpapiUnprotectSecret(
+                var status = parameters.Run(() => NativeSspi.DpapiUnprotectSecretV2(
                     pointer,
                     (uint)blob.Length,
                     parameters.Server.Pointer,
                     parameters.UserName.Pointer,
                     parameters.Password.Pointer,
                     parameters.ComputerName.Pointer,
-                    parameters.ProxyUrl.Pointer,
-                    parameters.HasProxy ? &GetToken : null,
+                    &GetConnectionUrl,
+                    parameters.Self,
                     parameters.KdcUrl.Pointer,
                     outputPointer,
                     lengthPointer));
@@ -50,7 +43,6 @@ internal static unsafe class NativeDpapi
         }
         finally
         {
-            s_current = null;
             _ = NativeSspi.DpapiFree(output);
         }
     }
@@ -62,13 +54,12 @@ internal static unsafe class NativeDpapi
         var outputPointer = &output;
         var lengthPointer = &length;
         using var nativeSid = new NativeString(sid);
-        s_current = parameters;
         try
         {
             fixed (byte* input = secret)
             {
                 var pointer = input;
-                var status = parameters.Run(() => NativeSspi.DpapiProtectSecret(
+                var status = parameters.Run(() => NativeSspi.DpapiProtectSecretV2(
                     pointer,
                     (uint)secret.Length,
                     nativeSid.Pointer,
@@ -77,8 +68,8 @@ internal static unsafe class NativeDpapi
                     parameters.UserName.Pointer,
                     parameters.Password.Pointer,
                     parameters.ComputerName.Pointer,
-                    parameters.ProxyUrl.Pointer,
-                    parameters.HasProxy ? &GetToken : null,
+                    &GetConnectionUrl,
+                    parameters.Self,
                     parameters.KdcUrl.Pointer,
                     outputPointer,
                     lengthPointer));
@@ -87,7 +78,6 @@ internal static unsafe class NativeDpapi
         }
         finally
         {
-            s_current = null;
             _ = NativeSspi.DpapiFree(output);
         }
     }
@@ -100,9 +90,9 @@ internal static unsafe class NativeDpapi
             return new ReadOnlySpan<byte>(output, checked((int)length)).ToArray();
         }
 
-        throw parameters.TokenFailure is { } failure
+        throw parameters.UrlFailure is { } failure
             ? new DpapiNgException(
-                DpapiNgError.NoProxyToken, "the application gave no token for the proxy", status, failure)
+                DpapiNgError.NoConnectionUrl, "the application gave no URL to connect to", status, failure)
             : Failure(status, parameters.KdcFailure);
     }
 
@@ -147,32 +137,27 @@ internal static unsafe class NativeDpapi
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static uint GetToken(Devolutions.Sspi.Guid* sessionId, byte* destination, byte* buffer, uint* length)
+    private static uint GetConnectionUrl(void* self, byte* destination, byte* buffer, uint* length)
     {
-        // An exception must not cross native code.
-        var parameters = s_current;
-        if (parameters is null)
-        {
-            return InternalError;
-        }
-
+        var parameters = (Parameters)GCHandle.FromIntPtr((nint)self).Target!;
         try
         {
-            var token = parameters.GetToken(*(Guid*)sessionId, new Uri(Marshal.PtrToStringUTF8((nint)destination)!));
+            var url = parameters.GetConnectionUrl(MemoryMarshal.CreateReadOnlySpanFromNullTerminated(destination));
             var room = *length;
-            *length = (uint)token.Length;
-            if (token.Length > room)
+            *length = (uint)url.Length;
+            if (url.Length > room)
             {
                 return BufferTooSmall;
             }
 
-            token.CopyTo(new Span<byte>(buffer, (int)room));
-            parameters.ForgetToken();
+            url.CopyTo(new Span<byte>(buffer, (int)room));
+            parameters.ForgetUrl();
             return 0;
         }
         catch (Exception exception)
         {
-            parameters.TokenFailure = exception;
+            // It must not cross native code.
+            parameters.UrlFailure = exception;
             return InternalError;
         }
     }
@@ -180,11 +165,11 @@ internal static unsafe class NativeDpapi
     /// <summary>The options as the library takes them.</summary>
     internal sealed class Parameters : IDisposable
     {
-        private readonly DpapiNgProxy? _proxy;
+        private readonly Func<Uri, CancellationToken, ValueTask<Uri>>? _getConnectionUrl;
         private readonly CancellationToken _cancellationToken;
         private readonly KdcProxyClient? _kdcProxy;
-        private Guid _tokenSession;
-        private byte[]? _token;
+        private readonly GCHandle _self;
+        private byte[]? _url;
 
         internal Parameters(DpapiNgOptions options, CancellationToken cancellationToken)
         {
@@ -192,15 +177,16 @@ internal static unsafe class NativeDpapi
             Server = new NativeString(options.Server);
             UserName = new NativeString(Format(name));
             ComputerName = new NativeString(options.ComputerName);
-            ProxyUrl = new NativeString(options.Proxy?.Url.AbsoluteUri);
             KdcUrl = new NativeString(options.KdcUrl?.AbsoluteUri);
             Password = new NativeString(options.Credential.Password);
-            _proxy = options.Proxy;
+            _getConnectionUrl = options.GetConnectionUrl;
             _cancellationToken = cancellationToken;
             if (options is { KdcUrl.Scheme: "https", KdcCertificateAuthorities: { Count: > 0 } authorities })
             {
                 _kdcProxy = new KdcProxyClient(authorities);
             }
+
+            _self = GCHandle.Alloc(this);
         }
 
         internal NativeString Server { get; }
@@ -211,11 +197,10 @@ internal static unsafe class NativeDpapi
 
         internal NativeString ComputerName { get; }
 
-        internal NativeString ProxyUrl { get; }
-
         internal NativeString KdcUrl { get; }
 
-        internal bool HasProxy => _proxy is not null;
+        /// <summary>This object, for the library to give to the callback; valid until it is disposed.</summary>
+        internal void* Self => (void*)GCHandle.ToIntPtr(_self);
 
         /// <summary>Why the KDC proxy could not be reached, when it has authorities of its own.</summary>
         internal Exception? KdcFailure => _kdcProxy?.Failure;
@@ -224,42 +209,66 @@ internal static unsafe class NativeDpapi
         internal uint Run(Func<uint> call) => _kdcProxy is null ? call() : _kdcProxy.Run(call);
 
         /// <summary>What the application's callback threw.</summary>
-        internal Exception? TokenFailure { get; set; }
+        internal Exception? UrlFailure { get; set; }
 
         /// <summary>
-        /// The token of a connection, from the application. The library asks twice for one that does not fit in its first
-        /// buffer: the application is asked once, since it may make a new one each time.
+        /// Where to connect for a destination, from the application. The library asks twice for a URL that does not fit in its
+        /// first buffer: the application is asked once, since it may make a new token each time.
         /// </summary>
-        internal byte[] GetToken(Guid sessionId, Uri destination)
+        internal ReadOnlySpan<byte> GetConnectionUrl(ReadOnlySpan<byte> destination)
         {
-            if (_token is { } kept && _tokenSession == sessionId)
+            if (_getConnectionUrl is null)
             {
-                return kept;
+                return destination;
             }
 
-            // This thread is only for the call, and has no synchronization context: it may wait.
-            var token = ProcessUser.RunAsCaller(
-                () => _proxy!.GetToken(sessionId, destination, _cancellationToken).AsTask().GetAwaiter().GetResult());
-            ForgetToken();
-            _tokenSession = sessionId;
-            return _token = Encoding.UTF8.GetBytes(token);
+            if (_url is null)
+            {
+                // This thread is only for the call, and has no synchronization context: it may wait.
+                var asked = new Uri(Encoding.UTF8.GetString(destination));
+                var url = ProcessUser.RunAsCaller(
+                    () => _getConnectionUrl(asked, _cancellationToken).AsTask().GetAwaiter().GetResult());
+                _url = Encoding.ASCII.GetBytes(Format(url));
+            }
+
+            return _url;
         }
 
-        internal void ForgetToken()
+        internal void ForgetUrl()
         {
-            CryptographicOperations.ZeroMemory(_token);
-            _token = null;
+            CryptographicOperations.ZeroMemory(_url);
+            _url = null;
+        }
+
+        /// <summary>The URL as the library takes it: in ASCII, and without a path when it is for TCP.</summary>
+        internal static string Format(Uri? url)
+        {
+            // The message does not have the URL, which may hold a token.
+            if (url is not { IsAbsoluteUri: true, Scheme: "wss" or "ws" or "tcp" })
+            {
+                throw new NotSupportedException("the URL to connect to must be wss://, ws:// or tcp://");
+            }
+
+            var host = url.HostNameType == UriHostNameType.IPv6 ? url.Host : url.IdnHost;
+            if (url.Scheme != "tcp")
+            {
+                return $"{url.Scheme}://{host}{(url.IsDefaultPort ? "" : $":{url.Port}")}{url.PathAndQuery}";
+            }
+
+            return url.Port > 0
+                ? $"tcp://{host}:{url.Port}"
+                : throw new NotSupportedException("a tcp:// URL to connect to needs a port");
         }
 
         public void Dispose()
         {
-            ForgetToken();
+            _self.Free();
+            ForgetUrl();
             _kdcProxy?.Dispose();
             Server.Dispose();
             UserName.Dispose();
             Password.Dispose();
             ComputerName.Dispose();
-            ProxyUrl.Dispose();
             KdcUrl.Dispose();
         }
 

@@ -30,25 +30,32 @@ public sealed class DpapiNgOptions
     /// <summary>The name this machine gives for itself; null for its own.</summary>
     public string? ComputerName { get; init; }
 
-    /// <summary>Devolutions Gateway, for the connections to the domain controller; null to connect directly.</summary>
-    public DpapiNgProxy? Proxy { get; init; }
-}
-
-/// <summary>
-/// The WebSocket endpoint of Devolutions Gateway that forwards TCP. The native library opens these connections itself, one
-/// for the endpoint mapper and one for the port that it gives, so an <see cref="Core.IStreamConnector"/> cannot.
-/// </summary>
-public sealed class DpapiNgProxy
-{
     /// <summary>
-    /// The endpoint without a session or a token, such as <c>wss://gateway.example.com/jet/fwd/tcp</c>. The system must trust
-    /// its certificate.
+    /// Where to connect for each connection to the domain controller; null to connect to <see cref="Server"/> itself. It gets
+    /// the destination, such as <c>tcp://dc.example.com:135</c>, and gives the whole URL to connect to: that of a gateway that
+    /// forwards TCP over a WebSocket (<c>wss://</c>), or another address and port (<c>tcp://</c>). Nothing is added to it.
     /// </summary>
-    public required Uri Url { get; init; }
-
-    /// <summary>
-    /// Gives the token of a connection, from its session ID and its destination (<c>tcp://dc.example.com:135</c>). Called on
-    /// a thread without a synchronization context.
-    /// </summary>
-    public required Func<Guid, Uri, CancellationToken, ValueTask<string>> GetToken { get; init; }
+    /// <remarks>
+    /// <para>
+    /// There are two connections for each secret, one after the other: to the endpoint mapper, port 135, then to the port that
+    /// it gives. The native library opens them itself, so an <see cref="Core.IStreamConnector"/> cannot. The system must trust
+    /// the certificate of a gateway.
+    /// </para>
+    /// <para>
+    /// Kerberos authenticates <see cref="Server"/> whatever this gives, so that name does not have to resolve here. With a KDC
+    /// proxy as well (<see cref="KdcUrl"/>), nothing connects to the domain directly.
+    /// </para>
+    /// <para>It is called on a thread without a synchronization context.</para>
+    /// </remarks>
+    /// <example>
+    /// Devolutions Gateway, with a session and a token for each connection, whoever makes them:
+    /// <code>
+    /// GetConnectionUrl = async (destination, cancellationToken) =>
+    /// {
+    ///     var (session, token) = await AuthorizeAsync(destination, cancellationToken);
+    ///     return new Uri($"wss://gateway.example.com/jet/fwd/tcp/{session}?token={token}");
+    /// },
+    /// </code>
+    /// </example>
+    public Func<Uri, CancellationToken, ValueTask<Uri>>? GetConnectionUrl { get; init; }
 }

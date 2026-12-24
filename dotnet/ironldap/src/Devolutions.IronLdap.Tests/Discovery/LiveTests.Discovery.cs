@@ -120,7 +120,7 @@ public partial class LiveTests
 
     /// <summary>
     /// What Windows LAPS stores, but encrypted here, as the schema of the domain may not have its attributes: read from an
-    /// entry, then decrypted with the key of the domain controller, directly, with a KDC proxy, and through a gateway.
+    /// entry, then decrypted with the key of the domain controller, directly, with a KDC proxy, through a gateway, and at an address.
     /// </summary>
     [SkippableFact]
     public async Task EncryptedLapsPassword()
@@ -128,14 +128,15 @@ public partial class LiveTests
         await using var client = await LdapClient.ConnectAsync(Options with { Authentication = Ntlm() });
         var rootDse = await client.ReadRootDseAsync();
         var sid = ActiveDirectory.SidString(await SidAsync(client))!;
-        DpapiNgOptions Dpapi(Uri kdc, X509Certificate2Collection? authorities = null, DpapiNgProxy? proxy = null) => new()
-        {
-            Server = rootDse.DnsHostName!,
-            Credential = new NetworkCredential(Account, Password, rootDse.DnsDomain),
-            KdcUrl = kdc,
-            KdcCertificateAuthorities = authorities,
-            Proxy = proxy,
-        };
+        DpapiNgOptions Dpapi(
+            Uri kdc, X509Certificate2Collection? authorities = null, Func<Uri, Uri>? getUrl = null) => new()
+            {
+                Server = rootDse.DnsHostName!,
+                Credential = new NetworkCredential(Account, Password, rootDse.DnsDomain),
+                KdcUrl = kdc,
+                KdcCertificateAuthorities = authorities,
+                GetConnectionUrl = getUrl is null ? null : (destination, _) => new(getUrl(destination)),
+            };
         var direct = Dpapi(new Uri($"tcp://{Host}:88"));
         await using var server = StartLaps(("PC", await DpapiNg.ProtectAsync(LapsJson, sid, direct)));
         await using var reader = await server.ConnectAsync(TestServer.Simple);
@@ -145,11 +146,15 @@ public partial class LiveTests
         await using var kdc = new TestListener(kdcProxy.ListenAsync, (_, _) => Task.CompletedTask);
         var kdcUrl = new Uri($"https://127.0.0.1:{kdc.Port}/KdcProxy");
         await using var tunnel = new Tunnel();
+        var address = (await Dns.GetHostAddressesAsync(Host, AddressFamily.InterNetwork))[0];
         foreach (var options in new[]
         {
             direct,
             Dpapi(kdcUrl, [certificates.Authority]),
-            Dpapi(kdcUrl, [certificates.Authority], tunnel.Proxy),
+            Dpapi(kdcUrl, [certificates.Authority], tunnel.Authorize),
+
+            // The name is only for Kerberos.
+            Dpapi(kdcUrl, [certificates.Authority], destination => new Uri($"tcp://{address}:{destination.Port}")),
         })
         {
             var requests = kdcProxy.Requests;
@@ -167,7 +172,8 @@ public partial class LiveTests
 
     /// <summary>
     /// The same by Windows, without giving it a password: on a computer of the domain (<c>IRONLDAP_TEST_IN_DOMAIN=1</c>), as
-    /// another logon session with the account. The secret is for a group, as that of Windows LAPS.
+    /// another logon session with the account. The secret is for a group, as that of Windows LAPS. What Windows encrypts is
+    /// read with a password too, and Windows reads what this library encrypts.
     /// </summary>
     [SkippableFact]
     public async Task EncryptedLapsPasswordAsTheCurrentUser()
@@ -181,6 +187,12 @@ public partial class LiveTests
         await using var client = await LdapClient.ConnectAsync(Options with { Authentication = Ntlm() });
         var sid = ActiveDirectory.SidString(await SidAsync(client))!;
         var domain = sid[..sid.LastIndexOf('-')];
+        var options = new DpapiNgOptions
+        {
+            Server = Host,
+            Credential = new NetworkCredential(Account, Password, Host[(Host.IndexOf('.') + 1)..]),
+            KdcUrl = new Uri($"tcp://{Host}:88"),
+        };
         if (Variable("IRONLDAP_TEST_CURRENT_USER") is not null)
         {
             await ReadAsync();
@@ -193,11 +205,20 @@ public partial class LiveTests
         async Task ReadAsync()
         {
             await using var server = StartLaps(
-                ("DomainUsers", Protect($"{domain}-513")), ("DomainControllers", Protect($"{domain}-516")));
+                ("DomainUsers", Protect($"{domain}-513")),
+                ("DomainControllers", Protect($"{domain}-516")),
+                ("Ours", await DpapiNg.ProtectAsync(LapsJson, $"{domain}-513", options)));
             await using var reader = await server.ConnectAsync(TestServer.Simple);
-            var password = await reader.ReadLapsPasswordAsync(
-                Computer("DomainUsers"), (blob, stop) => DpapiNg.UnprotectAsCurrentUserAsync(blob, stop));
-            Assert.Equal(LapsAccount, (password!.AccountName, password.Password));
+            foreach (var name in new[] { "DomainUsers", "Ours" })
+            {
+                var password = await reader.ReadLapsPasswordAsync(
+                    Computer(name), (blob, stop) => DpapiNg.UnprotectAsCurrentUserAsync(blob, stop));
+                Assert.Equal(LapsAccount, (password!.AccountName, password.Password));
+                password = await reader.ReadLapsPasswordAsync(
+                    Computer(name), (blob, stop) => DpapiNg.UnprotectAsync(blob, options, stop));
+                Assert.Equal(LapsAccount, (password!.AccountName, password.Password));
+            }
+
             var error = await Assert.ThrowsAsync<DpapiNgException>(() => reader.ReadLapsPasswordAsync(
                 Computer("DomainControllers"), (blob, stop) => DpapiNg.UnprotectAsCurrentUserAsync(blob, stop)));
             Assert.Equal(DpapiNgError.AccessDenied, error.Error);

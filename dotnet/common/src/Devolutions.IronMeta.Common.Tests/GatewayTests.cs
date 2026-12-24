@@ -69,14 +69,12 @@ public sealed class GatewayTests
             Server = live.Host,
             Credential = live.Credential,
             KdcUrl = live.KdcUrl,
-            Proxy = new DpapiNgProxy
+            GetConnectionUrl = (destination, _) =>
             {
-                Url = new Uri($"{gateway}/jet/fwd/tcp"),
-                GetToken = (session, destination, _) =>
-                {
-                    destinations.Add(destination);
-                    return new(Token(session, destination.Host, destination.Port));
-                },
+                destinations.Add(destination);
+                var session = Guid.NewGuid();
+                var token = Token(session, destination.Host, destination.Port);
+                return new(new Uri($"{gateway}/jet/fwd/tcp/{session}?token={token}"));
             },
         };
         var secret = "through a tunnel"u8.ToArray();

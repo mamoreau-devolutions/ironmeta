@@ -121,11 +121,6 @@ public static class DpapiNg
         {
             throw new NotSupportedException("the URL of the KDC must be tcp://, or https:// for a KDC proxy");
         }
-
-        if (options.Proxy is { Url: var proxy } && !(proxy.IsAbsoluteUri && proxy.Scheme is ("wss" or "ws")))
-        {
-            throw new NotSupportedException("the URL of the proxy must be wss://");
-        }
     }
 
     /// <summary>

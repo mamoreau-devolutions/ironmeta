@@ -2,7 +2,6 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
-using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronLdap.Tests.Discovery;
 
@@ -30,22 +29,22 @@ internal sealed class Tunnel : IAsyncDisposable
         _listener.Prefixes.Add($"http://localhost:{_url.Port}/");
         _listener.Start();
         _listening = ListenAsync();
-        Proxy = new DpapiNgProxy
-        {
-            Url = _url,
-            GetToken = (session, destination, _) =>
-            {
-                var token = Guid.NewGuid().ToString();
-                _tokens[token] = (session, destination);
-                return new(token);
-            },
-        };
     }
-
-    public DpapiNgProxy Proxy { get; }
 
     /// <summary>The ports that the client was connected to, in order.</summary>
     public ConcurrentQueue<int> Ports { get; } = new();
+
+    /// <summary>
+    /// Makes a session for one connection, with an ID that is chosen here, as by whoever may give access to the gateway, and
+    /// returns the URL to use.
+    /// </summary>
+    public Uri Authorize(Uri destination)
+    {
+        var token = Guid.NewGuid().ToString();
+        var session = Guid.NewGuid();
+        _tokens[token] = (session, destination);
+        return new Uri($"{_url}/{session}?token={token}");
+    }
 
     public async ValueTask DisposeAsync()
     {

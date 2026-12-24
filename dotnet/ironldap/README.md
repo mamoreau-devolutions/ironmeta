@@ -138,6 +138,8 @@ certificates trusted by thumbprint. `AdapterTests` has a test for each need of t
   Without a password to give, on a Windows computer of the domain, `DpapiNg.UnprotectAsCurrentUserAsync` has Windows decrypt
   it as the current user, or the one that the caller impersonates with `WindowsIdentity.RunImpersonatedAsync`. Windows then
   connects to a domain controller itself: use the other one through Devolutions Gateway or a KDC proxy.
+  For a gateway, `DpapiNgOptions.GetConnectionUrl` gives the whole URL of each of the two connections, with the session ID and
+  the token of whoever may authorize them. It may also give another address than the name that Kerberos authenticates.
   This is tested with blobs that the tests encrypt themselves, for a real domain in the live one, which asks for the key
   directly, with a KDC proxy, and through a tunnel like that of Devolutions Gateway: no value that Windows LAPS stored has
   been read.
