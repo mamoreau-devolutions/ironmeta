@@ -175,6 +175,7 @@ anything unless configured:
 | `ironmsrpc-rprn` | [MS-RPRN] `winspool`: enumerate printers, drivers and ports, open a printer, read its configuration, pause, resume and purge it, list, start, pause, resume, restart and delete jobs |
 | `ironmsrpc-rsp` | [MS-RSP] remote shutdown: shut a computer down, restart it, abort it, over TCP or a named pipe |
 | `ironmsrpc-dnsp` | [MS-DNSP] `DnsServer`: zones (list, create, delete, pause, reload), their records page by page, typed by record type, add, replace and delete records, settings of zones and the server, trust points and anchors |
+| `ironmsrpc-dhcpm` | [MS-DHCPM] `dhcpsrv` and `dhcpsrv2`: scopes with their ranges, exclusions, reservations and superscopes, leases page by page, options, filters, policies, the settings and statistics of the server, IPv4 and IPv6; failover relationships read only |
 | `ironmsrpc-iisa` | [MC-IISA] over DCOM: the application pools, sites and virtual directories of IIS, the accounts that they use and their passwords, start, stop and recycle, any configuration section; a test server |
 | `ironmsrpc-gkdi` | [MS-GKDI] `ISDKey`: the messages of `GetKey`, for servers and proxies (the client is in [sspi-rs]) |
 | `ironmsrpc` | meta crate |
@@ -207,6 +208,7 @@ option.
 [MS-DSSP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dssp/
 [MS-TSTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tsts/
 [MS-DNSP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dnsp/
+[MS-DHCPM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dhcpm/
 [MC-IISA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-iisa/
 [MS-GKDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-gkdi/
 [MS-RPRN]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rprn/
