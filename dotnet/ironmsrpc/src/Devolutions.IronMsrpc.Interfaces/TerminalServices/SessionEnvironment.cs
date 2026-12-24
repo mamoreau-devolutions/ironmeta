@@ -1,3 +1,4 @@
+using Devolutions.IronMeta.Core;
 using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.Ndr;
 using Devolutions.IronMsrpc.Pdu;
@@ -63,6 +64,25 @@ public sealed record ShadowInvitation(ShadowResponse Response, string Invitation
     public override string ToString() => $"{nameof(ShadowInvitation)} {{ {nameof(Response)} = {Response} }}";
 }
 
+/// <summary>The server, or the user of the session, refused to have it shadowed.</summary>
+public sealed class ShadowRefusedException(ShadowResponse response) : Exception(Describe(response))
+{
+    /// <summary>Why; a value that the enumeration does not have for a reason that the specification does not have.</summary>
+    public ShadowResponse Response { get; } = response;
+
+    private static string Describe(ShadowResponse response) => response switch
+    {
+        ShadowResponse.Decline => "The user of the session declined.",
+        ShadowResponse.PolicyPermissionRequired => "The policy of the server requires the permission of the user.",
+        ShadowResponse.PolicyDisabled => "The policy of the server allows no shadowing.",
+        ShadowResponse.PolicyViewOnly => "The policy of the server allows viewing only.",
+        ShadowResponse.PolicyViewOnlyPermissionRequired =>
+            "The policy of the server allows viewing only, with the permission of the user.",
+        ShadowResponse.SessionAlreadyControlled => "Somebody else controls the session.",
+        _ => $"The server refused with the unknown answer {(ushort)response}.",
+    };
+}
+
 /// <summary>The operation of <c>SessEnvPublicRpc</c> (MS-TSTS 3.10), on the named pipe <see cref="Pipe"/>.</summary>
 public static class SessionEnvironment
 {
@@ -121,5 +141,23 @@ public sealed class SessionEnvironmentClient(RpcClient rpc)
             .CallAsync(SessionEnvironment.Shadow2, request, cancellationToken).ConfigureAwait(false);
         TerminalServicesTypes.ThrowIfFailed(SessionEnvironment.Shadow2.Name, status);
         return new ShadowInvitation((ShadowResponse)response, WindowsTypes.Text(invitation.Items));
+    }
+
+    /// <summary>
+    /// Asks to watch or to control a session as <see cref="ShadowAsync"/> does, and reads the invitation for the RDP
+    /// client. It asks once: to ask for less after a refusal is up to the caller.
+    /// </summary>
+    /// <exception cref="ShadowRefusedException">The server or the user said no.</exception>
+    /// <exception cref="WireFormatException">The server said yes, with an invitation that cannot be used.</exception>
+    public async Task<SessionInvitation> RequestShadowAsync(
+        int sessionId,
+        ShadowControl control = ShadowControl.View,
+        ShadowPermission permission = ShadowPermission.Request,
+        CancellationToken cancellationToken = default)
+    {
+        var answer = await ShadowAsync(sessionId, control, permission, cancellationToken).ConfigureAwait(false);
+        return answer.Response == ShadowResponse.Allow
+            ? SessionInvitation.Parse(answer.Invitation)
+            : throw new ShadowRefusedException(answer.Response);
     }
 }

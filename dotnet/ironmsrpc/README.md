@@ -293,6 +293,11 @@ Derive from `RpcFilter` for other decisions, such as rewriting a request.
   are skipped then.
 - `SecurityPolicy` looks up any number of names or SIDs, with a result for each, as `Accounts` does. Windows serves it on its
   named pipe only, and `Workstation` too, which refuses RPC authentication: bind it with `AuthLevel.None`.
+- `TerminalServices` asks to shadow a session (`SessionEnvironmentClient.RequestShadowAsync`) and reads the invitation for the RDP
+  client: addresses, authentication string and the hash of the server's key, which `SessionKeyHash.Matches` checks. A refusal is
+  a `ShadowRefusedException` with its reason. What the RDP client has to do with the invitation is in the
+  [README of `ironmsrpc-tsts`](../../ironmsrpc/crates/ironmsrpc-tsts/README.md#shadowing-a-session). It was not tried with a
+  real session.
 - `DirectoryReplication` reads the state of the replication of a domain controller: its partners with the result of the last
   attempt, failures, the queue, how far it is up to date with the others, and when and where an attribute of an object or a
   member of a group changed last. `ReplicateAsync` makes it replicate from a partner now; it changes what the server has, so it
