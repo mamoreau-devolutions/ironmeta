@@ -1,7 +1,7 @@
 //! Live tests against a Windows server; one of them creates and deletes a demand-start service named
 //! `ironmsrpc-test-<pid>` that never runs, another one a service `ironmsrpc-restart-<pid>` that runs the program of the
-//! RPC locator, which Windows has and which does nothing. A third changes the account of the service that
-//! `IRONMSRPC_TEST_SERVICE` names. They do nothing unless `IRONMSRPC_TEST_SERVER`,
+//! RPC locator, which Windows has and which does nothing: both only if
+//! `IRONMSRPC_TEST_CREATE_SERVICES` is 1. A third changes the account of the service that `IRONMSRPC_TEST_SERVICE` names. They do nothing unless `IRONMSRPC_TEST_SERVER`,
 //! `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set. The TCP test also needs
 //! `IRONMSRPC_TEST_SCMR_TCP=1`: Windows Firewall blocks svcctl's dynamic port unless the "Remote Service
 //! Management (RPC)" rule is enabled.
@@ -142,6 +142,10 @@ async fn services_over_named_pipe() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn create_control_and_delete_over_named_pipe() {
+    // It creates a service, so the variables of the lab alone are not enough.
+    if env("IRONMSRPC_TEST_CREATE_SERVICES").as_deref() != Some("1") {
+        return;
+    }
     let Some((server, user, password)) = settings() else {
         return;
     };
@@ -281,6 +285,10 @@ async fn create_control_and_delete_over_named_pipe() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn restart_over_named_pipe() {
+    // It creates a service, so the variables of the lab alone are not enough.
+    if env("IRONMSRPC_TEST_CREATE_SERVICES").as_deref() != Some("1") {
+        return;
+    }
     let Some((server, user, password)) = settings() else {
         return;
     };

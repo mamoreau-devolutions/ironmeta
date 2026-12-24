@@ -27,7 +27,8 @@ dotnet test ironmsrpc/Devolutions.IronMsrpc.slnx --artifacts-path ../target/dotn
 Live tests run when the environment variables of the Rust ones are set: `IRONMSRPC_TEST_SERVER` (a domain controller),
 `IRONMSRPC_TEST_USER`, `IRONMSRPC_TEST_PASSWORD` and, for Kerberos, `IRONMSRPC_TEST_KDC`. With `IRONMSRPC_TEST_SSPI=system`,
 the account logs in through the SSPI of Windows. Those of `Services` also need
-`IRONMSRPC_TEST_SCMR_TCP`, and a server whose firewall lets the service manager in over TCP. The one of `TerminalServices` that
+`IRONMSRPC_TEST_SCMR_TCP`, and a server whose firewall lets the service manager in over TCP; two that create a
+service also need `IRONMSRPC_TEST_CREATE_SERVICES=1`. The one of `TerminalServices` that
 disconnects and logs off a session needs `IRONMSRPC_TEST_SESSION_CLIENT`: the name of the client computer of a Remote Desktop
 session that was opened for it. Those that clear an event log need `IRONMSRPC_TEST_EVENT_LOG`: the name of the log to clear.
 The one of `DnsServer` that makes a zone of its own, changes it and deletes it needs `IRONMSRPC_TEST_DNS_CHANGES=1`.

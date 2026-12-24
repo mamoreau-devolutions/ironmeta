@@ -64,7 +64,8 @@ and as a current user who has it for the network. Those of `ironmsrpc-scmr` crea
 never runs, and read its DACL and write it back, and enumerate the services and query `RpcSs` over the `svcctl` named
 pipe, and over TCP when `IRONMSRPC_TEST_SCMR_TCP=1` (Windows Firewall blocks svcctl's dynamic port unless the "Remote
 Service Management (RPC)" rule is enabled), and restart and stop a service that they create over the program of the RPC
-locator. Those of `ironmsrpc-samr` list the domains, read the password and lockout policies, list the users, groups and
+locator; those that create a service need `IRONMSRPC_TEST_CREATE_SERVICES=1`, and those of `ironmsrpc-samr` and
+`ironmsrpc-lsa` that create an account `IRONMSRPC_TEST_CREATE_ACCOUNTS=1`. Those of `ironmsrpc-samr` list the domains, read the password and lockout policies, list the users, groups and
 aliases of the account domain, look names and RIDs up, and read the administrator's information and groups and the
 members of its group and of `Administrators`, find accounts by SID and by a part of their names, and create, change and
 delete a disabled account `irt<pid>`, an alias it joins and leaves, and on a domain controller a global group it joins

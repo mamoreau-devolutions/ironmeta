@@ -77,4 +77,8 @@ internal static class LiveServer
         Skip.If(string.IsNullOrEmpty(value), $"{name} is not set");
         return value!;
     }
+
+    /// <summary>Skips the test unless the environment variable is 1: for what changes the server.</summary>
+    public static void RequireOne(string name) =>
+        Skip.If(Environment.GetEnvironmentVariable(name) != "1", $"{name} is not 1");
 }

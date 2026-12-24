@@ -8,6 +8,7 @@ namespace Devolutions.IronMsrpc.Tests.Live;
 /// <summary>
 /// Over TCP: the firewall of Windows blocks it unless its rule "Remote Service Management (RPC)" is enabled. Set
 /// <c>IRONMSRPC_TEST_SCMR_TCP</c> for these tests, as for that of the Rust crate <c>ironmsrpc-scmr</c>.
+/// Those that create a service also need <c>IRONMSRPC_TEST_CREATE_SERVICES</c> to be 1.
 /// </summary>
 public class ServicesLiveTests
 {
@@ -85,6 +86,7 @@ public class ServicesLiveTests
     [SkippableFact]
     public async Task CreatesChangesAndDeletes()
     {
+        LiveServer.RequireOne("IRONMSRPC_TEST_CREATE_SERVICES");
         await using var rpc = await ConnectAsync(SecurityPackage.Ntlm);
         await using var manager = await new ServiceControlClient(rpc).OpenManagerAsync(
             ServiceManagerAccess.Connect | ServiceManagerAccess.CreateService);
@@ -161,6 +163,7 @@ public class ServicesLiveTests
     [SkippableFact]
     public async Task RestartsAServiceThatFails()
     {
+        LiveServer.RequireOne("IRONMSRPC_TEST_CREATE_SERVICES");
         await using var rpc = await ConnectAsync(SecurityPackage.Ntlm);
         await using var manager = await new ServiceControlClient(rpc).OpenManagerAsync(
             ServiceManagerAccess.Connect | ServiceManagerAccess.CreateService);
