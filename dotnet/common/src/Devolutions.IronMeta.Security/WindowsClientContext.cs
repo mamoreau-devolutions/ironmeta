@@ -51,14 +51,17 @@ internal sealed class WindowsClientContext : SspiContext
             SecurityPackage.Negotiate => (NegotiatePackage, "kerberos,ntlm"),
             _ => throw new ArgumentOutOfRangeException(nameof(options), options.Package, "unknown security package"),
         };
+
+        // NTLM asks no KDC.
+        var kdcProxy = options.KdcUrl is { } url && options.Package != SecurityPackage.Ntlm ? WindowsKdcProxy.NameOf(url) : null;
         if (_isCurrentUser)
         {
-            _currentUser = SspiCalls.AcquireCurrentUser(package, packageList);
+            _currentUser = SspiCalls.AcquireCurrentUser(package, packageList, kdcProxy);
         }
         else
         {
             // Its credentials wait for the first step: they may have to wait for other contexts, which can be cancelled there.
-            _account = new WindowsAccount(package, packageList, options.Credential!);
+            _account = new WindowsAccount(package, packageList, options.Credential!, kdcProxy);
         }
     }
 

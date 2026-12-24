@@ -46,9 +46,13 @@ internal static unsafe class SspiCalls
     private const uint AuthIdentityVersion = 0x200;
     private const uint AuthIdentityUnicode = 2;
     private const uint NativeDataRepresentation = 0x10;
+    private const uint KdcProxyAttribute = 3;
     private const uint KdcUrlAttribute = 501;
     private const uint KerberosServiceKeyAttribute = 502;
     private const uint NtlmNamesAttribute = 503;
+
+    /// <summary><c>KDC_PROXY_SETTINGS_FLAGS_FORCEPROXY</c>. Without it, Windows only does what it would do otherwise.</summary>
+    private const uint ForceKdcProxy = 1;
     private const uint SizesAttribute = 0;
     private const uint SessionKeyAttribute = 9;
     private const uint NegotiationInfoAttribute = 12;
@@ -182,6 +186,34 @@ internal static unsafe class SspiCalls
         }
     }
 
+    /// <summary>
+    /// Windows asks this KDC proxy, named <c>host:port:path</c>, for the tickets of the credentials, and no KDC itself.
+    /// </summary>
+    internal static void SetKdcProxy(SafeCredentialsHandle credentials, string proxy)
+    {
+        // The name follows the structure.
+        var length = checked((ushort)(proxy.Length * sizeof(char)));
+        var buffer = new byte[sizeof(KdcProxySettings) + length];
+        proxy.CopyTo(MemoryMarshal.Cast<byte, char>(buffer.AsSpan(sizeof(KdcProxySettings))));
+        MemoryMarshal.Write(
+            buffer,
+            new KdcProxySettings
+            {
+                Version = 1,
+                Flags = ForceKdcProxy,
+                ProxyOffset = (ushort)sizeof(KdcProxySettings),
+                ProxyLength = length,
+            });
+        using var lease = credentials.Use();
+        fixed (byte* pointer = buffer)
+        {
+            Check(
+                "SetCredentialsAttributes",
+                credentials.Library.SetCredentialsAttributes(
+                    lease.Pointer, KdcProxyAttribute, pointer, (uint)buffer.Length));
+        }
+    }
+
     private static SecurityContextException NoCurrentUser(string reason) => new(
         SecurityError.LogonDenied,
         $"the current user has no credentials to use: {reason} (0x{SspiStatus.NoCredentials:X8})",
@@ -189,7 +221,7 @@ internal static unsafe class SspiCalls
 
     /// <summary>The credentials that Windows keeps for the user of this thread.</summary>
     [SupportedOSPlatform("windows")]
-    internal static SafeCredentialsHandle AcquireCurrentUser(string package, string? packageList)
+    internal static SafeCredentialsHandle AcquireCurrentUser(string package, string? packageList, string? kdcProxy)
     {
         using (var user = WindowsIdentity.GetCurrent(TokenAccessLevels.Query))
         {
@@ -226,6 +258,11 @@ internal static unsafe class SspiCalls
                 }
 
                 Check("AcquireCredentialsHandle", status);
+            }
+
+            if (kdcProxy is not null)
+            {
+                SetKdcProxy(handle, kdcProxy);
             }
 
             return handle;
@@ -598,6 +635,17 @@ internal static unsafe class SspiCalls
         internal uint Flags;
         internal char* PackageList;
         internal uint PackageListLength;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KdcProxySettings
+    {
+        internal uint Version;
+        internal uint Flags;
+        internal ushort ProxyOffset;
+        internal ushort ProxyLength;
+        internal ushort ClientCertificateOffset;
+        internal ushort ClientCertificateLength;
     }
 
     [StructLayout(LayoutKind.Sequential)]

@@ -1,7 +1,11 @@
 using System.Buffers.Binary;
+using System.ComponentModel;
 using System.Net;
 using System.Net.Security;
+using System.Net.Sockets;
 using System.Runtime.Versioning;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
 using System.Text;
 using Devolutions.IronMeta.Core;
@@ -18,6 +22,7 @@ public sealed class SystemBackendTests
     private static readonly NetworkCredential s_alice = new("alice", "Correct horse 9 battery é", "EXAMPLE");
     private static readonly NetworkCredential s_bob = new("bob", "Another horse 7 staple", "EXAMPLE");
     private static readonly Uri s_kdc = new("tcp://kdc.example.com:88");
+    private static readonly Uri s_kdcProxy = new("https://gateway.example.com/KdcProxy");
 
     [SkippableTheory]
     [InlineData(SecurityPackage.Ntlm, false)]
@@ -494,6 +499,9 @@ public sealed class SystemBackendTests
     [Fact]
     public void WhatALibraryCannotDoIsAnError()
     {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var certificate = new CertificateRequest("CN=authority", key, HashAlgorithmName.SHA256)
+            .CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
         Fails<NotSupportedException>(Options(null, backend: SecurityBackend.Portable), "current user");
         Fails<NotSupportedException>(Options(s_alice, backend: SecurityBackend.Portable, delegates: true), "delegate");
         Fails<NotSupportedException>(Options(s_alice, backend: SecurityBackend.Auto, delegates: true), "delegate");
@@ -515,6 +523,10 @@ public sealed class SystemBackendTests
         {
             Fails<NotSupportedException>(Options(s_alice, kdcUrl: s_kdc), "KDC");
             Fails<NotSupportedException>(Options(null, kdcUrl: s_kdc), "KDC");
+            Fails<NotSupportedException>(Options(null, kdcUrl: new Uri("http://gateway.example.com/KdcProxy")), "https");
+            Fails<NotSupportedException>(Options(null, kdcUrl: new Uri("/KdcProxy", UriKind.Relative)), "https");
+            Fails<NotSupportedException>(Options(null, kdcUrl: s_kdcProxy, authorities: [certificate]), "authorities");
+            Fails<NotSupportedException>(Options(s_alice, kdcUrl: s_kdcProxy, authorities: [certificate]), "authorities");
         }
 
         static void Fails<T>(ClientSecurityOptions options, string text)
@@ -547,10 +559,126 @@ public sealed class SystemBackendTests
         Assert.Equal(SecurityBackend.System, current.For(plain).Backend);
         Assert.Equal(SecurityBackend.Portable, current.For(credential).ResolveBackend());
 
-        // Nobody else can authenticate the current user.
+        // Nobody else can authenticate the current user, for whom Windows takes a KDC proxy.
         Assert.True(current.For(kdc).UseCurrentUser);
+        if (OperatingSystem.IsWindows())
+        {
+            var proxy = current.For(new ConnectedStream(Stream.Null) { KdcUrl = s_kdcProxy });
+            Assert.Equal((SecurityBackend.System, s_kdcProxy), (proxy.ResolveBackend(), proxy.KdcUrl));
+        }
+
         var error = Record.Exception(() => current.For(kdc).ResolveBackend());
         Assert.IsType(OperatingSystem.IsWindows() ? typeof(NotSupportedException) : typeof(PlatformNotSupportedException), error);
+    }
+
+    [Theory]
+    [InlineData("https://gateway.example.com/KdcProxy", "gateway.example.com:443:KdcProxy")]
+    [InlineData("https://Gateway.example.com:7171/jet/KdcProxy/a.b-c_d", "gateway.example.com:7171:jet/KdcProxy/a.b-c_d")]
+    [InlineData("https://192.0.2.1/KdcProxy/", "192.0.2.1:443:KdcProxy/")]
+    public void WindowsKnowsAKdcProxyByAName(string url, string name) =>
+        Assert.Equal(name, WindowsKdcProxy.NameOf(new Uri(url)));
+
+    [SkippableTheory]
+    [InlineData("https://gateway.example.com", true)]
+    [InlineData("https://gateway.example.com/", true)]
+    [InlineData("https://gateway.example.com/KdcProxy?token=1", false)]
+    [InlineData("https://user@gateway.example.com/KdcProxy", false)]
+    [InlineData("https://[2001:db8::1]/KdcProxy", false)]
+    public void WhatTheNameOfAKdcProxyCannotSayIsAnError(string url, bool isArgument)
+    {
+        SkipElsewhere();
+        foreach (var account in new[] { s_alice, null })
+        {
+            var error = Record.Exception(() => SecurityContext.CreateClient(Options(account, kdcUrl: new Uri(url))));
+            Assert.IsType(isArgument ? typeof(ArgumentException) : typeof(NotSupportedException), error);
+
+            // It has no use for one.
+            SecurityContext.CreateClient(Options(account, SecurityPackage.Ntlm, kdcUrl: new Uri(url))).Dispose();
+        }
+    }
+
+    [SkippableFact]
+    public async Task WindowsAsksTheKdcProxyForAnAccount()
+    {
+        SkipElsewhere();
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var proxy = FirstByteAsync(listener, limit.Token);
+
+        // A realm that nobody asked for yet, as Windows remembers what became of it.
+        var realm = $"R{Guid.NewGuid():N}.EXAMPLE.COM";
+        using var context = SecurityContext.CreateClient(Options(
+            new NetworkCredential("alice", "Correct horse 9", realm),
+            SecurityPackage.Kerberos,
+            kdcUrl: new Uri($"https://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}/KdcProxy")));
+        await Assert.ThrowsAsync<SecurityContextException>(async () => await context.StepAsync(default, limit.Token));
+
+        const byte tlsHandshake = 22;
+        Assert.Equal(tlsHandshake, await proxy);
+
+        static async Task<byte> FirstByteAsync(TcpListener listener, CancellationToken cancellationToken)
+        {
+            using var client = await listener.AcceptTcpClientAsync(cancellationToken);
+            var first = new byte[1];
+            await client.GetStream().ReadExactlyAsync(first, cancellationToken);
+
+            // Windows tries again.
+            listener.Stop();
+            return first[0];
+        }
+    }
+
+    /// <summary>
+    /// Through the KDC proxy at <c>IRONMETA_TEST_KDC_PROXY</c>, whose certificate this machine trusts. The current user is the
+    /// live account, which this machine or its domain has to know: see <see cref="ClientSecurityOptions.KdcUrl"/>.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Negotiate, false)]
+    [InlineData(SecurityPackage.Kerberos, false)]
+    [InlineData(SecurityPackage.Negotiate, true)]
+    [InlineData(SecurityPackage.Kerberos, true)]
+    public async Task ReachesTheKdcThroughAProxy(SecurityPackage package, bool isCurrentUser)
+    {
+        var live = LiveServer.Get();
+        var options = Options(
+            isCurrentUser ? null : CurrentUserTests.Account(live),
+            package,
+            target: $"ldap/{live.Host}",
+            kdcUrl: new Uri(LiveServer.Variable("IRONMETA_TEST_KDC_PROXY")));
+        if (!OperatingSystem.IsWindows())
+        {
+            throw WindowsOnly();
+        }
+
+        using var context = isCurrentUser ? CreateAs(live.Credential, options) : SecurityContext.CreateClient(options);
+        using var ldap = await LiveLdap.ConnectAsync(live.Host);
+        if (package == SecurityPackage.Kerberos)
+        {
+            await ldap.BindGssApiAsync(context);
+        }
+        else
+        {
+            Assert.Equal(0, await ldap.BindAsync(context));
+        }
+
+        Assert.Equal("Kerberos", context.PackageName);
+        Assert.EndsWith(
+            $@"\{live.Credential.UserName}", await ldap.WhoAmIAsync(context), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static ISecurityContext CreateAs(NetworkCredential account, ClientSecurityOptions options)
+    {
+        try
+        {
+            using var token = WindowsUser.LogOnHere(account);
+            return WindowsIdentity.RunImpersonated(token, () => SecurityContext.CreateClient(options));
+        }
+        catch (Win32Exception e)
+        {
+            throw new SkipException($"the live account cannot log on to this machine: {e.Message}");
+        }
     }
 
     [SkippableTheory]
@@ -630,6 +758,7 @@ public sealed class SystemBackendTests
         string target = Target,
         byte[]? binding = null,
         Uri? kdcUrl = null,
+        X509Certificate2Collection? authorities = null,
         bool dceStyle = false,
         bool delegates = false) =>
         new()
@@ -641,6 +770,7 @@ public sealed class SystemBackendTests
             Delegate = delegates,
             TargetName = target,
             KdcUrl = kdcUrl,
+            KdcCertificateAuthorities = authorities,
             ChannelBinding = binding,
             DceStyle = dceStyle,
         };

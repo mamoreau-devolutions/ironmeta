@@ -71,6 +71,26 @@ public class ConnectionOptionsTests
         Assert.Equal(expected, shared.For(connection).Backend);
     }
 
+    /// <summary>That of a proxy, for the current user as for an account.</summary>
+    [SkippableFact]
+    public void TheLibraryOfWindowsTakesAKdcProxy()
+    {
+        Skip.IfNot(OperatingSystem.IsWindows());
+        var proxy = new Uri("https://gateway.example.com/KdcProxy");
+        var account = new RpcConnectionOptions
+        {
+            Credential = EchoService.Alice,
+            Backend = SecurityBackend.System,
+            KdcUrl = proxy,
+        };
+        var currentUser = new RpcConnectionOptions { UseCurrentUser = true }
+            .For(new ConnectedStream(Stream.Null) { KdcUrl = proxy });
+        foreach (var options in new[] { account, currentUser, currentUser.WithCapturedUser() })
+        {
+            Assert.NotNull(options.CreateBinder("server", EchoService.First));
+        }
+    }
+
     /// <summary>The library of Windows takes no KDC, and other systems do not have it.</summary>
     [Fact]
     public void WhatTheLibraryCannotDoIsAnError()
@@ -79,7 +99,7 @@ public class ConnectionOptionsTests
         {
             Credential = EchoService.Alice,
             Backend = SecurityBackend.System,
-            KdcUrl = Kdc,
+            KdcUrl = new Uri("tcp://kdc.example.com:88"),
         };
         var error = Record.Exception(() => options.CreateBinder("server", EchoService.First));
         Assert.IsType(

@@ -155,7 +155,7 @@ internal abstract unsafe class SspiLibrary
 
         internal override uint SetCredentialsAttributes(
             SecHandle* credentials, uint attribute, void* buffer, uint length) =>
-            throw new NotSupportedException("Windows finds the KDC itself");
+            Secur32.SetCredentialsAttributesW(credentials, attribute, buffer, length);
 
         internal override uint FreeCredentials(SecHandle* credentials) =>
             IsSet(credentials) ? Secur32.FreeCredentialsHandle(credentials) : SspiStatus.Ok;
@@ -240,6 +240,11 @@ internal static unsafe partial class Secur32
         void* getKeyArgument,
         SecHandle* credentials,
         long* expiry);
+
+    [LibraryImport(Library)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial uint SetCredentialsAttributesW(
+        SecHandle* credentials, uint attribute, void* buffer, uint length);
 
     [LibraryImport(Library)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

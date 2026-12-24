@@ -54,11 +54,12 @@ Clients that use Windows authentication (NTLM, Kerberos, SPNEGO) choose the libr
 | --- | --- | --- |
 | `Auto` (default) | Windows for `UseCurrentUser`, otherwise portable | |
 | `Portable` | that of the factory: sspi-rs, or IronSspi in C# | an account with its password, on every platform; a KDC URL or a KDC proxy |
-| `System` | `secur32.dll`, on Windows only | the current user, or an account with its password; delegation |
+| `System` | `secur32.dll`, on Windows only | the current user, or an account with its password; delegation; a KDC proxy |
 
-Windows finds the KDC itself, and follows the policies of the machine. What the chosen library cannot do is an error, never
-a silent change to the other. A credential or a KDC URL that a connector gives for a connection, as for Devolutions
-Gateway, always uses the portable one. Servers always do too.
+Windows finds the KDC itself, or takes the `https://` URL of a KDC proxy whose certificate the machine trusts, and follows the
+policies of the machine. What the chosen library cannot do is an error, never a silent change to the other. A credential or a
+KDC URL that a connector gives for a connection, as for Devolutions Gateway, always uses the portable one, except a KDC proxy
+for the current user. Servers always use the portable one too.
 
 ## Certificates of TLS servers on Windows
 

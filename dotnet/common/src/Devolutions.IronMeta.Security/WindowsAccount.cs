@@ -23,12 +23,13 @@ internal sealed class WindowsAccount : IDisposable
     private Shared? _shared;
     private bool _disposed;
 
-    internal WindowsAccount(string package, string? packageList, NetworkCredential credential)
+    /// <param name="kdcProxy">Its name for Windows, or null: see <see cref="WindowsKdcProxy"/>.</param>
+    internal WindowsAccount(string package, string? packageList, NetworkCredential credential, string? kdcProxy = null)
     {
         _password = credential.Password;
         _packageList = packageList;
         var mac = HMACSHA256.HashData(s_macKey, MemoryMarshal.AsBytes(_password.AsSpan()));
-        _key = new Key(package, AccountName.Of(credential), Convert.ToHexString(mac));
+        _key = new Key(package, AccountName.Of(credential), Convert.ToHexString(mac), kdcProxy);
     }
 
     /// <summary>After <see cref="EnterFirstStepAsync"/>.</summary>
@@ -126,6 +127,19 @@ internal sealed class WindowsAccount : IDisposable
         using var process = ProcessUser.Enter();
         var handle = SspiCalls.AcquireCredentials(
             SspiLibrary.Windows, _key.Package, _key.Name.User, _key.Name.Domain, _password!, _packageList, null);
+        try
+        {
+            if (_key.KdcProxy is not null)
+            {
+                SspiCalls.SetKdcProxy(handle, _key.KdcProxy);
+            }
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
+
         lock (s_handles)
         {
             if (!_disposed)
@@ -141,7 +155,7 @@ internal sealed class WindowsAccount : IDisposable
     }
 
     /// <param name="PasswordMac">With a key of this process, so that the password is not kept.</param>
-    private readonly record struct Key(string Package, AccountName Name, string PasswordMac);
+    private readonly record struct Key(string Package, AccountName Name, string PasswordMac, string? KdcProxy);
 
     private sealed class Shared(SafeCredentialsHandle handle)
     {

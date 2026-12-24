@@ -64,6 +64,14 @@ internal static class WindowsUser
         }
     }
 
+    /// <summary>Logs on as an account that this machine or its domain knows, who is another user than that of the process.</summary>
+    public static SafeAccessTokenHandle LogOnHere(NetworkCredential account)
+    {
+        const int networkClearText = 8;
+        Check(LogonUserW(account.UserName, account.Domain, account.Password, networkClearText, 0, out var token));
+        return token;
+    }
+
     /// <summary>Opens sessions before the tests start. A test that needs one that cannot be opened tells why.</summary>
     public static void Prepare(params ReadOnlySpan<(NetworkCredential Account, int Number)> sessions)
     {

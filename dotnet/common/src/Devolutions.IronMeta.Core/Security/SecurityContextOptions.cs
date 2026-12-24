@@ -28,8 +28,8 @@ public enum SecurityBackend
     Portable,
 
     /// <summary>
-    /// SSPI of Windows itself (<c>secur32.dll</c>), for the current user or for an account with its password. It finds the KDC
-    /// and follows the policies of the machine. Other systems do not have it.
+    /// SSPI of Windows itself (<c>secur32.dll</c>), for the current user or for an account with its password. It finds the KDC,
+    /// or takes a KDC proxy, and follows the policies of the machine. Other systems do not have it.
     /// </summary>
     System,
 }
@@ -57,9 +57,8 @@ public sealed class ClientSecurityOptions
     /// an empty user name is an error, so that a blank form never signs in as the service's own account.
     /// </summary>
     /// <remarks>
-    /// Windows does it with its own security packages, and finds the KDC itself: it takes a KDC proxy for this user from the
-    /// policy of the machine only, so <see cref="KdcUrl"/> must be null. Elsewhere, creating the context throws
-    /// <see cref="PlatformNotSupportedException"/>.
+    /// Windows does it with its own security packages. It finds the KDC itself, or asks the KDC proxy of <see cref="KdcUrl"/>.
+    /// Elsewhere, creating the context throws <see cref="PlatformNotSupportedException"/>.
     /// <para>
     /// A context keeps its user: its steps may run on any thread. Another context takes the user of its own thread, and an
     /// impersonation does not reach a timer, a callback or a loop that started before it. A client that authenticates again
@@ -89,9 +88,17 @@ public sealed class ClientSecurityOptions
 
     /// <summary>
     /// The KDC (<c>tcp://</c>), or the <c>https://</c> URL of a KDC proxy (MS-KKDCP), whose certificate the system or
-    /// <see cref="KdcCertificateAuthorities"/> must trust. Null to find the KDC through DNS. Not for
-    /// <see cref="UseCurrentUser"/> nor <see cref="SecurityBackend.System"/>: Windows finds the KDC itself.
+    /// <see cref="KdcCertificateAuthorities"/> must trust. Null to find the KDC through DNS. With
+    /// <see cref="UseCurrentUser"/> or <see cref="SecurityBackend.System"/>, Windows finds the KDC itself, or takes a KDC proxy:
+    /// only the <c>https://</c> URL of one then, whose certificate the machine trusts.
     /// </summary>
+    /// <remarks>
+    /// Windows has some limits of its own with a KDC proxy. The URL has a path, and neither a query nor an IPv6 address. Windows
+    /// remembers for a while, and for the whole machine, which proxy it reached a realm through, and asks that one instead of
+    /// another given meanwhile. It does not use the proxy for a user of a logon that only counts on the network, such as that
+    /// of <c>runas /netonly</c>: <see cref="SecurityPackage.Kerberos"/> fails then, and
+    /// <see cref="SecurityPackage.Negotiate"/> takes NTLM, as it does when the proxy does not answer.
+    /// </remarks>
     public Uri? KdcUrl { get; init; }
 
     /// <summary>
@@ -135,7 +142,7 @@ public sealed class ClientSecurityOptions
     /// <exception cref="PlatformNotSupportedException">This takes Windows, which this is not.</exception>
     /// <exception cref="NotSupportedException">
     /// The library cannot do what the options ask for: the current user or <see cref="Delegate"/> for the portable one, a
-    /// <see cref="KdcUrl"/> for that of Windows.
+    /// <see cref="KdcUrl"/> that is not of a KDC proxy, or <see cref="KdcCertificateAuthorities"/> for one, for that of Windows.
     /// </exception>
     public SecurityBackend ResolveBackend()
     {
@@ -179,9 +186,21 @@ public sealed class ClientSecurityOptions
                 UseCurrentUser ? "only Windows can authenticate as its current user" : "only Windows has its SSPI");
         }
 
-        return KdcUrl is null
+        if (KdcUrl is null)
+        {
+            return SecurityBackend.System;
+        }
+
+        if (!(KdcUrl.IsAbsoluteUri && KdcUrl.Scheme == "https"))
+        {
+            throw new NotSupportedException(
+                "the SSPI of Windows finds the KDC itself: do not give its URL, except the https:// one of a KDC proxy");
+        }
+
+        return KdcCertificateAuthorities is not { Count: > 0 }
             ? SecurityBackend.System
-            : throw new NotSupportedException("the SSPI of Windows finds the KDC itself: do not give its URL");
+            : throw new NotSupportedException(
+                "the SSPI of Windows only takes a KDC proxy whose certificate the machine trusts, and no other authorities");
     }
 
     /// <summary>
@@ -189,7 +208,7 @@ public sealed class ClientSecurityOptions
     /// <see cref="ConnectedStream.KdcUrl"/> that its connector gave, each if it did. A credential also replaces
     /// <see cref="UseCurrentUser"/>. What was given is for <see cref="SecurityBackend.Portable"/>, whatever the
     /// <see cref="Backend"/>, and without <see cref="Delegate"/>. A URL alone does not change the current user, whom only
-    /// Windows can authenticate: together they are an error when the context is created.
+    /// Windows can authenticate: it must be that of a KDC proxy then, as <see cref="KdcUrl"/> says.
     /// </summary>
     public ClientSecurityOptions For(ConnectedStream connection)
     {

@@ -32,9 +32,9 @@ public sealed record RpcConnectionOptions
 
     /// <summary>
     /// The security library, also for the SMB session of a named pipe. By default, that of Windows for the current user, and
-    /// the portable one for an account. What the chosen one cannot do, such as <see cref="KdcUrl"/> for that of Windows, is an
-    /// error when a connection authenticates. A credential or a KDC that comes with a connection is for the portable one: see
-    /// <see cref="For"/>. Without effect with <see cref="SecurityContextFactory"/>.
+    /// the portable one for an account. What the chosen one cannot do, such as a KDC for that of Windows, which only takes a
+    /// KDC proxy, is an error when a connection authenticates. A credential or a KDC that comes with a connection is for the
+    /// portable one: see <see cref="For"/>. Without effect with <see cref="SecurityContextFactory"/>.
     /// </summary>
     public SecurityBackend Backend { get; init; }
 

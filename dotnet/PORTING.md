@@ -60,9 +60,10 @@ file and class after its Rust module (`login7.rs` becomes `Login7.cs`).
   `Portable` (`sspi-rs` as text) is the library of the factory, `System` (`system`) is that of Windows, also for an account
   with its password, and `Auto` (`auto`, the default) is Windows for the current user and portable for an account. Each
   client has this option next to its credential, and hands it on wherever it copies the security options. An
-  `ISecurityContextFactory` asks `ResolveBackend()` first: what a library cannot do (a KDC URL for Windows, the current user
-  for the portable one, Windows elsewhere) is an error, and never makes the other one take over. What a connector gives is
-  for the portable one: `For(connection)` sees to it.
+  `ISecurityContextFactory` asks `ResolveBackend()` first: what a library cannot do (the URL of a KDC for Windows,
+  which takes only that of a KDC proxy, the current user for the portable one, Windows elsewhere) is an error, and never makes
+  the other one take over. What a connector gives is for the portable one, except a KDC proxy for the current user:
+  `For(connection)` sees to it.
 - **.NET idioms at the edge.** Offer the shape callers expect (`DbConnection`, `Stream`, `IAsyncEnumerable`), and keep the
   Rust structure inside.
 - **Trimming and AOT safe.** No reflection-based serialization, no `dynamic`, no `Reflection.Emit`.
