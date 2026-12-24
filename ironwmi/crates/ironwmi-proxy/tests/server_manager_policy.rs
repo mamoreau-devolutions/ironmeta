@@ -312,6 +312,13 @@ async fn viewers_look_and_change_nothing() {
         if namespace == SMB {
             assert!(client.query("SELECT * FROM MSFT_SmbShare").await.is_ok());
             assert!(client.delete_row("MSFT_SmbShare.Name=\"a\"").await.is_err());
+            let name = [("Name", CimValue::String("a".to_owned()))];
+            let changed = client.update_row("MSFT_SmbShare.Name=\"a\"", &name).await;
+            assert!(
+                matches!(&changed, Err(Error::WsMan(ironwmi_tokio::wsman::Error::Fault(fault)))
+                if fault.reason == "alice may only read"),
+                "{changed:?}"
+            );
         }
         if namespace == FSRM {
             let name = [("Name", CimValue::String("a".to_owned()))];

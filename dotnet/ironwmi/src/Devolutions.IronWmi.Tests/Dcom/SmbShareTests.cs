@@ -107,6 +107,9 @@ public class SmbShareTests
         [
             new("Everyone", SmbShareRight.Read, false),
             new(@"CONTOSO\eve", SmbShareRight.Full, true),
+
+            // Without a right.
+            new(@"CONTOSO\old", SmbShareRight.Custom, false),
         ];
         Assert.Equal(access, await shares.GetAccessAsync(data));
         Assert.Equal(access, await shares.GrantAsync(data, Bob, SmbShareRight.Change));
@@ -127,6 +130,22 @@ public class SmbShareTests
             () => shares.CreateAsync(added with { Folder = @"D:\None" }));
         Assert.Equal(("CreateShare", 2u), (refused.Method, refused.Code));
 
+        // Of two scopes of a cluster: no telling which one it made.
+        foreach (var scope in new[] { "FS1", "FS2" })
+        {
+            _server.Add("MSFT_SmbShare", ("Name", "Both"), ("ScopeName", scope), ("Path", @"D:\Both"));
+        }
+
+        await Assert.ThrowsAsync<Devolutions.IronMeta.Core.WireFormatException>(() => shares.CreateAsync(new("Both", @"D:\Both")));
+
+        // The new one of three.
+        On("MSFT_SmbShare", "CreateShare", _ =>
+        {
+            _server.Add("MSFT_SmbShare", ("Name", "Both"), ("ScopeName", "FS3"), ("Path", @"D:\Both"));
+            return "";
+        });
+        Assert.Contains("FS3", (await shares.CreateAsync(new("Both", @"D:\Both"))).Path, StringComparison.Ordinal);
+
         await shares.ChangeAsync(
             data, new() { Description = "Files", UserLimit = 5, IsEncrypted = true, HidesUnreadable = true });
         await shares.ChangeAsync(data, new());
@@ -144,7 +163,7 @@ public class SmbShareTests
         await shares.CloseSessionAsync(session);
 
         await shares.RemoveAsync(data);
-        Assert.Single(await shares.GetSharesAsync());
+        Assert.Equal(4, (await shares.GetSharesAsync()).Count);
         await Assert.ThrowsAnyAsync<Exception>(() => shares.RemoveAsync(data));
         Assert.Equal(
             [
@@ -158,7 +177,7 @@ public class SmbShareTests
                 "ForceClose()",
                 "ForceClose()",
             ],
-            _server.Calls);
+            _server.Calls.Where(c => c != "CreateShare()" && !c.Contains("(Both,", StringComparison.Ordinal)));
     }
 
     private void AddShare(string name, string folder, string isSpecial) => _server.Add(
@@ -185,7 +204,13 @@ public class SmbShareTests
                 [("ReturnValue", Value.Text(call.Input.Text("Path") == @"D:\None" ? "2" : "0"))];
             if (className == "MSFT_SmbShare" && method != "CreateShare")
             {
-                output.Add(("Output", new Value.ArrayValue([Entry("Everyone", "2", "0"), Entry(@"CONTOSO\eve", "0", "1")])));
+                output.Add(("Output", new Value.ArrayValue(
+                [
+                    Entry("Everyone", "2", "0"),
+                    Entry(@"CONTOSO\eve", "0", "1"),
+                    new Value.InstanceValue(New(
+                        "MSFT_SmbShareAccessControlEntry", ("AccountName", @"CONTOSO\old"), ("AccessControlType", "0"))),
+                ])));
             }
 
             return output;

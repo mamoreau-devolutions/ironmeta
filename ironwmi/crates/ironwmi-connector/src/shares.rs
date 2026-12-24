@@ -104,7 +104,10 @@ impl ShareAccess {
         entries
             .map(|entry| Self {
                 account: entry.text("AccountName").to_owned(),
-                right: ShareRight::read(entry.number("AccessRight")),
+                right: match entry.get("AccessRight") {
+                    None | Some(CimValue::Null) => ShareRight::Custom,
+                    Some(_) => ShareRight::read(entry.number("AccessRight")),
+                },
                 is_denied: entry.number::<u32>("AccessControlType") == 1,
             })
             .collect()
@@ -254,12 +257,18 @@ impl<C: RowClient> Shares<C> {
                 arguments.push((name, strings(accounts)));
             }
         }
+        // A cluster can have shares of the same name.
+        let before = self.named(&share.name).await?;
         let output = self.client.call(SHARE_CLASS, METHOD, &arguments).await?;
         output.check(METHOD)?;
-        let created = self.named(&share.name).await?;
-        match created.into_iter().next() {
-            Some(created) => Ok(created),
-            None => fail(protocol("the server does not have the share that it created")),
+        let mut shares = self.named(&share.name).await?;
+        let is_new = |share: &Share| before.iter().all(|other| other.path != share.path);
+        if shares.len() > 1 {
+            shares.retain(is_new);
+        }
+        match <[Share; 1]>::try_from(shares) {
+            Ok([created]) => Ok(created),
+            Err(_) => fail(protocol("the server does not tell which share it created")),
         }
     }
 

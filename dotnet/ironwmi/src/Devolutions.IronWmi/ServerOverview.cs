@@ -97,7 +97,8 @@ public sealed record ServerOverview
                 service.GetString("DisplayName") ?? "",
                 service.GetString("State") ?? "",
                 service.GetValue<bool>("DelayedAutoStart") ?? false,
-                await HasKeyAsync($@"SYSTEM\CurrentControlSet\Services\{name}", "TriggerInfo").ConfigureAwait(false),
+                await HasKeyAsync($@"SYSTEM\CurrentControlSet\Services\{name}", "TriggerInfo", canBeDenied: true)
+                    .ConfigureAwait(false),
                 code == HasItsOwnCode ? service.GetValue<uint>("ServiceSpecificExitCode") ?? 0 : code));
         }
 
@@ -172,10 +173,19 @@ public sealed record ServerOverview
             ?? throw new WireFormatException("the server does not describe itself");
 
         // One that is not there has none.
-        async Task<bool> HasKeyAsync(string key, string name)
+        // Without the key when the user may not read it and that can be.
+        async Task<bool> HasKeyAsync(string key, string name, bool canBeDenied = false)
         {
-            var output = await RegistryAsync("EnumKey", ("hDefKey", LocalMachine), ("sSubKeyName", key))
-                .ConfigureAwait(false);
+            const string Method = "EnumKey";
+            const int AccessDenied = 5;
+            var output = await client.InvokeRowAsync(
+                "StdRegProv", Method, [("hDefKey", LocalMachine), ("sSubKeyName", key)], cancellationToken).ConfigureAwait(false);
+            if (canBeDenied && output.GetValue<long>("ReturnValue") == AccessDenied)
+            {
+                return false;
+            }
+
+            CheckRegistry(Method, output);
             return output.GetArray<string>("sNames").Contains(name, StringComparer.OrdinalIgnoreCase);
         }
 
@@ -186,14 +196,17 @@ public sealed record ServerOverview
         {
             var output = await client.InvokeRowAsync("StdRegProv", method, arguments, cancellationToken)
                 .ConfigureAwait(false);
+            CheckRegistry(method, output);
+            return output;
+        }
 
+        static void CheckRegistry(string method, WmiRow output)
+        {
             // 1: there is no such value; 2: no such key.
             if (output.GetValue<long>("ReturnValue") is not (1 or 2))
             {
                 WmiMethodException.CheckRow(method, output);
             }
-
-            return output;
         }
     }
 }

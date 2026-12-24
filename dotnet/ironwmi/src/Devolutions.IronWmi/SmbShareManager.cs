@@ -217,12 +217,20 @@ public sealed class SmbShareManager(IWmiRowClient client)
             ("NoAccess", share.NoAccess),
         ];
         arguments.AddRange(permissions.Where(p => p.Accounts.Count > 0).Select(p => (p.Name, (object?)p.Accounts.ToArray())));
+
+        // A cluster can have shares of the same name.
+        var before = (await GetSharesAsync(share.Name, cancellationToken).ConfigureAwait(false)).Select(s => s.Path).ToHashSet();
         var output = await client.InvokeRowAsync(ShareClass, Method, arguments, cancellationToken).ConfigureAwait(false);
         WmiMethodException.CheckRow(Method, output);
-        var created = await GetSharesAsync(share.Name, cancellationToken).ConfigureAwait(false);
-        return created.Count > 0
-            ? created[0]
-            : throw new WireFormatException("the server does not have the share that it created");
+        var shares = await GetSharesAsync(share.Name, cancellationToken).ConfigureAwait(false);
+        if (shares.Count > 1)
+        {
+            shares = [.. shares.Where(s => !before.Contains(s.Path))];
+        }
+
+        return shares is [var created]
+            ? created
+            : throw new WireFormatException("the server does not tell which share it created");
     }
 
     /// <summary>Changes a share. <see cref="GrantAsync"/> and the others are for who may use it.</summary>

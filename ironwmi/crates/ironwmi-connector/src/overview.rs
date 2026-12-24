@@ -126,7 +126,7 @@ impl ServerOverview {
                 display_name: service.text("DisplayName").to_owned(),
                 state: service.text("State").to_owned(),
                 is_delayed: service.get("DelayedAutoStart") == Some(&CimValue::Boolean(true)),
-                is_triggered: has_key(&mut client, &key, "TriggerInfo").await?,
+                is_triggered: is_triggered(&mut client, &key).await?,
                 exit_code,
                 name,
             });
@@ -220,6 +220,21 @@ async fn has_key<C: RowClient>(client: &mut C, key: &str, name: &str) -> Result<
     Ok(found)
 }
 
+/// Not known, and so not, of a service whose key the user may not read.
+async fn is_triggered<C: RowClient>(client: &mut C, key: &str) -> Result<bool, C::Error> {
+    const ACCESS_DENIED: i64 = 5;
+    let arguments = [
+        ("hDefKey", LOCAL_MACHINE),
+        ("sSubKeyName", CimValue::String(key.to_owned())),
+    ];
+    let output = client.call(REGISTRY, "EnumKey", &arguments).await?;
+    if output.return_value() == Some(ACCESS_DENIED) {
+        return Ok(false);
+    }
+    let output = found(output, "EnumKey")?;
+    Ok(strings(&output, "sNames").any(|key| key.eq_ignore_ascii_case("TriggerInfo")))
+}
+
 async fn value<C: RowClient>(client: &mut C, method: &str, key: &str, name: &str) -> Result<Row, C::Error> {
     let arguments = [
         ("hDefKey", LOCAL_MACHINE),
@@ -231,10 +246,14 @@ async fn value<C: RowClient>(client: &mut C, method: &str, key: &str, name: &str
 
 async fn registry<C: RowClient>(client: &mut C, method: &str, arguments: &[(&str, CimValue)]) -> Result<Row, C::Error> {
     let output = client.call(REGISTRY, method, arguments).await?;
+    Ok(found(output, method)?)
+}
+
+fn found(output: Row, method: &str) -> Result<Row, RowError> {
     match output.check(method) {
         // 1: there is no such value; 2: no such key.
         Ok(()) | Err(RowError::Method { code: 1 | 2, .. }) => Ok(output),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(error),
     }
 }
 

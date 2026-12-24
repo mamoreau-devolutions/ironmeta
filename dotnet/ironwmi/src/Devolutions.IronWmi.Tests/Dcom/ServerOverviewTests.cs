@@ -52,6 +52,7 @@ public class ServerOverviewTests
         AddService("Broken", "Stopped", "Auto", "false", "1066");
         AddService("Waits", "Stopped", "Auto", "false", "0");
         AddService("Updater", "Stopped", "Auto", "true", "0");
+        AddService("Guarded", "Stopped", "Auto", "true", "0");
         _server.AddClass(
             "Win32_QuickFixEngineering",
             ["*HotFixID:string", "Description:string", "InstalledOn:string", "InstalledBy:string"]);
@@ -94,7 +95,7 @@ public class ServerOverviewTests
         Assert.Equal([RestartReason.Components, RestartReason.NewName], overview.RestartReasons);
         Assert.Equal(2, overview.PendingFileChanges);
         Assert.Equal(
-            [("Broken", false, 7u, true), ("Waits", true, 0u, false), ("Updater", false, 0u, false)],
+            [("Broken", false, 7u, true), ("Waits", true, 0u, false), ("Updater", false, 0u, false), ("Guarded", false, 0u, false)],
             overview.StoppedServices.Select(s => (s.Name, s.IsTriggered, s.ExitCode, s.IsProblem)));
         Assert.Equal(new InstalledUpdate("KB5122871", "Security Update", "9/5/2026", ""), Assert.Single(overview.Updates));
     }
@@ -118,7 +119,8 @@ public class ServerOverviewTests
         call =>
         {
             Assert.Equal("2147483650", call.Input.Text("hDefKey"));
-            var value = read(call.Input.Text("sSubKeyName")!.Split('\\')[^1]);
-            return value is null ? [("ReturnValue", Value.Text("2"))] : [("ReturnValue", Value.Text("0")), (output, value)];
+            var key = call.Input.Text("sSubKeyName")!.Split('\\')[^1];
+            var value = read(key);
+            return value is null ? [("ReturnValue", Value.Text(key == "Guarded" ? "5" : "2"))] : [("ReturnValue", Value.Text("0")), (output, value)];
         });
 }

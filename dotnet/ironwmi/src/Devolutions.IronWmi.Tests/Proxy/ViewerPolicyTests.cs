@@ -206,6 +206,11 @@ public class ViewerPolicyTests
         var other = Calls.First(c => c.Namespace == ns).Class;
         Assert.Equal(0, await client.QueryRowsAsync($"SELECT * FROM {other}").CountAsync());
         await refusedAsync(() => client.DeleteRowAsync($"{other}.Name=\"a\""));
+        if (client is WinRmClient)
+        {
+            // Over DCOM, the client reads the object first, and there is none.
+            await refusedAsync(() => client.UpdateRowAsync($"{other}.Name=\"a\"", [("Name", "a")]));
+        }
     }
 
     private static Repository CreateServer()

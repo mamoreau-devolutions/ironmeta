@@ -174,7 +174,14 @@ fn smb(calls: &Calls) -> Repository {
                             .with("AccessControlType", text(kind));
                         Value::Instance(entry)
                     };
-                    let entries = vec![entry("Everyone", "2", "0"), entry("CONTOSO\\eve", "0", "1")];
+                    let unknown = Instance::new("MSFT_SmbShareAccessControlEntry", "")
+                        .with("AccountName", text("CONTOSO\\old"))
+                        .with("AccessControlType", text("0"));
+                    let entries = vec![
+                        entry("Everyone", "2", "0"),
+                        entry("CONTOSO\\eve", "0", "1"),
+                        Value::Instance(unknown),
+                    ];
                     output.push(("Output".to_owned(), Value::Array(entries)));
                 }
                 Ok(output)
@@ -213,6 +220,8 @@ async fn shares() {
         let access = [
             entry("Everyone", ShareRight::Read, false),
             entry("CONTOSO\\eve", ShareRight::Full, true),
+            // Without a right.
+            entry("CONTOSO\\old", ShareRight::Custom, false),
         ];
         assert_eq!(shares.access(data).await.expect("access"), access);
         let bob = ["CONTOSO\\bob".to_owned()];
@@ -240,6 +249,17 @@ async fn shares() {
             "{refused:?}"
         );
 
+        // Of two scopes of a cluster: no telling which one it made.
+        for scope in ["FS1", "FS2"] {
+            let share = share("Both", "D:\\Both").with("ScopeName", text(scope));
+            server.repository.lock().expect("lock").add(SMB, share);
+        }
+        new.name = "Both".to_owned();
+        new.folder = "D:\\Both".to_owned();
+        let either = shares.create(&new).await;
+        assert!(either.is_err(), "{either:?}");
+        calls.lock().expect("lock").pop();
+
         let changes = ShareChanges {
             description: Some("Files".to_owned()),
             user_limit: Some(5),
@@ -264,7 +284,7 @@ async fn shares() {
         shares.close_session(&session).await.expect("close the session");
 
         shares.remove(data).await.expect("remove");
-        assert_eq!(shares.list().await.expect("shares").len(), 1);
+        assert_eq!(shares.list().await.expect("shares").len(), 3);
         shares.remove(data).await.expect_err("it is gone");
         assert_eq!(
             *calls.lock().expect("lock"),
@@ -281,7 +301,7 @@ async fn shares() {
             ]
         );
         let repository = server.repository.lock().expect("lock");
-        assert_eq!(repository.instances(SMB, "MSFT_SmbShare").count(), 1);
+        assert_eq!(repository.instances(SMB, "MSFT_SmbShare").count(), 3);
     }
 }
 
@@ -345,6 +365,7 @@ fn overview() -> Repository {
         ("Broken", "Stopped", "Auto", "false", "1066"),
         ("Waits", "Stopped", "Auto", "false", "0"),
         ("Updater", "Stopped", "Auto", "true", "0"),
+        ("Guarded", "Stopped", "Auto", "true", "0"),
     ] {
         repository.add(
             CIMV2,
@@ -401,7 +422,11 @@ fn overview() -> Repository {
                     }
                     _ => ("sNames", None),
                 };
-                let result = text(if found.is_some() { "0" } else { "2" });
+                let result = text(match found {
+                    Some(_) => "0",
+                    None if key.ends_with("\\Guarded") => "5",
+                    None => "2",
+                });
                 let mut output = vec![("ReturnValue".to_owned(), result)];
                 output.extend(found.map(|value| (name.to_owned(), value)));
                 Ok(output)
@@ -444,7 +469,8 @@ async fn overview_of_a_server() {
             [
                 ("Broken", false, 7, true),
                 ("Waits", true, 0, false),
-                ("Updater", false, 0, false)
+                ("Updater", false, 0, false),
+                ("Guarded", false, 0, false)
             ]
         );
         assert_eq!(overview.updates.len(), 1);
