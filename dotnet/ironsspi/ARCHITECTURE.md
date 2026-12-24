@@ -196,6 +196,7 @@ variables of the process tell it about the card, for all its logons, so the test
 `LivePkinitTests` needs a certificate for a user of the domain (`IRONMETA_TEST_CERTIFICATE`).
 
 `CredSsp/` has both sides of CredSSP over TLS in memory (`TlsPair`), then peers that cheat, with an authentication that protects
-nothing. The clients of sspi-rs and of Windows, which have the TLS session in their own package, log on to our server through
+nothing. `CredSspTlsTests` shows what the client takes from .NET's TLS, with a server that signs the handshake with any key and
+sends what it is told to (`ScriptedTlsServer`). The clients of sspi-rs and of Windows, which have the TLS session in their own package, log on to our server through
 `SspiPeer`. Our client logs on to the server of sspi-rs in the test server of `ironwmi` (`IRONWMI_TEST_RUST_SERVER` names the
 program), and to Remote Desktop of the Windows machine that `IRONMETA_TEST_RDP` names, with the account of `LiveServer`.
