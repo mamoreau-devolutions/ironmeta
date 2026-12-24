@@ -347,6 +347,23 @@ public sealed class TerminateProtocolTests : IAsyncLifetime
         var own = await ConnectTreeAsync(client);
         await client.SendEncryptedAsync(On(client, own, Read(opened.FileId, 0)));
         Assert.Equal([NtStatus.FileClosed], Statuses(await FinalsAsync(client, 1)));
+
+        // Nor the key of a file that the server would copy from: only what the session asked for.
+        await client.SendEncryptedAsync(On(client, own, PolicyTests.Open(@"docs\real.txt")));
+        opened = Assert.IsType<CreateResponse>((await FinalsAsync(client, 1))[0].Body);
+        foreach (var length in new[] { 56, 10 })
+        {
+            await client.SendEncryptedAsync(On(client, own, new IoctlRequest
+            {
+                ControlCode = ControlCode.SrvCopyChunk,
+                FileId = opened.FileId,
+                Input = new byte[length],
+                MaxOutputResponse = 12,
+                Flags = IoctlFlags.IsFsctl,
+            }));
+            Assert.Equal([NtStatus.ObjectNameNotFound], Statuses(await FinalsAsync(client, 1)));
+        }
+
         await FinishAsync(client);
     }
 

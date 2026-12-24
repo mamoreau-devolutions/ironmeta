@@ -246,6 +246,67 @@ public class LiveTests
             Assert.Equal("kept"u8.ToArray(), await tree.ReadAllBytesAsync($"{directory}/b.txt"));
         });
 
+    /// <summary>
+    /// What a file manager does: uploads that nobody else opens meanwhile, conflicts, downloads, files replaced by a
+    /// rename while others watch, and directories deleted with their content.
+    /// </summary>
+    [SkippableFact]
+    public async Task ManagesFiles() => await WithDirectoryAsync(
+        o => o,
+        async (tree, directory) =>
+        {
+            await using var other = await ConnectAsync(o => o);
+            var data = TestData.Pattern(20_000_003, 6);
+            var path = $"{directory}/sub/a.bin";
+            await tree.CreateDirectoryAsync($"{directory}/sub");
+            await tree.CreateDirectoryAsync($"{directory}/sub/deep");
+            await using var watcher = await other.WatchAsync(directory, CompletionFilter.FileName, recursive: true);
+            foreach (var mode in new[] { FileMode.CreateNew, FileMode.Create })
+            {
+                await using var file = await tree.OpenAsync(
+                    path, SmbOpenOptions.Create(mode, FileAccess.Write, FileShare.None));
+                await FailsAsync(NtStatus.SharingViolation, () => other.ReadAllBytesAsync(path));
+                var seen = new List<long>();
+                await file.CopyFromAsync(new MemoryStream(data), progress: new CopyTests.Reporter(seen.Add));
+                Assert.Equal(data.Length, seen[^1]);
+            }
+
+            Assert.Contains((await watcher.ReadAsync().WaitAsync(TestServer.Patience)).Changes, change =>
+                change is { Action: FileAction.Added, FileName: @"sub\a.bin" });
+            await FailsAsync(
+                NtStatus.ObjectNameCollision,
+                () => tree.OpenStreamAsync(path, FileMode.CreateNew, FileAccess.Write, FileShare.None));
+
+            // Others read it too, and nobody writes.
+            await using (var stream = await tree.OpenStreamAsync(path, FileMode.Open, FileAccess.Read))
+            {
+                await FailsAsync(
+                    NtStatus.SharingViolation,
+                    () => other.OpenStreamAsync(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite));
+                await using var reader = await other.OpenStreamAsync(path, FileMode.Open, FileAccess.Read);
+                using var copy = new MemoryStream();
+                await reader.CopyToAsync(copy);
+                Same(data, copy.ToArray());
+            }
+
+            await using (var stream = await tree.OpenStreamAsync(
+                $"{path}.new", FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                await stream.WriteAsync("saved"u8.ToArray());
+            }
+
+            await FailsAsync(NtStatus.ObjectNameCollision, () => tree.RenameAsync($"{path}.new", path));
+            await tree.RenameAsync($"{path}.new", path, replaceIfExists: true);
+            Assert.Equal("saved"u8.ToArray(), await other.ReadAllBytesAsync(path));
+            while (!(await watcher.ReadAsync().WaitAsync(TestServer.Patience)).Changes.Any(change =>
+                change is { Action: FileAction.RenamedNewName, FileName: @"sub\a.bin" }))
+            {
+            }
+
+            await FileExplorerTests.DeleteAsync(tree, $"{directory}/sub");
+            Assert.False(await tree.ExistsAsync($"{directory}/sub"));
+        });
+
     /// <summary>What is renamed or deleted is the junction, not the directory it leads to.</summary>
     [SkippableFact]
     public async Task Junctions()
@@ -280,8 +341,13 @@ public class LiveTests
                     Assert.True((Assert.Single(entry).FileAttributes & FileAttributes.ReparsePoint) != 0);
                     await tree.RenameAsync($"{directory}/link", $"{directory}/moved");
                     Assert.True(await tree.ExistsAsync($"{directory}/target"));
-                    await tree.DeleteDirectoryAsync($"{directory}/moved");
-                    Assert.True(await tree.ExistsAsync($"{directory}/target"));
+                    await tree.WriteAllBytesAsync($"{directory}/target/kept.txt", "kept"u8.ToArray());
+                    await tree.CreateDirectoryAsync($"{directory}/tree");
+                    await tree.RenameAsync($"{directory}/moved", $"{directory}/tree/moved");
+                    Assert.True(await tree.ExistsAsync($"{directory}/tree/moved/kept.txt"));
+                    await FileExplorerTests.DeleteAsync(tree, $"{directory}/tree");
+                    Assert.True(await tree.ExistsAsync($"{directory}/target/kept.txt"));
+                    await tree.DeleteFileAsync($"{directory}/target/kept.txt");
                 }
                 finally
                 {
@@ -664,6 +730,24 @@ public class LiveTests
                 Assert.Equal("relayed"u8.ToArray(), await tree.ReadAllBytesAsync(path));
                 await FailsAsync(NtStatus.AccessDenied, () => tree.WriteAllBytesAsync(path, "denied"u8.ToArray()));
                 Same(large, await tree.ReadAllBytesAsync($"{path}.large"));
+                await FailsAsync(NtStatus.AccessDenied, () => tree.CopyFileAsync(path, $"{path}.copy"));
+                await session.LogoffAsync();
+                await LeavesAsync(inbound, proxy);
+            }
+
+            await using (var proxy = new OneConnection(async client =>
+            {
+                await using var upstream = await SmbClient.ConnectAsync(server, options);
+                await using var session = await upstream.AuthenticateAsync(new SmbCredential(user, password));
+                await SmbProxy.TerminateAsync(
+                    client, session, ProxyFixture.Inbound, new SmbPolicy { Shares = [share] });
+            }))
+            {
+                await using var inbound = await SmbClient.ConnectAsync(server, proxy.Redirect(options));
+                var session = await inbound.AuthenticateAsync(ProxyFixture.ProxyCredential);
+                var tree = await session.ConnectTreeAsync(share);
+                await tree.CopyFileAsync($"{path}.large", $"{path}.copy");
+                Same(large, await tree.ReadAllBytesAsync($"{path}.copy"));
                 await session.LogoffAsync();
                 await LeavesAsync(inbound, proxy);
             }

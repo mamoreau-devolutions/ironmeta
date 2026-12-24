@@ -127,6 +127,20 @@ public class PolicyTests
         Assert.False(IsAllowed(policy, OnShare(Open("a.txt")) with { Body = null }));
     }
 
+    [Theory]
+    [InlineData(ControlCode.SrvCopyChunk)]
+    [InlineData(ControlCode.SrvCopyChunkWrite)]
+    public void ACopyByTheServerIsAWrite(ControlCode code)
+    {
+        var copy = OnShare(new IoctlRequest { ControlCode = code });
+        Assert.True(IsAllowed(new() { Shares = ["data"] }, copy));
+        Assert.False(IsAllowed(new() { Shares = ["data"], ReadOnly = true }, copy));
+        Assert.False(IsAllowed(new() { Shares = ["data"], ReadOnly = true, ControlCodes = [code] }, copy));
+        Assert.False(IsAllowed(new() { Shares = ["data"], DeniedCommands = [Command.Write] }, copy));
+        Assert.False(IsAllowed(new() { Shares = ["data"], ControlCodes = [] }, copy));
+        Assert.True(IsAllowed(new() { Shares = ["data"], ControlCodes = [code] }, copy));
+    }
+
     internal static CreateRequest Open(string name) => new()
     {
         DesiredAccess = AccessMask.GenericRead,

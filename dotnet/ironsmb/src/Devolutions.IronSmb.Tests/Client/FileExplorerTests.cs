@@ -201,7 +201,7 @@ public class FileExplorerTests
         }
     }
 
-    private static async Task DeleteAsync(SmbTree tree, string path)
+    internal static async Task DeleteAsync(SmbTree tree, string path)
     {
         await foreach (var entry in tree.ListAsync(path))
         {

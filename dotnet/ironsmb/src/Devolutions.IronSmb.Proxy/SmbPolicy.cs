@@ -51,11 +51,15 @@ public sealed class SmbPolicy : IRequestFilter
     public IReadOnlyList<string>? PathPrefixes { get; init; }
 
     /// <summary>
-    /// Denies opening for writing or deleting, creating, overwriting, WRITE and SET_INFO, except on named pipes.
+    /// Denies opening for writing or deleting, creating, overwriting, WRITE, SET_INFO and copies by the server, except on
+    /// named pipes.
     /// </summary>
     public bool ReadOnly { get; init; }
 
-    /// <summary>Commands refused outright.</summary>
+    /// <summary>
+    /// Commands refused outright. Refusing WRITE refuses the copies by the server too
+    /// (<see cref="ControlCode.SrvCopyChunk"/>, <see cref="ControlCode.SrvCopyChunkWrite"/>).
+    /// </summary>
     public IReadOnlyList<Command> DeniedCommands { get; init; } = [];
 
     /// <summary>
@@ -109,6 +113,8 @@ public sealed class SmbPolicy : IRequestFilter
                 || (notify.Flags & ChangeNotifyFlags.WatchTree) == 0 || !MayBeRoot(request),
             WriteRequest or SetInfoRequest when ReadOnly && !isPipe => false,
             SetInfoRequest set => IsTargetAllowed(set),
+            IoctlRequest { ControlCode: ControlCode.SrvCopyChunk or ControlCode.SrvCopyChunkWrite }
+                when ReadOnly || DeniedCommands.Contains(Command.Write) => false,
             IoctlRequest ioctl when ControlCodes is { } codes =>
                 codes.Contains(ioctl.ControlCode) || BaselineControlCodes.Contains(ioctl.ControlCode),
 

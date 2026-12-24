@@ -26,6 +26,9 @@ internal sealed class TerminatedSession : IDisposable
     /// </summary>
     private const long MaxQueued = 16 << 20;
 
+    /// <summary>The size of the key that names the source of a copy by the server ([MS-SMB2] 2.2.32.3).</summary>
+    private const int ResumeKeySize = 24;
+
     /// <summary>
     /// The calls that may be without a final answer. Credits do not limit those that got an interim response.
     /// </summary>
@@ -799,6 +802,17 @@ internal sealed class TerminatedSession : IDisposable
             return NtStatus.NetworkNameDeleted;
         }
 
+        // A copy names its source, which must be of the session too.
+        if (call.Body is IoctlRequest
+            {
+                ControlCode: ControlCode.SrvCopyChunk or ControlCode.SrvCopyChunkWrite,
+            } copy
+            && (copy.Input.Length < ResumeKeySize || !_opens.Values.Any(open => open.SessionId == sessionId
+                && open.ResumeKey.Span.SequenceEqual(copy.Input.Span[..ResumeKeySize]))))
+        {
+            return NtStatus.ObjectNameNotFound;
+        }
+
         // Requests that are not about a handle (some control codes) carry the related one.
         return RequestHandles.HandleOf(call.Body) is { } file && file != FileId.Related
             && _opens.GetValueOrDefault(file)?.SessionId != sessionId
@@ -859,6 +873,10 @@ internal sealed class TerminatedSession : IDisposable
                     request.Share,
                     request.Path ?? "",
                     LearnPipe(request, created, user));
+                break;
+            case (Command.Ioctl, IoctlResponse { ControlCode: ControlCode.SrvRequestResumeKey } key)
+                when open is not null && key.Output.Length >= ResumeKeySize:
+                open.ResumeKey = key.Output[..ResumeKeySize].ToArray();
                 break;
             case (Command.Close, _) when request.FileId is { } closed
                 && ReferenceEquals(_opens.GetValueOrDefault(closed), open):
@@ -942,7 +960,11 @@ internal sealed class TerminatedSession : IDisposable
     private sealed record Tree(
         ulong SessionId, string Share, bool Encrypt, TreeConnectResponse Response, bool IsDfs);
 
-    private sealed record Open(ulong SessionId, uint TreeId, string? Share, string Path, InterceptedPipe? Pipe);
+    private sealed record Open(ulong SessionId, uint TreeId, string? Share, string Path, InterceptedPipe? Pipe)
+    {
+        /// <summary>What names it as the source of a copy by the server; empty when nobody asked.</summary>
+        public ReadOnlyMemory<byte> ResumeKey { get; set; }
+    }
 
     /// <summary>The final response to a call.</summary>
     private sealed record Outcome(NtStatus Status, uint? TreeId, ResponseBody Body)
