@@ -86,7 +86,7 @@ internal sealed class TestKdc : IKdcClient
         ? Realm
         : domain.ToUpperInvariant();
 
-    public async ValueTask<ReadOnlyMemory<byte>> SendAsync(
+    public async ValueTask<byte[]> SendAsync(
         string realm, bool isHome, ReadOnlyMemory<byte> message, CancellationToken cancellationToken)
     {
         await Task.Yield();

@@ -217,4 +217,4 @@ internal sealed record SpnegoResponse(
 }
 
 /// <summary>A mechanism that one side of SPNEGO can use, under one of its object identifiers.</summary>
-internal readonly record struct SpnegoMechanism(string Oid, Mechanism Mechanism);
+internal sealed record SpnegoMechanism(string Oid, Mechanism Mechanism);

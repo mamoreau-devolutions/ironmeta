@@ -16,12 +16,32 @@ internal static class Krb5Config
         : ["/etc/krb5.conf", "/usr/local/etc/krb5.conf"];
 
     /// <summary>The realm of a domain, from <c>[domain_realm]</c>.</summary>
-    internal static string? FindRealm(string domain) =>
-        ReadFiles().Select(entries => FindRealm(entries, domain)).FirstOrDefault(static realm => realm is not null);
+    internal static string? FindRealm(string domain)
+    {
+        foreach (var path in Paths)
+        {
+            if (FindRealm(ReadFile(path), domain) is { } realm)
+            {
+                return realm;
+            }
+        }
+
+        return null;
+    }
 
     /// <summary>The <c>kdc</c> lines of a realm, from the first file that has some.</summary>
-    internal static IReadOnlyList<string> FindKdcs(string realm) =>
-        ReadFiles().Select(entries => FindKdcs(entries, realm)).FirstOrDefault(static kdcs => kdcs.Count != 0) ?? [];
+    internal static IReadOnlyList<string> FindKdcs(string realm)
+    {
+        foreach (var path in Paths)
+        {
+            if (FindKdcs(ReadFile(path), realm) is { Count: > 0 } kdcs)
+            {
+                return kdcs;
+            }
+        }
+
+        return [];
+    }
 
     /// <summary>
     /// The first entry that matches: <c>.example.com</c> is for what is below that domain, and <c>example.com</c> for
@@ -98,22 +118,16 @@ internal static class Krb5Config
         return entries;
     }
 
-    private static IEnumerable<List<Entry>> ReadFiles()
+    private static List<Entry> ReadFile(string path)
     {
-        foreach (var path in Paths)
+        try
         {
-            List<Entry> entries;
-            try
-            {
-                entries = Parse(File.ReadLines(path));
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
-            {
-                // Not there, or not for this user.
-                continue;
-            }
-
-            yield return entries;
+            return Parse(File.ReadLines(path));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            // Not there, or not for this user.
+            return [];
         }
     }
 

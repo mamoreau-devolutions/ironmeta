@@ -53,7 +53,7 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
     /// <summary>
     /// The AS exchange: a ticket to ask the KDC of the user's realm for others, with the password or the certificate.
     /// </summary>
-    internal async ValueTask<KerberosCredentials> LogOnAsync(CancellationToken cancellationToken)
+    internal ValueTask<KerberosCredentials> LogOnAsync(CancellationToken cancellationToken)
     {
         var realm = _domain.Length == 0 ? string.Empty : kdc.GetRealm(_domain);
         if (realm.Length == 0)
@@ -62,8 +62,8 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
         }
 
         return Certificate is null
-            ? await LogOnAsync(realm, cancellationToken).ConfigureAwait(false)
-            : await LogOnAsync(realm, Certificate, cancellationToken).ConfigureAwait(false);
+            ? LogOnAsync(realm, cancellationToken)
+            : LogOnAsync(realm, Certificate, cancellationToken);
     }
 
     private async ValueTask<KerberosCredentials> LogOnAsync(string realm, CancellationToken cancellationToken)
@@ -81,7 +81,7 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
                     key is null ? [KdcRequest.PacRequest] : [KdcRequest.EncryptTimestamp(key, Now), KdcRequest.PacRequest],
                     CreateLogOnBody(realm, nonce));
                 var message = await kdc.SendAsync(realm, true, request, cancellationToken).ConfigureAwait(false);
-                if (KerberosAsn.GetMessageType(message.Span) != KerberosError.MessageType)
+                if (KerberosAsn.GetMessageType(message) != KerberosError.MessageType)
                 {
                     return ReadLogOn(KdcReply.Decode(message, KdcReply.Authentication), key, salt, nonce);
                 }
@@ -125,7 +125,7 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
             var proof = isSigned ? exchange.CreateRequest(body, nonce, Now, freshness) : KdcRequest.FreshnessRequest;
             var request = KdcRequest.Encode(KdcRequest.Authentication, [proof, KdcRequest.PacRequest], body);
             var message = await kdc.SendAsync(realm, true, request, cancellationToken).ConfigureAwait(false);
-            if (KerberosAsn.GetMessageType(message.Span) != KerberosError.MessageType)
+            if (KerberosAsn.GetMessageType(message) != KerberosError.MessageType)
             {
                 if (isSigned)
                 {
@@ -291,7 +291,11 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
         {
             for (var referrals = 0; referrals <= MaxReferrals; referrals++)
             {
-                var next = await AskAsync(realm).ConfigureAwait(false);
+                var nonce = CreateNonce();
+                var request = CreateServiceRequest(current, realm, service, user, nonce);
+                var isHome = WindowsCapitals.AreSame(realm, home);
+                var message = await kdc.SendAsync(realm, isHome, request, cancellationToken).ConfigureAwait(false);
+                var next = ReadService(message, current.SessionKey, nonce);
                 if (next.Ticket.Service.Names(service) || next.Ticket.Service.TicketGrantingRealm is not { } nextRealm)
                 {
                     return next;
@@ -314,50 +318,6 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
             Release(null);
         }
 
-        async ValueTask<KerberosCredentials> AskAsync(string realm)
-        {
-            var nonce = CreateNonce();
-            var body = new KdcRequestBody
-            {
-                Options = KdcRequestBody.Renewable | KdcRequestBody.Canonicalize
-                    | (IsForwardable ? KdcRequestBody.Forwardable : 0)
-                    | (user is null ? 0 : KdcRequestBody.EncryptInSessionKey),
-                Realm = realm,
-                Service = service,
-                Till = Now + s_lifetime,
-                Nonce = nonce,
-                AdditionalTicket = user,
-            }.Encode();
-            var authenticator = new Authenticator
-            {
-                ClientRealm = current.ClientRealm,
-                Client = current.Client,
-                Checksum = new Checksum(
-                    current.SessionKey.Type.ChecksumType,
-                    current.SessionKey.ComputeChecksum(KeyUsage.TicketGrantingRequestChecksum, body)),
-                Time = Now,
-                SequenceNumber = CreateNonce(),
-            };
-            var proof = ApplicationRequest.Encode(
-                0,
-                current.Ticket,
-                EncryptedData.Encrypt(
-                    current.SessionKey, KeyUsage.TicketGrantingRequestAuthenticator, authenticator.Encode()));
-            var request = KdcRequest.Encode(
-                KdcRequest.TicketGranting,
-                [new(PreAuthenticationData.TicketGrantingRequest, proof), KdcRequest.PacOptions],
-                body);
-            var isHome = WindowsCapitals.AreSame(realm, home);
-            var message = await kdc.SendAsync(realm, isHome, request, cancellationToken).ConfigureAwait(false);
-            if (KerberosAsn.GetMessageType(message.Span) == KerberosError.MessageType)
-            {
-                throw SspiError.OfKerberos(KerberosError.Decode(message).Code);
-            }
-
-            var reply = KdcReply.Decode(message, KdcReply.TicketGranting);
-            return ReadPart(reply, reply.Part.Decrypt(current.SessionKey, KeyUsage.TicketGrantingReply), nonce);
-        }
-
         // The first ones are the caller's.
         void Release(KerberosCredentials? next)
         {
@@ -368,6 +328,52 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
 
             current = next ?? granting;
         }
+    }
+
+    /// <param name="current">The ticket for the KDC of the realm.</param>
+    private byte[] CreateServiceRequest(
+        KerberosCredentials current, string realm, PrincipalName service, Ticket? user, uint nonce)
+    {
+        var body = new KdcRequestBody
+        {
+            Options = KdcRequestBody.Renewable | KdcRequestBody.Canonicalize
+                | (IsForwardable ? KdcRequestBody.Forwardable : 0)
+                | (user is null ? 0 : KdcRequestBody.EncryptInSessionKey),
+            Realm = realm,
+            Service = service,
+            Till = Now + s_lifetime,
+            Nonce = nonce,
+            AdditionalTicket = user,
+        }.Encode();
+        var authenticator = new Authenticator
+        {
+            ClientRealm = current.ClientRealm,
+            Client = current.Client,
+            Checksum = new Checksum(
+                current.SessionKey.Type.ChecksumType,
+                current.SessionKey.ComputeChecksum(KeyUsage.TicketGrantingRequestChecksum, body)),
+            Time = Now,
+            SequenceNumber = CreateNonce(),
+        };
+        var proof = ApplicationRequest.Encode(
+            0,
+            current.Ticket,
+            EncryptedData.Encrypt(current.SessionKey, KeyUsage.TicketGrantingRequestAuthenticator, authenticator.Encode()));
+        return KdcRequest.Encode(
+            KdcRequest.TicketGranting,
+            [new(PreAuthenticationData.TicketGrantingRequest, proof), KdcRequest.PacOptions],
+            body);
+    }
+
+    private static KerberosCredentials ReadService(byte[] message, KerberosKey sessionKey, uint nonce)
+    {
+        if (KerberosAsn.GetMessageType(message) == KerberosError.MessageType)
+        {
+            throw SspiError.OfKerberos(KerberosError.Decode(message).Code);
+        }
+
+        var reply = KdcReply.Decode(message, KdcReply.TicketGranting);
+        return ReadPart(reply, reply.Part.Decrypt(sessionKey, KeyUsage.TicketGrantingReply), nonce);
     }
 
     /// <summary>

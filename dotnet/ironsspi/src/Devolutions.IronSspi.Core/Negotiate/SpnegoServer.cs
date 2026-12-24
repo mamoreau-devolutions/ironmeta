@@ -43,12 +43,8 @@ internal sealed class SpnegoServer(IReadOnlyList<SpnegoMechanism> accepted) : Se
         {
             // When Kerberos is not possible, Windows leaves SPNEGO out, and its servers accept that. There is no list
             // of mechanisms to protect then, and all that follows is NTLM's own.
-            _selected = accepted.FirstOrDefault(static item => item.Oid == SpnegoToken.NtlmOid);
-            if (_selected.Mechanism is null)
-            {
-                throw SspiError.InvalidToken("the client uses NTLM, which the server does not accept");
-            }
-
+            _selected = accepted.FirstOrDefault(static item => item.Oid == SpnegoToken.NtlmOid)
+                ?? throw SspiError.InvalidToken("the client uses NTLM, which the server does not accept");
             _state = State.Bare;
         }
 
@@ -77,8 +73,8 @@ internal sealed class SpnegoServer(IReadOnlyList<SpnegoMechanism> accepted) : Se
     {
         var choice = init.Mechanisms
             .Select((oid, index) => (Index: index, Item: accepted.FirstOrDefault(item => item.Oid == oid)))
-            .FirstOrDefault(static choice => choice.Item.Mechanism is not null);
-        if (choice.Item.Mechanism is null)
+            .FirstOrDefault(static choice => choice.Item is not null);
+        if (choice.Item is null)
         {
             throw SspiError.InvalidToken("the client offers no mechanism that the server accepts");
         }

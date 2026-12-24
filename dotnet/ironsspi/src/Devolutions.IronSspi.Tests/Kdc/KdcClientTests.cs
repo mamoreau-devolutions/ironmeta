@@ -121,7 +121,7 @@ public sealed class KdcClientTests
     private KdcClient Create(string? url = null) => new(url is null ? null : new Uri(url), _network, _network);
 
     private static async Task<string> SendAsync(KdcClient client, string realm, bool isHome = true) =>
-        Encoding.ASCII.GetString((await client.SendAsync(realm, isHome, default, default)).Span);
+        Encoding.ASCII.GetString(await client.SendAsync(realm, isHome, default, default));
 
     private Task AsksAsync(KdcClient client, string realm, params string[] expected) =>
         AsksAsync(client, realm, true, expected);
@@ -153,7 +153,7 @@ public sealed class KdcClientTests
             return new([.. Found.GetValueOrDefault(realm, []).Select(static url => new Uri(url))]);
         }
 
-        public ValueTask<ReadOnlyMemory<byte>> SendAsync(
+        public ValueTask<byte[]> SendAsync(
             Uri kdc, string realm, ReadOnlyMemory<byte> message, CancellationToken cancellationToken)
         {
             Asked.Add(kdc.AbsoluteUri);

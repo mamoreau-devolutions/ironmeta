@@ -287,7 +287,11 @@ internal sealed class SecurityExchangeContext(SecurityExchange exchange, bool is
         SecurityStep step;
         try
         {
-            step = await RunAsync(token, cancellationToken).ConfigureAwait(false);
+            // Disposing the context also ends a step that waits.
+            using var source = _disposing is null
+                ? null
+                : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposing.Token);
+            step = await StartAsync(token, source?.Token ?? cancellationToken).ConfigureAwait(false);
         }
         catch (Exception e)
         {
@@ -297,6 +301,11 @@ internal sealed class SecurityExchangeContext(SecurityExchange exchange, bool is
             {
                 // Such as that of an exchange with the KDC, which disposing ends.
                 throw new ObjectDisposedException("the security context was disposed during the authentication", e);
+            }
+
+            if (IsMalformed(e))
+            {
+                throw SspiError.InvalidToken("the peer's token is malformed or unexpected", e);
             }
 
             throw;
@@ -389,7 +398,11 @@ internal sealed class SecurityExchangeContext(SecurityExchange exchange, bool is
         }
     }
 
-    private async ValueTask<SecurityStep> RunAsync(ReadOnlyMemory<byte> token, CancellationToken cancellationToken)
+    /// <remarks>
+    /// One method waits for all the layers, rather than one for each: the runtime compiles a lot for every
+    /// <see langword="async"/> method when it first runs.
+    /// </remarks>
+    private ValueTask<SecurityStep> StartAsync(ReadOnlyMemory<byte> token, CancellationToken cancellationToken)
     {
         if (isClient && _started == token.IsEmpty)
         {
@@ -399,33 +412,14 @@ internal sealed class SecurityExchangeContext(SecurityExchange exchange, bool is
         }
 
         _started = true;
-        try
+        if (exchange.MayWait && exchange.RunsAsProcess)
         {
-            return await StartAsync(token, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception e) when (e is WireFormatException or AsnContentException)
-        {
-            throw SspiError.InvalidToken("the peer's token is malformed or unexpected", e);
-        }
-    }
-
-    private ValueTask<SecurityStep> StartAsync(ReadOnlyMemory<byte> token, CancellationToken cancellationToken)
-    {
-        if (exchange.MayWait)
-        {
-            return new(exchange.RunsAsProcess
-                ? ProcessUser.RunAsync(() => WaitAsync(token, cancellationToken))
-                : WaitAsync(token, cancellationToken));
+            return new(ProcessUser.RunAsync(() => exchange.StepAsync(token, cancellationToken).AsTask()));
         }
 
         using var process = exchange.RunsAsProcess ? ProcessUser.Enter() : default;
         return exchange.StepAsync(token, cancellationToken);
     }
 
-    /// <summary>A step that disposing the context also ends.</summary>
-    private async Task<SecurityStep> WaitAsync(ReadOnlyMemory<byte> token, CancellationToken cancellationToken)
-    {
-        using var source = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposing!.Token);
-        return await exchange.StepAsync(token, source.Token).ConfigureAwait(false);
-    }
+    private static bool IsMalformed(Exception error) => error is WireFormatException or AsnContentException;
 }

@@ -126,9 +126,14 @@ internal sealed class KerberosClient : KerberosMechanism
                 var user = _state == State.Initial
                     ? null
                     : UserTicketReply.Decode(Unframe(token, KerberosFraming.UserTicketReply));
-                var request = await RequestAsync(user, cancellationToken).ConfigureAwait(false);
-                _state = State.ApplicationReply;
-                return new SecurityStep(request, false);
+                using (var granting = await _kdc.LogOnAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    var service = await _kdc.GetServiceTicketAsync(granting, _service, user, cancellationToken)
+                        .ConfigureAwait(false);
+                    _state = State.ApplicationReply;
+                    return new SecurityStep(Request(service, user is not null), false);
+                }
+
             case State.ApplicationReply:
                 var answer = Accept(token);
                 _state = State.Complete;
@@ -146,13 +151,11 @@ internal sealed class KerberosClient : KerberosMechanism
         base.Dispose();
     }
 
-    /// <summary>Gets the tickets, and makes the AP-REQ.</summary>
-    /// <param name="user">The ticket of the server, when it has no key at hand.</param>
-    /// <param name="cancellationToken">Ends the exchanges with the KDCs.</param>
-    private async ValueTask<byte[]> RequestAsync(Ticket? user, CancellationToken cancellationToken)
+    /// <summary>Makes the AP-REQ.</summary>
+    /// <param name="service">The ticket for the service, whose key this takes.</param>
+    /// <param name="isUserToUser">Whether the ticket is encrypted with the session key of the server's own.</param>
+    private byte[] Request(KerberosCredentials service, bool isUserToUser)
     {
-        using var granting = await _kdc.LogOnAsync(cancellationToken).ConfigureAwait(false);
-        var service = await _kdc.GetServiceTicketAsync(granting, _service, user, cancellationToken).ConfigureAwait(false);
         _sessionKey = service.SessionKey;
         _subkey = KerberosKey.Generate(_sessionKey.Type);
         _sequenceNumber = CreateSequenceNumber();
@@ -173,7 +176,7 @@ internal sealed class KerberosClient : KerberosMechanism
             IsChannelBound = _channelBinding is not null,
         };
         var message = ApplicationRequest.Encode(
-            ApplicationRequest.MutualRequired | (user is null ? 0 : ApplicationRequest.UseSessionKey),
+            ApplicationRequest.MutualRequired | (isUserToUser ? ApplicationRequest.UseSessionKey : 0),
             service.Ticket,
             EncryptedData.Encrypt(_sessionKey, KeyUsage.Authenticator, authenticator.Encode()));
         return Frame(KerberosFraming.ApplicationRequest, message);

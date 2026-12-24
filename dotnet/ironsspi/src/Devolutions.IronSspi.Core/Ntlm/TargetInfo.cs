@@ -20,7 +20,7 @@ internal enum AvId : ushort
 }
 
 /// <summary>One <c>AV_PAIR</c>. Its kind may be one that MS-NLMP does not define.</summary>
-internal readonly record struct AvPair(AvId Id, ReadOnlyMemory<byte> Value);
+internal sealed record AvPair(AvId Id, ReadOnlyMemory<byte> Value);
 
 /// <summary>
 /// The lists of <c>AV_PAIR</c>: that of a CHALLENGE, with what the server says of itself, and that of an AUTHENTICATE,
@@ -114,9 +114,9 @@ internal static class TargetInfo
             }
         }
 
-        Span<byte> flags = stackalloc byte[FlagsLength];
-        BinaryPrimitives.WriteUInt32LittleEndian(flags, HasMic);
-        Write(writer, AvId.Flags, flags);
+        writer.WriteUInt16LittleEndian((ushort)AvId.Flags);
+        writer.WriteUInt16LittleEndian(FlagsLength);
+        writer.WriteUInt32LittleEndian(HasMic);
         if (!channelBindingHash.IsEmpty)
         {
             Write(writer, AvId.ChannelBindings, channelBindingHash);

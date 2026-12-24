@@ -22,6 +22,6 @@ public interface IKdcClient : IDisposable
     /// <exception cref="SecurityContextException">
     /// <see cref="SecurityError.NoAuthority"/>: no KDC of the realm was found, or none answered.
     /// </exception>
-    ValueTask<ReadOnlyMemory<byte>> SendAsync(
+    ValueTask<byte[]> SendAsync(
         string realm, bool isHome, ReadOnlyMemory<byte> message, CancellationToken cancellationToken);
 }

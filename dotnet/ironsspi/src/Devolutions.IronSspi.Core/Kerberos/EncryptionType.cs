@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using System.Numerics;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -155,7 +154,12 @@ internal sealed class EncryptionType
     /// </summary>
     internal static void Fold(ReadOnlySpan<byte> input, Span<byte> output)
     {
-        var length = input.Length / (int)BigInteger.GreatestCommonDivisor(input.Length, output.Length) * output.Length;
+        var length = input.Length;
+        while (length % output.Length != 0)
+        {
+            length += input.Length;
+        }
+
         var bits = input.Length * 8;
         output.Clear();
         var carry = 0;
@@ -213,23 +217,16 @@ internal sealed class EncryptionType
 
         // Each block is the encryption of the one before, which makes a single block of CBC with no IV: ECB.
         var derived = new byte[length];
-        Span<byte> block = stackalloc byte[BlockLength];
-        if (label.Length == BlockLength)
-        {
-            label.CopyTo(block);
-        }
-        else
-        {
-            Fold(label, block);
-        }
-
+        var constant = new byte[BlockLength];
+        Fold(label, constant);
+        ReadOnlySpan<byte> before = constant;
         for (var offset = 0; offset < derived.Length; offset += BlockLength)
         {
-            aes.EncryptEcb(block, derived.AsSpan(offset, BlockLength), PaddingMode.None);
-            derived.AsSpan(offset, BlockLength).CopyTo(block);
+            var block = derived.AsSpan(offset, BlockLength);
+            aes.EncryptEcb(before, block, PaddingMode.None);
+            before = block;
         }
 
-        CryptographicOperations.ZeroMemory(block);
         return derived;
     }
 

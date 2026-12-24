@@ -13,7 +13,7 @@ namespace Devolutions.IronSspi.Kdc;
 /// Exchanges with a KDC over TCP (<c>tcp://</c>) or first over UDP (<c>udp://</c>, RFC 4120 7.2), or through a KDC
 /// proxy (<c>https://</c>, MS-KKDCP).
 /// </summary>
-internal sealed class KdcTransport : IKdcTransport
+internal sealed class KdcTransport(X509Certificate2Collection? authorities) : IKdcTransport
 {
     /// <summary>Much more than a ticket takes.</summary>
     internal const int MaxReplySize = 1024 * 1024;
@@ -21,9 +21,8 @@ internal sealed class KdcTransport : IKdcTransport
     private const int DefaultPort = 88;
     private const int MaxDatagramSize = 65535;
 
-    private readonly KdcProxyClient _proxy;
-
-    internal KdcTransport(X509Certificate2Collection? authorities) => _proxy = new KdcProxyClient(authorities);
+    /// <summary>Made when there is a proxy: the HTTP of .NET takes a while to load.</summary>
+    private KdcProxyClient? _proxy;
 
     /// <summary>For one address of a KDC to accept a connection. Tests shorten these.</summary>
     internal TimeSpan ConnectTimeout { get; init; } = TimeSpan.FromSeconds(5);
@@ -36,7 +35,7 @@ internal sealed class KdcTransport : IKdcTransport
     internal static bool IsSupported(Uri url) =>
         url.IsAbsoluteUri && url.Host.Length != 0 && url.Scheme is "tcp" or "udp" or "https" or "http";
 
-    public async ValueTask<ReadOnlyMemory<byte>> SendAsync(
+    public async ValueTask<byte[]> SendAsync(
         Uri kdc, string realm, ReadOnlyMemory<byte> message, CancellationToken cancellationToken)
     {
         using var source = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -45,20 +44,22 @@ internal sealed class KdcTransport : IKdcTransport
         {
             return kdc.Scheme is "tcp" or "udp"
                 ? await SendDirectlyAsync(kdc, message, source.Token).ConfigureAwait(false)
-                : await _proxy.SendAsync(kdc, realm, message, source.Token).ConfigureAwait(false);
+                : await (_proxy ??= new(authorities)).SendAsync(kdc, realm, message, source.Token).ConfigureAwait(false);
         }
-        catch (Exception e) when (!cancellationToken.IsCancellationRequested
-            && e is SocketException or IOException or HttpRequestException or AuthenticationException
-                or InvalidDataException or OperationCanceledException or AsnContentException or WireFormatException)
+        catch (Exception e) when (!cancellationToken.IsCancellationRequested && IsFailure(e))
         {
             // The URL of a proxy may have a token in it: nothing repeats it.
             throw new KdcUnreachableException("the KDC does not answer", e);
         }
     }
 
-    public void Dispose() => _proxy.Dispose();
+    public void Dispose() => _proxy?.Dispose();
 
-    private async ValueTask<ReadOnlyMemory<byte>> SendDirectlyAsync(
+    private static bool IsFailure(Exception error) =>
+        error is SocketException or IOException or HttpRequestException or AuthenticationException
+            or InvalidDataException or OperationCanceledException or AsnContentException or WireFormatException;
+
+    private async ValueTask<byte[]> SendDirectlyAsync(
         Uri kdc, ReadOnlyMemory<byte> message, CancellationToken cancellationToken)
     {
         var host = kdc.IdnHost;
@@ -90,7 +91,7 @@ internal sealed class KdcTransport : IKdcTransport
         throw failure ?? new IOException("the KDC has no address");
     }
 
-    private async ValueTask<ReadOnlyMemory<byte>> SendOverTcpAsync(
+    private async ValueTask<byte[]> SendOverTcpAsync(
         IPEndPoint kdc, ReadOnlyMemory<byte> message, CancellationToken cancellationToken)
     {
         using var socket = new Socket(kdc.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
@@ -128,7 +129,7 @@ internal sealed class KdcTransport : IKdcTransport
     /// Null when there is no reply in time: many networks lose datagrams that take more than one packet, as those with
     /// a ticket do.
     /// </summary>
-    private async ValueTask<ReadOnlyMemory<byte>?> SendDatagramAsync(
+    private async ValueTask<byte[]?> SendDatagramAsync(
         IPEndPoint kdc, ReadOnlyMemory<byte> message, CancellationToken cancellationToken)
     {
         // Connected, it only takes what comes from the KDC.
@@ -141,7 +142,7 @@ internal sealed class KdcTransport : IKdcTransport
             _ = await socket.SendAsync(message, source.Token).ConfigureAwait(false);
             var reply = new byte[MaxDatagramSize];
             var length = await socket.ReceiveAsync(reply, source.Token).ConfigureAwait(false);
-            return reply.AsMemory(0, length);
+            return reply[..length];
         }
         catch (Exception e) when (!cancellationToken.IsCancellationRequested
             && e is SocketException or OperationCanceledException)
@@ -150,9 +151,9 @@ internal sealed class KdcTransport : IKdcTransport
         }
     }
 
-    private static bool IsTooBig(ReadOnlyMemory<byte> reply)
+    private static bool IsTooBig(byte[] reply)
     {
-        if (KerberosAsn.GetMessageType(reply.Span) != KerberosError.MessageType)
+        if (KerberosAsn.GetMessageType(reply) != KerberosError.MessageType)
         {
             return false;
         }

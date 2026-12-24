@@ -183,7 +183,7 @@ internal sealed class KerberosKey : IDisposable
         return keys;
     }
 
-    private readonly record struct UsageKeys(Aes Aes, byte[] Integrity);
+    private sealed record UsageKeys(Aes Aes, byte[] Integrity);
 }
 
 /// <summary>

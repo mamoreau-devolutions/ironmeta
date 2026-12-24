@@ -242,7 +242,7 @@ internal sealed record TicketPart : IDisposable
 }
 
 /// <summary>Data for or from the pre-authentication (RFC 4120 5.2.7).</summary>
-internal readonly record struct PreAuthenticationData(int Type, byte[] Value)
+internal sealed record PreAuthenticationData(int Type, byte[] Value)
 {
     internal const int TicketGrantingRequest = 1;
     internal const int EncryptedTimestamp = 2;

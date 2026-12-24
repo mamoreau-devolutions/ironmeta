@@ -26,7 +26,7 @@ internal sealed class KdcProxyClient(X509Certificate2Collection? authorities) : 
 
     private HttpClient? _own;
 
-    internal async ValueTask<ReadOnlyMemory<byte>> SendAsync(
+    internal async ValueTask<byte[]> SendAsync(
         Uri proxy, string realm, ReadOnlyMemory<byte> message, CancellationToken cancellationToken)
     {
         var client = authorities is { Count: > 0 } && proxy.Scheme == Uri.UriSchemeHttps
@@ -60,7 +60,7 @@ internal sealed class KdcProxyClient(X509Certificate2Collection? authorities) : 
     /// <summary>
     /// The message in the proxy's reply. Something else, such as the page of a portal, is no answer of a KDC.
     /// </summary>
-    internal static ReadOnlyMemory<byte> DecodeReply(ReadOnlyMemory<byte> reply)
+    internal static byte[] DecodeReply(ReadOnlyMemory<byte> reply)
     {
         try
         {
@@ -68,7 +68,7 @@ internal sealed class KdcProxyClient(X509Certificate2Collection? authorities) : 
             if (framed.Length > sizeof(uint)
                 && BinaryPrimitives.ReadUInt32BigEndian(framed) == framed.Length - sizeof(uint))
             {
-                return framed.AsMemory(sizeof(uint));
+                return framed[sizeof(uint)..];
             }
         }
         catch (Exception e) when (e is AsnContentException or IronMeta.Core.WireFormatException)

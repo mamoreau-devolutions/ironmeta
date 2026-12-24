@@ -85,11 +85,11 @@ internal static class KerberosAsn
         tag, () => writer.WriteBitString([(byte)(value >> 24), (byte)(value >> 16), (byte)(value >> 8), (byte)value]));
 
     /// <summary>Enters the sequence in the tag of an application, which is all there is.</summary>
-    internal static AsnReader ReadMessage(ReadOnlyMemory<byte> message, params int[] applications)
+    internal static AsnReader ReadMessage(ReadOnlyMemory<byte> message, int application, int? otherApplication = null)
     {
         var outer = new AsnReader(message, AsnEncodingRules.BER);
         var tag = outer.PeekTag();
-        if (tag.TagClass != TagClass.Application || !applications.Contains(tag.TagValue))
+        if (tag.TagClass != TagClass.Application || (tag.TagValue != application && tag.TagValue != otherApplication))
         {
             throw new WireFormatException("a Kerberos message is not of the expected type");
         }

@@ -187,7 +187,7 @@ internal sealed class SpnegoClient(IReadOnlyList<SpnegoMechanism> offered) : Sec
         if (response.Mechanism is { } oid && oid != _selected.Oid)
         {
             var chosen = _offered.FirstOrDefault(item => item.Oid == oid);
-            if (!isFirst || chosen.Mechanism is null)
+            if (!isFirst || chosen is null)
             {
                 throw SspiError.InvalidToken("the server chose a mechanism that the client did not offer");
             }

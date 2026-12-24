@@ -240,12 +240,12 @@ public sealed class KdcTransportTests
             {
                 var length = BinaryPrimitives.ReadInt32BigEndian(await ReadAsync(stream, 4, stop));
                 var reply = await kdc.SendAsync(TestKdc.Realm, true, await ReadAsync(stream, length, stop), stop);
-                await stream.WriteAsync(KdcTransport.Frame(reply.Span), stop);
+                await stream.WriteAsync(KdcTransport.Frame(reply), stop);
             })
             : Proxy(certificate, body =>
             {
                 var reply = kdc.SendAsync(TestKdc.Realm, true, KdcProxyClient.DecodeReply(body), default);
-                return (200, Reply(reply.AsTask().GetAwaiter().GetResult().Span));
+                return (200, Reply(reply.AsTask().GetAwaiter().GetResult()));
             });
         await server.RepeatIfLostAsync(async () =>
         {

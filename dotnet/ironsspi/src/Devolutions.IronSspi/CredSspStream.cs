@@ -36,12 +36,12 @@ public static class CredSspStream
     /// The authentication failed, the server refused it, or it is not the server of the TLS session.
     /// </exception>
     /// <exception cref="IOException">The connection has ended.</exception>
-    public static async Task AuthenticateAsClientAsync(
+    public static Task AuthenticateAsClientAsync(
         SslStream tls, ISecurityContext security, NetworkCredential? delegated, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(tls);
         var client = new CredSspClient(security, GetPublicKey(tls, isServer: false), delegated);
-        await RunAsync(tls, client, cancellationToken).ConfigureAwait(false);
+        return RunAsync(tls, client, cancellationToken);
     }
 
     /// <summary>
@@ -50,12 +50,12 @@ public static class CredSspStream
     /// </summary>
     /// <inheritdoc cref="AuthenticateAsClientAsync"/>
     /// <param name="card">Where the server finds the key of the user.</param>
-    public static async Task AuthenticateAsClientWithSmartCardAsync(
+    public static Task AuthenticateAsClientWithSmartCardAsync(
         SslStream tls, ISecurityContext security, SmartCardCredential card, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(tls);
         var client = CredSspClient.ForSmartCard(security, GetPublicKey(tls, isServer: false), card);
-        await RunAsync(tls, client, cancellationToken).ConfigureAwait(false);
+        return RunAsync(tls, client, cancellationToken);
     }
 
     private static async Task RunAsync(SslStream tls, CredSspClient client, CancellationToken cancellationToken)

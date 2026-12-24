@@ -574,12 +574,12 @@ public sealed class KerberosClientTests
 
         public string GetRealm(string domain) => TestKdc.Realm;
 
-        public async ValueTask<ReadOnlyMemory<byte>> SendAsync(
+        public async ValueTask<byte[]> SendAsync(
             string realm, bool isHome, ReadOnlyMemory<byte> message, CancellationToken cancellationToken)
         {
             _asked.SetResult();
             await Task.Delay(Timeout.Infinite, cancellationToken);
-            return default;
+            return [];
         }
 
         public void Dispose()

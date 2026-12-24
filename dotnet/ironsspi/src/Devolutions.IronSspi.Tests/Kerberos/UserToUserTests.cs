@@ -411,7 +411,7 @@ public sealed class UserToUserTests : IDisposable
 
         public string GetRealm(string domain) => domain.ToUpperInvariant();
 
-        public ValueTask<ReadOnlyMemory<byte>> SendAsync(
+        public ValueTask<byte[]> SendAsync(
             string realm, bool isHome, ReadOnlyMemory<byte> message, CancellationToken cancellationToken)
         {
             OnRequest(message);

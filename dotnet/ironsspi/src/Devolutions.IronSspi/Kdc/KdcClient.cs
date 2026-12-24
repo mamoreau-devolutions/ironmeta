@@ -19,56 +19,41 @@ internal sealed class KdcClient(Uri? url, IKdcLocator locator, IKdcTransport tra
 
     public string GetRealm(string domain) => locator.GetRealm(domain);
 
-    public async ValueTask<ReadOnlyMemory<byte>> SendAsync(
+    public async ValueTask<byte[]> SendAsync(
         string realm, bool isHome, ReadOnlyMemory<byte> message, CancellationToken cancellationToken)
     {
         var route = isHome ? _home : GetOther(realm);
+        var only = isHome ? url : null;
         var tried = new HashSet<Uri>();
+        var isLocated = only is not null;
         Exception? failure = null;
-        if (route.Current is { } current)
+        while (true)
         {
-            if (await TryAsync(current).ConfigureAwait(false) is { } reply)
+            var kdc = route.Current ?? (tried.Count == 0 ? only : null);
+            if (kdc is null && !route.Next.TryDequeue(out kdc))
             {
-                return reply;
-            }
-
-            route.Current = null;
-        }
-
-        if (isHome && url is not null)
-        {
-            return tried.Count == 0 && await TryAsync(url).ConfigureAwait(false) is { } reply ? reply : throw Fail();
-        }
-
-        if (await TryNextAsync().ConfigureAwait(false) is { } first)
-        {
-            return first;
-        }
-
-        // Once, whatever the answer: it is not to keep the client busy for ever.
-        foreach (var found in await locator.FindAsync(realm, cancellationToken).ConfigureAwait(false))
-        {
-            route.Next.Enqueue(found);
-        }
-
-        return await TryNextAsync().ConfigureAwait(false) ?? throw Fail();
-
-        async ValueTask<ReadOnlyMemory<byte>?> TryNextAsync()
-        {
-            while (route.Next.TryDequeue(out var next))
-            {
-                if (!tried.Contains(next) && await TryAsync(next).ConfigureAwait(false) is { } reply)
+                if (isLocated)
                 {
-                    return reply;
+                    throw tried.Count == 0
+                        ? SspiError.NoAuthority("no KDC was found for the realm of the user or of the server")
+                        : SspiError.NoAuthority("no KDC of the realm of the user or of the server answered", failure);
                 }
+
+                // Once, whatever the answer: it is not to keep the client busy for ever.
+                isLocated = true;
+                foreach (var found in await locator.FindAsync(realm, cancellationToken).ConfigureAwait(false))
+                {
+                    route.Next.Enqueue(found);
+                }
+
+                continue;
             }
 
-            return null;
-        }
+            if (!tried.Add(kdc))
+            {
+                continue;
+            }
 
-        async ValueTask<ReadOnlyMemory<byte>?> TryAsync(Uri kdc)
-        {
-            _ = tried.Add(kdc);
             try
             {
                 var reply = await transport.SendAsync(kdc, realm, message, cancellationToken).ConfigureAwait(false);
@@ -77,14 +62,10 @@ internal sealed class KdcClient(Uri? url, IKdcLocator locator, IKdcTransport tra
             }
             catch (KdcUnreachableException e)
             {
+                route.Current = null;
                 failure = e.InnerException ?? e;
-                return null;
             }
         }
-
-        SecurityContextException Fail() => tried.Count == 0
-            ? SspiError.NoAuthority("no KDC was found for the realm of the user or of the server")
-            : SspiError.NoAuthority("no KDC of the realm of the user or of the server answered", failure);
     }
 
     public void Dispose() => transport.Dispose();
@@ -123,7 +104,7 @@ internal interface IKdcLocator
 internal interface IKdcTransport : IDisposable
 {
     /// <exception cref="KdcUnreachableException">There is no reply.</exception>
-    ValueTask<ReadOnlyMemory<byte>> SendAsync(
+    ValueTask<byte[]> SendAsync(
         Uri kdc, string realm, ReadOnlyMemory<byte> message, CancellationToken cancellationToken);
 }
 
