@@ -14,6 +14,7 @@ is updated once for all of them, and the same patterns apply everywhere.
 | [ironssh](ironssh) | SSH-2 ([RFC 4251] to RFC 4254): client, SFTP, test server, proxy, web client |
 | [ironradius](ironradius) | RADIUS ([RFC 2865], accounting, RadSec): client, test server, proxy |
 | [ironrdweb](ironrdweb) | [MS-TSWP], RemoteApp and desktop feeds: client, `.rdp` files, test server, feed rewriting for a proxy |
+| [irongpo](irongpo) | [MS-GPOL], Group Policy: the files and attributes of policies, their versions, and the order that applies to a computer or user |
 | [ironposh](ironposh) | PowerShell remoting ([MS-PSRP] over WinRM) (git submodule, see below) |
 | [sspi-rs](sspi-rs) | Windows authentication: NTLM, Kerberos, Negotiate, smart cards, LAPS (git submodule, see below) |
 | [ironrdp](ironrdp) | [IronRDP], the Remote Desktop Protocol: client, server, codecs, web client (git submodule, see below) |
@@ -120,6 +121,7 @@ option.
 [RFC 4251]: https://www.rfc-editor.org/rfc/rfc4251
 [MS-PSRP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-psrp/
 [MS-TSWP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tswp/
+[MS-GPOL]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-gpol/
 [Devolutions Gateway]: https://github.com/Devolutions/devolutions-gateway
 [ironposh]: https://github.com/Devolutions/ironposh
 [IronRDP]: https://github.com/Devolutions/IronRDP

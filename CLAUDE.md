@@ -81,6 +81,7 @@ Every project is implemented twice, in Rust and in C# under `dotnet/<project>/`.
 | `ironssh` | implemented (client, SFTP, test server, proxy, web client, fuzzing) | sspi, picky |
 | `ironradius` | implemented (client, accounting, RadSec, test server, proxy) | — |
 | `ironrdweb` | implemented (RemoteApp and desktop feeds: client, test server, proxy) | ironwmi-winrm (HTTP and Negotiate); tests: ironmsrpc-server |
+| `irongpo` | core implemented (formats and order of group policies, no I/O); reading and writing over LDAP and SMB is planned | — (planned: ironldap, ironsmb) |
 | `ironwmi` | implemented (DCOM and WinRM clients, test server, proxy, web client, fuzzing) | ironmsrpc (NDR, DCOM, Tokio, proxy, server); WinRM is its own `ironwmi-wsman`, not ironposh |
 
 - In-tree crates use **picky from crates.io**, and **sspi from the `sspi-rs/` submodule's `ironmeta` branch**
