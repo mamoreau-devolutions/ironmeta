@@ -451,6 +451,36 @@ public class HyperVTests
         Assert.Contains("<VALUE>Microsoft:2</VALUE>", calls[5]);
     }
 
+    /// <summary>The answer has no checkpoint when there was a job, and others make checkpoints meanwhile.</summary>
+    [Theory]
+    [InlineData(WmiTransport.WinRm)]
+    [InlineData(WmiTransport.Dcom)]
+    public async Task ACheckpointAmongNewOnes(WmiTransport transport)
+    {
+        await using var host = await StartAsync(transport);
+        var hyperV = host.HyperV;
+        var machine = Assert.Single(await hyperV.GetMachinesAsync());
+        var backup = SettingsIn("Microsoft:25", "of a backup", "Snapshot", "Microsoft:1")
+            .With("VirtualSystemType", Value.Text("Microsoft:Hyper-V:Snapshot:Recovery"));
+        var created = await hyperV.CreateCheckpointAsync(
+            machine,
+            progress: Play(backup, SettingsIn("Microsoft:3", "by Hyper-V", "Snapshot", "Microsoft:1"), JobIn("7", "100")));
+        Assert.Equal("Microsoft:3", created.Id);
+
+        _repository.Replace(Namespace, JobIn("3", "0"));
+        _calls.Clear();
+        await Assert.ThrowsAsync<Devolutions.IronMeta.Core.WireFormatException>(() => hyperV.CreateCheckpointAsync(
+            machine,
+            "mine",
+            Play(
+                SettingsIn("Microsoft:4", "of eve", "Snapshot", "Microsoft:3"),
+                SettingsIn("Microsoft:5", "of bob", "Snapshot", "Microsoft:3"),
+                JobIn("7", "100"))));
+
+        // It gave no other one its name.
+        Assert.Single(_calls);
+    }
+
     [Theory]
     [InlineData(WmiTransport.WinRm)]
     [InlineData(WmiTransport.Dcom)]
@@ -559,6 +589,35 @@ public class HyperVTests
             Instance.New("__InstanceModificationEvent", "")
                 .With("TargetInstance", new Value.InstanceValue(SystemIn(Id, "web <1>", state)))
                 .With("PreviousInstance", new Value.InstanceValue(SystemIn(Id, "web <1>", previous))));
+    }
+
+    /// <summary>More events than an answer has, just before another subscription follows.</summary>
+    [Fact]
+    public async Task TheLastEventsOfASubscription()
+    {
+        await using var server = new TestServer(new WmiService(_repository));
+        await using var client = new WinRmClient(server.Client(), Namespace);
+        await using var batches = client.WatchBatchesAsync("SELECT * FROM Changed", TimeSpan.FromSeconds(2), default)
+            .GetAsyncEnumerator();
+        Assert.True(await batches.MoveNextAsync());
+        for (var number = 0; number < 250; number++)
+        {
+            _repository.RaiseEvent(Namespace, Instance.New("Changed", "").With("Number", Value.Text($"{number}")));
+        }
+
+        await Task.Delay(1100);
+        var found = new HashSet<string?>();
+        for (var i = 0; i < 3; i++)
+        {
+            Assert.True(await batches.MoveNextAsync());
+            found.UnionWith(batches.Current.Select(row => row.GetString("Number")));
+        }
+
+        Assert.Equal(250, found.Count);
+
+        // The server ended it while nobody read: what came since then is lost.
+        await Task.Delay(2500);
+        await Assert.ThrowsAsync<Devolutions.IronWmi.WsMan.WsManFaultException>(async () => await batches.MoveNextAsync());
     }
 
     /// <summary>Subscriptions that the server ends after two seconds give the events of six.</summary>

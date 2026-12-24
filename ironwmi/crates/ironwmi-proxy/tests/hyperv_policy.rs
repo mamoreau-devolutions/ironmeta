@@ -158,6 +158,28 @@ async fn users_see_machines_and_operators_start_them() {
         }
         let service = "Msvm_VirtualSystemManagementService.Name=\"vmms\"";
         assert!(is_refused(&client.invoke_row(service, "DestroySystem", &[]).await));
+        for (path, method) in [
+            (service, "ModifySystemSettings"),
+            ("Msvm_VirtualSystemSnapshotService.Name=\"a\"", "CreateSnapshot"),
+            ("Msvm_VirtualSystemSnapshotService.Name=\"a\"", "ApplySnapshot"),
+            ("Msvm_VirtualSystemSnapshotService.Name=\"a\"", "DestroySnapshot"),
+            ("Msvm_VirtualSystemSnapshotService.Name=\"a\"", "DestroySnapshotTree"),
+            ("Msvm_ConcreteJob.InstanceID=\"a\"", "RequestStateChange"),
+            ("Msvm_ShutdownComponent.DeviceID=\"a\"", "InitiateReboot"),
+        ] {
+            let resource = path.split('.').next().unwrap();
+            let request = ironwmi_tokio::wsman::request::invoke(
+                &format!(
+                    "http://schemas.microsoft.com/wbem/wsman/1/wmi/{}/{resource}",
+                    NAMESPACE.replace('\\', "/")
+                ),
+                &[],
+                method,
+                &[],
+            );
+            let answer = client.send(&request).await.expect("an answer");
+            assert!(answer.contains(REFUSAL), "{method}: {answer}");
+        }
         let config = "http://schemas.microsoft.com/wbem/wsman/1/config";
         let request = ironwmi_tokio::wsman::request::get(config, &[("__cimnamespace", NAMESPACE)]);
         let answer = client.send(&request).await.expect("an answer");

@@ -494,8 +494,16 @@ public sealed class HyperVManager(IWmiRowClient client)
         // The output has it when there was no job.
         var id = IdOf(output.GetReference("ResultingSnapshot"));
         var after = await GetCheckpointsAsync(machine, cancellationToken).ConfigureAwait(false);
-        var checkpoint = after.FirstOrDefault(c => id is null ? !before.Contains(c.Id) : c.Id == id)
-            ?? throw new WireFormatException("the new checkpoint is not among those of the machine");
+
+        // Backups and other users can make some meanwhile.
+        var made = after.Where(c => id is null
+            ? c is { Kind: "Realized", IsAutomatic: false } && !before.Contains(c.Id)
+            : c.Id == id).ToList();
+        var checkpoint = made.Count == 1
+            ? made[0]
+            : throw new WireFormatException(made.Count == 0
+                ? "the new checkpoint is not among those of the machine"
+                : "the machine has several new checkpoints");
         if (name is null)
         {
             return checkpoint;

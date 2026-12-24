@@ -449,6 +449,39 @@ async fn checkpoints() {
     }
 }
 
+/// The answer has no checkpoint when there was a job, and others make checkpoints meanwhile.
+#[tokio::test]
+async fn a_checkpoint_among_new_ones() {
+    const BACKUP: &str = "Microsoft:Hyper-V:Snapshot:Recovery";
+    for transport in TRANSPORTS {
+        let calls = Calls::default();
+        let (server, mut client) = Server::start(transport, repository(&calls)).await;
+        let mut hyperv = client.hyperv();
+        let machine = hyperv.machines().await.expect("machines").remove(0);
+        let states = vec![
+            settings("Microsoft:25", "of a backup", BACKUP, Some("Microsoft:1")),
+            settings("Microsoft:3", "by Hyper-V", SNAPSHOT, Some("Microsoft:1")),
+            job("7", "100"),
+        ];
+        let created = hyperv.create_checkpoint(&machine, None, server.play(states)).await;
+        assert_eq!(created.expect("create").id, "Microsoft:3");
+
+        server.replace(job("3", "0"));
+        let states = vec![
+            settings("Microsoft:4", "of eve", SNAPSHOT, Some("Microsoft:3")),
+            settings("Microsoft:5", "of bob", SNAPSHOT, Some("Microsoft:3")),
+            job("7", "100"),
+        ];
+        calls.lock().expect("lock").clear();
+        let created = hyperv
+            .create_checkpoint(&machine, Some("mine"), server.play(states))
+            .await;
+        assert!(created.is_err(), "{created:?}");
+        // It gave no other one its name.
+        assert_eq!(calls.lock().expect("lock").len(), 1);
+    }
+}
+
 #[tokio::test]
 async fn kinds_and_tree_of_checkpoints() {
     for transport in TRANSPORTS {

@@ -633,15 +633,22 @@ impl<C: RowClient> HyperV<C> {
             .await?;
         // The output has it when there was no job.
         let id = output.reference("ResultingSnapshot").and_then(|path| only_key(&path));
+        // Backups and other users can make some meanwhile.
         let is_new = |checkpoint: &Checkpoint| match &id {
             Some(id) => checkpoint.id == *id,
-            None => before.iter().all(|other| other.id != checkpoint.id),
+            None => {
+                checkpoint.kind == "Realized"
+                    && !checkpoint.is_automatic
+                    && before.iter().all(|other| other.id != checkpoint.id)
+            }
         };
-        let after = self.checkpoints(machine).await?;
+        let mut after = self.checkpoints(machine).await?.into_iter().filter(is_new);
         let mut checkpoint = after
-            .into_iter()
-            .find(is_new)
+            .next()
             .ok_or_else(|| protocol("the new checkpoint is not among those of the machine"))?;
+        if after.next().is_some() {
+            fail(protocol("the machine has several new checkpoints"))?;
+        }
         if let Some(name) = name {
             self.rename_checkpoint(&checkpoint, name, on_progress).await?;
             name.clone_into(&mut checkpoint.name);
