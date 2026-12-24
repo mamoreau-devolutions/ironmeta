@@ -29,6 +29,11 @@ pub enum TokioError {
     Agent {
         reason: String,
     },
+    /// An [`OutboundProxy`](crate::OutboundProxy) or [`ProxyCommand`](crate::ProxyCommand) did not connect to the server:
+    /// its answer, or why it was not asked.
+    Proxy {
+        reason: String,
+    },
 }
 
 impl TokioError {
@@ -51,6 +56,7 @@ impl fmt::Display for TokioError {
             Self::Sftp { code, message } if message.is_empty() => write!(f, "SFTP: {code}"),
             Self::Sftp { code, message } => write!(f, "SFTP: {code}: {message}"),
             Self::Agent { reason } => write!(f, "SSH agent: {reason}"),
+            Self::Proxy { reason } => f.write_str(reason),
         }
     }
 }
@@ -67,7 +73,8 @@ impl std::error::Error for TokioError {
 
 impl From<std::io::Error> for TokioError {
     fn from(e: std::io::Error) -> Self {
-        Self::Io(e)
+        // One of a stream of this crate.
+        e.downcast().unwrap_or_else(Self::Io)
     }
 }
 

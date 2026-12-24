@@ -529,12 +529,23 @@ async fn forwarding_with_openssh() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
     };
+    let socks = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
     let forward = format!("{local}:echo:7");
     let mut ssh = Command::new(&openssh.ssh);
     ssh.args(openssh.options(&["ExitOnForwardFailure=yes"]))
         .arg("-p")
         .arg(openssh.port.to_string())
-        .args(["-N", "-L", &forward, "user@127.0.0.1"])
+        .args([
+            "-N",
+            "-D",
+            &format!("127.0.0.1:{socks}"),
+            "-L",
+            &forward,
+            "user@127.0.0.1",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -552,6 +563,21 @@ async fn forwarding_with_openssh() {
     stream.shutdown().await.unwrap();
     let mut echoed = Vec::new();
     stream.read_to_end(&mut echoed).await.unwrap();
+
+    // The SOCKS server of ssh as a proxy of this client.
+    for kind in [
+        ironssh_tokio::OutboundProxyKind::Socks4a,
+        ironssh_tokio::OutboundProxyKind::Socks5,
+    ] {
+        let proxy = ironssh_tokio::OutboundProxy::new(kind, "127.0.0.1", socks);
+        let mut stream = proxy.connect("echo", 7).await.unwrap();
+        stream.write_all(b"proxied").await.unwrap();
+        let mut proxied = [0; 7];
+        stream.read_exact(&mut proxied).await.unwrap();
+        assert_eq!(&proxied, b"proxied");
+        let error = proxy.connect("other", 7).await.unwrap_err().to_string();
+        assert!(error.starts_with(&format!("the proxy 127.0.0.1:{socks} ")), "{error}");
+    }
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!(echoed, b"through -L");

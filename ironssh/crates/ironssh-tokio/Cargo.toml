@@ -20,7 +20,9 @@ doctest = false
 ironssh-connector = { workspace = true } # public
 ironssh-pdu = { workspace = true } # public
 ironssh-sftp = { workspace = true } # public
-tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "macros", "time"] }
+tokio = { workspace = true, features = ["net", "io-util", "process", "rt", "sync", "macros", "time"] }
+# The login to an HTTP proxy.
+base64 = "0.23"
 # KDC proxy (MS-KKDCP) over HTTPS: rustls with the aws-lc-rs provider (never ring), the system's roots plus an
 # optional CA. Same versions and features as the rest of the workspace.
 rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum", "tls12", "logging"] }
@@ -33,8 +35,6 @@ tokio = { workspace = true, features = ["net", "io-util", "process", "rt", "rt-m
 picky = { version = "7.0.0-rc.31", default-features = false, features = ["ssh", "x509"] }
 # The KDC proxy test's MS-KKDCP forwarder.
 picky-krb = "0.13"
-# Host certificate lines from ssh-keygen, in the OpenSSH interoperability tests.
-base64 = "0.23"
 
 # A process with other credentials for the network, for `tests/system_sspi_live.rs`.
 [target.'cfg(windows)'.dev-dependencies]

@@ -123,6 +123,18 @@ cleared, which is why even the groups that OpenSSH still offers are in the old s
 The account may come with the connection instead (`ConnectedStream.Credential`), as Devolutions Gateway gives it: it then
 replaces the client's own password, keys, agent and prompts, for that connection only, and `ConnectedStream.KdcUrl` its KDC.
 
+Proxies on the way to the server are connectors too, for `SshClientOptions.StreamConnector`: `ProxyConnector` for SOCKS 4, 4a
+and 5, HTTP `CONNECT` and Telnet, with and without a login, and `CommandConnector` for a program of this machine. The proxy
+resolves the name of the server unless `ResolvesLocally` is set. A refusal is an `SshException` with the answer of the proxy.
+HTTP proxies get a `Basic` login only.
+
+```csharp
+options = options with
+{
+    StreamConnector = new ProxyConnector(ProxyKind.Socks5, "proxy.example.com", 1080) { Credential = account },
+};
+```
+
 A connection over TLS is best given as the `TlsStream` of `Devolutions.IronMeta.Core`, to the client as well as to the proxy: it
 can end its writing while it is read, so the peer learns at once that nothing more comes. A mere `SslStream` works too, but is
 only closed, once the peer closes or a few seconds later.

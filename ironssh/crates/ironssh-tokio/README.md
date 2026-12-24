@@ -32,6 +32,10 @@ connector; `Client` and `Channel` are handles that talk to it.
 - Jump hosts: `Client::connect_via(host, port, config)` connects to another SSH server through this one,
   over a `direct-tcpip` channel (OpenSSH's `ProxyJump`), with its own key exchange, host key check and
   authentication.
+- Proxies on the way to the server: `OutboundProxy` (SOCKS 4, 4a and 5, HTTP `CONNECT`, Telnet, with and without a login) and
+  `ProxyCommand` (a program of this machine) give a stream for `Client::connect_stream`; `connect_over` makes chains. The
+  proxy resolves the name of the server unless `resolves_locally` is set, and a refusal is a `TokioError::Proxy` with its
+  answer. HTTP proxies get a `Basic` login only.
 - Local port forwarding: `Client::forward_local(listener, host, port)` forwards each accepted connection
   through its own `direct-tcpip` channel; `Client::open_direct_tcpip` opens one channel directly.
 - Remote port forwarding: `Client::forward_remote(address, port)` gives a `RemoteListener` whose `accept`

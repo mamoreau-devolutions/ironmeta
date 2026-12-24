@@ -177,6 +177,20 @@ public class OpenSshSuiteTests
             Assert.True(data.AsSpan().SequenceEqual(received.ToArray()), "changed");
         }));
 
+        // The SOCKS server of ssh as a proxy of this client.
+        foreach (var kind in (ProxyKind[])[ProxyKind.Socks4a, ProxyKind.Socks5])
+        {
+            var proxy = new ProxyConnector(kind, "127.0.0.1", socks);
+            await using (var stream = (await proxy.ConnectAsync("echo", 7).AsTask().WaitAsync(Limit)).Stream)
+            {
+                await stream.WriteAsync("proxied"u8.ToArray());
+                Assert.Equal("proxied"u8.ToArray(), await stream.ReadBytesAsync(7));
+            }
+
+            var error = await Assert.ThrowsAsync<SshException>(() => proxy.ConnectAsync("other", 7).AsTask().WaitAsync(Limit));
+            Assert.Contains($"the proxy 127.0.0.1:{socks} ", error.Message, StringComparison.Ordinal);
+        }
+
         Assert.Equal("through", await setup.RunAsync("ssh", ["-W", "echo:7", "user@127.0.0.1"], "through"));
     }
 
