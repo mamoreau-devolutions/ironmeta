@@ -316,12 +316,9 @@ mod winrm {
         pub async fn invoke_row(&mut self, path: &str, method: &str, arguments: &[(&str, CimValue)]) -> Result<Row> {
             let target = self.target(path).await?;
             let schema = self.class_schema(&target.class).await?;
-            let signature = schema.method(method).ok_or_else(|| {
-                Error::Wmi(ironwmi_connector::Error::Protocol(format!(
-                    "{} has no method {method}",
-                    schema.name
-                )))
-            })?;
+            let signature = schema
+                .method(method)
+                .ok_or_else(|| crate::admin::no_method(&schema.name, method))?;
             let (inputs, mut outputs): (Vec<_>, Vec<_>) = (
                 signature.parameters.iter().filter(|p| p.input).cloned().collect(),
                 signature.parameters.iter().filter(|p| p.output).cloned().collect(),

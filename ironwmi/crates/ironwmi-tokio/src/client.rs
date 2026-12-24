@@ -497,11 +497,9 @@ impl WmiClient {
         let class_name = path_class(path)
             .ok_or_else(|| Error::Wmi(ironwmi_connector::Error::Protocol(format!("{path} names no class"))))?;
         let class = self.cached_class(class_name).await?;
-        let signature = class.method(method).ok_or_else(|| {
-            Error::Wmi(ironwmi_connector::Error::Protocol(format!(
-                "{class_name} has no method {method}"
-            )))
-        })?;
+        let signature = class
+            .method(method)
+            .ok_or_else(|| crate::admin::no_method(class_name, method))?;
         let mut args = args.into_iter().peekable();
         match signature.input_parameters() {
             Some(mut input) => {

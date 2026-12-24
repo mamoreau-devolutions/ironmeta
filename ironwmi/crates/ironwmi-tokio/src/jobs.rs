@@ -9,7 +9,7 @@ use crate::client::WmiClient;
 use crate::error::{Error, Result};
 
 /// `Method Parameters Checked - Job Started`.
-const JOB_STARTED: i64 = 4096;
+pub(crate) const JOB_STARTED: i64 = 4096;
 
 /// What a method that may give a job returned.
 #[derive(Debug, Clone, PartialEq)]

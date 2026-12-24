@@ -197,6 +197,17 @@ fn texts(value: Option<&CimValue>) -> Vec<String> {
         .collect()
 }
 
+const NO_METHOD: &str = " has no method ";
+
+pub(crate) fn no_method(class: &str, method: &str) -> Error {
+    protocol(&format!("{class}{NO_METHOD}{method}"))
+}
+
+/// Whether the class does not have the method that was called: the error is that of [`no_method`].
+pub(crate) fn is_no_method(error: &Error) -> bool {
+    matches!(error, Error::Wmi(ironwmi_connector::Error::Protocol(message)) if message.contains(NO_METHOD))
+}
+
 pub(crate) fn protocol(message: &str) -> Error {
     Error::Wmi(ironwmi_connector::Error::Protocol(message.to_owned()))
 }

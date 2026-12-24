@@ -2,12 +2,15 @@
 //! Hyper-V gives them, of which only those that the client uses are here.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ironwmi_server::wsman::{Instance, Value};
 use ironwmi_server::{Repository, ServerConfig, WmiDcomServer};
 use ironwmi_tokio::connector::Login;
 use ironwmi_tokio::wmio::CimValue;
-use ironwmi_tokio::{AuthPackage, Credentials, DcomClient, Error, JobStatus, MachineAction, WmiClient};
+use ironwmi_tokio::{
+    AuthPackage, Credentials, DcomClient, Error, JobStatus, MachineAction, MachineError, OFF, WmiClient,
+};
 
 const NAMESPACE: &str = "root\\virtualization\\v2";
 const ID: &str = "5E8D3A5C-2B8F-4D8E-9A41-3C6D0A7B1F20";
@@ -54,6 +57,24 @@ fn job(state: &str, percent: &str) -> Instance {
         .with("JobStatus", text("Working"))
 }
 
+fn system(name: &str, label: &str, state: &str) -> Instance {
+    Instance::new("Msvm_ComputerSystem", "")
+        .with("CreationClassName", text("Msvm_ComputerSystem"))
+        .with("Name", text(name))
+        .with("ElementName", text(label))
+        .with("EnabledState", text(state))
+}
+
+/// The integration service of the machine for the shutdown; `status` is 2 while its system answers.
+fn shutdown_component(status: &str) -> Instance {
+    Instance::new("Msvm_ShutdownComponent", "")
+        .with("CreationClassName", text("Msvm_ShutdownComponent"))
+        .with("DeviceID", text("Microsoft:1"))
+        .with("SystemCreationClassName", text("Msvm_ComputerSystem"))
+        .with("SystemName", text(ID))
+        .with("OperationalStatus", Value::Array(vec![text(status)]))
+}
+
 /// The calls that the server got.
 type Calls = Arc<Mutex<Vec<String>>>;
 
@@ -71,6 +92,18 @@ async fn server(calls: &Calls) -> WmiDcomServer {
                     "RequestStateChange",
                     &[("RequestedState", "uint16"), ("TimeoutPeriod", "datetime")],
                 ),
+            ],
+        ),
+        (
+            "Msvm_ShutdownComponent",
+            vec![
+                key("CreationClassName"),
+                key("DeviceID"),
+                key("SystemCreationClassName"),
+                key("SystemName"),
+                r#"<PROPERTY.ARRAY NAME="OperationalStatus" TYPE="uint16"></PROPERTY.ARRAY>"#.to_owned(),
+                method("InitiateShutdown", &[("Force", "boolean"), ("Reason", "string")]),
+                method("InitiateReboot", &[("Force", "boolean"), ("Reason", "string")]),
             ],
         ),
         (
@@ -131,13 +164,6 @@ async fn server(calls: &Calls) -> WmiDcomServer {
             )
             .expect(name);
     }
-    let system = |name: &str, label: &str, state: &str| {
-        Instance::new("Msvm_ComputerSystem", "")
-            .with("CreationClassName", text("Msvm_ComputerSystem"))
-            .with("Name", text(name))
-            .with("ElementName", text(label))
-            .with("EnabledState", text(state))
-    };
     repository.add(NAMESPACE, system("HOST", "HOST", "2"));
     repository.add(NAMESPACE, system(ID, "web <1>", "3"));
     let settings = |id: &str, label: &str, kind: &str, parent: Option<&str>| {
@@ -208,6 +234,14 @@ async fn server(calls: &Calls) -> WmiDcomServer {
             "0",
         ),
         ("Msvm_ConcreteJob", "RequestStateChange", vec!["RequestedState"], "0"),
+        // The reason is the result.
+        (
+            "Msvm_ShutdownComponent",
+            "InitiateShutdown",
+            vec!["Force", "Reason"],
+            "",
+        ),
+        ("Msvm_ShutdownComponent", "InitiateReboot", vec!["Force", "Reason"], ""),
     ] {
         let calls = Arc::clone(calls);
         repository.on_method(
@@ -225,6 +259,12 @@ async fn server(calls: &Calls) -> WmiDcomServer {
                     .lock()
                     .expect("lock")
                     .push(format!("{method}({})", inputs.join(", ")));
+                let result = match result {
+                    "" => input.text("Reason").unwrap_or("0"),
+                    // Of version 1, and for a machine that is off or saved.
+                    "4096" if matches!(input.text("RequestedState"), Some("4" | "10")) => "32773",
+                    result => result,
+                };
                 let mut output = vec![("ReturnValue".to_owned(), text(result))];
                 if result == "4096" {
                     // Windows gives the whole path, with a name of the server that the client may not know.
@@ -288,6 +328,91 @@ async fn machines() {
         [(3, 0), (4, 40), (7, 100)].map(|(state, percent)| (state, percent, "Working".to_owned()))
     );
     assert_eq!(*calls.lock().expect("lock"), ["RequestStateChange(2)"]);
+}
+
+#[tokio::test]
+async fn shutdown_of_the_system() {
+    let calls = Calls::default();
+    let server = server(&calls).await;
+    let client = connect(&server).await;
+    let repository = server.repository();
+    let hyperv = client.hyperv();
+    let machine = hyperv.machines().await.expect("machines").remove(0);
+    let failure = |result: Result<(), Error>| match result {
+        Err(Error::Machine(error)) => error,
+        other => panic!("{other:?}"),
+    };
+
+    assert_eq!(
+        failure(hyperv.shut_down(&machine, false, "0").await),
+        MachineError::NotRunning { state: OFF }
+    );
+    let replace = |instance| repository.lock().expect("lock").replace(NAMESPACE, instance);
+    replace(system(ID, "web <1>", "2"));
+    assert_eq!(
+        failure(hyperv.shut_down(&machine, false, "0").await),
+        MachineError::NoIntegrationServices
+    );
+    repository
+        .lock()
+        .expect("lock")
+        .add(NAMESPACE, shutdown_component("12"));
+    assert_eq!(
+        failure(hyperv.restart(&machine, false, "0").await),
+        MachineError::NoIntegrationServices
+    );
+    assert!(calls.lock().expect("lock").is_empty());
+
+    replace(shutdown_component("2"));
+    for (code, error) in [
+        ("32780", MachineError::NotReady),
+        ("32781", MachineError::Locked),
+        ("32782", MachineError::ShuttingDown),
+    ] {
+        assert_eq!(failure(hyperv.shut_down(&machine, false, code).await), error);
+    }
+    let error = hyperv.restart(&machine, false, "32768").await.expect_err("failed");
+    assert!(matches!(error, Error::Method { code: 32768, .. }), "{error}");
+    calls.lock().expect("lock").clear();
+    hyperv.shut_down(&machine, false, "0").await.expect("shut down");
+    hyperv.restart(&machine, true, "0").await.expect("restart");
+    assert_eq!(
+        *calls.lock().expect("lock"),
+        ["InitiateShutdown(false, 0)", "InitiateReboot(true, 0)"]
+    );
+
+    let error = hyperv
+        .wait_for_state(&machine, OFF, Duration::from_millis(50))
+        .await
+        .expect_err("it runs");
+    assert!(matches!(error, Error::Timeout(_)), "{error}");
+    replace(system(ID, "web <1>", "3"));
+    hyperv
+        .wait_for_state(&machine, OFF, Duration::from_secs(20))
+        .await
+        .expect("off");
+}
+
+#[tokio::test]
+async fn a_server_without_a_restart() {
+    let server = server(&Calls::default()).await;
+    {
+        let repository = server.repository();
+        let mut repository = repository.lock().expect("lock");
+        let members = [
+            key("DeviceID"),
+            key("SystemName"),
+            method("InitiateShutdown", &[("Force", "boolean"), ("Reason", "string")]),
+        ];
+        let class = format!(r#"<CLASS NAME="Msvm_ShutdownComponent">{}</CLASS>"#, members.concat());
+        repository.add_class(NAMESPACE, &class).expect("class");
+        repository.add(NAMESPACE, shutdown_component("2"));
+        repository.replace(NAMESPACE, system(ID, "web <1>", "2"));
+    }
+    let client = connect(&server).await;
+    let machine = client.hyperv().machines().await.expect("machines").remove(0);
+    let error = client.hyperv().restart(&machine, false, "").await.expect_err("no");
+    assert!(matches!(error, Error::Machine(MachineError::NoRestart)), "{error}");
 }
 
 #[tokio::test]

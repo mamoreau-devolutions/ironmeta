@@ -65,7 +65,7 @@ public sealed class WmiJobException : Exception
 public sealed partial class WmiClient
 {
     /// <summary><c>Method Parameters Checked - Job Started</c>.</summary>
-    private const int JobStarted = 4096;
+    internal const int JobStarted = 4096;
 
     /// <summary>
     /// Calls a method and does not wait for its job, if it gives one: <see cref="WaitForJobAsync"/> does. See

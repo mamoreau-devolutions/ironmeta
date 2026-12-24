@@ -158,8 +158,9 @@ await client.ShutDownAsync(WmiShutdown.Restart);
 ```
 
 `InvokeAndWaitAsync` calls a method and waits for the job that it may give, with its progress; cancelling the call ends the
-job. `HyperVManager` uses it, on the namespace `root\virtualization\v2`, to start and stop virtual machines and to make, apply,
-rename and delete their checkpoints. It is written from the classes of Windows and not tried on virtual machines yet.
+job. `HyperVManager` uses it, on the namespace `root\virtualization\v2`, to start and stop virtual machines, to ask
+their systems to shut down or restart, and to make, apply, rename and delete their checkpoints. It is written from the classes of
+Windows and not tried on virtual machines yet.
 `InstanceType.ToCimXml` gives an instance as text, which some methods take.
 
 `WinRmOptions.Backend` and `WmiClientOptions.Backend` choose the security library at run time, for the login and for the encryption of the messages:

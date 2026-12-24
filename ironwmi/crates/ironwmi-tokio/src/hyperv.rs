@@ -1,11 +1,13 @@
 //! Virtual machines of Hyper-V: their state and their checkpoints.
 
+use std::time::Duration;
+
 use ironwmi_wmio::{CimValue, InstanceType};
 
-use crate::admin::protocol;
+use crate::admin::{check, is_no_method, protocol, return_value};
 use crate::client::WmiClient;
-use crate::error::Result;
-use crate::jobs::JobStatus;
+use crate::error::{Error, Result};
+use crate::jobs::{JOB_STARTED, JobStatus};
 
 /// A virtual machine: `Msvm_ComputerSystem`.
 #[derive(Debug, Clone, PartialEq)]
@@ -28,16 +30,63 @@ pub struct VirtualMachine {
 pub enum MachineAction {
     /// Starts it, or resumes it.
     Start = 2,
-    /// Cuts its power.
+    /// Cuts its power: [`HyperV::shut_down`] asks its system.
     TurnOff = 3,
-    /// Asks its system to shut down.
-    ShutDown = 4,
     Save = 6,
     Pause = 9,
-    /// Asks its system to restart.
-    Restart = 10,
-    /// Restarts it without asking its system.
+    /// Restarts it without asking its system, which [`HyperV::restart`] does.
     Reset = 11,
+}
+
+/// The [`VirtualMachine::state`] of a machine that runs.
+pub const RUNNING: u16 = 2;
+/// The [`VirtualMachine::state`] of a machine that is off.
+pub const OFF: u16 = 3;
+
+/// Why the system of a virtual machine cannot be shut down or restarted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MachineError {
+    /// The machine is off, saved, paused or changing: its [`VirtualMachine::state`].
+    NotRunning { state: u16 },
+    /// Its system has no integration services, has not started them yet, or the shutdown is not among those allowed.
+    NoIntegrationServices,
+    /// Its system is not ready, such as while it starts.
+    NotReady,
+    /// Somebody has locked it: only a forced shutdown works.
+    Locked,
+    /// It shuts down already.
+    ShuttingDown,
+    /// The Hyper-V of the server cannot ask for a restart.
+    NoRestart,
+}
+
+impl MachineError {
+    /// The code that Hyper-V has for it.
+    pub(crate) const fn code(self) -> u32 {
+        match self {
+            Self::NotRunning { .. } => 32775,
+            Self::NoIntegrationServices | Self::NoRestart => 32770,
+            Self::NotReady => 32780,
+            Self::Locked => 32781,
+            Self::ShuttingDown => 32782,
+        }
+    }
+}
+
+impl std::fmt::Display for MachineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRunning { state } => write!(f, "the virtual machine does not run (state {state})"),
+            Self::NoIntegrationServices => f.write_str(
+                "the system of the virtual machine has no integration service for the shutdown, or it does not answer",
+            ),
+            Self::NotReady => f.write_str("the system of the virtual machine is not ready"),
+            Self::Locked => f.write_str("the virtual machine is locked: only a forced shutdown works"),
+            Self::ShuttingDown => f.write_str("the system of the virtual machine shuts down already"),
+            Self::NoRestart => f.write_str("the Hyper-V of the server cannot ask a system to restart"),
+        }
+    }
 }
 
 /// A checkpoint of a virtual machine: `Msvm_VirtualSystemSettingData`.
@@ -75,11 +124,10 @@ impl HyperV<'_> {
         let machines = systems.into_iter().filter(|system| is_guid(text(system, "Name")));
         machines
             .map(|instance| {
-                let state = instance.get("EnabledState").and_then(CimValue::as_u64);
                 Ok(VirtualMachine {
                     id: text(&instance, "Name").to_owned(),
                     name: text(&instance, "ElementName").to_owned(),
-                    state: state.and_then(|n| u16::try_from(n).ok()).unwrap_or_default(),
+                    state: state(&instance),
                     path: path(&instance)?,
                     instance,
                 })
@@ -100,6 +148,87 @@ impl HyperV<'_> {
             .call_and_wait(&machine.path, "RequestStateChange", arguments, on_progress)
             .await?;
         Ok(())
+    }
+
+    /// Asks the system of a machine to shut down, through its integration services. `reason` is for its event log. A system
+    /// that nobody has locked shuts down; with `is_forced` a locked one does too, and the programs that do not agree end.
+    ///
+    /// It returns when the system has begun: [`HyperV::wait_for_state`] with [`OFF`] waits for the end. A program or a user
+    /// may still stop it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Machine`] when the machine does not run, or its system cannot be asked.
+    pub async fn shut_down(&self, machine: &VirtualMachine, is_forced: bool, reason: &str) -> Result<()> {
+        self.ask_system(machine, "InitiateShutdown", is_forced, reason).await
+    }
+
+    /// Asks the system of a machine to restart: as [`HyperV::shut_down`]. The state of the machine does not change.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Machine`], also for a server whose Hyper-V cannot ask for it.
+    pub async fn restart(&self, machine: &VirtualMachine, is_forced: bool, reason: &str) -> Result<()> {
+        let result = self.ask_system(machine, "InitiateReboot", is_forced, reason).await;
+        result.map_err(|error| match error {
+            error if is_no_method(&error) => Error::Machine(MachineError::NoRestart),
+            error => error,
+        })
+    }
+
+    async fn ask_system(
+        &self,
+        machine: &VirtualMachine,
+        method: &'static str,
+        is_forced: bool,
+        reason: &str,
+    ) -> Result<()> {
+        let state = self.state(machine).await?;
+        if state != RUNNING {
+            return Err(Error::Machine(MachineError::NotRunning { state }));
+        }
+        let query = format!("SELECT * FROM Msvm_ShutdownComponent WHERE SystemName='{}'", machine.id);
+        let components = self.client.query_instances(&query).await?;
+        let component = components
+            .first()
+            .filter(|component| !has_lost_contact(component))
+            .ok_or(Error::Machine(MachineError::NoIntegrationServices))?;
+        let arguments = [
+            ("Force", CimValue::Boolean(is_forced)),
+            ("Reason", CimValue::String(reason.to_owned())),
+        ];
+        let output = self.client.call_method(&path(component)?, method, arguments).await?;
+        match output.as_ref().and_then(return_value) {
+            // The method has no job among its results.
+            Some(0 | JOB_STARTED) => Ok(()),
+            Some(32780) => Err(Error::Machine(MachineError::NotReady)),
+            Some(32781) => Err(Error::Machine(MachineError::Locked)),
+            Some(32782) => Err(Error::Machine(MachineError::ShuttingDown)),
+            _ => check(method, output).map(drop),
+        }
+    }
+
+    /// The `EnabledState` that a machine has now.
+    pub async fn state(&self, machine: &VirtualMachine) -> Result<u16> {
+        Ok(state(&self.client.get_instance(&machine.path).await?))
+    }
+
+    /// Asks once a second for the state of a machine until it is `state`, such as [`OFF`] after [`HyperV::shut_down`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`] when it is not after `limit`.
+    pub async fn wait_for_state(&self, machine: &VirtualMachine, state: u16, limit: Duration) -> Result<()> {
+        let wait = async {
+            while self.state(machine).await? != state {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Ok(())
+        };
+        let message = || format!("the virtual machine is not in state {state} after {limit:?}");
+        tokio::time::timeout(limit, wait)
+            .await
+            .map_err(|_| Error::Timeout(message()))?
     }
 
     /// The checkpoints of a machine, in the order of the server.
@@ -213,6 +342,24 @@ fn path(instance: &InstanceType) -> Result<String> {
     instance
         .relative_path()
         .ok_or_else(|| protocol("an instance without key"))
+}
+
+fn state(machine: &InstanceType) -> u16 {
+    let state = machine.get("EnabledState").and_then(CimValue::as_u64);
+    state.and_then(|n| u16::try_from(n).ok()).unwrap_or_default()
+}
+
+/// Whether the integration service of a system does not answer.
+fn has_lost_contact(component: &InstanceType) -> bool {
+    const NO_CONTACT: u64 = 12;
+    const LOST_COMMUNICATION: u64 = 13;
+    match component.get("OperationalStatus") {
+        Some(CimValue::Array(status)) => {
+            let status = status.first().and_then(CimValue::as_u64);
+            matches!(status, Some(NO_CONTACT | LOST_COMMUNICATION))
+        }
+        _ => false,
+    }
 }
 
 fn is_guid(text: &str) -> bool {

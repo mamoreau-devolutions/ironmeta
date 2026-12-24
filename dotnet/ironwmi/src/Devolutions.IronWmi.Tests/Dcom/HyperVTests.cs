@@ -26,6 +26,15 @@ public class HyperVTests
             "Msvm_ComputerSystem",
             Key("CreationClassName"), Key("Name"), Property("ElementName", "string"), Property("EnabledState", "uint16"), state);
         AddClass(
+            "Msvm_ShutdownComponent",
+            Key("CreationClassName"),
+            Key("DeviceID"),
+            Key("SystemCreationClassName"),
+            Key("SystemName"),
+            """<PROPERTY.ARRAY NAME="OperationalStatus" TYPE="uint16"></PROPERTY.ARRAY>""",
+            Method("InitiateShutdown", ("Force", "boolean"), ("Reason", "string")),
+            Method("InitiateReboot", ("Force", "boolean"), ("Reason", "string")));
+        AddClass(
             "Msvm_VirtualSystemSettingData",
             Key("InstanceID"),
             Property("ElementName", "string"),
@@ -74,6 +83,10 @@ public class HyperVTests
         OnMethod("Msvm_VirtualSystemSnapshotService", "DestroySnapshotTree", "0", "SnapshotSettingData");
         OnMethod("Msvm_VirtualSystemManagementService", "ModifySystemSettings", "0", "SystemSettings");
         OnMethod("Msvm_ConcreteJob", "RequestStateChange", "0", "RequestedState");
+
+        // The reason is the result.
+        OnMethod("Msvm_ShutdownComponent", "InitiateShutdown", "", "Force", "Reason");
+        OnMethod("Msvm_ShutdownComponent", "InitiateReboot", "", "Force", "Reason");
     }
 
     private static string Key(string name) =>
@@ -103,13 +116,22 @@ public class HyperVTests
     private void AddClass(string name, params string[] members) =>
         _repository.AddClass(Namespace, $"""<CLASS NAME="{name}">{string.Concat(members)}</CLASS>""");
 
-    private void AddSystem(string id, string name, string state) => _repository.Add(
-        Namespace,
-        Instance.New("Msvm_ComputerSystem", "")
-            .With("CreationClassName", Value.Text("Msvm_ComputerSystem"))
-            .With("Name", Value.Text(id))
-            .With("ElementName", Value.Text(name))
-            .With("EnabledState", Value.Text(state)));
+    private static Instance SystemIn(string id, string name, string state) => Instance.New("Msvm_ComputerSystem", "")
+        .With("CreationClassName", Value.Text("Msvm_ComputerSystem"))
+        .With("Name", Value.Text(id))
+        .With("ElementName", Value.Text(name))
+        .With("EnabledState", Value.Text(state));
+
+    private void AddSystem(string id, string name, string state) =>
+        _repository.Add(Namespace, SystemIn(id, name, state));
+
+    /// <summary>The integration service of the machine for the shutdown; the status is 2 while its system answers.</summary>
+    private static Instance ShutdownComponent(string status) => Instance.New("Msvm_ShutdownComponent", "")
+        .With("CreationClassName", Value.Text("Msvm_ShutdownComponent"))
+        .With("DeviceID", Value.Text("Microsoft:1"))
+        .With("SystemCreationClassName", Value.Text("Msvm_ComputerSystem"))
+        .With("SystemName", Value.Text(Id))
+        .With("OperationalStatus", new Value.ArrayValue([Value.Text(status)]));
 
     private void AddSettings(string id, string name, string kind, string? parent)
     {
@@ -123,7 +145,7 @@ public class HyperVTests
 
     private static string SettingsPath(string id) => $"Msvm_VirtualSystemSettingData.InstanceID=\"{id}\"";
 
-    private void OnMethod(string className, string method, string result, params string[] inputs) =>
+    private void OnMethod(string className, string method, string value, params string[] inputs) =>
         _repository.OnMethod(Namespace, className, method, call =>
         {
             Assert.NotNull(call.Target);
@@ -131,6 +153,15 @@ public class HyperVTests
             string Input(string name) => call.Input.Get(name) is Value.ReferenceValue v
                 ? v.Reference.ToPath()
                 : call.Input.Text(name) ?? "null";
+
+            var result = value switch
+            {
+                "" => call.Input.Text("Reason") ?? "0",
+
+                // Of version 1, and for a machine that is off or saved.
+                "4096" when call.Input.Text("RequestedState") is "4" or "10" => "32773",
+                _ => value,
+            };
 
             // Windows gives the whole path, with a name of the server that the client may not know.
             return result == "4096"
@@ -167,6 +198,64 @@ public class HyperVTests
         Assert.Equal([(3, 0), (4, 40), (7, 100)], progress.Seen.Select(s => (s.State, s.PercentComplete)));
         Assert.All(progress.Seen, s => Assert.Equal("Working", s.Description));
         Assert.Equal(["RequestStateChange(2)"], _calls);
+    }
+
+    [Fact]
+    public async Task ShutdownOfTheSystem()
+    {
+        await using var host = new DcomHost(_repository);
+        await using var client = await WmiClient.ConnectAsync(Options(host));
+        var hyperV = new HyperVManager(client);
+        var machine = Assert.Single(await hyperV.GetMachinesAsync());
+
+        var error = await FailureAsync(hyperV.ShutDownAsync(machine));
+        Assert.Equal((VirtualMachineProblem.NotRunning, VirtualMachine.Off), (error.Problem, error.State));
+        _repository.Replace(Namespace, SystemIn(Id, "web <1>", "2"));
+        Assert.Equal(VirtualMachineProblem.NoIntegrationServices, (await FailureAsync(hyperV.ShutDownAsync(machine))).Problem);
+        _repository.Add(Namespace, ShutdownComponent("12"));
+        Assert.Equal(VirtualMachineProblem.NoIntegrationServices, (await FailureAsync(hyperV.RestartAsync(machine))).Problem);
+        Assert.Empty(_calls);
+
+        _repository.Replace(Namespace, ShutdownComponent("2"));
+        foreach (var problem in new[]
+            { VirtualMachineProblem.NotReady, VirtualMachineProblem.Locked, VirtualMachineProblem.ShuttingDown })
+        {
+            error = await FailureAsync(hyperV.ShutDownAsync(machine, reason: $"{(int)problem}"));
+            Assert.Equal(problem, error.Problem);
+        }
+
+        var refused = await Assert.ThrowsAsync<WmiMethodException>(() => hyperV.RestartAsync(machine, reason: "32768"));
+        Assert.Equal(32768u, refused.Code);
+        _calls.Clear();
+        await hyperV.ShutDownAsync(machine, reason: "0");
+        await hyperV.RestartAsync(machine, isForced: true, reason: "0");
+        Assert.Equal(["InitiateShutdown(false, 0)", "InitiateReboot(true, 0)"], _calls);
+
+        await Assert.ThrowsAsync<TimeoutException>(
+            () => hyperV.WaitForStateAsync(machine, VirtualMachine.Off, TimeSpan.FromMilliseconds(50)));
+        _repository.Replace(Namespace, SystemIn(Id, "web <1>", "3"));
+        await hyperV.WaitForStateAsync(machine, VirtualMachine.Off, TimeSpan.FromSeconds(20));
+
+        static Task<VirtualMachineException> FailureAsync(Task task) =>
+            Assert.ThrowsAsync<VirtualMachineException>(() => task);
+    }
+
+    [Fact]
+    public async Task AServerWithoutARestart()
+    {
+        AddClass(
+            "Msvm_ShutdownComponent",
+            Key("DeviceID"),
+            Key("SystemName"),
+            Method("InitiateShutdown", ("Force", "boolean"), ("Reason", "string")));
+        _repository.Add(Namespace, ShutdownComponent("2"));
+        _repository.Replace(Namespace, SystemIn(Id, "web <1>", "2"));
+        await using var host = new DcomHost(_repository);
+        await using var client = await WmiClient.ConnectAsync(Options(host));
+        var hyperV = new HyperVManager(client);
+        var machine = Assert.Single(await hyperV.GetMachinesAsync());
+        var error = await Assert.ThrowsAsync<VirtualMachineException>(() => hyperV.RestartAsync(machine));
+        Assert.Equal(VirtualMachineProblem.NoRestart, error.Problem);
     }
 
     [Fact]

@@ -9,7 +9,14 @@ namespace Devolutions.IronWmi;
 /// <param name="State"><c>EnabledState</c>: 2 is running, 3 is off, 6 is saved, 9 is paused, 10 is starting.</param>
 /// <param name="Instance">All the properties.</param>
 /// <param name="Path">Its path, for the methods of <see cref="WmiClient"/>.</param>
-public sealed record VirtualMachine(Guid Id, string Name, int State, InstanceType Instance, string Path);
+public sealed record VirtualMachine(Guid Id, string Name, int State, InstanceType Instance, string Path)
+{
+    /// <summary>The <see cref="State"/> of a machine that runs.</summary>
+    public const int Running = 2;
+
+    /// <summary>The <see cref="State"/> of a machine that is off.</summary>
+    public const int Off = 3;
+}
 
 /// <summary>A checkpoint of a virtual machine: <c>Msvm_VirtualSystemSettingData</c>.</summary>
 /// <param name="Id">It does not change.</param>
@@ -27,18 +34,12 @@ public enum VirtualMachineAction
     /// <summary>Starts it, or resumes it.</summary>
     Start = 2,
 
-    /// <summary>Cuts its power.</summary>
+    /// <summary>Cuts its power: <see cref="HyperVManager.ShutDownAsync"/> asks its system.</summary>
     TurnOff = 3,
-
-    /// <summary>Asks its system to shut down.</summary>
-    ShutDown = 4,
     Save = 6,
     Pause = 9,
 
-    /// <summary>Asks its system to restart.</summary>
-    Restart = 10,
-
-    /// <summary>Restarts it without asking its system.</summary>
+    /// <summary>Restarts it without asking its system, which <see cref="HyperVManager.RestartAsync"/> does.</summary>
     Reset = 11,
 }
 
@@ -63,7 +64,7 @@ public sealed class HyperVManager(WmiClient client)
             if (Guid.TryParseExact(row.GetString("Name"), "D", out var id))
             {
                 machines.Add(new(
-                    id, row.GetString("ElementName") ?? "", row.GetValue<ushort>("EnabledState") ?? 0, system, PathOf(system)));
+                    id, row.GetString("ElementName") ?? "", StateOf(system), system, PathOf(system)));
             }
         }
 
@@ -89,16 +90,75 @@ public sealed class HyperVManager(WmiClient client)
             cancellationToken);
     }
 
+    /// <summary>
+    /// Asks the system of a machine to shut down, through its integration services. It returns when the system has begun:
+    /// <see cref="WaitForStateAsync"/> with <see cref="VirtualMachine.Off"/> waits for the end. A program or a user may still
+    /// stop it.
+    /// </summary>
+    /// <param name="machine">The machine.</param>
+    /// <param name="isForced">Also when somebody has locked it; the programs that do not agree end.</param>
+    /// <param name="reason">For the event log of the system.</param>
+    /// <param name="cancellationToken">Cancels the wait; the system may still shut down.</param>
+    /// <exception cref="VirtualMachineException">The machine does not run, or its system cannot be asked.</exception>
+    public Task ShutDownAsync(
+        VirtualMachine machine, bool isForced = false, string reason = "", CancellationToken cancellationToken = default) =>
+        AskSystemAsync(machine, "InitiateShutdown", isForced, reason, cancellationToken);
+
+    /// <summary>
+    /// Asks the system of a machine to restart: as <see cref="ShutDownAsync"/>. The state of the machine does not change.
+    /// </summary>
+    /// <exception cref="VirtualMachineException">Also for a server whose Hyper-V cannot ask for it.</exception>
+    public async Task RestartAsync(
+        VirtualMachine machine, bool isForced = false, string reason = "", CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            await AskSystemAsync(machine, "InitiateReboot", isForced, reason, cancellationToken).ConfigureAwait(false);
+        }
+        catch (ArgumentException e) when (e.ParamName == "method")
+        {
+            // The class of an older server does not have it.
+            throw new VirtualMachineException(VirtualMachineProblem.NoRestart);
+        }
+    }
+
+    /// <summary>The <see cref="VirtualMachine.State"/> that a machine has now.</summary>
+    public async Task<int> GetStateAsync(VirtualMachine machine, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(machine);
+        return StateOf(await client.GetAsync(machine.Path, cancellationToken).ConfigureAwait(false));
+    }
+
+    /// <summary>
+    /// Asks once a second for the state of a machine until it is <paramref name="state"/>, such as
+    /// <see cref="VirtualMachine.Off"/> after <see cref="ShutDownAsync"/>.
+    /// </summary>
+    /// <exception cref="TimeoutException">It is not after <paramref name="limit"/>.</exception>
+    public async Task WaitForStateAsync(
+        VirtualMachine machine, int state, TimeSpan limit, CancellationToken cancellationToken = default)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        linked.CancelAfter(limit);
+        try
+        {
+            while (await GetStateAsync(machine, linked.Token).ConfigureAwait(false) != state)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(1), linked.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && linked.IsCancellationRequested)
+        {
+            throw new TimeoutException($"the virtual machine is not in state {state} after {limit}");
+        }
+    }
+
     /// <summary>The checkpoints of a machine, in the order of the server.</summary>
     public async Task<IReadOnlyList<VirtualMachineCheckpoint>> GetCheckpointsAsync(
         VirtualMachine machine, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(machine);
         var checkpoints = new List<VirtualMachineCheckpoint>();
-
-        // In capitals, as Hyper-V has it.
-        var id = machine.Id.ToString("D").ToUpperInvariant();
-        var query = $"SELECT * FROM Msvm_VirtualSystemSettingData WHERE VirtualSystemIdentifier='{id}'";
+        var query = $"SELECT * FROM Msvm_VirtualSystemSettingData WHERE VirtualSystemIdentifier='{NameOf(machine)}'";
         await foreach (var settings in client.QueryAsync(query, cancellationToken).ConfigureAwait(false))
         {
             // The others are the settings that the machine has, or will have.
@@ -183,6 +243,61 @@ public sealed class HyperVManager(WmiClient client)
             progress,
             cancellationToken);
     }
+
+    private static int StateOf(InstanceType machine) => WmiRow.From(machine).GetValue<ushort>("EnabledState") ?? 0;
+
+    /// <summary>Whether the integration service of a system does not answer.</summary>
+    private static bool HasLostContact(InstanceType component)
+    {
+        const ushort NoContact = 12;
+        const ushort LostCommunication = 13;
+        return WmiRow.From(component).GetValueOrDefault("OperationalStatus") is ushort[] and
+            [NoContact or LostCommunication, ..];
+    }
+
+    private async Task AskSystemAsync(
+        VirtualMachine machine, string method, bool isForced, string reason, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(reason);
+        var state = await GetStateAsync(machine, cancellationToken).ConfigureAwait(false);
+        if (state != VirtualMachine.Running)
+        {
+            throw new VirtualMachineException(VirtualMachineProblem.NotRunning, state);
+        }
+
+        InstanceType? component = null;
+        var query = $"SELECT * FROM Msvm_ShutdownComponent WHERE SystemName='{NameOf(machine)}'";
+        await foreach (var instance in client.QueryAsync(query, cancellationToken).ConfigureAwait(false))
+        {
+            component ??= instance;
+        }
+
+        if (component is null || HasLostContact(component))
+        {
+            throw new VirtualMachineException(VirtualMachineProblem.NoIntegrationServices);
+        }
+
+        var output = await client.InvokeAsync(
+            PathOf(component),
+            method,
+            [("Force", new CimValue.Boolean(isForced)), ("Reason", new CimValue.String(reason))],
+            cancellationToken).ConfigureAwait(false);
+        switch (WmiMethodException.ReturnValue(output))
+        {
+            case WmiClient.JobStarted:
+                // The method has no job among its results.
+                return;
+            case (long)VirtualMachineProblem.NotReady or (long)VirtualMachineProblem.Locked
+                or (long)VirtualMachineProblem.ShuttingDown:
+                throw new VirtualMachineException((VirtualMachineProblem)WmiMethodException.ReturnValue(output)!);
+            default:
+                WmiMethodException.CheckCode(method, output);
+                return;
+        }
+    }
+
+    /// <summary>The name that Hyper-V has for a machine: its GUID in capitals.</summary>
+    private static string NameOf(VirtualMachine machine) => machine.Id.ToString("D").ToUpperInvariant();
 
     private static string PathOf(InstanceType instance) =>
         instance.RelativePath() ?? throw new WireFormatException("an instance without key");
