@@ -185,6 +185,20 @@ public class ArgumentsTests
         Assert.Contains(message, error.Split('\n')[0]);
     }
 
+    /// <summary>What may be a password stays out of the error, which a script may log.</summary>
+    [Theory]
+    [InlineData("unknown option --password...", "--password=secret")]
+    [InlineData("unknown option -p...", "-psecret")]
+    [InlineData("unknown option -p...", "-p=secret")]
+    [InlineData("one argument too many", "-p", "my", "secret")]
+    public async Task ErrorsDoNotShowTheValueOfAnOption(string message, params string[] args)
+    {
+        var (code, _, error) = await ToolTests.RunAsync(["ls", @"\\files\data", "-u", "me", .. args]);
+        Assert.Equal(2, code);
+        Assert.Equal($"error: {message}", error.Split('\n')[0].TrimEnd());
+        Assert.DoesNotContain("secret", error.Replace(Arguments.Usage, "", StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task PrintsTheUsage()
     {

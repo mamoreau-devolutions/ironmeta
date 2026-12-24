@@ -141,7 +141,7 @@ internal sealed class Arguments
                 case "-h" or "--help":
                     throw new UsageException();
                 case ['-', _, ..]:
-                    throw new UsageException($"unknown option {name}");
+                    throw new UsageException($"unknown option {NameOf(name)}");
                 default:
                     positional.Add(name);
                     break;
@@ -166,7 +166,7 @@ internal sealed class Arguments
             throw new UsageException(
                 positional.Count < 2 ? @"missing \\server\share path"
                 : positional.Count == 2 ? $"{command} needs a second path"
-                : $"{positional[^1]}: one argument too many");
+                : "one argument too many");
         }
 
         if (!UncPath.TryParse(positional[1], out var path))
@@ -222,6 +222,16 @@ internal sealed class Arguments
         ? Enum.Parse<T>(value, ignoreCase: true)
         : throw new UsageException(
             $"{option} is one of {string.Join(", ", Enum.GetNames<T>()).ToLowerInvariant()}, not {value}");
+
+    /// <summary>
+    /// An unknown option as an error shows it: without a value that was put to it, as in <c>--password=secret</c> or
+    /// <c>-psecret</c>.
+    /// </summary>
+    private static string NameOf(string option)
+    {
+        var end = option.StartsWith("--", StringComparison.Ordinal) ? option.IndexOf('=', StringComparison.Ordinal) : 2;
+        return end >= 0 && end < option.Length ? $"{option[..end]}..." : option;
+    }
 
     /// <summary>The names of the Rust tool.</summary>
     private static SecurityBackend ParseBackend(string option, string value) => value.ToLowerInvariant() switch
