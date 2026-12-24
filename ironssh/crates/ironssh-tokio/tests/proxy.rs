@@ -357,6 +357,28 @@ async fn a_session_open_when_the_client_leaves_is_still_recorded() {
     assert!(recordings[0].contains("vt100"), "{}", recordings[0]);
 }
 
+/// The login grace time also ends a login to a server that accepts the connection and says nothing.
+#[tokio::test]
+async fn a_silent_server() {
+    let mut proxy = common::proxy_config();
+    proxy.login_grace_time = Some(Duration::from_millis(500));
+    let (server, _silent) = tokio::io::duplex(64 * 1024);
+    let server = std::sync::Mutex::new(Some(server));
+    let upstream = move || {
+        server
+            .lock()
+            .expect("lock")
+            .take()
+            .map(|server| Upstream::new(Box::new(server), common::injected_config()))
+    };
+    let login = common::connect_through_proxy_with(alice("proxy-pass"), Box::new(upstream), None, proxy);
+    let (client, _) = tokio::time::timeout(Duration::from_secs(60), login)
+        .await
+        .expect("the client is left waiting");
+    let error = client.expect_err("no login").to_string();
+    assert!(error.contains("grace"), "{error}");
+}
+
 /// A client that does not log in within `login_grace_time` is disconnected; one that logged in is not.
 #[tokio::test]
 async fn login_grace_time() {

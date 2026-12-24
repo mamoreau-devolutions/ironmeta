@@ -589,6 +589,22 @@ public class ProxyTests
         Assert.Equal(("later\n", 0u), await client.RunAsync("echo later"));
     }
 
+    /// <summary>The time to log in also ends a login to a server that accepts the connection and says nothing.</summary>
+    [Fact]
+    public async Task ASilentServer()
+    {
+        var (server, silent) = DuplexStream.Create();
+        await using var end = silent;
+        var proxy = new ProxyFixture
+        {
+            GraceTime = TimeSpan.FromMilliseconds(500),
+            Upstream = () => ProxyFixture.Inject(server, ClientFixture.Options().Config),
+        };
+        var error = await FailsAsync(SshError.Disconnected, () => proxy.ConnectAsync().WaitAsync(ClientFixture.Limit));
+        Assert.Contains("took too long", error.Message);
+        await Assert.ThrowsAsync<TimeoutException>(() => proxy.Ended);
+    }
+
     /// <summary>
     /// The proxy asks a silent server for signs of life, as the configuration of its login says; the client sees nothing of it.
     /// Without an answer, the connection ends.
