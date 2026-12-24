@@ -51,7 +51,7 @@ public sealed partial class WinRmClient
     {
         var schema = await GetClassAsync(Home.Within(className), cancellationToken).ConfigureAwait(false);
         var part = new ClassPart { Name = schema.Name };
-        foreach (var (order, property) in schema.Properties.Index())
+        foreach (var (order, property) in schema.Properties.Select((property, order) => (order, property)))
         {
             var type = property.Embedded ? property.Type with { Base = CimBaseType.Object } : property.Type;
             part.Properties.Add(new(property.Name, type, (ushort)order, 0));
