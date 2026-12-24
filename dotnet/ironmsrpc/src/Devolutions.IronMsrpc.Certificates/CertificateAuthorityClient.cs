@@ -35,15 +35,7 @@ public sealed class CertificateAuthorityClient : IAsyncDisposable
         string? authority = null,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(options);
-        if (options is { Credential: null, UseCurrentUser: false, CapturedUser: null, SecurityContextFactory: null }
-            && options.Connector == new RpcConnectionOptions().Connector)
-        {
-            throw new ArgumentException("certificate requests need an account", nameof(options));
-        }
-
-        var dcom = new DcomClient(
-            host, options with { Bind = options.Bind with { AuthLevel = AuthLevel.PacketPrivacy } });
+        var dcom = new DcomClient(host, RequireAccount(options));
         CertificateAuthorityClient client;
         try
         {
@@ -203,6 +195,19 @@ public sealed class CertificateAuthorityClient : IAsyncDisposable
     /// <summary>The latest signing certificate of the CA, in DER.</summary>
     public Task<byte[]> GetCertificateAsync(CancellationToken cancellationToken = default) => GetPropertyAsync(
         CaProperty.SigningCertificate, CaProperty.Latest, CaPropertyType.Binary, cancellationToken);
+
+    /// <summary>The options, with connections that RPC encrypts.</summary>
+    internal static RpcConnectionOptions RequireAccount(RpcConnectionOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        if (options is { Credential: null, UseCurrentUser: false, CapturedUser: null, SecurityContextFactory: null }
+            && options.Connector == new RpcConnectionOptions().Connector)
+        {
+            throw new ArgumentException("the calls of a CA need an account", nameof(options));
+        }
+
+        return options with { Bind = options.Bind with { AuthLevel = AuthLevel.PacketPrivacy } };
+    }
 
     private void WriteAuthority(NdrEncoder encoder) =>
         encoder.WriteValue(Unique(WideString), CertificateCall.CheckLength(Authority));

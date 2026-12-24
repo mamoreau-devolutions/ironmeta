@@ -28,6 +28,15 @@ public readonly record struct TemplateDecision(uint Disposition)
 /// <param name="Summary">What it asks for.</param>
 public sealed record ReceivedRequest(uint Id, string Caller, RequestSummary Summary);
 
+/// <summary>A request, with what became of it.</summary>
+/// <param name="Received">The request.</param>
+/// <param name="Request">The PKCS #10.</param>
+/// <param name="Disposition">One of <see cref="CertificateDisposition"/>, or an error.</param>
+/// <param name="Certificate">In DER.</param>
+/// <param name="SerialNumber">Of the certificate, in hexadecimal digits.</param>
+public sealed record RequestRecord(
+    ReceivedRequest Received, byte[] Request, uint Disposition, byte[]? Certificate, string? SerialNumber);
+
 /// <summary>
 /// A CA in memory, for tests: <c>ICertPassage</c> and <c>ICertRequestD2</c> over the same requests.
 /// </summary>
@@ -71,6 +80,23 @@ public sealed class TestCertificateAuthority : IDisposable
             lock (_lock)
             {
                 return [.. _records.Select(record => record.Received)];
+            }
+        }
+    }
+
+    /// <summary>The requests so far, with what became of them.</summary>
+    public IReadOnlyList<RequestRecord> Records
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return [.. _records.Select(record => new RequestRecord(
+                    record.Received,
+                    record.Bytes,
+                    record.Disposition,
+                    record.Certificate,
+                    SerialNumberOf(record)?.ToLowerInvariant()))];
             }
         }
     }
@@ -119,6 +145,25 @@ public sealed class TestCertificateAuthority : IDisposable
     /// <summary>Revokes the certificate of a request. False if there is none.</summary>
     public bool Revoke(uint requestId) => Decide(
         requestId, CertificateDisposition.Issued, record => record.Disposition = CertificateDisposition.Revoked);
+
+    /// <summary>Takes a revocation back. False if there is none.</summary>
+    public bool Restore(uint requestId) => Decide(
+        requestId, CertificateDisposition.Revoked, record => record.Disposition = CertificateDisposition.Issued);
+
+    /// <summary>Has the CA issue these templates only. False, and no change, when it does not know one of them.</summary>
+    public bool KeepTemplates(params string[] names)
+    {
+        lock (_lock)
+        {
+            if (!names.All(name => _templates.Exists(template => template.Name == name)))
+            {
+                return false;
+            }
+
+            _templates.RemoveAll(template => !names.Contains(template.Name));
+            return true;
+        }
+    }
 
     /// <summary><c>ICertPassage</c>.</summary>
     public IRpcService CreatePassage() => new RpcService(CertificateServices.Passage).Serve(
@@ -328,6 +373,10 @@ public sealed class TestCertificateAuthority : IDisposable
         return writer.Encode();
     }
 
+    private static string? SerialNumberOf(Record record) => CertificateFields.Read(record.Certificate) is { } fields
+        ? Convert.ToHexString(fields.Serial.AsSpan(2))
+        : null;
+
     private bool Decide(uint requestId, uint disposition, Action<Record> change)
     {
         lock (_lock)
@@ -361,7 +410,10 @@ public sealed class TestCertificateAuthority : IDisposable
                 : _templates[template].Decision.Disposition;
         }
 
-        var record = new Record(new((uint)_records.Count + 1, caller, summary), parsed) { Disposition = disposition };
+        var record = new Record(new((uint)_records.Count + 1, caller, summary), pkcs10 ?? request, parsed)
+        {
+            Disposition = disposition,
+        };
         if (disposition == CertificateDisposition.Issued)
         {
             record.Certificate = Issue(record);
@@ -377,8 +429,8 @@ public sealed class TestCertificateAuthority : IDisposable
         {
             (null, 0) or (not null, not 0) => throw Error(CertificateStatus.InvalidArgument),
             (null, var id) => _records.Find(record => record.Received.Id == id),
-            var (serial, _) => _records.Find(record => CertificateFields.Read(record.Certificate) is { } fields
-                && Convert.ToHexString(fields.Serial.AsSpan(2)).Equals(serial, StringComparison.OrdinalIgnoreCase)),
+            var (serial, _) => _records.Find(record =>
+                string.Equals(SerialNumberOf(record), serial, StringComparison.OrdinalIgnoreCase)),
         };
         if (record is null)
         {
@@ -433,7 +485,7 @@ public sealed class TestCertificateAuthority : IDisposable
         return certificate.RawData;
     }
 
-    private sealed record Record(ReceivedRequest Received, CertificateRequest? Request)
+    private sealed record Record(ReceivedRequest Received, byte[] Bytes, CertificateRequest? Request)
     {
         public required uint Disposition { get; set; }
 

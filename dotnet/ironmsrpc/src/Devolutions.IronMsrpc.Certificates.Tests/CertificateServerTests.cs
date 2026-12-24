@@ -14,7 +14,7 @@ using Devolutions.IronMsrpc.Tests;
 namespace Devolutions.IronMsrpc.Certificates.Tests;
 
 /// <summary>The clients against the test CA, in memory with NTLM, directly and through a proxy.</summary>
-public sealed class CertificateServerTests : IDisposable
+public sealed partial class CertificateServerTests : IDisposable
 {
     private const string Name = "Example CA";
     private const string AliceName = @"EXAMPLE\alice";
@@ -314,9 +314,10 @@ public sealed class CertificateServerTests : IDisposable
     private EnrollmentRequest Request(string template) => new EnrollmentRequestBuilder(template).Sign(_key);
 
     /// <summary>A server of DCOM, behind a proxy with this policy if there is one.</summary>
-    private RpcConnectionOptions DcomOptions(RpcPolicy? policy)
+    private RpcConnectionOptions DcomOptions(RpcPolicy? policy) => DcomOptions(_ca.CreateDcomServer(), policy);
+
+    private static RpcConnectionOptions DcomOptions(DcomServer dcom, RpcPolicy? policy)
     {
-        var dcom = _ca.CreateDcomServer();
         dcom.SetEndpoint("server", 49152);
         var server = CreateServer(dcom.CreateServices());
         return ClientOptions(new Network(

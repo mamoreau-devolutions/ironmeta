@@ -362,7 +362,7 @@ impl CaAdminClient {
         }
     }
 
-    /// The attributes of a request.
+    /// The attributes of a request; none for one that does not exist.
     pub async fn attributes(&self, request_id: u32) -> Result<Vec<Attribute>> {
         self.enumerate(request_id, 0, Attribute::read_all, |attribute| &attribute.name)
             .await

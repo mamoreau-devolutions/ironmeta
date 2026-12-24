@@ -70,6 +70,73 @@ public class CertificateLiveTests(ITestOutputHelper output)
         }
     }
 
+    [SkippableFact]
+    public async Task ReadTheDatabaseOfACa()
+    {
+        var (server, options) = Lab();
+        await using var client = await CaAdministrationClient.ConnectAsync(server, options);
+        await client.PingAsync();
+        Assert.True(await client.MayReadAsync());
+        output.WriteLine($"my rights: {await client.GetMyRightsAsync()}");
+        Assert.NotEmpty((await client.GetPermissionsAsync()).Entries!);
+        await client.GetOfficerRightsAsync();
+        await client.GetAuditFilterAsync();
+        Assert.NotEmpty(await client.GetTemplatesAsync());
+        Assert.NotEmpty(await client.GetPropertyInfosAsync());
+        Assert.Equal(0x30, (await client.GetCrlAsync())[0]);
+        Assert.NotEmpty(await client.GetDefaultColumnsAsync(CaDefaultColumns.Issued));
+        foreach (var table in Enum.GetValues<CaTable>())
+        {
+            Assert.NotEmpty((await client.GetColumnsAsync(table)).Columns);
+        }
+
+        var schema = await client.GetColumnsAsync(CaTable.Requests);
+        string[] names =
+        [
+            CaColumnName.RequestId, CaColumnName.RawRequest, CaColumnName.Disposition, CaColumnName.DispositionMessage,
+            CaColumnName.StatusCode, CaColumnName.SubmittedWhen, CaColumnName.ResolvedWhen, CaColumnName.RevokedWhen,
+            CaColumnName.RevokedEffectiveWhen, CaColumnName.RevokedReason, CaColumnName.RequesterName,
+            CaColumnName.CallerName, CaColumnName.RawCertificate, CaColumnName.CertificateTemplate,
+            CaColumnName.SerialNumber, CaColumnName.NotBefore, CaColumnName.NotAfter, CaColumnName.CommonName,
+            CaColumnName.DistinguishedName,
+        ];
+        var rows = new List<CaRow>();
+        await using (var view = await client.OpenViewAsync(schema.Query(names)))
+        {
+            CaRowPage page;
+            do
+            {
+                page = await view.ReadPageAsync(7);
+                rows.AddRange(page.Rows);
+            }
+            while (page.Rows.Count == 7 && rows.Count < 140);
+            output.WriteLine($"{rows.Count} rows, total {page.Total}");
+        }
+
+        Assert.NotEmpty(rows);
+        Assert.All(rows, row => Assert.Equal(row.Id, row[0]));
+        foreach (var row in rows.Take(3))
+        {
+            await client.GetAttributesAsync(row.Id);
+            await client.GetExtensionsAsync(row.Id);
+        }
+
+        var query = schema.Issued(CaColumnName.SerialNumber)
+            .Where(CaColumnName.RequestId, CaSeekOperator.Greater, 0u, CaSortOrder.Descending);
+        await using (var view = await client.OpenViewAsync(query))
+        {
+            var latest = (await view.ReadPageAsync(5)).Rows;
+            Assert.Equal(latest.OrderByDescending(row => row.Id), latest);
+            Assert.Equal(
+                (CaCertificateState.Valid, null), await client.GetCertificateStateAsync((string)latest[0][0]!));
+        }
+
+        var crls = await client.GetColumnsAsync(CaTable.Crls);
+        await using var crlView = await client.OpenViewAsync(
+            crls.Query([.. crls.Columns.Select(column => column.Name)]));
+        await crlView.ReadPageAsync(3);
+    }
+
     private static (string Server, RpcConnectionOptions Options) Lab() => (
         Require("IRONMSRPC_TEST_CA_SERVER"),
         new RpcConnectionOptions

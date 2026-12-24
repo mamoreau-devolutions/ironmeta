@@ -69,7 +69,7 @@ internal sealed class CertificateRequestObject(TestCertificateAuthority authorit
     private static string? ReadName(NdrDecoder parameters) => parameters.ReadValue(Unique(WideString));
 
     /// <summary>Some of the properties: a table, with the names after it.</summary>
-    private static byte[] WriteInfos(out uint count)
+    internal static byte[] WriteInfos(out uint count)
     {
         (int Id, CaPropertyType Type, byte Flags, string Name)[] properties =
         [
