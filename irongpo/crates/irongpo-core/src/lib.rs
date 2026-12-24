@@ -1,0 +1,38 @@
+#![doc = include_str!("../README.md")]
+
+mod access;
+mod applied;
+mod container;
+mod dn;
+mod error;
+mod gpt_ini;
+mod guid;
+mod ini;
+mod links;
+mod path;
+mod registry_policy;
+mod scripts;
+mod security_template;
+mod text;
+mod version;
+
+pub use access::{Access, Right, Sid, check_access};
+pub use applied::{
+    AppliedPolicies, AppliedPolicy, Denial, Gpo, IgnoredLink, LinkIgnored, NotEvaluated, Outcome, Scope, ScopeKind,
+    Target, applied_policies, scopes_of,
+};
+pub use container::{ContainerFlags, Extension, Extensions, GroupPolicyContainer, WmiFilterLink, extension};
+pub use error::{Error, Result};
+pub use gpt_ini::GptIni;
+pub use guid::Guid;
+pub use ini::{IniFile, IniItem};
+pub use links::{GpoLink, GpoLinks, blocks_inheritance};
+pub use path::{GpoPath, file};
+pub use registry_policy::{Instruction, RegistryEntry, RegistryPolicy, RegistryValue};
+pub use scripts::{PowerShellOrder, Script, ScriptEvent, ScriptLocation, Scripts};
+pub use security_template::{ObjectSecurity, SecurityTemplate, section};
+pub use text::Encoding;
+pub use version::{GpoVersion, Side, Sides, VersionChange, VersionStep, Versions};
+
+/// The largest file that is read, in bytes. Those of Windows have a few hundred KiB at most.
+pub const MAX_FILE: usize = 32 * 1024 * 1024;

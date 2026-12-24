@@ -11,6 +11,7 @@ members = [
     "ironssh/crates/*",
     "ironradius/crates/*",
     "ironrdweb/crates/*",
+    "irongpo/crates/*",
     "common/*",
 ]
 # ironposh, sspi-rs, ironrdp and picky-rs are git submodules with their own workspaces and CI (see the README).

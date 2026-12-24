@@ -1,0 +1,18 @@
+[package]
+name = "irongpo-core"
+version = "0.1.0"
+readme = "README.md"
+description = "Group Policy files and attributes, and which policies apply to a computer or user, without I/O"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["group-policy", "active-directory", "gpo", "sysvol", "protocol"]
+categories = ["network-programming", "parser-implementations"]
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true

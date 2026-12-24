@@ -1,0 +1,34 @@
+# Architecture
+
+A group policy is in two places: an object in the directory, and a folder in SYSVOL. Its links are attributes of sites,
+domains and organizational units. So a client needs LDAP and SMB.
+
+```
+irongpo-core      formats, versions, order of the policies   (here)
+irongpo-tokio     the client: ironldap-tokio + ironsmb-tokio (next)
+```
+
+The join of the two protocols belongs in `irongpo-tokio`, and nowhere else: neither ironldap nor ironsmb knows the other, and
+`irongpo-core` knows neither. The core takes attributes as names and values, and files as bytes.
+
+## Decisions
+
+- **Lossless.** `IniFile` keeps lines and changes one at a time; `RegistryPolicy` keeps entries with their type and their
+  bytes. A file in a code page is read byte by byte, and only ASCII is written into it, because nobody can tell the code page.
+- **First the directory, then the files, then `gpt.ini`.** The directory has the only write that can be refused when somebody
+  else changed the policy: deleting the old value and adding the new one, in one modification. From that write to the last,
+  the versions are apart, and `Versions::apart` shows an interrupted change. `repair` makes a version that is new in both
+  places. A change of one side does not hide that the other side is apart.
+- **The order of the links.** The last link of `gPLink` has the order 1 and is the strongest of its container, enforced or
+  not. MS-GPOL can be read in another way for enforced links in one container; this is the order that Windows shows.
+- **WMI filters and conditional access entries** need the computer or a domain controller. The result says so, and never that
+  the policy applies.
+- **The access check is our own**, a small one: two rights and the entries that can decide about them. It keeps the core
+  without dependencies. An entry it does not know makes the result uncertain, not granted.
+- **`gPCFileSysPath` is input.** Whoever may change the object chooses where the client reads. `GpoPath` refuses names that
+  lead out of the folder, and `is_in_domain` says whether the path is the usual one.
+
+## Not here
+
+Preferences (XML), software installation, folder redirection, `.admx` templates, the registry of a computer, and the evaluation
+of WMI filters.
