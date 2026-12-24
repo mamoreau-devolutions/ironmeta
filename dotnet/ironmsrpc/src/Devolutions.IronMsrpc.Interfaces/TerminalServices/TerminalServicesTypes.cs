@@ -66,9 +66,11 @@ internal static class TerminalServicesTypes
             text => new ConformantVaryingArray<ushort>(WithNul(text), maximumCount),
             (ConformantVaryingArray<ushort> units) => WindowsTypes.Text(units.Items));
 
-    /// <summary>A fixed buffer of <paramref name="length"/> characters.</summary>
-    public static NdrType<string> FixedText(int length) =>
-        Map(Fixed(U16, length), (string text) => WindowsTypes.Units(text, length), units => WindowsTypes.Text(units));
+    /// <summary>
+    /// A fixed buffer of <paramref name="length"/> characters. A text that fills it has no NUL: it is read, and not
+    /// written.
+    /// </summary>
+    public static NdrType<string> FixedText(int length) => new FixedTextType(length);
 
     public static ushort[] WithNul(string text)
     {
@@ -104,6 +106,19 @@ internal static class TerminalServicesTypes
 
         ArgumentOutOfRangeException.ThrowIfLessThan(timeout, TimeSpan.Zero);
         return checked((uint)Math.Ceiling(timeout.TotalMilliseconds));
+    }
+
+    /// <summary>Not a map, which encodes what it read once more, while a text without a NUL is not one to write.</summary>
+    private sealed class FixedTextType(int length) : NdrType<string>
+    {
+        private readonly NdrType<ushort[]> _units = Fixed(U16, length);
+
+        public override int Alignment(NdrSyntax syntax) => _units.Alignment(syntax);
+
+        public override void EncodeInline(NdrEncoder encoder, string value) =>
+            _units.EncodeInline(encoder, WindowsTypes.Units(value, length));
+
+        public override string DecodeInline(NdrDecoder decoder) => WindowsTypes.Text(_units.DecodeInline(decoder));
     }
 
     private sealed class CountedType<T>(NdrType<T> array, Func<T, long?> length, uint maximum, bool countFirst)

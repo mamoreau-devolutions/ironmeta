@@ -271,6 +271,18 @@ public class TerminalServicesMessageTests
         new TerminalServicesStub(syntax).U32(1, 0).Of(RemoteConnectionListener.IsListening.Response).Check((true, 0));
     }
 
+    /// <summary>A name that fills its buffer has no NUL.</summary>
+    [Theory]
+    [MemberData(nameof(Syntaxes))]
+    public void FullBuffers(NdrSyntax syntax)
+    {
+        var name = new string('x', 33);
+        var stub = new TerminalServicesStub(syntax).Pointers().Counts(1);
+        stub.U32(1, 1, 65536, 1).Room(name, 33).Align(4).U32(1, 0);
+        var response = RemoteConnectionManager.GetAllListeners.Response.Decode(syntax, stub.ToArray());
+        Assert.Equal(name, Assert.Single(response.Listeners!).Name);
+    }
+
     [Theory]
     [MemberData(nameof(Syntaxes))]
     public void Addresses(NdrSyntax syntax)

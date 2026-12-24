@@ -98,6 +98,15 @@ fn dual_string_array() {
     let ndr = DualStringArrayNdr::from(&array);
     assert_eq!(usize::from(ndr.num_entries), units.len());
     assert_eq!(ndr.bindings().unwrap(), array);
+
+    // The count is that of the array ([MS-DCOM] 2.2.19.2).
+    for num_entries in [0, ndr.num_entries - 1, ndr.num_entries + 1] {
+        let ndr = DualStringArrayNdr {
+            num_entries,
+            ..ndr.clone()
+        };
+        assert!(ndr.bindings().is_err(), "{num_entries} entries");
+    }
 }
 
 #[test]

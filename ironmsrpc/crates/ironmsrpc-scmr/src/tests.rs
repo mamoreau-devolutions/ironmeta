@@ -186,6 +186,18 @@ fn enumerated_strings_share_a_limit() {
     assert!(parse_enum_buffer(&buffer, 56).is_err());
 }
 
+/// Half a surrogate pair in one name, which a service may have, does not hide the other services.
+#[test]
+fn ill_formed_names_are_replaced() {
+    let mut buffer = vec![0u8; 36];
+    buffer[..4].copy_from_slice(&36u32.to_le_bytes());
+    buffer[4..8].copy_from_slice(&36u32.to_le_bytes());
+    buffer.extend([0x41u16, 0xD800, 0x42, 0].into_iter().flat_map(u16::to_le_bytes));
+    let services = parse_enum_buffer(&buffer, 1).unwrap();
+    assert_eq!(services[0].service_name, "A\u{FFFD}B");
+    assert_eq!(services[0].display_name, "A\u{FFFD}B");
+}
+
 #[test]
 fn encrypted_secrets() {
     // [MS-LSAD] 5.1.4.1.

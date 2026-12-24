@@ -577,6 +577,22 @@ public class NdrTests
         Assert.Equal(sid, RpcSid.Ndr.Decode(syntax, RoundTrip(syntax, RpcSid.Ndr, sid)));
     }
 
+    /// <summary>The count of a SID is that of its array, and 15 at most (MS-DTYP 2.4.2.3).</summary>
+    [Theory]
+    [MemberData(nameof(Both))]
+    public void SecurityIdentifierCounts(NdrSyntax syntax)
+    {
+        var longest = new RpcSid(5, new uint[15]);
+        Assert.Equal(longest, RpcSid.Ndr.Decode(syntax, RpcSid.Ndr.Encode(syntax, longest)));
+
+        foreach (var (count, parts) in new (byte, int)[] { (255, 1), (0, 1), (2, 1), (16, 16), (255, 255) })
+        {
+            var bytes = RpcSid.Ndr.Encode(
+                syntax, new RpcSid { Revision = 1, SubAuthorityCount = count, SubAuthority = new uint[parts] });
+            Assert.Throws<WireFormatException>(() => RpcSid.Ndr.Decode(syntax, bytes).WithRid(500));
+        }
+    }
+
     [Fact]
     public void HostileInput()
     {

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using Devolutions.IronMeta.Core;
 using static Devolutions.IronMsrpc.Ndr.NdrType;
 
 namespace Devolutions.IronMsrpc.Ndr;
@@ -37,7 +38,10 @@ public sealed class RpcSid : IEquatable<RpcSid>
         .Field(U8, s => s.Revision, (s, v) => s.Revision = v)
         .Field(U8, s => s.SubAuthorityCount, (s, v) => s.SubAuthorityCount = v)
         .Field(FixedBytes(6), s => s.IdentifierAuthority, (s, v) => s.IdentifierAuthority = v)
-        .Field(Conformant(U32), s => s.SubAuthority, (s, v) => s.SubAuthority = v);
+        .Field(Conformant(U32), s => s.SubAuthority, (s, v) => s.SubAuthority = CheckCount(s.SubAuthorityCount, v));
+
+    /// <summary>MS-DTYP 2.4.2.3.</summary>
+    private const int MaxSubAuthorities = 15;
 
     public RpcSid()
     {
@@ -109,4 +113,8 @@ public sealed class RpcSid : IEquatable<RpcSid>
 
         return hash.ToHashCode();
     }
+
+    private static uint[] CheckCount(byte count, uint[] parts) => parts.Length == count && count <= MaxSubAuthorities
+        ? parts
+        : throw new WireFormatException($"RPC_SID: a count of {count} for {parts.Length} sub-authorities");
 }

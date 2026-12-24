@@ -359,7 +359,8 @@ fn buffer_string(buffer: &[u8], offset: u32, left: &mut usize) -> DecodeResult<S
         )
     })?;
     let units: Vec<u16> = units.iter().take(len).map(|c| u16::from_le_bytes(*c)).collect();
-    String::from_utf16(&units).map_err(|e| DecodeError::invalid_field("ENUM_SERVICE_STATUSW", "string", e.to_string()))
+    // Any program may name a service: an ill-formed name must not hide the others.
+    Ok(String::from_utf16_lossy(&units))
 }
 
 /// Parses the `lpBuffer` of `REnumServicesStatusW`: `count` entries whose strings are offsets into the buffer.

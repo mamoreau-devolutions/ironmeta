@@ -1,7 +1,7 @@
 use ironmsrpc_core::Uuid;
 
 use crate::{
-    AnsiString, ConformantVaryingArray, ContextHandle, Full, NdrDecoder, NdrEncoder, NdrEnum, NdrSyntax, Ref,
+    AnsiString, ConformantVaryingArray, ContextHandle, Full, NdrDecoder, NdrEncoder, NdrEnum, NdrSyntax, Ref, RpcSid,
     RpcUnicodeString, VaryingArray, WideString, decode, encode, ndr_struct, ndr_union,
 };
 
@@ -553,6 +553,24 @@ fn context_handle() {
     assert_eq!(round_trip(NdrSyntax::Ndr64, &handle).len(), 20);
     assert!(!handle.is_null());
     assert!(ContextHandle::default().is_null());
+}
+
+#[test]
+fn sid_count_matches_the_array() {
+    for syntax in BOTH {
+        round_trip(syntax, &RpcSid::new(5, vec![21, 1, 2, 3]).with_rid(500));
+        round_trip(syntax, &RpcSid::new(5, vec![1; 15]));
+
+        // [MS-DTYP] 2.4.2.3: the count is that of the array, and 15 at most.
+        for (count, parts) in [(255, 1), (0, 1), (2, 1), (16, 16), (255, 255)] {
+            let sid = RpcSid {
+                sub_authority_count: count,
+                ..RpcSid::new(5, vec![21; parts])
+            };
+            let bytes = encode(syntax, &sid).unwrap();
+            assert!(decode::<RpcSid>(syntax, &bytes).is_err(), "{count} for {parts}");
+        }
+    }
 }
 
 #[test]

@@ -183,8 +183,15 @@ impl From<&DualStringArray> for DualStringArrayNdr {
 }
 
 impl DualStringArrayNdr {
-    /// The string and security bindings.
+    /// The string and security bindings. An array of another length than its count is an error.
     pub fn bindings(&self) -> ironmsrpc_core::DecodeResult<DualStringArray> {
+        if usize::from(self.num_entries) != self.string_array.len() {
+            return Err(ironmsrpc_core::DecodeError::invalid_field(
+                "DUALSTRINGARRAY",
+                "wNumEntries",
+                format!("{} for an array of {}", self.num_entries, self.string_array.len()),
+            ));
+        }
         DualStringArray::from_units(&self.string_array, self.security_offset)
     }
 }

@@ -48,7 +48,9 @@ public sealed class DualStringArray
         Struct<Wire>()
             .Field(U16, a => a.EntryCount, (a, v) => a.EntryCount = v)
             .Field(U16, a => a.SecurityOffset, (a, v) => a.SecurityOffset = v)
-            .Field(Conformant(U16), a => a.Entries, (a, v) => a.Entries = v),
+            .Field(Conformant(U16), a => a.Entries, (a, v) => a.Entries = v.Length == a.EntryCount
+                ? v
+                : throw new WireFormatException($"DUALSTRINGARRAY: {a.EntryCount} entries in an array of {v.Length}")),
         array =>
         {
             var units = array.ToUnits(out var offset);

@@ -2,7 +2,9 @@
 
 use core::fmt;
 
-use ironmsrpc_core::Uuid;
+use ironmsrpc_core::{DecodeError, DecodeResult, EncodeResult, Uuid};
+
+use crate::{NdrDecode, NdrDecoder, NdrEncode, NdrEncoder, NdrSyntax, NdrType};
 
 crate::ndr_struct! {
     /// A context handle (`policy_handle`, [MS-RPCE] 2.2.1.1.4 and \[C706\] appendix N): 20 opaque bytes that
@@ -21,16 +23,77 @@ impl ContextHandle {
     }
 }
 
+/// `RPC_SID` ([MS-DTYP] 2.4.2.3): a security identifier.
+///
+/// Decoding one refuses a count that is not that of its array, or that is above 15.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct RpcSid {
+    pub revision: u8,
+    pub sub_authority_count: u8,
+    pub identifier_authority: [u8; 6],
+    pub sub_authority: Vec<u32>,
+}
+
 crate::ndr_struct! {
-    /// `RPC_SID` ([MS-DTYP] 2.4.2.3): a security identifier.
-    #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
-    pub struct RpcSid {
-        pub revision: u8,
-        pub sub_authority_count: u8,
-        pub identifier_authority: [u8; 6],
-        pub sub_authority: Vec<u32>,
+    /// The layout of [`RpcSid`], whose count is not checked.
+    struct SidLayout {
+        revision: u8,
+        sub_authority_count: u8,
+        identifier_authority: [u8; 6],
+        sub_authority: Vec<u32>,
     }
 }
+
+impl NdrType for RpcSid {
+    const CONFORMANT: bool = SidLayout::CONFORMANT;
+
+    fn alignment(syntax: NdrSyntax) -> usize {
+        SidLayout::alignment(syntax)
+    }
+}
+
+impl NdrEncode for RpcSid {
+    fn encode_conformance(&self, e: &mut NdrEncoder) -> EncodeResult<()> {
+        self.sub_authority.encode_conformance(e)
+    }
+
+    fn encode_inline(&self, e: &mut NdrEncoder) -> EncodeResult<()> {
+        let layout = SidLayout {
+            revision: self.revision,
+            sub_authority_count: self.sub_authority_count,
+            identifier_authority: self.identifier_authority,
+            sub_authority: self.sub_authority.clone(),
+        };
+        layout.encode_inline(e)
+    }
+}
+
+impl NdrDecode for RpcSid {
+    fn decode_conformance(d: &mut NdrDecoder<'_>) -> DecodeResult<()> {
+        SidLayout::decode_conformance(d)
+    }
+
+    fn decode_inline(d: &mut NdrDecoder<'_>) -> DecodeResult<Self> {
+        let sid = SidLayout::decode_inline(d)?;
+        let count = sid.sub_authority_count;
+        if usize::from(count) != sid.sub_authority.len() || count > MAX_SUB_AUTHORITIES {
+            return Err(DecodeError::invalid_field(
+                "RPC_SID",
+                "SubAuthorityCount",
+                format!("{count} for an array of {}", sid.sub_authority.len()),
+            ));
+        }
+        Ok(Self {
+            revision: sid.revision,
+            sub_authority_count: count,
+            identifier_authority: sid.identifier_authority,
+            sub_authority: sid.sub_authority,
+        })
+    }
+}
+
+/// [MS-DTYP] 2.4.2.3.
+const MAX_SUB_AUTHORITIES: u8 = 15;
 
 impl RpcSid {
     /// A SID of revision 1.

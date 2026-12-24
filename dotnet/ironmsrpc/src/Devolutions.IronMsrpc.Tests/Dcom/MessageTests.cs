@@ -53,6 +53,28 @@ public class MessageTests
             DualStringArray.Ndr.Decode(NdrSyntax.Ndr20, DualStringArray.Ndr.Encode(NdrSyntax.Ndr20, Bindings)));
     }
 
+    /// <summary>The count of the entries is that of the array, which 16 bits hold (MS-DCOM 2.2.19.2).</summary>
+    [Fact]
+    public void DualStringArrayCounts()
+    {
+        // No string binding, then a security binding whose principal name is as long as the array lets it.
+        foreach (var (count, length) in new[] { (4, 70_000), (3, 4), (5, 4) })
+        {
+            var units = new ushort[length];
+            if (length > 4)
+            {
+                units.AsSpan(2, length - 4).Fill('a');
+            }
+
+            var bytes = new byte[8 + (2 * length)];
+            BinaryPrimitives.WriteInt32LittleEndian(bytes, length);
+            BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(4), (ushort)count);
+            BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(6), 2);
+            Buffer.BlockCopy(units, 0, bytes, 8, 2 * length);
+            Assert.Throws<WireFormatException>(() => DualStringArray.Ndr.Decode(NdrSyntax.Ndr20, bytes));
+        }
+    }
+
     [Fact]
     public void ObjRefFormats()
     {
