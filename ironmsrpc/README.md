@@ -97,7 +97,7 @@ anything unless configured:
 | `IRONMSRPC_TEST_USER`, `IRONMSRPC_TEST_PASSWORD` | domain credentials: `DOMAIN\user` for NTLM, `user@REALM` for Kerberos |
 | `IRONMSRPC_TEST_SESSION_CLIENT` | the client computer name of one RDP session that was opened for the tests: `ironmsrpc-tsts` shows messages in it, disconnects it and logs it off |
 | `IRONMSRPC_TEST_EVENT_LOG` | a log that the tests of `ironmsrpc-even` and `ironmsrpc-even6` clear, such as one made for them: its events are lost |
-| `IRONMSRPC_TEST_IIS_SERVER` | a server with IIS, whose configuration `ironmsrpc-iisa` reads; with `IRONMSRPC_TEST_IIS_CHANGES` at `1`, it also changes it in the memory of the server, without a commit |
+| `IRONMSRPC_TEST_IIS_SERVER` | a server with IIS, whose configuration `ironmsrpc-iisa` reads; with `IRONMSRPC_TEST_IIS_CHANGES` at `1`, it also changes it in the memory of the server, without a commit; with `IRONMSRPC_TEST_IIS_POOL`, a free name that starts with `ironwmi-test-`, it creates, changes, runs and removes an application pool of that name |
 | `IRONMSRPC_TEST_DNS_CHANGES` | `1` lets the tests of `ironmsrpc-dnsp` make a zone `ironmsrpc-<random>.test` in a file on the server, and delete it |
 | `IRONMSRPC_TEST_GATEWAY` | `ws://127.0.0.1:7171`: a Devolutions Gateway with `disable_token_validation`, which the DCOM test of `ironmsrpc-async` goes through with JMUX, and those of `ironmsrpc-tsts`, `ironmsrpc-samr` and `ironmsrpc-lsa` with a WebSocket for each connection (the C# live tests all do) |
 | `IRONMSRPC_TEST_GATEWAY_INJECTION` | `1`: only the gateway gets the account, and the clients of those three crates one that is made up |

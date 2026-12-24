@@ -32,7 +32,8 @@ disconnects and logs off a session needs `IRONMSRPC_TEST_SESSION_CLIENT`: the na
 session that was opened for it. Those that clear an event log need `IRONMSRPC_TEST_EVENT_LOG`: the name of the log to clear.
 The one of `DnsServer` that makes a zone of its own, changes it and deletes it needs `IRONMSRPC_TEST_DNS_CHANGES=1`.
 Those of `Iis` need `IRONMSRPC_TEST_IIS_SERVER`, a server with IIS, instead of `IRONMSRPC_TEST_SERVER`; with
-`IRONMSRPC_TEST_IIS_CHANGES=1`, one also changes its configuration in the memory of the server, without a commit.
+`IRONMSRPC_TEST_IIS_CHANGES=1`, one also changes its configuration in the memory of the server, without a commit; with
+`IRONMSRPC_TEST_IIS_POOL`, a free name that starts with `ironwmi-test-`, one creates, changes, runs and removes an application pool.
 
 With `IRONMSRPC_TEST_GATEWAY`, such as `ws://127.0.0.1:7171`, they all go through that Devolutions Gateway, whose configuration
 must have `disable_token_validation`. With `IRONMSRPC_TEST_GATEWAY_INJECTION=1` too, only the gateway gets the account: the
