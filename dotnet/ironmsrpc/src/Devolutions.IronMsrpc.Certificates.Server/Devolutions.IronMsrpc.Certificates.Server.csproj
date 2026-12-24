@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>A CA in memory for tests of the clients of MS-ICPR and MS-WCCE.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Devolutions.IronMsrpc.Certificates\Devolutions.IronMsrpc.Certificates.csproj" />
+    <ProjectReference Include="..\Devolutions.IronMsrpc.Server\Devolutions.IronMsrpc.Server.csproj" />
+  </ItemGroup>
+
+</Project>

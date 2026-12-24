@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>Certificates from a Windows CA over RPC (MS-ICPR) or DCOM (MS-WCCE): requests, also on behalf of someone, waiting requests, the properties and templates of the CA.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronMsrpc.Certificates.Server" />
+    <InternalsVisibleTo Include="Devolutions.IronMsrpc.Certificates.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Devolutions.IronMsrpc.Dcom\Devolutions.IronMsrpc.Dcom.csproj" />
+  </ItemGroup>
+
+</Project>
