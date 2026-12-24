@@ -78,6 +78,8 @@ public class LiveTests(ITestOutputHelper output)
         var ofUser = Count(await client.GetUserPoliciesAsync(user, userOptions));
         var ofComputer = computer is null ? 0 : Count(await client.GetComputerPoliciesAsync(computer, userOptions.Site));
         var links = await client.ListLinksAsync();
+        var problems = await client.FindProblemsAsync();
+        output.WriteLine($"{problems.Count} problems: {string.Join(", ", problems)}");
         output.WriteLine(
             $"{policies.Count} policies with {files} files; {links.Count} containers with links; "
             + $"{ofUser} apply to the user, {ofComputer} to the computer");

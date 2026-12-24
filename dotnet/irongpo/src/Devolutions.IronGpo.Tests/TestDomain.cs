@@ -58,6 +58,9 @@ internal sealed class TestDomain : IStreamConnector, IDisposable
     /// <summary>What DFS says.</summary>
     public IReadOnlyList<string> Targets { get; set; } = [$@"\{Controller}\SYSVOL"];
 
+    /// <summary>Whether clients may write to SYSVOL.</summary>
+    public bool IsWritable { get; init; }
+
     /// <summary>The KDC of the tickets for the directory and of those for SYSVOL. Without them, there is only NTLM.</summary>
     public (TestKdcAt Ldap, TestKdcAt Smb)? Kerberos { get; set; }
 
@@ -135,9 +138,12 @@ internal sealed class TestDomain : IStreamConnector, IDisposable
 
     public void Put(string name, params PartialAttribute[] attributes) => _directory.Put(name, attributes);
 
+    /// <summary>The folder with the policies on this machine.</summary>
+    public string Policies => Path.Combine(_sysvol.FullName, "example.com", "Policies");
+
     /// <summary>The path of a file of a policy on this machine.</summary>
-    public string PathOf(int number, string path) => Path.Combine(
-        _sysvol.FullName, "example.com", "Policies", Id(number).ToString("B").ToUpperInvariant(), path);
+    public string PathOf(int number, string path) =>
+        Path.Combine(Policies, Id(number).ToString("B").ToUpperInvariant(), path);
 
     public Task<GroupPolicyClient> ConnectAsync() => GroupPolicyClient.ConnectAsync(Options);
 
@@ -203,7 +209,7 @@ internal sealed class TestDomain : IStreamConnector, IDisposable
         {
             SecurityContextFactory = SspiSecurityContextFactory.Instance,
             Accounts = [new NetworkCredential("alice", Password, Kerberos is null ? "EXAMPLE" : "")],
-            Shares = [new SmbShare("SYSVOL", _sysvol.FullName) { ReadOnly = true }],
+            Shares = [new SmbShare("SYSVOL", _sysvol.FullName) { ReadOnly = !IsWritable }],
             KerberosKey = Kerberos?.Smb.Key,
             DfsDomain = new DfsDomain("example.com", [Controller])
             {

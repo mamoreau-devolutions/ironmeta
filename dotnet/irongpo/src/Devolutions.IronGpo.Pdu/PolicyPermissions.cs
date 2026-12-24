@@ -93,6 +93,15 @@ public sealed class PolicyPermissions
         return new PolicyPermissions(reader.Owner, reader.HasList, entries, unknown);
     }
 
+    /// <summary>
+    /// Whether another descriptor says the same. The directory may write one in another way than it got it.
+    /// </summary>
+    public bool IsSameAs(PolicyPermissions other) =>
+        Owner == other.Owner
+        && HasList == other.HasList
+        && UnknownEntries == other.UnknownEntries
+        && Entries.SequenceEqual(other.Entries);
+
     private static AccountPermission ForAccount(IGrouping<Sid, PermissionEntry> entries)
     {
         const uint Read = 0x0002_0014;

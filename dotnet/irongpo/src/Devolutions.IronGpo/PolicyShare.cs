@@ -1,10 +1,11 @@
 using Devolutions.IronGpo.Pdu;
 using Devolutions.IronSmb;
 using Devolutions.IronSmb.Connector;
+using Devolutions.IronSmb.Pdu;
 
 namespace Devolutions.IronGpo;
 
-/// <summary>What is read from SYSVOL.</summary>
+/// <summary>What is read from SYSVOL and written there.</summary>
 internal static class PolicyShare
 {
     // A policy has some dozens of files. These limits are for a server, or an editor of policies, that means harm.
@@ -114,6 +115,105 @@ internal static class PolicyShare
 
         return new PolicyFiles(files, folders);
     }
+
+    /// <summary>Writes a file, and has the server put it on its disk: the next step counts on it.</summary>
+    public static async Task WriteFileAsync(
+        SmbTree tree, string path, byte[] data, CancellationToken cancellationToken)
+    {
+        var options = SmbOpenOptions.Create(FileMode.Create, FileAccess.Write);
+        var file = await tree.OpenAsync(path, options, cancellationToken).ConfigureAwait(false);
+        await using (file.ConfigureAwait(false))
+        {
+            await file.WriteAsync(0, data, cancellationToken).ConfigureAwait(false);
+            await file.FlushAsync(cancellationToken).ConfigureAwait(false);
+            await file.CloseAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>The access list of a folder.</summary>
+    public static async Task<byte[]> ReadSecurityAsync(
+        SmbTree tree, string path, CancellationToken cancellationToken)
+    {
+        var file = await tree.OpenAsync(path, Options(true, AccessMask.ReadControl), cancellationToken).ConfigureAwait(false);
+        await using (file.ConfigureAwait(false))
+        {
+            return (await file.GetSecurityAsync(SecurityInformation.Dacl, cancellationToken).ConfigureAwait(false)).ToArray();
+        }
+    }
+
+    /// <summary>Replaces the access list. A link is not followed.</summary>
+    public static async Task SetSecurityAsync(
+        SmbTree tree, string path, bool isFolder, byte[] descriptor, CancellationToken cancellationToken)
+    {
+        var options = Options(isFolder, AccessMask.ReadControl | AccessMask.WriteDac);
+        var file = await tree.OpenAsync(path, options, cancellationToken).ConfigureAwait(false);
+        await using (file.ConfigureAwait(false))
+        {
+            await file.SetSecurityAsync(SecurityInformation.Dacl, descriptor, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Waits for something that may be done already.</summary>
+    public static async Task UnlessMissingAsync(Task deletion)
+    {
+        try
+        {
+            await deletion.ConfigureAwait(false);
+        }
+        catch (SmbStatusException e) when (e.IsNotFound)
+        {
+        }
+    }
+
+    /// <summary>
+    /// All that is in a folder, each folder before what is in it. It does not go into links, which lead elsewhere. A folder that
+    /// is not there is empty.
+    /// </summary>
+    public static async Task<IReadOnlyList<(string Path, bool IsFolder)>> ListAsync(
+        SmbTree tree, string folder, CancellationToken cancellationToken)
+    {
+        var items = new List<(string Path, bool IsFolder)>();
+        var waiting = new Stack<(string Path, int Depth)>([(folder, 0)]);
+        while (waiting.TryPop(out var place))
+        {
+            if (place.Depth > MaxDepth)
+            {
+                throw TooLarge($"the folders of {folder}");
+            }
+
+            try
+            {
+                var listing = tree.ListAsync(place.Path, cancellationToken: cancellationToken);
+                await foreach (var entry in listing.ConfigureAwait(false))
+                {
+                    if (items.Count >= MaxFiles)
+                    {
+                        throw TooLarge($"the number of files of {folder}");
+                    }
+
+                    var path = $@"{place.Path}\{entry.FileName}";
+                    if (entry.IsDirectory && !entry.FileAttributes.HasFlag(FileAttributes.ReparsePoint))
+                    {
+                        waiting.Push((path, place.Depth + 1));
+                    }
+
+                    items.Add((path, entry.IsDirectory));
+                }
+            }
+            catch (SmbStatusException e) when (e.IsNotFound)
+            {
+            }
+        }
+
+        return items;
+    }
+
+    private static SmbOpenOptions Options(bool isFolder, AccessMask access) => new()
+    {
+        Access = access,
+        Options = CreateOptions.OpenReparsePoint
+            | (isFolder ? CreateOptions.DirectoryFile : CreateOptions.NonDirectoryFile),
+    };
 
     private static GroupPolicyException TooLarge(string what) => new(GroupPolicyError.TooLarge, $"Too large: {what}.");
 }

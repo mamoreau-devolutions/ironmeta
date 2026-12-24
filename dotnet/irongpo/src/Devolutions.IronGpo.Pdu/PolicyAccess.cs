@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Globalization;
 
 using Devolutions.IronMeta.Core;
@@ -50,6 +51,29 @@ public sealed record Sid
     }
 
     public override string ToString() => _text;
+
+    /// <summary>The bytes, as the attribute <c>objectSid</c> has them.</summary>
+    public byte[] ToBytes()
+    {
+        var numbers = _text.Split('-').Skip(2).Select(part => ulong.Parse(part, CultureInfo.InvariantCulture)).ToArray();
+        var bytes = new byte[8 + (4 * (numbers.Length - 1))];
+        BinaryPrimitives.WriteUInt64BigEndian(bytes, numbers[0]);
+        (bytes[0], bytes[1]) = (1, (byte)(numbers.Length - 1));
+        for (var index = 1; index < numbers.Length; index++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(4 + (4 * index)), (uint)numbers[index]);
+        }
+
+        return bytes;
+    }
+
+    /// <summary>
+    /// Whether the computers of a domain are in this group: everybody, those who have logged in, or "Domain Computers".
+    /// </summary>
+    internal bool HasAllComputers => _text is "S-1-1-0" or "S-1-5-11"
+        || (_text.StartsWith("S-1-5-21-", StringComparison.Ordinal)
+            && _text.EndsWith("-515", StringComparison.Ordinal)
+            && _text.Count(c => c == '-') == 7);
 
     internal static Sid Read(ref WireReader reader)
     {
@@ -191,6 +215,16 @@ internal ref struct AccessListReader
 
     public Sid? Owner { get; private init; }
 
+    public readonly byte Kind => _kind;
+
+    public readonly byte Flags => _flags;
+
+    /// <summary>What comes after the kind, the flags and the size of the entry.</summary>
+    public readonly ReadOnlySpan<byte> Contents => _contents;
+
+    /// <summary>Whether the entry has a form that can be for one right, property or class, also when it is for all.</summary>
+    public readonly bool IsForObject => _kind is 0x05 or 0x06 or 0x0B or 0x0C;
+
     /// <summary>Whether there is a list at all.</summary>
     public bool HasList { get; private init; }
 
@@ -218,12 +252,7 @@ internal ref struct AccessListReader
             throw new WireFormatException("A security descriptor of another form.");
         }
 
-        Sid? ownerSid = null;
-        if (owner != 0)
-        {
-            var part = At(descriptor, owner);
-            ownerSid = Sid.Read(ref part);
-        }
+        var ownerSid = ReadSid(descriptor, owner);
 
         if ((control & DaclPresent) == 0 || offset == 0)
         {
@@ -278,7 +307,7 @@ internal ref struct AccessListReader
         var reader = new WireReader(_contents);
         var mask = reader.ReadUInt32LittleEndian();
         Guid? type = null;
-        if (_kind is 0x05 or 0x06 or 0x0B or 0x0C)
+        if (IsForObject)
         {
             var flags = reader.ReadUInt32LittleEndian();
             type = (flags & 1) != 0 ? reader.ReadGuid() : null;
@@ -292,6 +321,26 @@ internal ref struct AccessListReader
             IsInheritOnly = IsInheritOnly,
             HasCondition = _kind >= 0x09,
         };
+    }
+
+    /// <summary>The group of the owner.</summary>
+    /// <exception cref="WireFormatException">It is not a SID.</exception>
+    public static Sid? ReadGroup(ReadOnlySpan<byte> descriptor)
+    {
+        var reader = new WireReader(descriptor);
+        reader.Skip(8);
+        return ReadSid(descriptor, reader.ReadUInt32LittleEndian());
+    }
+
+    private static Sid? ReadSid(ReadOnlySpan<byte> descriptor, uint offset)
+    {
+        if (offset == 0)
+        {
+            return null;
+        }
+
+        var part = At(descriptor, offset);
+        return Sid.Read(ref part);
     }
 
     private static WireReader At(ReadOnlySpan<byte> descriptor, uint offset) => offset <= descriptor.Length

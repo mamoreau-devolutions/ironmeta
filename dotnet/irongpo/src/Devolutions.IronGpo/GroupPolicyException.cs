@@ -13,13 +13,20 @@ public enum GroupPolicyError
 
     /// <summary>A policy or a backup has more files, or larger ones, than are read.</summary>
     TooLarge,
+
+    /// <summary>Somebody else changed the object since the plan was made: make another one.</summary>
+    Changed,
+
+    /// <summary>It is not done without more, for the reason in the message.</summary>
+    Refused,
 }
 
 /// <summary>
 /// What is wrong with the policies themselves. Errors of the two connections are those of the LDAP and the SMB client, and what
 /// cannot be understood is a <see cref="IronMeta.Core.WireFormatException"/>.
 /// </summary>
-public sealed class GroupPolicyException(GroupPolicyError error, string message) : IOException(message)
+public sealed class GroupPolicyException(GroupPolicyError error, string message, Exception? reason = null)
+    : IOException(message, reason)
 {
     public GroupPolicyError Error { get; } = error;
 }

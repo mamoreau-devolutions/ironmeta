@@ -13,7 +13,8 @@ using DistinguishedName = Devolutions.IronGpo.Pdu.DistinguishedName;
 namespace Devolutions.IronGpo;
 
 /// <summary>
-/// A connection to a domain controller, to its directory and to its SYSVOL. It only reads.
+/// A connection to a domain controller, to its directory and to its SYSVOL. It changes something only in
+/// <see cref="ApplyAsync"/> and <see cref="ResumeAsync"/>.
 /// <para>
 /// Both halves come from the same one on purpose: each domain controller has a copy of its own of both, and after a change they
 /// differ until it has gone everywhere.
@@ -145,8 +146,7 @@ public sealed partial class GroupPolicyClient : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(policy);
         return Folder(policy) is { } folder
             ? PolicyShare.ReadFolderAsync(_tree, folder, cancellationToken)
-            : throw new GroupPolicyException(
-                GroupPolicyError.NoFiles, "The files of the policy are not where the policies of the domain are.");
+            : throw Elsewhere();
     }
 
     /// <summary>The links of a site, a domain or an organizational unit, by its distinguished name.</summary>
@@ -230,13 +230,16 @@ public sealed partial class GroupPolicyClient : IAsyncDisposable
         }
     }
 
-    private static GroupPolicyException NoPolicy(Guid id) =>
+    internal static GroupPolicyException Elsewhere() =>
+        new(GroupPolicyError.NoFiles, "The files of the policy are not where the policies of the domain are.");
+
+    internal static GroupPolicyException NoPolicy(Guid id) =>
         new(GroupPolicyError.NotFound, $"The directory has no policy {id:B}.");
 
     private static GroupPolicyContainer ToContainer(SearchResultEntry entry) =>
         GroupPolicyContainer.FromAttributes(entry.ObjectName, PolicyDirectory.Values(entry));
 
-    private async Task<GroupPolicyContainer?> FindContainerAsync(string name, CancellationToken cancellationToken)
+    internal async Task<GroupPolicyContainer?> FindContainerAsync(string name, CancellationToken cancellationToken)
     {
         var entry = await _directory.FindAsync(
             name, PolicyDirectory.PolicyClass, GroupPolicyContainer.Attributes, true, cancellationToken).ConfigureAwait(false);
@@ -244,7 +247,7 @@ public sealed partial class GroupPolicyClient : IAsyncDisposable
     }
 
     /// <summary>The folder of a policy below the share, when it is where it should be.</summary>
-    private string? Folder(GroupPolicyContainer policy) =>
+    internal string? Folder(GroupPolicyContainer policy) =>
         policy is { Path: { } path, Id: { } id } && path.IsInDomain(Controller.Domain, id) ? path.Folder : null;
 
     private async Task<IReadOnlyList<DomainPolicy>> WithSysvolAsync(

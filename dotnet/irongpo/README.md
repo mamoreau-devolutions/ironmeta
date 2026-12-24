@@ -1,13 +1,13 @@
 # Devolutions.IronGpo
 
 Group Policy in managed C#: the files and the attributes of a policy, its versions, which policies apply to a computer or
-a user, and a client that reads them from a domain controller. It is the peer of the Rust [`irongpo`](../../irongpo), whose [ARCHITECTURE](../../irongpo/ARCHITECTURE.md) says why it is
-as it is, and what comes next.
+a user, and a client that reads and changes them on a domain controller. It is the peer of the Rust
+[`irongpo`](../../irongpo), whose [ARCHITECTURE](../../irongpo/ARCHITECTURE.md) says why it is as it is.
 
 | Project | Rust | |
 | --- | --- | --- |
-| `Devolutions.IronGpo.Pdu` | `irongpo-core` | formats, versions, permissions, order of the policies, backups; no I/O |
-| `Devolutions.IronGpo` | `irongpo-tokio` | reads the policies of a domain, over LDAP and SMB, and backs them up into folders |
+| `Devolutions.IronGpo.Pdu` | `irongpo-core` | formats, versions, permissions, order of the policies, backups, plans for changes; no I/O |
+| `Devolutions.IronGpo` | `irongpo-tokio` | reads the policies of a domain, over LDAP and SMB, backs them up into folders, and carries out plans |
 
 ```csharp
 var policy = RegistryPolicy.Parse(file);
@@ -33,6 +33,30 @@ var resulting = await client.GetUserPoliciesAsync("alice", new UserPolicyOptions
 await BackupFolder.WriteAsync(await client.BackUpAsync(id), folder);
 ```
 
+A change is a plan first, which can be shown (`ToString`), and does nothing until `ApplyAsync` gets it:
+
+```csharp
+var edit = await client.Plan.EditAsync(id);
+edit.SetRegistry(PolicySides.Machine, policy);
+var plan = edit.ToPlan();
+Console.Write(plan);
+try
+{
+    await client.ApplyAsync(plan);
+}
+catch (PolicyPlanInterruptedException e)
+{
+    // Later, also from another connection to the same domain controller.
+    await client.ResumeAsync(plan, e.Done);
+}
+
+await client.ApplyAsync(await client.Plan.LinkAsync("OU=Staff,DC=example,DC=com", id, order: 1));
+```
+
+`FindProblemsAsync` finds without the plan what an interruption left, and `Plan.RepairAsync` has a plan for each problem. The
+default policies of the domain are never deleted, and changed only by plans of `PlanWithDefaultPolicies`. The
+[README of the Rust client](../../irongpo/crates/irongpo-tokio/README.md#changes) says more about each change.
+
 The directory and SYSVOL are read from the same domain controller, `client.Controller`. With a `Locator`, `Server` is the domain,
 and DNS says which one. What is wrong with the policies is a `GroupPolicyException`; errors of the connections are those of the
 LDAP and SMB clients.
@@ -47,6 +71,8 @@ What cannot be read is a `WireFormatException`; what could not be read back as i
 - One set of options has the account, the package, the backend and the KDC for both connections. An `IStreamConnector` opens both,
   and a credential or a KDC that it hands over wins.
 - `SysvolState.NotReadable` has the exception, not its text.
+- A plan that stops is a `PolicyPlanInterruptedException`, also when the caller cancels it. The reason is its inner exception.
+- `PermissionLevel.None` takes everything from an account.
 - Backups are the same: what one side writes, the other reads.
 
 ## Tests
@@ -54,5 +80,5 @@ What cannot be read is a `WireFormatException`; what could not be read back as i
 `dotnet test irongpo/Devolutions.IronGpo.slnx --artifacts-path ../target/dotnet/irongpo`, from `dotnet/`. With
 `IRONGPO_TEST_POLICIES` set to a copy of the folder `Policies` in SYSVOL, its files are read and written too.
 
-`ClientTests` has the test servers of ironldap and ironsmb in memory, also with Kerberos. `LiveTests` reads from a real domain,
+`ClientTests` and `ChangeTests` have the test servers of ironldap and ironsmb in memory, also with Kerberos. `LiveTests` reads from a real domain,
 changes nothing, and takes the [variables of the Rust side](../../irongpo/crates/irongpo-tokio/README.md).
