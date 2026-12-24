@@ -31,12 +31,15 @@ public sealed class WmiQueryClient : IAsyncDisposable
     private readonly ConcurrentDictionary<string, WinRmClient> _winRmClients = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, WmiClient> _dcomClients = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _connecting = new(1);
+    private readonly CancellationTokenSource _disposal = new();
+    private bool _isDisposed;
 
     /// <summary>The client that has the connections, when it is not this one.</summary>
     private readonly WmiQueryClient? _owner;
     private readonly WbemContext? _context;
 
-    private WmiQueryClient(WinRmTransport? winRm, WmiClientOptions dcom) => (_winRm, _dcom) = (winRm, dcom);
+    private WmiQueryClient(WinRmTransport? winRm, WmiClientOptions dcom) =>
+        (_winRm, _dcom, _context) = (winRm, dcom, dcom.Context);
 
     private WmiQueryClient(WmiQueryClient other, WbemContext? context)
         : this(other._winRm, other._dcom) => (_owner, _context) = (other._owner ?? other, context);
@@ -48,7 +51,9 @@ public sealed class WmiQueryClient : IAsyncDisposable
     /// <param name="winRm">
     /// For WinRM. The current Windows user, if asked for here or for DCOM, is that of this thread, for all the connections.
     /// </param>
-    /// <param name="dcom">For DCOM. Its namespace is that of the queries that name none, over WinRM too.</param>
+    /// <param name="dcom">
+    /// For DCOM. Its namespace is that of the queries that name none, and its context that of the calls, over WinRM too.
+    /// </param>
     /// <param name="isUnavailable">
     /// Whether a failure over WinRM means to try DCOM; <see cref="IsUnavailable"/> by default. When DCOM fails too, only its
     /// failure is thrown: this is where to see that of WinRM.
@@ -103,7 +108,7 @@ public sealed class WmiQueryClient : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(exception);
         return exception is WinRmException e
             ? e.Error is WinRmError.AuthenticationNotOffered or WinRmError.HttpStatus or WinRmError.Protocol
-                && e.StatusCode is not (401 or 403)
+                && e.StatusCode is not (401 or 403 or 407)
             : WmiError.HResultOf(exception) is WmiError.ServerUnavailable or WmiError.CallFailed or WmiError.Timeout;
     }
 
@@ -251,7 +256,21 @@ public sealed class WmiQueryClient : IAsyncDisposable
             return;
         }
 
-        foreach (var client in _dcomClients.Values)
+        WmiClient[] clients;
+        lock (_dcomClients)
+        {
+            if (_isDisposed)
+            {
+                return;
+            }
+
+            _isDisposed = true;
+            clients = [.. _dcomClients.Values];
+            _dcomClients.Clear();
+        }
+
+        await _disposal.CancelAsync().ConfigureAwait(false);
+        foreach (var client in clients)
         {
             await client.DisposeAsync().ConfigureAwait(false);
         }
@@ -260,8 +279,6 @@ public sealed class WmiQueryClient : IAsyncDisposable
         {
             await _winRm.DisposeAsync().ConfigureAwait(false);
         }
-
-        _connecting.Dispose();
     }
 
     private async IAsyncEnumerable<WmiRow> AssociatedAsync(
@@ -300,25 +317,57 @@ public sealed class WmiQueryClient : IAsyncDisposable
         }
 
         var dcom = await owner.GetDcomAsync(ns, cancellationToken).ConfigureAwait(false);
-        return (null, _context is null ? dcom : dcom.WithContext(_context));
+        return (null, ReferenceEquals(_context, dcom.Context) ? dcom : dcom.WithContext(_context));
     }
 
     private async Task<WmiClient> GetDcomAsync(string ns, CancellationToken cancellationToken)
     {
-        await _connecting.WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (Connected() is { } connected)
+        {
+            return connected;
+        }
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposal.Token);
         try
         {
-            if (!_dcomClients.TryGetValue(ns, out var client))
+            await _connecting.WaitAsync(linked.Token).ConfigureAwait(false);
+            try
             {
-                client = await WmiClient.ConnectAsync(_dcom with { Namespace = ns }, cancellationToken).ConfigureAwait(false);
-                _dcomClients.Add(ns, client);
-            }
+                if (Connected() is { } other)
+                {
+                    return other;
+                }
 
-            return client;
+                var client = await WmiClient.ConnectAsync(_dcom with { Namespace = ns }, linked.Token).ConfigureAwait(false);
+                lock (_dcomClients)
+                {
+                    if (!_isDisposed)
+                    {
+                        _dcomClients.Add(ns, client);
+                        return client;
+                    }
+                }
+
+                await client.DisposeAsync().ConfigureAwait(false);
+                throw new ObjectDisposedException(nameof(WmiQueryClient));
+            }
+            finally
+            {
+                _connecting.Release();
+            }
         }
-        finally
+        catch (OperationCanceledException) when (_disposal.IsCancellationRequested)
         {
-            _connecting.Release();
+            throw new ObjectDisposedException(nameof(WmiQueryClient));
+        }
+
+        WmiClient? Connected()
+        {
+            lock (_dcomClients)
+            {
+                ObjectDisposedException.ThrowIf(_isDisposed, this);
+                return _dcomClients.GetValueOrDefault(ns);
+            }
         }
     }
 }

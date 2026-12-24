@@ -343,6 +343,7 @@ public partial class WmiQueryClientTests
     [InlineData(WinRmError.AuthenticationFailed, 401, false)]
     [InlineData(WinRmError.HttpStatus, 403, false)]
     [InlineData(WinRmError.HttpStatus, 404, true)]
+    [InlineData(WinRmError.HttpStatus, 407, false)]
     [InlineData(WinRmError.Protocol, null, true)]
     [InlineData(WinRmError.AuthenticationNotOffered, null, true)]
     [InlineData(WinRmError.NotEncrypted, null, false)]
