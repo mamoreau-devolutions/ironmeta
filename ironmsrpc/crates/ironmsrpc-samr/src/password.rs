@@ -13,7 +13,7 @@ use sha2::Sha512;
 
 const BLOCK: usize = 16;
 /// `SAM_MAX_PASSWORD_LENGTH`, in characters.
-const MAX_PASSWORD: usize = 256;
+pub(crate) const MAX_PASSWORD: usize = 256;
 /// `SAMPR_USER_PASSWORD_AES`: the length of the password, then its buffer.
 const CLEAR_SIZE: usize = 2 + 2 * MAX_PASSWORD;
 /// `SAM_AES256_ENC_KEY_STRING` and `SAM_AES256_MAC_KEY_STRING`, with their NUL.
@@ -32,7 +32,7 @@ ndr_struct! {
         pub salt: [u8; 16],
         pub cipher_size: u32,
         pub cipher: Option<Vec<u8>>,
-        /// Not used here: the key is not derived from a password.
+        /// Only for a key that comes from the old password.
         pub pbkdf2_iterations: u64,
     }
 }
@@ -53,6 +53,41 @@ ndr_struct! {
     }
 }
 
+/// A secret in memory, which is overwritten after its use.
+pub(crate) struct Wiped<T: AsMut<[u8]>>(pub T);
+
+impl<T: AsMut<[u8]>> Drop for Wiped<T> {
+    fn drop(&mut self) {
+        self.0.as_mut().fill(0);
+        // The compiler could leave out a write that nothing reads.
+        core::hint::black_box(self.0.as_mut());
+    }
+}
+
+/// The characters of a password, in one allocation, which leaves no copy.
+pub(crate) fn utf16(password: &str) -> Wiped<Vec<u8>> {
+    let mut bytes = Wiped(Vec::with_capacity(2 * password.len()));
+    for unit in password.encode_utf16() {
+        bytes.0.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+pub(crate) fn utf16_to_string(bytes: &[u8]) -> Option<String> {
+    let (pairs, rest) = bytes.as_chunks();
+    let units = pairs.iter().map(|&pair| u16::from_le_bytes(pair));
+    let mut password = String::with_capacity(3 * pairs.len());
+    for character in char::decode_utf16(units) {
+        password.push(character.ok()?);
+    }
+    rest.is_empty().then_some(password)
+}
+
+/// Compares in a time that does not tell where the difference is.
+pub(crate) fn same<const N: usize>(a: &[u8; N], b: &[u8; N]) -> bool {
+    core::hint::black_box(a.iter().zip(b).fold(0, |acc, (a, b)| acc | (a ^ b))) == 0
+}
+
 fn hmac_sha512(key: &[u8], parts: &[&[u8]]) -> [u8; 64] {
     let mut mac = <Hmac<Sha512> as KeyInit>::new_from_slice(key).unwrap_or_else(|_| unreachable!("HMAC takes any key"));
     for part in parts {
@@ -62,13 +97,13 @@ fn hmac_sha512(key: &[u8], parts: &[&[u8]]) -> [u8; 64] {
 }
 
 /// The cipher and the MAC key for a session key.
-fn keys(session_key: &[u8]) -> (Aes256, [u8; 64]) {
-    let encryption = hmac_sha512(session_key, &[ENC_KEY_LABEL]);
-    let cipher = Aes256::new_from_slice(encryption.split_at(32).0).unwrap_or_else(|_| unreachable!("32 bytes"));
-    (cipher, hmac_sha512(session_key, &[MAC_KEY_LABEL]))
+fn keys(session_key: &[u8]) -> (Aes256, Wiped<[u8; 64]>) {
+    let encryption = Wiped(hmac_sha512(session_key, &[ENC_KEY_LABEL]));
+    let cipher = Aes256::new_from_slice(encryption.0.split_at(32).0).unwrap_or_else(|_| unreachable!("32 bytes"));
+    (cipher, Wiped(hmac_sha512(session_key, &[MAC_KEY_LABEL])))
 }
 
-fn random(buffer: &mut [u8]) -> EncodeResult<()> {
+pub(crate) fn random(buffer: &mut [u8]) -> EncodeResult<()> {
     getrandom::fill(buffer)
         .map_err(|e| EncodeError::invalid_field("SAMPR_ENCRYPTED_PASSWORD_AES", "Salt", format!("no randomness: {e}")))
 }
@@ -76,7 +111,13 @@ fn random(buffer: &mut [u8]) -> EncodeResult<()> {
 impl EncryptedPassword {
     /// Encrypts a password of at most 256 characters with the session key of SMB.
     pub fn encrypt(password: &str, session_key: &[u8]) -> EncodeResult<Self> {
-        let password: Vec<u8> = password.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut salt = [0; BLOCK];
+        random(&mut salt)?;
+        Self::encrypt_with_salt(password, salt, session_key)
+    }
+
+    pub(crate) fn encrypt_with_salt(password: &str, salt: [u8; BLOCK], key: &[u8]) -> EncodeResult<Self> {
+        let password = &utf16(password).0;
         let too_long =
             || EncodeError::invalid_field("SAMPR_USER_PASSWORD_AES", "PasswordLength", "more than 256 characters");
         if password.len() > 2 * MAX_PASSWORD {
@@ -88,14 +129,13 @@ impl EncryptedPassword {
         random(&mut filler)?;
         let mut data = Vec::with_capacity(CLEAR_SIZE + BLOCK);
         data.extend_from_slice(&length.to_le_bytes());
-        data.extend_from_slice(&password);
+        data.extend_from_slice(password);
         data.extend_from_slice(&filler);
         let padding = BLOCK - data.len() % BLOCK;
         data.resize(data.len() + padding, u8::try_from(padding).unwrap_or_default());
 
-        let mut salt = [0; BLOCK];
-        random(&mut salt)?;
-        Ok(Self::seal(&mut data, salt, session_key))
+        // Encrypted in place: nothing of the password stays there.
+        Ok(Self::seal(&mut data, salt, key))
     }
 
     /// Encrypts whole blocks in place.
@@ -112,7 +152,7 @@ impl EncryptedPassword {
             previous = *block;
         }
         Self {
-            auth_data: hmac_sha512(&mac_key, &[VERSION, &salt, data, VERSION_LENGTH]),
+            auth_data: hmac_sha512(&mac_key.0, &[VERSION, &salt, data, VERSION_LENGTH]),
             salt,
             cipher_size: u32::try_from(data.len()).unwrap_or(u32::MAX),
             cipher: Some(data.to_vec()),
@@ -123,10 +163,10 @@ impl EncryptedPassword {
     /// Decrypts the password, for tests and servers; `None` if it was altered, or encrypted with another key.
     pub fn decrypt(&self, session_key: &[u8]) -> Option<String> {
         let (cipher, mac_key) = keys(session_key);
-        let mut data = self.cipher.clone()?;
-        let expected = hmac_sha512(&mac_key, &[VERSION, &self.salt, &data, VERSION_LENGTH]);
-        let difference = expected.iter().zip(self.auth_data).fold(0, |acc, (a, b)| acc | (a ^ b));
-        if difference != 0 || !data.len().is_multiple_of(BLOCK) {
+        let mut data = Wiped(self.cipher.clone()?);
+        let data = &mut data.0;
+        let expected = hmac_sha512(&mac_key.0, &[VERSION, &self.salt, data, VERSION_LENGTH]);
+        if !same(&expected, &self.auth_data) || !data.len().is_multiple_of(BLOCK) {
             return None;
         }
         let mut previous = self.salt;
@@ -142,15 +182,9 @@ impl EncryptedPassword {
         }
         let (length, buffer) = data.split_first_chunk()?;
         let password = buffer.get(..usize::from(u16::from_le_bytes(*length)))?;
-        if data.len() < CLEAR_SIZE || !password.len().is_multiple_of(2) {
+        if data.len() < CLEAR_SIZE {
             return None;
         }
-        let units: Vec<u16> = password
-            .as_chunks()
-            .0
-            .iter()
-            .map(|&pair| u16::from_le_bytes(pair))
-            .collect();
-        String::from_utf16(&units).ok()
+        utf16_to_string(password)
     }
 }

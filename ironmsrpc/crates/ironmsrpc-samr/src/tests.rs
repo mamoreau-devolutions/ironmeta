@@ -307,6 +307,7 @@ fn read_only_opnums() {
         OPNUM_QUERY_INFORMATION_GROUP,
         OPNUM_QUERY_INFORMATION_ALIAS,
         OPNUM_QUERY_DISPLAY_INFORMATION3,
+        OPNUM_GET_DOMAIN_PASSWORD_INFORMATION,
     ] {
         assert!(READ_ONLY_OPNUMS.contains(&opnum), "{opnum}");
     }

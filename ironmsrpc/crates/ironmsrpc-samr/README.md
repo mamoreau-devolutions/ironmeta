@@ -52,6 +52,17 @@ let is_administrator = account.group_sids.iter().any(|sid| sid.to_string() == "S
 For an account of a domain, a domain controller has the groups (`ironldap`, `Client::logon_identity`), and
 `SamClient::local_groups` says which groups of this computer they are in.
 
+`SamClient::change_password` changes the password of a user who knows the old one. The user does not log in for it, so it works for
+a password that has expired or has to be changed at the next logon. The connection is another account's, or an anonymous one
+to a domain controller; other computers refuse an anonymous one by default. Without encryption of the connection, someone who
+records the call can try old passwords on it. Servers without the call with AES (Windows before July 2021) are refused, unless
+the caller passes `OlderServers::Allow`: the call with RC4 is then sent, over an encrypted connection only. The result says
+which one was used.
+
+For an account of a domain, the Kerberos password change of `sspi` is the better way when a KDC is in reach (port 464, or a KDC
+proxy): it encrypts by itself and needs no other login. This one is for the local accounts of a computer, which Kerberos does
+not know, and for a domain controller that is only reached over RPC.
+
 `SamClient::set_password` sets the password of an account without the old one. The protocol encrypts it with the
 session key of SMB, so it needs the named pipe, in an SMB session that is neither anonymous nor a guest's. Only the
 AES encryption (`UserInternal7Information`) is here: Windows has it since its updates of July 2021, and the older one

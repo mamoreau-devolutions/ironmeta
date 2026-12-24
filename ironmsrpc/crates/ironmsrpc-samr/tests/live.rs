@@ -43,6 +43,8 @@ async fn domains_and_users() {
 
 async fn read_domains_and_users(sam: SamClient<PipeTransport>) {
     assert!(sam.rpc().session_key().is_some(), "the session key of SMB");
+    let rules = sam.password_rules().await.expect("the rules for passwords");
+    assert!(rules.min_length <= 256, "{rules:?}");
 
     let server = sam
         .connect(access::SAM_SERVER_CONNECT | access::SAM_SERVER_ENUMERATE_DOMAINS | access::SAM_SERVER_LOOKUP_DOMAIN)
@@ -464,12 +466,12 @@ async fn create_and_delete_a_user() {
         information.user_account_control & user_account_control::ACCOUNT_DISABLED,
         0
     );
-    // A name nobody has maps to nothing.
+    // A name nobody has is unknown.
     let gone = sam
         .lookup_names(&domain, &[&name])
         .await
         .expect("SamrLookupNamesInDomain");
-    assert!(gone.is_empty(), "{gone:?}");
+    assert_eq!(gone[0].sid_type, sid_type::UNKNOWN, "{gone:?}");
 
     sam.close(&domain).await.expect("close the domain");
     sam.close(&server).await.expect("close the server");

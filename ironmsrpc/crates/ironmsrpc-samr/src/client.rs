@@ -74,7 +74,7 @@ impl<T: Transport> SamClient<T> {
         self.rpc
     }
 
-    async fn call(
+    pub(crate) async fn call(
         &self,
         opnum: u16,
         stub: impl FnOnce(NdrSyntax) -> EncodeResult<Vec<u8>>,

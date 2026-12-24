@@ -27,8 +27,10 @@ ironmsrpc-pdu = { workspace = true } # public
 ironmsrpc-tokio = { workspace = true, optional = true } # public
 # The encryption of passwords: the RustCrypto crates that ironsmb-crypto and picky use too.
 aes = "0.9"
-hmac = "0.13"
-sha2 = "0.11"
+des = { version = "0.9", features = ["zeroize"] }
+hmac = { version = "0.13", features = ["zeroize"] }
+md4 = { version = "0.11", features = ["zeroize"] }
+sha2 = { version = "0.11", features = ["zeroize"] }
 getrandom = "0.3"
 
 [dev-dependencies]

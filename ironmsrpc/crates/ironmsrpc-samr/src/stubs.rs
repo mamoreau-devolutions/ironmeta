@@ -7,7 +7,8 @@ use ironmsrpc_ndr::{
 };
 use ironmsrpc_pdu::SyntaxId;
 
-use crate::password::UserPassword;
+use crate::old_password::LegacyEncryptedPassword;
+use crate::password::{EncryptedPassword, UserPassword};
 
 /// `samr` v1.0.
 pub const SAMR: SyntaxId = SyntaxId::new(
@@ -177,6 +178,19 @@ pub mod status {
     /// None of the names or RIDs were found.
     pub const NONE_MAPPED: u32 = 0xC000_0073;
     pub const USER_EXISTS: u32 = 0xC000_0063;
+    /// The old password is another one, or there is no such user.
+    pub const WRONG_PASSWORD: u32 = 0xC000_006A;
+    /// The new password has characters that it may not have.
+    pub const ILL_FORMED_PASSWORD: u32 = 0xC000_006B;
+    /// The policy refuses the new password: its length, its characters, one of the last ones, or too soon.
+    pub const PASSWORD_RESTRICTION: u32 = 0xC000_006C;
+    /// The user may not change the password.
+    pub const ACCOUNT_RESTRICTION: u32 = 0xC000_006E;
+    pub const ACCOUNT_DISABLED: u32 = 0xC000_0072;
+    pub const ACCOUNT_LOCKED_OUT: u32 = 0xC000_0234;
+    pub const PWD_TOO_SHORT: u32 = 0xC000_025A;
+    pub const PWD_TOO_RECENT: u32 = 0xC000_025B;
+    pub const PWD_HISTORY_CONFLICT: u32 = 0xC000_025C;
 }
 
 /// `RID_ADMINISTRATOR`: the built-in administrator.
@@ -1189,4 +1203,63 @@ impl DisplayInformationResponse {
         e.write_value(&self.status)?;
         Ok(e.into_inner())
     }
+}
+
+/// `SamrUnicodeChangePasswordUser4`.
+pub const OPNUM_UNICODE_CHANGE_PASSWORD_USER4: u16 = 73;
+/// `SamrUnicodeChangePasswordUser2`.
+pub const OPNUM_UNICODE_CHANGE_PASSWORD_USER2: u16 = 55;
+/// `SamrGetDomainPasswordInformation`.
+pub const OPNUM_GET_DOMAIN_PASSWORD_INFORMATION: u16 = 56;
+
+/// `SamrUnicodeChangePasswordUser4` request. The response is a [`status_response`].
+pub fn change_password4_stub(syntax: NdrSyntax, user: &str, password: &EncryptedPassword) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    // `ServerName`, which the server ignores.
+    e.write_value(&None::<RpcUnicodeString>)?;
+    e.write_value(&RpcUnicodeString::from(user))?;
+    e.write_value(password)?;
+    Ok(e.into_inner())
+}
+
+/// `SamrUnicodeChangePasswordUser2` request, without a LAN Manager hash. The response is a [`status_response`].
+pub fn change_password2_stub(
+    syntax: NdrSyntax,
+    user: &str,
+    password: &LegacyEncryptedPassword,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&None::<RpcUnicodeString>)?;
+    e.write_value(&RpcUnicodeString::from(user))?;
+    e.write_value(&password.new_password)?;
+    e.write_value(&password.old_hash)?;
+    // `LmPresent`, and what it is about.
+    e.write_value(&0u8)?;
+    e.write_value(&None::<[u8; 16]>)?;
+    e.write_value(&None::<[u8; 16]>)?;
+    Ok(e.into_inner())
+}
+
+ndr_struct! {
+    /// `USER_DOMAIN_PASSWORD_INFORMATION`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct PasswordRules {
+        /// In characters.
+        pub min_length: u16,
+        /// The bits of [`password_properties`].
+        pub properties: u32,
+    }
+}
+
+/// `SamrGetDomainPasswordInformation` request.
+pub fn get_password_rules_stub(syntax: NdrSyntax) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&None::<RpcUnicodeString>)?;
+    Ok(e.into_inner())
+}
+
+/// `SamrGetDomainPasswordInformation` response, with its NTSTATUS.
+pub fn get_password_rules_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(PasswordRules, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?))
 }
