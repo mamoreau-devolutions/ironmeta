@@ -1,3 +1,4 @@
+using System.Net.Security;
 using System.Text;
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
@@ -12,6 +13,35 @@ namespace Devolutions.IronLdap.Tests.Server;
 /// <summary>Binds, limits and the state of a connection.</summary>
 public class ServerTests
 {
+    /// <summary>A server stopped as it writes an answer ends as stopped: its connection closes under the write.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StoppedAsItWrites(bool isLdaps)
+    {
+        using var certificates = new Certificates();
+        using var stop = new CancellationTokenSource();
+        var (client, end) = Duplex.Create(serverWrites: stop.Cancel);
+        await using var closing = client;
+        var serving = new LdapServer(
+                TestServer.Directory(),
+                new LdapServerOptions { Certificate = certificates.IssueServer() })
+            .ServeAsync(end, isLdaps, stop.Token);
+        if (isLdaps)
+        {
+            await using var tls = new SslStream(client);
+            await Assert.ThrowsAnyAsync<IOException>(
+                () => tls.AuthenticateAsClientAsync("localhost").WaitAsync(ScriptedServer.Patience));
+        }
+        else
+        {
+            await client.WriteAsync(
+                new LdapMessage(1, new SearchRequest("", SearchScope.BaseObject, Filter.MatchAll)).Encode());
+        }
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => serving.WaitAsync(ScriptedServer.Patience));
+    }
+
     [Fact]
     public async Task Binds()
     {

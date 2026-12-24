@@ -2,12 +2,16 @@ using System.IO.Pipelines;
 
 namespace Devolutions.IronLdap.Tests.Client;
 
-/// <summary>One end of an in-memory connection, whose writes wait once the peer leaves too much unread.</summary>
+/// <summary>
+/// One end of an in-memory connection, whose writes wait once the peer leaves too much unread. Once it is disposed, it
+/// fails as a socket's stream does, not as a pipe.
+/// </summary>
 internal sealed class Duplex : Stream
 {
     private readonly Stream _input;
     private readonly Stream _output;
     private readonly TaskCompletionSource _disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private volatile bool _isDisposed;
     private volatile Duplex? _lost;
     private volatile TaskCompletionSource? _held;
 
@@ -34,16 +38,22 @@ internal sealed class Duplex : Stream
     /// <summary>Reading fails where the peer closed the connection, as when it was reset.</summary>
     public bool EndsWithAReset { get; init; }
 
+    /// <summary>Runs before each write.</summary>
+    public Action? Writing { get; init; }
+
     /// <summary>Done once this end is disposed.</summary>
     public Task Disposed => _disposed.Task;
 
-    public static (Duplex Client, Duplex Server) Create(int capacity = 64 * 1024, bool endsWithAReset = false)
+    public static (Duplex Client, Duplex Server) Create(
+        int capacity = 64 * 1024,
+        bool endsWithAReset = false,
+        Action? serverWrites = null)
     {
         var options = new PipeOptions(pauseWriterThreshold: capacity, resumeWriterThreshold: capacity / 2);
         var (up, down) = (new Pipe(options), new Pipe(options));
         return (
             new Duplex(down.Reader, up.Writer) { EndsWithAReset = endsWithAReset },
-            new Duplex(up.Reader, down.Writer) { EndsWithAReset = endsWithAReset });
+            new Duplex(up.Reader, down.Writer) { EndsWithAReset = endsWithAReset, Writing = serverWrites });
     }
 
     /// <summary>The peer is gone, but this end learns it only as it writes, and what it writes is lost.</summary>
@@ -61,41 +71,88 @@ internal sealed class Duplex : Stream
         Memory<byte> buffer,
         CancellationToken cancellationToken = default)
     {
-        var count = await _input.ReadAsync(buffer, cancellationToken);
+        int count;
+        try
+        {
+            count = await _input.ReadAsync(buffer, cancellationToken);
+        }
+        catch (InvalidOperationException e) when (_isDisposed)
+        {
+            throw Closed(e);
+        }
+
         return count > 0 || buffer.IsEmpty || !EndsWithAReset ? count : throw new IOException("reset");
     }
 
     public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
         ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
-    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
+        Writing?.Invoke();
         if (_lost is { } peer)
         {
             peer.Dispose();
-            return default;
+            return;
         }
 
         if (_held is { } held)
         {
             held.TrySetResult();
-            return new ValueTask(Task.Delay(Timeout.Infinite, cancellationToken));
+            await Task.Delay(Timeout.Infinite, cancellationToken);
         }
 
-        return _output.WriteAsync(buffer, cancellationToken);
+        try
+        {
+            await _output.WriteAsync(buffer, cancellationToken);
+        }
+        catch (InvalidOperationException e) when (_isDisposed)
+        {
+            throw Closed(e);
+        }
     }
 
     public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
-        _output.WriteAsync(buffer, offset, count, cancellationToken);
+        WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
-    public override Task FlushAsync(CancellationToken cancellationToken) => _output.FlushAsync(cancellationToken);
+    public override async Task FlushAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _output.FlushAsync(cancellationToken);
+        }
+        catch (InvalidOperationException e) when (_isDisposed)
+        {
+            throw Closed(e);
+        }
+    }
 
     public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 
     /// <summary>SslStream writes its alerts this way.</summary>
-    public override void Write(byte[] buffer, int offset, int count) => _output.Write(buffer, offset, count);
+    public override void Write(byte[] buffer, int offset, int count)
+    {
+        try
+        {
+            _output.Write(buffer, offset, count);
+        }
+        catch (InvalidOperationException e) when (_isDisposed)
+        {
+            throw Closed(e);
+        }
+    }
 
-    public override void Flush() => _output.Flush();
+    public override void Flush()
+    {
+        try
+        {
+            _output.Flush();
+        }
+        catch (InvalidOperationException e) when (_isDisposed)
+        {
+            throw Closed(e);
+        }
+    }
 
     public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
 
@@ -103,9 +160,12 @@ internal sealed class Duplex : Stream
 
     protected override void Dispose(bool disposing)
     {
+        _isDisposed = true;
         _input.Dispose();
         _output.Dispose();
         base.Dispose(disposing);
         _disposed.TrySetResult();
     }
+
+    private static ObjectDisposedException Closed(Exception cause) => new(nameof(Duplex), cause);
 }
