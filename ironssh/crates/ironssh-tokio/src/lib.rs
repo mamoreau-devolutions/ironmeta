@@ -8,6 +8,8 @@ mod error;
 mod kdc_proxy;
 mod login;
 mod outbound_proxy;
+#[cfg(windows)]
+mod pageant;
 pub mod proxy;
 mod scp;
 mod sftp;

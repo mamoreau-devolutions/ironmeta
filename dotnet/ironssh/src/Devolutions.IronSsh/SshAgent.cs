@@ -90,6 +90,27 @@ public sealed class SshAgent : ISshAgent, IDisposable
         }
     }
 
+    /// <summary>Connects to Pageant, as <see cref="OpenPageantAsync"/> does.</summary>
+    /// <exception cref="SshException">It does not run (<see cref="SshError.Agent"/>).</exception>
+    public static async Task<SshAgent> ConnectPageantAsync(CancellationToken cancellationToken = default) =>
+        new(await OpenPageantAsync(cancellationToken).ConfigureAwait(false));
+
+    /// <summary>
+    /// A connection to PuTTY's agent, Pageant, or to one that takes its place: by the named pipe that it has since PuTTY 0.75, or by
+    /// its window. On Windows only.
+    /// </summary>
+    /// <exception cref="SshException">It does not run (<see cref="SshError.Agent"/>).</exception>
+    public static async Task<Stream> OpenPageantAsync(CancellationToken cancellationToken = default)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            throw Error("Pageant runs on Windows only");
+        }
+
+        return await PageantPipe.OpenAsync(PageantPipe.Prefix, cancellationToken).ConfigureAwait(false)
+            ?? (Stream)new PageantStream(PageantStream.Window);
+    }
+
     /// <summary>The keys that the agent holds.</summary>
     public async Task<IReadOnlyList<SshAgentIdentity>> GetIdentitiesAsync(CancellationToken cancellationToken = default)
     {

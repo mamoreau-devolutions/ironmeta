@@ -29,6 +29,18 @@ rustls = { version = "0.23.48", default-features = false, features = ["std", "aw
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 rustls-native-certs = "0.8"
 
+# Pageant.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util", "process", "rt", "rt-multi-thread", "sync", "time", "test-util", "macros"] }
 # Test keys for the mock SSH agent; the KDC proxy test's TLS certificates.
@@ -36,9 +48,9 @@ picky = { version = "7.0.0-rc.31", default-features = false, features = ["ssh", 
 # The KDC proxy test's MS-KKDCP forwarder.
 picky-krb = "0.13"
 
-# A process with other credentials for the network, for `tests/system_sspi_live.rs`.
+# A process with other credentials for the network, for `tests/system_sspi_live.rs`; a window that acts as Pageant.
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Threading"] }
 
 [lints]
 workspace = true

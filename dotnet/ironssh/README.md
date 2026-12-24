@@ -30,6 +30,8 @@ await using var sftp = await client.OpenSftpAsync();
 await client.UploadWithScpAsync("folder", "/srv", new ScpOptions { Recursive = true, Preserve = true });
 ```
 
+`SshAgent.ConnectAsync` finds OpenSSH's agent, and `SshAgent.ConnectPageantAsync` PuTTY's on Windows, by its pipe or its window.
+
 SCP is for servers without SFTP. It uses the server's `scp`, and copies files and directory trees both ways, or one by one from
 and to any stream (`ScpSender`, `ScpReceiver`). .NET cannot tell a pipe from a file: a tree to upload must not have any.
 

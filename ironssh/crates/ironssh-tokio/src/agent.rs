@@ -110,6 +110,16 @@ impl Agent {
         }
     }
 
+    /// PuTTY's agent, Pageant, or one that takes its place: by the named pipe that it has since PuTTY 0.75, or by its window.
+    #[cfg(windows)]
+    #[expect(clippy::unused_async, reason = "it needs the runtime")]
+    pub async fn connect_pageant() -> TokioResult<Self> {
+        match crate::pageant::connect().map_err(|e| agent_error(e.to_string()))? {
+            crate::pageant::PageantStream::Pipe(pipe) => Ok(Self::new(pipe)),
+            crate::pageant::PageantStream::Window(stream) => Ok(Self::new(stream)),
+        }
+    }
+
     /// The connection itself, for relaying a forwarded agent channel.
     pub(crate) fn into_stream(self) -> impl AsyncRead + AsyncWrite + Send + Unpin {
         self.stream
