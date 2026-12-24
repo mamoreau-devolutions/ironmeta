@@ -20,15 +20,17 @@ public sealed class SmartCardInteropTests
     private const string UserVariable = "WINSCARD_CERTIFICATE_FILE_DATA";
     private const string KdcVariable = "IRONSSPI_TEST_KDC_CERTIFICATE";
     private const string KdcKeyVariable = "IRONSSPI_TEST_KDC_KEY";
+    private const string DigestVariable = "IRONSSPI_TEST_KDC_DIGEST";
 
-    /// <summary>
-    /// It wants the KDC to sign with RSA and SHA-1, and a certificate for an elliptic curve of the user to agree on
-    /// one.
-    /// </summary>
-    [Fact]
-    public async Task LogsOnTheClientOfSspiRs()
+    /// <summary>It wants a certificate for an elliptic curve of the user to agree on one.</summary>
+    [Theory]
+    [InlineData("rsa", "SHA1")]
+    [InlineData("rsa", "SHA256")]
+    [InlineData("nistP256", "SHA256")]
+    [InlineData("nistP384", "SHA384")]
+    public async Task LogsOnTheClientOfSspiRs(string key, string digest)
     {
-        using var certificate = TestPki.Issue("rsa", static names => names.AddDnsName("example.com"));
+        using var certificate = TestPki.Issue(key, static names => names.AddDnsName("example.com"));
         var assembly = typeof(SmartCardInteropTests).Assembly.Location;
         var filter = $"FullyQualifiedName={typeof(SmartCardInteropTests).FullName}.{nameof(AuthenticatesInItsProcess)}";
         var start = new ProcessStartInfo(
@@ -49,6 +51,7 @@ public sealed class SmartCardInteropTests
             ("SSPI_SCARD_CA_CERT_DATA", Convert.ToBase64String(TestPki.Authority.RawData)),
             (KdcVariable, Convert.ToBase64String(certificate.RawData)),
             (KdcKeyVariable, ExportKey(certificate)),
+            (DigestVariable, digest),
             ("VSTEST_CONNECTION_TIMEOUT", "30"),
             ("DOTNET_CLI_UI_LANGUAGE", "en"),
         })
@@ -99,7 +102,10 @@ public sealed class SmartCardInteropTests
         using var certificate = LoadKdc();
         var pkinit = new PkinitKdc(certificate, user)
         {
-            Algorithm = new SignatureAlgorithm(true, DigestAlgorithm.Sha1),
+            Algorithm = new SignatureAlgorithm(
+                certificate.GetRSAPublicKey() is not null,
+                new[] { DigestAlgorithm.Sha1, DigestAlgorithm.Sha256, DigestAlgorithm.Sha384 }
+                    .Single(static digest => digest.Name.Name == Environment.GetEnvironmentVariable(DigestVariable))),
         };
         await using var listener = new KdcListener(new TestKdc { Pkinit = pkinit, IsForAnyClient = true });
         using var client = new SspiPeer(
@@ -125,9 +131,17 @@ public sealed class SmartCardInteropTests
     private static X509Certificate2 LoadKdc()
     {
         using var certificate = X509CertificateLoader.LoadCertificate(ReadVariable(KdcVariable));
-        using var key = RSA.Create();
-        key.ImportPkcs8PrivateKey(ReadVariable(KdcKeyVariable), out _);
-        return certificate.CopyWithPrivateKey(key);
+        var encoded = ReadVariable(KdcKeyVariable);
+        if (certificate.GetRSAPublicKey() is not null)
+        {
+            using var rsa = RSA.Create();
+            rsa.ImportPkcs8PrivateKey(encoded, out _);
+            return certificate.CopyWithPrivateKey(rsa);
+        }
+
+        using var ecdsa = ECDsa.Create();
+        ecdsa.ImportPkcs8PrivateKey(encoded, out _);
+        return certificate.CopyWithPrivateKey(ecdsa);
     }
 
     private static byte[] ReadVariable(string name) => Convert.FromBase64String(Environment.GetEnvironmentVariable(name)!);

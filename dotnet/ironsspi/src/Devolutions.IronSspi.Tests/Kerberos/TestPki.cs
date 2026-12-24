@@ -86,6 +86,28 @@ internal static class TestPki
         return issued.CopyWithPrivateKey(key);
     }
 
+    /// <summary>A certificate for this key, signed with the same one: any that has it could be the issuer.</summary>
+    internal static X509Certificate2 IssueWith(ECDsa key, string subject, string issuer, bool isAuthority)
+    {
+        var request = new CertificateRequest(subject, key, HashAlgorithmName.SHA256);
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(isAuthority, false, 0, critical: true));
+        if (!isAuthority)
+        {
+            request.CertificateExtensions.Add(
+                new X509EnhancedKeyUsageExtension([new Oid(KdcCertificate.KdcPurpose)], critical: false));
+            var names = new SubjectAlternativeNameBuilder();
+            names.AddDnsName("example.com");
+            request.CertificateExtensions.Add(names.Build());
+        }
+
+        return request.Create(
+            new X500DistinguishedName(issuer),
+            X509SignatureGenerator.CreateForECDsa(key),
+            s_now.AddDays(-1),
+            s_now.AddDays(30),
+            RandomNumberGenerator.GetBytes(12));
+    }
+
     private static X509Certificate2 Sign(CertificateRequest request, X509Certificate2 issuer, double end)
     {
         using var key = issuer.GetECDsaPrivateKey()!;

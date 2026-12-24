@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Formats.Asn1;
 using System.Net;
 using System.Security.Cryptography;
@@ -280,6 +281,52 @@ public sealed class PkinitTests
         else
         {
             await RefusesAsync(client, SecurityError.Other);
+        }
+    }
+
+    /// <summary>Certificates that could all have signed each other lead to no end of ways, of which few are looked at.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(5)]
+    public async Task IsNotKeptBusyByCertificates(int names)
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var issued = TestPki.IssueWith(key, "CN=Test KDC", "CN=Loop 0", isAuthority: false);
+        using var certificate = issued.CopyWithPrivateKey(key);
+        var others = Enumerable.Range(0, 15).Select(index => TestPki.IssueWith(
+            key, $"CN=Loop {index % names}", $"CN=Loop {(index + 1) % names}", isAuthority: true)).ToList();
+        var pkinit = new PkinitKdc(certificate, TestPki.User)
+        {
+            AlterSigned = signed => others.Aggregate(signed, static (signed, other) => AddCertificate(signed, other.RawData)),
+        };
+        using var client = Create(new TestKdc { Pkinit = pkinit }, TestPki.User);
+        var watch = Stopwatch.StartNew();
+        var error = await RefusesAsync(client, SecurityError.Other);
+        others.ForEach(static other => other.Dispose());
+
+        Assert.Equal(UntrustedKdc, error.Status);
+        Assert.InRange(watch.Elapsed, TimeSpan.Zero, TimeSpan.FromSeconds(5));
+    }
+
+    [Theory]
+    [InlineData(15, true)]
+    [InlineData(16, false)]
+    public async Task TakesSoManyCertificates(int others, bool isAccepted)
+    {
+        var pkinit = new PkinitKdc(TestPki.Kdc, TestPki.User)
+        {
+            AlterSigned = signed => Enumerable.Repeat(TestPki.Authority.RawData, others).Aggregate(signed, AddCertificate),
+        };
+        using var client = Create(new TestKdc { Pkinit = pkinit }, TestPki.User);
+        if (isAccepted)
+        {
+            await client.StepAsync(default);
+        }
+        else
+        {
+            await RefusesAsync(client, SecurityError.InvalidToken);
         }
     }
 
