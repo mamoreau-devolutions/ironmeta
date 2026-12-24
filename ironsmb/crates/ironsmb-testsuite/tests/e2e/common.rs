@@ -255,3 +255,30 @@ impl Drop for HalfOpen {
         self.0.abort();
     }
 }
+
+/// The client's end of a relay to `server`, and the command of each request that goes through it, told before the
+/// server has it.
+pub(crate) fn commands_relay(server: DuplexStream) -> (DuplexStream, tokio::sync::mpsc::UnboundedReceiver<u16>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (end, client) = tokio::io::duplex(1 << 20);
+    let (seen, commands) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let (mut from_client, mut to_client) = tokio::io::split(client);
+        let (mut from_server, mut to_server) = tokio::io::split(server);
+        tokio::spawn(async move { tokio::io::copy(&mut from_server, &mut to_client).await });
+        let mut prefix = [0u8; 4];
+        while from_client.read_exact(&mut prefix).await.is_ok() {
+            let mut frame = vec![0u8; ironsmb_tokio::pdu::transport_frame_len(prefix).expect("length")];
+            if from_client.read_exact(&mut frame).await.is_err() {
+                return;
+            }
+            let _ = seen.send(u16::from_le_bytes([frame[12], frame[13]]));
+            let framed = ironsmb_tokio::pdu::transport_frame(&frame).expect("frame");
+            if to_server.write_all(&framed).await.is_err() {
+                return;
+            }
+        }
+    });
+    (end, commands)
+}

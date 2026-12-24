@@ -341,13 +341,56 @@ public abstract class DfsTests
         Assert.NotEmpty(cache.Remember(@"\s\dfs\none", moved with { TimeToLive = TimeSpan.Zero }, @"\s\dfs\none"));
         Assert.Null(cache.Find(@"\s\dfs\none"));
         Assert.Throws<SmbProtocolException>(
-            () => cache.Remember(@"\s", moved with { Targets = [@"a\b\..", "b", "c"] }, @"\s"));
+            () => cache.Remember(
+                @"\s\dfs\bad", moved with { Targets = [@"a\b\..", @"b\x\..", @"c\d\.."] }, @"\s\dfs\bad"));
     }
 
     /// <summary>
     /// A server with the <c>data</c> share and a DFS root <c>dfs</c>, whose <c>docs</c> link points to
     /// <c>\\localhost\data\docs</c> and whose <c>away\deep</c> link points to <c>\\elsewhere\data</c>.
     /// </summary>
+    /// <summary>A server that accepts and says nothing holds up its own paths, not those of the others.</summary>
+    [SkippableFact]
+    public async Task ASilentServerDoesNotHoldUpTheOthers()
+    {
+        await using var server = await StartAsync();
+        var silent = new SilentServer(server.Address);
+        await using var resolver = new DfsResolver(
+            TestServer.Credential, new SmbClientOptions { RequestTimeout = TestServer.Patience, Connector = silent });
+        using var stop = new CancellationTokenSource();
+        var waiting = resolver.ResolveAsync(@"\\silent\data\x", stop.Token);
+        await silent.Connected.WaitAsync(TestServer.Patience);
+        var resolved = await resolver.ResolveAsync(@"\\localhost\data\x").WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.Equal("x", resolved.Path);
+        Assert.False(waiting.IsCompleted);
+        await stop.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
+    }
+
+    /// <summary>A target that is not a path does not lose the others, nor the index of the one that worked.</summary>
+    [Fact]
+    public void ATargetThatIsNotAPathIsPassedOver()
+    {
+        var cache = new ReferralCache(new ManualTime());
+        var referred = new Referred([@"a\b\..", @"b\c", @"c\d"], [0, 0, 0], TimeSpan.FromSeconds(10), false);
+        var found = cache.Remember(@"\s\dfs\link", referred, @"\s\dfs\link\x");
+        Assert.Equal([@"\\b\c\x", @"\\c\d\x"], found.Select(c => c.Unc.ToString()));
+        cache.SetHint(found[1]);
+        Assert.Equal([@"\\c\d\y", @"\\b\c\y"], cache.Find(@"\s\dfs\link\y")!.Select(c => c.Unc.ToString()));
+    }
+
+    /// <summary>A referral that says to be for less than a share is not kept for the paths of the others.</summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData(@"\server")]
+    public void AReferralIsForAShareAtLeast(string prefix)
+    {
+        var cache = new ReferralCache(new ManualTime());
+        var referred = new Referred([@"target\data"], [0], TimeSpan.FromSeconds(10), false);
+        Assert.Throws<SmbProtocolException>(() => cache.Remember(prefix, referred, @"\server\dfs\x"));
+        Assert.Null(cache.Find(@"\server\private\x"));
+    }
+
     private Task<TestServer> NamespaceAsync(params (string, string[])[] links) =>
         StartAsync(new()
         {
@@ -369,6 +412,26 @@ public abstract class DfsTests
         TestServer.Credential,
         new SmbClientOptions { RequestTimeout = TestServer.Patience, Connector = new Network(address) },
         time ?? TimeProvider.System);
+
+    /// <summary>The host <c>silent</c> accepts connections and says nothing on them.</summary>
+    private sealed class SilentServer(IPEndPoint others) : IStreamConnector
+    {
+        private readonly TaskCompletionSource _connected = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task Connected => _connected.Task;
+
+        public ValueTask<ConnectedStream> ConnectAsync(
+            string host, int port, CancellationToken cancellationToken = default)
+        {
+            if (host != "silent")
+            {
+                return TestNetwork.Instance.ConnectAsync(others.Address.ToString(), others.Port, cancellationToken);
+            }
+
+            _connected.TrySetResult();
+            return new(new ConnectedStream(DuplexStream.CreatePair().Client));
+        }
+    }
 
     private sealed class Network(Func<string, IPEndPoint?> address) : IStreamConnector
     {

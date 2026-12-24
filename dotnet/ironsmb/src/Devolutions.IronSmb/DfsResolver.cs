@@ -23,12 +23,17 @@ public sealed class DfsResolver : IAsyncDisposable, IDisposable
     private readonly SmbCredential _credential;
     private readonly SmbClientOptions _options;
     private readonly ReferralCache _referrals;
-    private readonly SemaphoreSlim _gate = new(1, 1);
 
     /// <summary>
     /// Two servers may have the same name and different ports, and the current user may not always be the same.
     /// </summary>
     private readonly Dictionary<(string Server, int Port, CapturedUser? User, bool IsOnlyIdentified), SmbSession> _sessions = [];
+
+    /// <summary>
+    /// Held while the session to a server is made: one that does not answer holds up only its own paths. Protected as
+    /// the sessions.
+    /// </summary>
+    private readonly Dictionary<(string Server, int Port, CapturedUser? User, bool IsOnlyIdentified), SemaphoreSlim> _gates = [];
 
     /// <summary>Those whose connection was lost, protected as the others.</summary>
     private readonly List<SmbSession> _lost = [];
@@ -151,11 +156,11 @@ public sealed class DfsResolver : IAsyncDisposable, IDisposable
         lock (_sessions)
         {
             _disposed = true;
-            sessions = [.. _sessions.Values];
+            sessions = [.. _sessions.Values, .. _lost];
             _sessions.Clear();
         }
 
-        foreach (var session in sessions.Concat(_lost))
+        foreach (var session in sessions)
         {
             session.Client.Dispose();
         }
@@ -199,7 +204,16 @@ public sealed class DfsResolver : IAsyncDisposable, IDisposable
     {
         var options = port is { } value ? _options with { Port = value } : _options;
         var key = (server.ToUpperInvariant(), options.Port, credential.CapturedUser, credential.IsOnlyIdentified);
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        SemaphoreSlim? gate;
+        lock (_sessions)
+        {
+            if (!_gates.TryGetValue(key, out gate))
+            {
+                _gates[key] = gate = new SemaphoreSlim(1, 1);
+            }
+        }
+
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             lock (_sessions)
@@ -239,7 +253,7 @@ public sealed class DfsResolver : IAsyncDisposable, IDisposable
         }
         finally
         {
-            _gate.Release();
+            gate.Release();
         }
     }
 

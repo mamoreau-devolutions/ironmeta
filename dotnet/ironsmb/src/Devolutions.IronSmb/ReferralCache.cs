@@ -83,6 +83,14 @@ internal sealed class ReferralCache(TimeProvider time)
     public IReadOnlyList<ReferralCandidate> Remember(string prefix, Referred referred, string request)
     {
         prefix = prefix.TrimEnd('\\');
+
+        // [MS-DFSC] 2.2.4: PathConsumed is what the server resolved of the path. Less than a share would be for the paths
+        // of others too.
+        if (prefix.Split('\\', StringSplitOptions.RemoveEmptyEntries).Length < 2)
+        {
+            throw new SmbProtocolException("a DFS referral for less than a share");
+        }
+
         lock (_lock)
         {
             var hint = 0;
@@ -169,15 +177,17 @@ internal sealed class ReferralCache(TimeProvider time)
             for (var i = 0; i < targets.Count; i++)
             {
                 var index = (Hint + i) % targets.Count;
-                if (!UncPath.TryParse($@"\\{targets[index]}{remaining}", out var unc))
-                {
-                    throw new SmbProtocolException("a DFS referral to a target that is not a path");
-                }
 
-                candidates.Add(new ReferralCandidate(unc, Prefix, index));
+                // One that is not a path is passed over, as those that do not answer.
+                if (UncPath.TryParse($@"\\{targets[index]}{remaining}", out var unc))
+                {
+                    candidates.Add(new ReferralCandidate(unc, Prefix, index));
+                }
             }
 
-            return candidates;
+            return candidates.Count != 0
+                ? candidates
+                : throw new SmbProtocolException("a DFS referral to targets that are not paths");
         }
     }
 }

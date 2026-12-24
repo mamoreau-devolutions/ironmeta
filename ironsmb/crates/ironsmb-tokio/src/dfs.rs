@@ -12,7 +12,7 @@ use ironsmb_pdu::NtStatus;
 use ironsmb_pdu::dfs::{DfsReferralResponse, ReferralEntryFlags, ReferralHeaderFlags};
 
 use crate::client::{Client, Session};
-use crate::tree::Tree;
+use crate::tree::{Tree, Visit};
 use crate::{Error, Result};
 
 /// Referrals followed before giving up (a namespace may link to another namespace).
@@ -23,13 +23,16 @@ type AddressResolver = dyn Fn(&str) -> String + Send + Sync;
 /// Two servers may have the same name and different ports, and the current user may not always be the same.
 type SessionKey = (String, Option<CurrentLogon>);
 
+/// The session to a server, locked while it is made: a server that does not answer holds up only its own paths.
+type SessionSlot = Arc<tokio::sync::Mutex<Option<Session>>>;
+
 /// Resolves UNC paths through DFS namespaces, reusing one authenticated session per server (and user, when the
 /// credentials are those of the current user).
 pub struct DfsResolver {
     credentials: Credentials,
     config: ClientConfig,
     address: Arc<AddressResolver>,
-    sessions: tokio::sync::Mutex<HashMap<SessionKey, Session>>,
+    sessions: Mutex<HashMap<SessionKey, SessionSlot>>,
     /// DomainCache ([MS-DFSC] 3.1.1): the domain controllers of a first path component that is a domain name,
     /// `None` for a component that is not one.
     domains: tokio::sync::Mutex<HashMap<String, Option<Vec<String>>>>,
@@ -54,20 +57,22 @@ struct CachedReferral {
 }
 
 impl CachedReferral {
-    /// The targets, hint first, each with what `request` has after `key`, the prefix of this referral.
+    /// The targets, hint first, each with what `request` has after `key`, the prefix of this referral. Those that are
+    /// not paths are passed over, as those that do not answer.
     fn candidates(&self, key: &str, request: &str) -> Result<Vec<Candidate>> {
         let remaining = request.get(key.len()..).unwrap_or_default();
         let count = self.targets.len();
         let mut candidates = Vec::with_capacity(count);
         for offset in 0..count {
             let index = (self.hint + offset) % count;
-            let unc = format!("\\\\{}{remaining}", self.targets[index]).parse()?;
-            candidates.push(Candidate {
-                unc,
-                from: Some((key.to_owned(), index)),
-            });
+            if let Some(unc) = readable(&format!("\\\\{}{remaining}", self.targets[index])) {
+                candidates.push(Candidate {
+                    unc,
+                    from: Some((key.to_owned(), index)),
+                });
+            }
         }
-        Ok(candidates)
+        some_of(candidates)
     }
 }
 
@@ -153,11 +158,22 @@ pub struct ResolvedPath {
     pub unc: String,
 }
 
-/// Disconnects a tree that turned out not to hold the path.
-async fn leave(tree: Tree) {
-    if let Err(error) = tree.disconnect().await {
-        tracing::debug!(%error, "tree disconnect failed");
+/// The path of a target, unless it is none.
+fn readable(target: &str) -> Option<UncPath> {
+    match target.parse() {
+        Ok(unc) => Some(unc),
+        Err(error) => {
+            tracing::debug!(%error, target, "a DFS target that is not a path");
+            None
+        }
     }
+}
+
+fn some_of(candidates: Vec<Candidate>) -> Result<Vec<Candidate>> {
+    if candidates.is_empty() {
+        return Err(Error::protocol("a DFS referral to targets that are not paths"));
+    }
+    Ok(candidates)
 }
 
 impl DfsResolver {
@@ -172,7 +188,7 @@ impl DfsResolver {
                     format!("{host}:445")
                 }
             }),
-            sessions: tokio::sync::Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
             domains: tokio::sync::Mutex::new(HashMap::new()),
             referrals: Mutex::new(HashMap::new()),
             network: None,
@@ -222,10 +238,16 @@ impl DfsResolver {
 
     /// The session to `server` at `address`, connecting and authenticating once per server.
     async fn session_at(&self, server: &str, address: &str, credentials: &Credentials) -> Result<Session> {
-        let key = Self::session_key(server, address, credentials);
-        let mut sessions = self.sessions.lock().await;
+        let slot = Arc::clone(
+            self.sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(Self::session_key(server, address, credentials))
+                .or_default(),
+        );
+        let mut slot = slot.lock().await;
         // One whose connection was lost is made again.
-        if let Some(session) = sessions.get(&key)
+        if let Some(session) = &*slot
             && !session.client().connection().is_closed()
         {
             return Ok(session.clone());
@@ -235,7 +257,7 @@ impl DfsResolver {
             client = client.with_network_client(Arc::clone(network));
         }
         let session = client.authenticate(credentials).await?;
-        sessions.insert(key, session.clone());
+        *slot = Some(session.clone());
         Ok(session)
     }
 
@@ -266,7 +288,7 @@ impl DfsResolver {
             }
             let (session, tree, current) = self.connect_any(candidates, &credentials).await?;
             if !tree.is_dfs() {
-                return Ok(resolved(tree, current));
+                return Ok(resolved(tree.keep(), current));
             }
             let request = request_path(&current);
             let referral = match session.dfs_referral(&request).await {
@@ -278,31 +300,31 @@ impl DfsResolver {
                         Some(NtStatus::NOT_FOUND | NtStatus::FS_DRIVER_REQUIRED | NtStatus::NOT_SUPPORTED)
                     ) =>
                 {
-                    return Ok(resolved(tree, current));
+                    return Ok(resolved(tree.keep(), current));
                 }
                 Err(error) => {
-                    leave(tree).await;
+                    tree.leave().await;
                     return Err(error);
                 }
             };
             let Some(referred) = Referred::of(&referral) else {
-                return Ok(resolved(tree, current));
+                return Ok(resolved(tree.keep(), current));
             };
             let remaining = referral.remaining_path(&request);
             let prefix = request.get(..request.len() - remaining.len()).unwrap_or(&request);
             let next = match self.remember(prefix, referred, &request) {
                 Ok(next) => next,
                 Err(error) => {
-                    leave(tree).await;
+                    tree.leave().await;
                     return Err(error);
                 }
             };
             tracing::debug!(from = %request, %prefix, targets = next.len(), "DFS referral");
             if next.iter().any(|c| same_path(&c.unc, &current)) {
                 // A root referral to the share itself: the root holds the path.
-                return Ok(resolved(tree, current));
+                return Ok(resolved(tree.keep(), current));
             }
-            leave(tree).await;
+            tree.leave().await;
             candidates = next;
         }
         Err(Error::protocol("too many DFS referrals"))
@@ -320,16 +342,10 @@ impl DfsResolver {
         &self,
         candidates: Vec<Candidate>,
         credentials: &Credentials,
-    ) -> Result<(Session, Tree, UncPath)> {
+    ) -> Result<(Session, Visit, UncPath)> {
         let mut last_error = None;
         for candidate in candidates {
-            let attempt = async {
-                let session = self.session(&candidate.unc, credentials).await?;
-                let tree = session.tree_connect(&candidate.unc.share_path()).await?;
-                Ok::<_, Error>((session, tree))
-            }
-            .await;
-            match attempt {
+            match self.connect(&candidate.unc, credentials).await {
                 Ok((session, tree)) => {
                     if let Some((key, index)) = &candidate.from {
                         self.set_hint(key, *index);
@@ -338,17 +354,47 @@ impl DfsResolver {
                 }
                 Err(error) => {
                     tracing::debug!(%error, target = %request_path(&candidate.unc), "DFS target failed");
-                    // A session to a server that went away is not reused.
-                    self.sessions.lock().await.remove(&Self::session_key(
-                        &candidate.unc.server,
-                        &self.address_of(&candidate.unc),
-                        credentials,
-                    ));
                     last_error = Some(error);
                 }
             }
         }
         Err(last_error.unwrap_or_else(|| Error::protocol("a DFS referral without targets")))
+    }
+
+    /// Connects to the share of `unc`; on a new connection when the one of its server turns out to be lost.
+    async fn connect(&self, unc: &UncPath, credentials: &Credentials) -> Result<(Session, Visit)> {
+        let mut goes_again = true;
+        loop {
+            let session = self.session(unc, credentials).await?;
+            match session.tree_connect(&unc.share_path()).await {
+                Ok(tree) => return Ok((session, Visit::new(tree))),
+                Err(_) if goes_again && session.client().connection().is_closed() => goes_again = false,
+                Err(error) => {
+                    // A server that went away without a word is not waited for again on the same connection. One that
+                    // refuses the share is still there.
+                    if error.status().is_none() {
+                        self.forget(unc, credentials, &session).await;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    /// Forgets the session to the server of `unc`, unless it was made again since.
+    async fn forget(&self, unc: &UncPath, credentials: &Credentials, session: &Session) {
+        let key = Self::session_key(&unc.server, &self.address_of(unc), credentials);
+        let slot = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .map(Arc::clone);
+        if let Some(slot) = slot {
+            slot.lock()
+                .await
+                .take_if(|kept| kept.session_id() == session.session_id());
+        }
     }
 
     /// Caches the targets of `prefix` for their time to live, and returns those of `request`, a path under it
@@ -357,6 +403,11 @@ impl DfsResolver {
     /// hint follows its target otherwise, and with `TargetFailback` it goes back to the first target set.
     fn remember(&self, prefix: &str, referred: Referred, request: &str) -> Result<Vec<Candidate>> {
         let key = prefix.trim_end_matches('\\').to_ascii_lowercase();
+        // [MS-DFSC] 2.2.4: `PathConsumed` is what the server resolved of the path. Less than a share would be for the
+        // paths of others too.
+        if key.split('\\').filter(|part| !part.is_empty()).count() < 2 {
+            return Err(Error::protocol("a DFS referral for less than a share"));
+        }
         let expires = Instant::now() + Duration::from_secs(u64::from(referred.ttl));
         let mut referrals = self.referrals.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = match referrals.remove(&key) {
@@ -492,11 +543,10 @@ impl DfsResolver {
             format!("\\{}", unc.path)
         };
         if unc.share.eq_ignore_ascii_case("SYSVOL") || unc.share.eq_ignore_ascii_case("NETLOGON") {
-            let mut candidates = Vec::with_capacity(controllers.len());
-            for dc in &controllers {
-                candidates.push(Candidate::plain(format!("\\\\{dc}\\{}{rest}", unc.share).parse()?));
-            }
-            return Ok(Some(candidates));
+            let targets = controllers
+                .iter()
+                .filter_map(|dc| readable(&format!("\\\\{dc}\\{}{rest}", unc.share)));
+            return some_of(targets.map(Candidate::plain).collect()).map(Some);
         }
         if let Some(cached) = self.cached(&request_path(unc))? {
             return Ok(Some(cached));
@@ -551,5 +601,29 @@ fn resolved(tree: Tree, unc: UncPath) -> ResolvedPath {
         unc: format!("\\{}", request_path(&unc)),
         tree,
         path: unc.path,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A referral that says to be for less than a share is not kept for the paths of every server.
+    #[test]
+    fn a_referral_is_for_a_share_at_least() {
+        let resolver = DfsResolver::new(Credentials::anonymous(), ClientConfig::default());
+        for prefix in ["", "\\server"] {
+            let referred = Referred {
+                targets: vec!["target\\data".to_owned()],
+                sets: vec![0],
+                ttl: 300,
+                failback: false,
+            };
+            let followed = resolver.remember(prefix, referred, "\\server\\dfs\\x");
+            assert!(followed.is_err(), "{prefix:?}");
+            for path in ["\\server\\private\\x", "\\other\\data\\x"] {
+                assert!(resolver.cached(path).expect("cache").is_none(), "{prefix:?}: {path}");
+            }
+        }
     }
 }

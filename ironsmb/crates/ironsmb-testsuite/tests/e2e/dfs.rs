@@ -511,3 +511,143 @@ async fn referrals_fit_in_the_buffer() {
     let none = ask(16).await.expect("answer");
     assert_eq!(none.header.status, NtStatus::BUFFER_OVERFLOW);
 }
+
+/// A target that is not a path does not lose the others of its link.
+#[tokio::test]
+async fn a_target_that_is_not_a_path_is_passed_over() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let root_path = root.path().to_path_buf();
+    let fixture = Fixture::with_config(move |config| {
+        config.with_share(
+            Share::new("dfs", root_path).with_dfs_link("pair", ["\\\\odd\\data\\..", "\\\\elsewhere\\data"]),
+        )
+    })
+    .await;
+    let addr = fixture.addr();
+    let resolver = DfsResolver::new(credentials(), crate::common::patient(ClientConfig::default()))
+        .with_address_resolver(move |_| addr.to_string());
+    // From the referral, then from the cache with its hint.
+    for _ in 0..2 {
+        let resolved = resolver
+            .resolve("\\\\localhost\\dfs\\pair\\file.bin")
+            .await
+            .expect("resolve");
+        assert_eq!(resolved.unc, "\\\\elsewhere\\data\\file.bin");
+    }
+}
+
+/// A server that accepts and says nothing holds up its own paths, not those of the others.
+#[tokio::test]
+async fn a_silent_server_does_not_hold_up_the_others() {
+    let fixture = Fixture::start().await;
+    let addr = fixture.addr();
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let silent_addr = silent.local_addr().expect("address");
+    let resolver = std::sync::Arc::new(
+        DfsResolver::new(credentials(), crate::common::patient(ClientConfig::default()))
+            .with_address_resolver(move |host| if host == "silent" { silent_addr } else { addr }.to_string()),
+    );
+    let waiting = tokio::spawn({
+        let resolver = std::sync::Arc::clone(&resolver);
+        async move { resolver.resolve("\\\\silent\\data\\x").await }
+    });
+    let (_held, _) = silent.accept().await.expect("the resolver connects");
+    let resolved = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        resolver.resolve(&format!("\\\\localhost\\{SHARE}\\x")),
+    )
+    .await
+    .expect("held up")
+    .expect("resolve");
+    assert_eq!(resolved.path, "x");
+    assert!(!waiting.is_finished());
+    waiting.abort();
+}
+
+/// A share that is not there says nothing against the session, which others use.
+#[tokio::test]
+async fn a_missing_share_does_not_end_the_session() {
+    let fixture = Fixture::start().await;
+    let addr = fixture.addr();
+    let resolver = DfsResolver::new(credentials(), crate::common::patient(ClientConfig::default()))
+        .with_address_resolver(move |_| addr.to_string());
+    let path = format!("\\\\localhost\\{SHARE}\\x");
+    let before = resolver.resolve(&path).await.expect("resolve");
+    let error = resolver
+        .resolve("\\\\localhost\\nothing\\x")
+        .await
+        .expect_err("no share");
+    assert_eq!(error.status(), Some(NtStatus::BAD_NETWORK_NAME));
+    let after = resolver.resolve(&path).await.expect("resolve");
+    assert_eq!(
+        before.tree.session().session_id(),
+        after.tree.session().session_id(),
+        "logged in again"
+    );
+}
+
+/// A connection that turns out to be lost when it is used is made again too.
+#[tokio::test]
+async fn resolver_goes_again_on_a_new_connection() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let fixture = Fixture::start().await;
+    let addr = fixture.addr();
+    let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = front.local_addr().expect("address");
+    // The next thing that a client sends ends its connection.
+    let cut = Arc::new(AtomicBool::new(false));
+    tokio::spawn({
+        let cut = Arc::clone(&cut);
+        async move {
+            while let Ok((client, _)) = front.accept().await {
+                let cut = Arc::clone(&cut);
+                tokio::spawn(async move {
+                    let server = tokio::net::TcpStream::connect(addr).await.expect("connect");
+                    let (mut from_client, mut to_client) = client.into_split();
+                    let (mut from_server, mut to_server) = server.into_split();
+                    let answers = tokio::spawn(async move { tokio::io::copy(&mut from_server, &mut to_client).await });
+                    let mut buffer = vec![0; 65536];
+                    while let Ok(n @ 1..) = from_client.read(&mut buffer).await {
+                        if cut.swap(false, Ordering::SeqCst) || to_server.write_all(&buffer[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                    answers.abort();
+                });
+            }
+        }
+    });
+    let resolver = DfsResolver::new(credentials(), crate::common::patient(ClientConfig::default()))
+        .with_address_resolver(move |_| address.to_string());
+    // With a port, no domain is asked for first.
+    let path = format!("\\\\localhost:{}\\{SHARE}\\x", address.port());
+    resolver.resolve(&path).await.expect("resolve");
+    cut.store(true, Ordering::SeqCst);
+    resolver.resolve(&path).await.expect("on a new connection");
+}
+
+/// A caller that leaves while a referral is on its way leaves no share connected.
+#[tokio::test]
+async fn a_dropped_referral_leaves_no_tree() {
+    let (fixture, _root) = namespace(None).await;
+    let (relay, mut commands) = crate::common::commands_relay(fixture.connect());
+    let client =
+        ironsmb_tokio::Client::connect_stream(relay, "localhost", crate::common::patient(ClientConfig::default()))
+            .await
+            .expect("connect");
+    let session = client.authenticate(&credentials()).await.expect("authenticate");
+    let ioctl_sent = async { while commands.recv().await.expect("a command") != 11 {} };
+    tokio::select! {
+        biased;
+        () = ioctl_sent => {}
+        _ = session.dfs_referral("\\\\localhost\\dfs\\docs") => panic!("answered before it was seen"),
+    }
+    let disconnected = async { while commands.recv().await.expect("a command") != 4 {} };
+    tokio::time::timeout(std::time::Duration::from_secs(10), disconnected)
+        .await
+        .expect("IPC$ stays connected");
+}
