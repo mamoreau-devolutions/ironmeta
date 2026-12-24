@@ -69,9 +69,11 @@ impl Fixture {
     pub(crate) async fn with_config(customize: impl FnOnce(ServerConfig) -> ServerConfig) -> Self {
         init_tracing();
         let dir = tempfile::tempdir().expect("temporary directory");
-        let config = ServerConfig::default()
+        let mut config = ServerConfig::default()
             .with_user(User::new(USER, PASSWORD))
             .with_share(Share::new(SHARE, dir.path()));
+        // Longer than any test runs, however slow the machine: the tests of the limit set their own.
+        config.login_timeout = std::time::Duration::from_secs(3600);
         let server = Server::bind("127.0.0.1:0", customize(config)).await.expect("bind");
         Self {
             dir,

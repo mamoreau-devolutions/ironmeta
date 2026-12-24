@@ -31,8 +31,7 @@ public abstract class HostileTests
             using var halfWay = await RawClient.ConnectAsync(server);
             Assert.Equal(1, await halfWay.StartSessionsAsync(1));
             await time.TimersAsync(3);
-            var limit = new SmbServerOptions { SecurityContextFactory = SspiSecurityContextFactory.Instance }.LoginTimeout;
-            time.Advance(limit - TimeSpan.FromTicks(1));
+            time.Advance(TestServer.TimeToLogIn - TimeSpan.FromTicks(1));
             Assert.Equal(1, await halfWay.StartSessionsAsync(1));
             time.Advance(TimeSpan.FromTicks(1));
             await silent.ExpectEndAsync();

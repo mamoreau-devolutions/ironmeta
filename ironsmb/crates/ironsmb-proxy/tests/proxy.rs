@@ -61,10 +61,11 @@ async fn backend(customize: impl FnOnce(ServerConfig) -> ServerConfig) -> Backen
     std::fs::create_dir(data.path().join("docs")).unwrap();
     std::fs::write(data.path().join("docs").join("real.txt"), b"the real file").unwrap();
     std::fs::write(data.path().join("secret.txt"), b"secret").unwrap();
-    let config = ServerConfig::default()
+    let mut config = ServerConfig::default()
         .with_user(User::new(SERVER_USER, SERVER_PASSWORD))
         .with_share(Share::new("data", data.path()))
         .with_share(Share::new("other", other.path()));
+    config.login_timeout = TIME_TO_LOG_IN_AT_LEISURE;
     let server = Server::bind("127.0.0.1:0", customize(config)).await.unwrap();
     Backend {
         data,
@@ -76,6 +77,10 @@ async fn backend(customize: impl FnOnce(ServerConfig) -> ServerConfig) -> Backen
 /// The longest a test waits for something that must happen: generous, so that a loaded machine slows the tests
 /// down without failing them; it only bounds a hang.
 const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long the server and the proxy give a login: longer than any test runs, however slow the machine. The tests of
+/// that limit set their own.
+const TIME_TO_LOG_IN_AT_LEISURE: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// `config` with a request timeout, kept by the proxy's own connections made from it: a request never answered
 /// fails the test instead of hanging it.
@@ -360,7 +365,9 @@ fn terminating_proxy<F: Filter + 'static>(
 }
 
 fn inbound() -> InboundConfig {
-    InboundConfig::new(ntlm_users(vec![User::new(PROXY_USER, PROXY_PASSWORD)], "PROXY"))
+    let mut inbound = InboundConfig::new(ntlm_users(vec![User::new(PROXY_USER, PROXY_PASSWORD)], "PROXY"));
+    inbound.login_timeout = TIME_TO_LOG_IN_AT_LEISURE;
+    inbound
 }
 
 #[tokio::test]

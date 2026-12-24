@@ -91,6 +91,12 @@ internal abstract class TestServer : IAsyncDisposable
     /// </summary>
     public static readonly TimeSpan Patience = TimeSpan.FromSeconds(60);
 
+    /// <summary>
+    /// How long the servers and proxies of the tests give a login: longer than any test runs, however slow the machine.
+    /// The tests of that limit set their own.
+    /// </summary>
+    public static readonly TimeSpan TimeToLogIn = TimeSpan.FromHours(1);
+
     private readonly DirectoryInfo _root;
     private readonly List<SmbClient> _clients = [];
 
@@ -235,6 +241,7 @@ internal sealed class LocalServer : TestServer
             Multichannel = setup.Multichannel,
             Compression = setup.Compression ? CompressionContext.Supported : null,
             SessionLifetime = setup.SessionLifetime,
+            LoginTimeout = TimeToLogIn,
             Accounts = [.. setup.Users.Select(user => AccountOf(user.Name, user.Password))],
             KerberosKey = setup.KerberosKey,
             Shares =

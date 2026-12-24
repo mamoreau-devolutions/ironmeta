@@ -63,6 +63,8 @@ fn parse_share(text: &str) -> Result<Share, Error> {
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
     let mut quic = None;
     let mut config = ServerConfig::default().with_pipe("echo", Arc::new(|| Box::new(EchoPipe::default())));
+    // However slow the machine of the tests is.
+    config.login_timeout = Duration::from_secs(3600);
     let (mut ciphers, mut signing) = (Vec::new(), Vec::new());
     while let Some(option) = args.next() {
         match option.as_str() {

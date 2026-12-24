@@ -56,13 +56,12 @@ public class ConnectorTests
 
     /// <summary>
     /// The other tests of the server in this process go through <see cref="TestNetwork"/>: this one has both ends on
-    /// TCP. On a loaded machine, those of the loopback interface may stand still longer than the server gives a login.
+    /// TCP.
     /// </summary>
     [Fact]
     public async Task ConnectsOverTcpByDefault()
     {
-        await using var server = LocalServer.Start(
-            customize: options => options with { LoginTimeout = 2 * TestServer.Patience });
+        await using var server = LocalServer.Start();
         var client = await server.ConnectAsync(options => options with { Connector = null });
         var session = await client.AuthenticateAsync(TestServer.Credential);
         await session.AddChannelAsync(server.Address);

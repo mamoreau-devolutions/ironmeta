@@ -42,6 +42,7 @@ internal sealed class ProxyFixture : IAsyncDisposable
     {
         SecurityContextFactory = SspiSecurityContextFactory.Instance,
         Accounts = [new NetworkCredential(User, Password)],
+        LoginTimeout = TestServer.TimeToLogIn,
     };
 
     /// <summary>
