@@ -245,6 +245,7 @@ where there is none. The package for PowerShell itself has a test project of its
 | Variable | Value |
 | --- | --- |
 | `IRONPOSH_TEST_SERVER`, `IRONPOSH_TEST_HTTPS_SERVER` | full names of servers with WinRM over HTTP and HTTPS |
+| `IRONPOSH_TEST_GATEWAY` | a Devolutions Gateway that validates no tokens (`__debug__.disable_token_validation`), such as `ws://127.0.0.1:7171`: WinRM and SSH through it, and accounts that it injects |
 | `IRONPOSH_TEST_SSH_SERVER` | a server with OpenSSH, passwords, and PowerShell 7 as its `powershell` subsystem; some tests need the `ssh` program here |
 | `IRONPOSH_TEST_SSH_KEY`, `IRONPOSH_TEST_SSH_COMMAND` | optional: the file of a private key that this server takes, and the command that starts PowerShell there |
 | `IRONPOSH_TEST_USER`, `IRONPOSH_TEST_PASSWORD` | an administrator, as `DOMAIN\user` |

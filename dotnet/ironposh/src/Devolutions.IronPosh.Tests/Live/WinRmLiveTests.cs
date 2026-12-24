@@ -18,8 +18,8 @@ namespace Devolutions.IronPosh.Tests.Live;
 /// names), <c>IRONPOSH_TEST_USER</c> (<c>DOMAIN\user</c>, with the DNS name of the domain: outside of it, Windows finds no KDC
 /// for the short one), <c>IRONPOSH_TEST_PASSWORD</c>, and <c>IRONPOSH_TEST_KDC</c>, the URL of a KDC or a KDC proxy. Optional:
 /// <c>IRONPOSH_TEST_KDC_CA</c>, the file of the certificate that a KDC proxy is trusted by; <c>IRONPOSH_TEST_CONFIGURATION</c>,
-/// a configuration besides that of Windows PowerShell, such as <c>PowerShell.7</c>; and <c>IRONPOSH_TEST_SILENCE</c>, for how
-/// many seconds a command says nothing.
+/// a configuration besides that of Windows PowerShell, such as <c>PowerShell.7</c>; <c>IRONPOSH_TEST_SILENCE</c>, for how
+/// many seconds a command says nothing; and <c>IRONPOSH_TEST_GATEWAY</c>, for <see cref="TestGateway"/>.
 /// </summary>
 // The KDC may be a proxy, which needs the HTTP client that some tests replace.
 [Collection(NativeHttpTests.Name)]
@@ -92,7 +92,46 @@ public class WinRmLiveTests
     public async Task Session_does_everything(int connections, WinRmAuthentication authentication)
     {
         await using var pool = await OpenAsync(With(authentication, Connection(connections)), new() { MaxRunspaces = 3 });
+        await CheckAsync(pool);
+    }
 
+    [SkippableTheory]
+    [InlineData(1, false)]
+    [InlineData(4, false)]
+    [InlineData(1, true)]
+    [InlineData(4, true)]
+    public async Task Gateway_forwards_the_session(int connections, bool isTls)
+    {
+        var connection = Connection(connections, isTls ? "IRONPOSH_TEST_HTTPS_SERVER" : "IRONPOSH_TEST_SERVER") with
+        {
+            UseTls = isTls,
+            Connector = TestGateway.Relay(isTls),
+        };
+        await using var pool = await OpenAsync(connection, new() { MaxRunspaces = 3 });
+        await CheckAsync(pool);
+    }
+
+    /// <summary>The client knows only an account that the gateway made up, for each connection another.</summary>
+    [SkippableTheory]
+    [InlineData(1, WinRmAuthentication.Ntlm)]
+    [InlineData(4, WinRmAuthentication.Ntlm)]
+    [InlineData(1, WinRmAuthentication.Kerberos)]
+    [InlineData(4, WinRmAuthentication.Kerberos)]
+    public async Task Gateway_signs_in(int connections, WinRmAuthentication authentication)
+    {
+        var connection = Connection(connections);
+        connection = connection with
+        {
+            Credential = null,
+            Authentication = authentication,
+            Connector = TestGateway.Inject(connection.Credential!),
+        };
+        await using var pool = await OpenAsync(connection, new() { MaxRunspaces = 3 });
+        await CheckAsync(pool);
+    }
+
+    private static async Task CheckAsync(RunspacePool pool)
+    {
         var result = await pool.InvokeAsync(PsPipeline.Script("param($s) $s.Length; Write-Error 'bad'; Write-Warning 'careful'")
             .AddParameter("s", PsSecureString.From("secret")));
         Assert.Equal(6, result.Output[0].AsInt32());

@@ -5,6 +5,7 @@ using System.Management.Automation.Remoting;
 using System.Management.Automation.Runspaces;
 using System.Runtime.InteropServices;
 using Devolutions.IronPosh.Server;
+using Devolutions.IronPosh.Tests.Live;
 using Devolutions.IronPosh.Tests.Samples;
 using Devolutions.IronPosh.Tests.Server;
 using Xunit;
@@ -15,7 +16,7 @@ namespace Devolutions.IronPosh.Automation.Tests;
 [Collection("Real PowerShell")]
 public class RemoteSessionTests
 {
-    private static readonly TimeSpan s_limit = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan s_limit = TimeSpan.FromMinutes(5);
 
     /// <summary>PowerShell waits a minute for answers that do not come.</summary>
     private static readonly TimeSpan s_quick = TimeSpan.FromSeconds(45);
@@ -152,18 +153,28 @@ public class RemoteSessionTests
         Assert.Equal(0, ((WinRmShellService)server.Service).ShellCount);
     }
 
+    /// <param name="throughGateway">Through <see cref="TestGateway"/>.</param>
     [SkippableTheory]
-    [InlineData("WinRm", 1)]
-    [InlineData("WinRm", 4)]
-    [InlineData("Ssh", 1)]
-    public Task Console_enters_a_session_of_a_real_server(string way, int connections) =>
-        CheckConsoleAsync(way, new Dictionary<string, string>
+    [InlineData("WinRm", 1, false)]
+    [InlineData("WinRm", 4, false)]
+    [InlineData("Ssh", 1, false)]
+    [InlineData("WinRm", 1, true)]
+    [InlineData("WinRm", 4, true)]
+    [InlineData("Ssh", 1, true)]
+    public Task Console_enters_a_session_of_a_real_server(string way, int connections, bool throughGateway)
+    {
+        var server = Variable(way == "Ssh" ? "IRONPOSH_TEST_SSH_SERVER" : "IRONPOSH_TEST_SERVER");
+        return CheckConsoleAsync(way, new Dictionary<string, string>
         {
-            ["SERVER"] = Variable(way == "Ssh" ? "IRONPOSH_TEST_SSH_SERVER" : "IRONPOSH_TEST_SERVER"),
+            ["SERVER"] = server,
             ["USER"] = Variable("IRONPOSH_TEST_USER"),
             ["PASSWORD"] = Variable("IRONPOSH_TEST_PASSWORD"),
             ["CONNECTIONS"] = $"{connections}",
+            ["TUNNELS"] = throughGateway
+                ? string.Join(' ', Enumerable.Range(0, 20).Select(_ => TestGateway.NewUrl(server, way == "Ssh" ? 22 : 5985)))
+                : "",
         });
+    }
 
     // ---- In this process ----
 
