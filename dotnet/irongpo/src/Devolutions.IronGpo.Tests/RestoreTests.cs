@@ -170,11 +170,34 @@ public class RestoreTests
         Assert.Throws<ArgumentException>(() => PolicyRestore.Create(
             Backup(), "CN=x", "new.example", Id(2), null, new PolicyRestoreOptions { Paths = [(from, to)] }));
 
+    /// <summary>Two accounts of the old place are one in the new.</summary>
+    [Fact]
+    public void TwoAccountsAsOne()
+    {
+        var backup = Backup();
+        var plan = Restore((@"OLD\bob", @"NEW\all"), (@"OLD\carol", @"new\All"));
+        var template = SecurityTemplate.Parse(
+            plan.Steps.OfType<PolicyStep.WriteFile>().Single(step => step.Path.EndsWith(Template, StringComparison.Ordinal)).Data);
+        Assert.Equal(3, template.AccountsWithRight("SeBackupPrivilege")!.Count);
+
+        // Each of these groups has its own line, and the members of one would be lost.
+        backup = Backup(staff: "Staff__Members");
+        Restore((@"OLD\Staff", @"NEW\all"), ($"{Old}-1200", $"{New}-1"));
+        Assert.Throws<ArgumentException>(() => Restore((@"OLD\Staff", $"{New}-1"), ($"{Old}-1200", $"{New}-1")));
+
+        // One account as two.
+        Assert.Throws<ArgumentException>(() => Restore((@"OLD\bob", @"NEW\a"), (@"old\BOB", @"NEW\b")));
+        Restore((@"OLD\bob", @"NEW\a"), (@"old\BOB", @"NEW\A"));
+
+        PolicyPlan Restore(params (string From, string To)[] accounts) => PolicyRestore.Create(
+            backup, "CN=x", "new.example", Id(2), null, s_options with { Accounts = accounts });
+    }
+
     private static Guid Id(byte number) => new(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, number);
 
     private static string? Text(byte[]? value) => value is null ? null : Encoding.UTF8.GetString(value);
 
-    private static PolicyBackup Backup(byte control = 0x84)
+    private static PolicyBackup Backup(byte control = 0x84, string staff = "Staff__Memberof")
     {
         const string Settings =
             "[Unicode]\r\nUnicode=yes\r\n[Privilege Rights]\r\n"
@@ -233,7 +256,9 @@ public class RestoreTests
             Files = new PolicyFiles(
                 [
                     new PolicyFile("gpt.ini", "[General]\r\nVersion=65537\r\n"u8.ToArray()),
-                    new PolicyFile(Template, Encoding.ASCII.GetBytes(Settings)),
+                    new PolicyFile(
+                        Template,
+                        Encoding.ASCII.GetBytes(Settings.Replace("Staff__Memberof", staff, StringComparison.Ordinal))),
                     new PolicyFile(@"User\Scripts\scripts.ini", scripts.ToBytes()),
                     new PolicyFile(@"User\registry.pol", registry.ToBytes()),
                     new PolicyFile(Drives, "<a/>"u8.ToArray()),

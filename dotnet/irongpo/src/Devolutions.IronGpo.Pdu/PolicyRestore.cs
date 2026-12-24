@@ -16,7 +16,8 @@ public sealed record PolicyRestoreOptions
 {
     /// <summary>
     /// SIDs to SIDs (<c>S-1-5-21-...</c>), and names as they are in the security template (<c>EXAMPLE\alice</c>) to names or
-    /// SIDs.
+    /// SIDs. Several may become one, except groups of the security template that have a line each: one of these lines would be
+    /// lost.
     /// </summary>
     public IReadOnlyList<(string From, string To)> Accounts { get; init; } = [];
 
@@ -146,6 +147,9 @@ internal sealed class RestoreMapper
     /// <summary>The old and the new domain, for the groups that both have.</summary>
     private readonly (string Old, string New)? _domains;
 
+    // The new name of each group of the template, as a key, and its old one.
+    private readonly Dictionary<string, string> _groups = new(StringComparer.OrdinalIgnoreCase);
+
     public RestoreMapper(PolicyBackup backup, string domain, Guid id, PolicyRestoreOptions options)
     {
         foreach (var (from, to) in options.Accounts)
@@ -154,6 +158,14 @@ internal sealed class RestoreMapper
             if (!IsName(from) || !IsName(to) || (IsSid(from) && !IsSid(to)))
             {
                 throw new ArgumentException($"The map cannot have the account '{from}' as '{to}'.", nameof(options));
+            }
+        }
+
+        foreach (var same in options.Accounts.GroupBy(item => item.From, StringComparer.OrdinalIgnoreCase))
+        {
+            if (same.Select(item => item.To).Distinct(StringComparer.OrdinalIgnoreCase).Count() > 1)
+            {
+                throw new ArgumentException($"The map cannot have the account '{same.Key}' as two others.", nameof(options));
             }
         }
 
@@ -406,12 +418,31 @@ internal sealed class RestoreMapper
         var (key, value) = (line[..separator], line[(separator + 1)..]);
         if (isGroups && key.LastIndexOf("__Member", StringComparison.OrdinalIgnoreCase) is >= 0 and var at)
         {
+            var old = key.Trim();
             key = Account(place, key[..at]) + key[at..];
+            if (!_groups.TryAdd(key.Trim(), old) && !FileText.Same(_groups[key.Trim()], old))
+            {
+                // Only one of the two lines would work.
+                throw new ArgumentException($"The map has two groups as one, for which {place} then has '{key.Trim()}' twice.");
+            }
         }
 
-        return string.IsNullOrWhiteSpace(value)
-            ? $"{key}={value}"
-            : $"{key}={string.Join(',', value.Split(',').Select(account => Account(place, account)))}";
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return $"{key}={value}";
+        }
+
+        var accounts = new List<string>();
+        foreach (var old in value.Split(','))
+        {
+            var account = Account(place, old);
+            if (account == old || !accounts.Any(other => FileText.Same(other.Trim(), account.Trim())))
+            {
+                accounts.Add(account);
+            }
+        }
+
+        return $"{key}={string.Join(',', accounts)}";
     }
 
     private string Paths(string place, string text)

@@ -148,7 +148,7 @@ public sealed class PolicyEdit
         {
             // After the versions, which show an interruption, and before the files, which inherit the permissions.
             steps.InsertRange(
-                Math.Min(steps.Count, 1),
+                steps.FirstOrDefault() is PolicyStep.ModifyObject ? 1 : 0,
                 [new PolicyStep.SetSecurity(_name, from, to, "all accounts"), new PolicyStep.SecureFolder(_folder, _name)]);
         }
 
@@ -199,7 +199,9 @@ public sealed class PolicyEdit
 
         if (sides == PolicySides.None)
         {
-            return changes.Count == 0 ? PolicyPlan.Empty : new PolicyPlan([new PolicyStep.ModifyObject(_name, changes)], []);
+            // Files of no side, such as a comment on the policy, have no version.
+            return new PolicyPlan(
+                changes.Count == 0 ? writes.Steps : [new PolicyStep.ModifyObject(_name, changes), .. writes.Steps], []);
         }
 
         var versions = Versions.Raise(sides);
