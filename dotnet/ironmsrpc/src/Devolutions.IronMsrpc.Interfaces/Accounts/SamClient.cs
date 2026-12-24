@@ -15,7 +15,7 @@ namespace Devolutions.IronMsrpc.Interfaces.Accounts;
 /// (<see cref="SamStatus"/>).
 /// </summary>
 /// <param name="rpc">The connection, which the client does not own.</param>
-public sealed class SamClient(RpcClient rpc)
+public sealed partial class SamClient(RpcClient rpc)
 {
     /// <summary>How many bytes a page of an enumeration should have.</summary>
     private const uint PreferredLength = 0x1_0000;

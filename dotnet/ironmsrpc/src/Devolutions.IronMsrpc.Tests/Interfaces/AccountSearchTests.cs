@@ -439,6 +439,61 @@ public class AccountSearchTests
             });
     }
 
+    /// <summary>The user logs in to a connection of its own; an administrator reads the groups.</summary>
+    [Fact]
+    public async Task GroupsOfALogin()
+    {
+        var computer = new Computer();
+        await using var rpc = await TestServer.ConnectAsync(computer.CreateService());
+        var sam = new SamClient(rpc);
+        string[] everyone = ["S-1-5-21-1-2-3-513", "S-1-1-0", "S-1-5-113"];
+        string[] authenticated = [.. everyone, "S-1-5-11", "S-1-5-15"];
+
+        var alice = await LogInAsync(@"pc1\ALICE");
+        Assert.Equal(("alice", "PC1", "S-1-5-21-1-2-3-1001"), (alice!.Name, alice.Domain, alice.Sid.ToString()));
+        string[] expected = [.. authenticated, "S-1-5-21-1-2-3-1100", "S-1-5-32-544", "S-1-5-32-545", "S-1-5-114"];
+        Assert.Equal(expected, Sids(alice));
+        expected = [.. authenticated, "S-1-5-32-545"];
+        Assert.Equal(expected, Sids((await LogInAsync(@"PC1\bob"))!));
+
+        // Nobody, whoever they said they are, and a user of a domain with the name of one of the computer.
+        foreach (var nobody in (string[])[
+            @"PC1\Guest", @"NT AUTHORITY\ANONYMOUS LOGON", @"\alice", @"CONTOSO\alice", @"PC1\None", @"Builtin\alice"])
+        {
+            Assert.Null(await LogInAsync(nobody));
+        }
+
+        expected = [.. everyone, "S-1-5-32-546"];
+        Assert.Equal(expected, Sids((await sam.GetAccountGroupsAsync("guest"))!));
+        Assert.Equal(Sids(alice), Sids((await sam.GetAccountGroupsAsync(@".\alice"))!));
+        Assert.Null(await sam.GetAccountGroupsAsync("nobody"));
+
+        // The groups of a domain, too many for a request.
+        var contoso = new RpcSid(5, 21, 7, 8, 9);
+        RpcSid[] sids = [.. Enumerable.Range(3000, 2000).Select(rid => contoso.WithRid((uint)rid))];
+        Assert.Empty(await sam.GetLocalGroupsAsync(sids));
+        var groups = await sam.GetLocalGroupsAsync([.. sids, contoso.WithRid(2000), new RpcSid(5, 11)]);
+        Assert.Equal(["S-1-5-21-1-2-3-1100", "S-1-5-32-545"], groups.Select(g => g.ToString()));
+
+        // A refusal is no login without groups. No handle stays open.
+        Assert.Empty(computer.Handles);
+        computer.Denied.Add("PC1 user 1001");
+        var error = await Assert.ThrowsAsync<RpcException>(() => sam.GetAccountGroupsAsync("alice"));
+        Assert.Equal(SamStatus.AccessDenied, error.Status);
+        Assert.Empty(computer.Handles);
+
+        async Task<AccountGroups?> LogInAsync(string user)
+        {
+            var parts = user.Split('\\');
+            var service = new RpcService(Lsa.Interface).Serve(
+                Lsa.GetUserName, (_, _) => ((string?)parts[1], (NamePointer?)new NamePointer { Name = parts[0] }, 0u));
+            await using var connection = await TestServer.ConnectAsync(service);
+            return await sam.GetLogonIdentityAsync(new LsaClient(connection));
+        }
+
+        static string[] Sids(AccountGroups account) => [.. account.GroupSids.Select(sid => sid.ToString())];
+    }
+
     /// <summary>A stub cut short or with a wrong byte decodes to something, or fails as malformed.</summary>
     private static void CheckHostile<T>(NdrParameters<T> parameters, NdrSyntax syntax, byte[] stub)
     {
@@ -515,6 +570,30 @@ public class AccountSearchTests
                 var aliases = AliasesOf(Handles[r.Domain.Uuid]);
                 SamEntry[] entries = [.. aliases.Select(a => new SamEntry { Rid = a.Rid, Name = a.Name })];
                 return (0u, entries, (uint)entries.Length, 0u);
+            })
+            .Serve(Sam.LookupNamesInDomain, (_, r) =>
+            {
+                var name = r.Names.Items[0];
+                bool IsSame(string? other) => string.Equals(name, other, StringComparison.OrdinalIgnoreCase);
+                return Users.Find(u => IsSame(u.Name)) is { } user ? ([user.Rid], [(uint)SidNameUse.User], 0u)
+                    : Groups.Find(g => IsSame(g.Name)) is { } group ? ([group.Rid], [(uint)SidNameUse.Group], 0u)
+                    : (Array.Empty<uint>(), Array.Empty<uint>(), SamStatus.NoneMapped);
+            })
+            .Serve(Sam.GetGroupsForUser, (_, _) =>
+                ((GroupMembership[]?)[new GroupMembership { Rid = 513, Attributes = (GroupAttributes)7 }], 0u))
+            .Serve(Sam.GetAliasMembership, (_, r) =>
+            {
+                Assert.True(r.Sids.Length <= 1024, "more than a request takes");
+                (uint Rid, string Domain, RpcSid Member)[] members =
+                [
+                    (1100, "PC1", new RpcSid(5, 21, 7, 8, 9, 2000)),
+                    (1100, "PC1", Sid.WithRid(1001)),
+                    (544, "Builtin", Sid.WithRid(1001)),
+                    (545, "Builtin", new RpcSid(5, 11)),
+                    (546, "Builtin", Sid.WithRid(501)),
+                ];
+                var aliases = members.Where(m => m.Domain == Handles[r.Domain.Uuid] && r.Sids.Any(m.Member.Equals));
+                return ((uint[])[.. aliases.Select(m => m.Rid)], 0u);
             })
             .Serve(Sam.LookupIdsInDomain, (_, r) =>
             {

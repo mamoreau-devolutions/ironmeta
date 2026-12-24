@@ -206,4 +206,33 @@ public class AccountsLiveTests
         Assert.Empty(everyone.Failures);
         Assert.Equal(SidNameUse.WellKnownGroup, Assert.Single(everyone.Accounts).Kind);
     }
+
+    /// <summary>
+    /// The groups of the first administrator of a computer, whose name depends on the language, and of the user of the
+    /// tests.
+    /// </summary>
+    [SkippableFact]
+    public async Task GroupsOfAccounts()
+    {
+        await using var rpc = await LiveServer.ConnectPipeAsync(
+            SecurityAccountManager.Pipe, SecurityAccountManager.Interface);
+        await using var user = await LiveServer.ConnectPipeAsync(
+            LocalSecurityAuthority.Pipe, LocalSecurityAuthority.Interface);
+        var sam = new SamClient(rpc);
+        var lsa = new LsaClient(user);
+        await using var policy = await lsa.OpenPolicyAsync();
+        var computer = await lsa.GetAccountDomainAsync(policy);
+        var sid = computer.Sid!.WithRid(500);
+        var name = Assert.Single(await lsa.LookupSidsAsync(policy, [sid])).DisplayName;
+        var account = await sam.GetAccountGroupsAsync(name);
+        Assert.Equal(sid, account!.Sid);
+        Assert.Subset(
+            account.GroupSids.Select(group => group.ToString()).ToHashSet(),
+            new HashSet<string> { "S-1-5-32-544", "S-1-5-32-545", "S-1-5-114" });
+
+        // The user of the tests is of the domain, unless this is its controller.
+        var isLocal = string.Equals(
+            (await lsa.GetUserNameAsync()).Domain, computer.Name, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(isLocal, await sam.GetLogonIdentityAsync(lsa) is not null);
+    }
 }

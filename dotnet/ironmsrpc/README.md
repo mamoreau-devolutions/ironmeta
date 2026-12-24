@@ -239,6 +239,9 @@ Derive from `RpcFilter` for other decisions, such as rewriting a request.
   `HttpAcceptor`.
 - `Accounts` returns a result for every name or RID looked up, however many. `SetUserPasswordAsync` needs a named pipe, whose SMB session
   gives the key, and a Windows server with its updates of July 2021: the older encryption is RC4, which .NET does not have.
+- `Accounts` checks a login with a local account and gives the SIDs of all its groups (`GetLogonIdentityAsync`). The user logs in
+  to a connection of its own; another account, an administrator, reads the groups. Null for the guest, an anonymous connection
+  and an account of a domain, whose groups on this computer `GetLocalGroupsAsync` gives.
 - `Accounts` finds the accounts of a computer by a part of their names (`FindAccountsAsync`), in its own domain and in `Builtin`,
   without the accounts of computers. A SID, or a name of another domain, needs an `LsaClient` on a connection of its own. What
   the server refuses is in the `Failures` of the result. It reads every name: a domain with many accounts is for LDAP.
