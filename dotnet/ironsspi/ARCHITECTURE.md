@@ -56,8 +56,10 @@ A logon with a certificate is another AS exchange of `KdcSession`. The first req
 token; whatever the KDC says to it, short of an error that a proof cannot change, the second one has the signed key. If the KDC
 does not accept the curve, the next one is tried. The KDC's reply is checked from the outside in: the signature, the
 certificate, the number of the request, then the point on the curve, which .NET checks. Only the key that comes of it decrypts
-the reply. The client leaves out its nonce (`clientDHNonce`), so that the KDC must have a new key each time too (RFC 4556
-3.2.3.1).
+the reply, in which the KDC has a checksum of the whole request (`KdcSession.CheckClient`): it shows that the KDC gave the
+ticket for this request, and so to this account. Without one, the name in the reply must be the one that was asked for; if that
+name is not the one in the ticket, the next KDC refuses it. The client leaves out its nonce (`clientDHNonce`), so that the KDC
+must have a new key each time too (RFC 4556 3.2.3.1).
 
 The signed data (CMS) is written here, as .NET has it in a package only, and has what PKINIT needs: one signer, told by issuer
 and serial number, with signed attributes.

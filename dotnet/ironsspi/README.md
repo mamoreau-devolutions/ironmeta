@@ -127,10 +127,14 @@ using var client = IronSspiSecurityContextFactory.Instance.CreateClient(
 - **The account** is the user principal name of the certificate, unless `Credential` names one. A password beside a certificate
   is an `ArgumentException`.
 - **The KDC** has to prove that it is one. Its certificate must lead to a root that the system trusts, or to one of
-  `KdcAuthorities` if there are any, and to nothing else then. It must be for a KDC and name the realm, as those of the
-  "Kerberos Authentication" template do. A certificate for any server, which older templates give to domain controllers, is
-  accepted when it has the name of the KDC: that is `KdcHostName`, or the host of a `KdcUrl` which is not a KDC proxy. Whether a
-  certificate was revoked is not checked, and nothing is downloaded: the client may have no network before it has logged on.
+  `KdcAuthorities` if there are any, and to nothing else then. It must be for a KDC, as must its authorities if they are
+  limited to some purposes, and name the realm, as those of the "Kerberos Authentication" template do. A certificate for any
+  server, which older templates give to domain controllers, is accepted when it has the name of the KDC: that is `KdcHostName`,
+  or the host of a `KdcUrl` which is not a KDC proxy. Whether a certificate was revoked is not checked, and nothing is
+  downloaded: the client may have no network before it has logged on.
+- **The KDC has to confirm the account**, with a checksum of the request in its reply (RFC 6806 11), as Windows Server 2025 does:
+  the certificates alone do not tell for whom the ticket is. From a KDC that does not, a ticket is accepted only when
+  `Credential` has the name of the account and its realm as the KDC has them, and not with a user principal name.
 - **The key agreement** is on an elliptic curve (RFC 5349): P-256, then P-384 and P-521 for a KDC that wants more, whichever key
   the certificate has. A KDC without them, before Windows Server 2008 R2, cannot be used: .NET has no Diffie-Hellman in finite
   fields. The signatures are with SHA-256, or longer for longer keys; SHA-1 is only accepted from the KDC. This was tried with

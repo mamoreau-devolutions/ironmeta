@@ -122,14 +122,16 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
             // The first request is only for what the KDC wants to be signed with the next one, if anything (RFC 8070).
             var nonce = CreateNonce();
             var body = CreateLogOnBody(realm, nonce);
-            var proof = isSigned ? exchange.CreateRequest(body, nonce, Now, freshness) : KdcRequest.FreshnessRequest;
-            var request = KdcRequest.Encode(KdcRequest.Authentication, [proof, KdcRequest.PacRequest], body);
+            PreAuthenticationData[] data = isSigned
+                ? [exchange.CreateRequest(body, nonce, Now, freshness), KdcRequest.PacRequest, KdcRequest.ChecksumRequest]
+                : [KdcRequest.FreshnessRequest, KdcRequest.PacRequest];
+            var request = KdcRequest.Encode(KdcRequest.Authentication, data, body);
             var message = await kdc.SendAsync(realm, true, request, cancellationToken).ConfigureAwait(false);
             if (KerberosAsn.GetMessageType(message) != KerberosError.MessageType)
             {
                 if (isSigned)
                 {
-                    return ReadLogOn(KdcReply.Decode(message, KdcReply.Authentication), exchange, realm, nonce);
+                    return ReadLogOn(KdcReply.Decode(message, KdcReply.Authentication), exchange, realm, nonce, request);
                 }
 
                 // The KDC gives the ticket to anyone, encrypted with the key of a password.
@@ -240,7 +242,7 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
                 throw SspiError.LogonDenied("the password is most likely wrong: it does not decrypt the ticket of the user");
             }
 
-            return ReadGranting(reply, clear, nonce);
+            return ReadGranting(reply, ReadPart(reply, clear, nonce));
         }
         finally
         {
@@ -249,7 +251,8 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
     }
 
     /// <summary>Checks that the KDC is one, and reads its reply with the key that both agreed on.</summary>
-    private KerberosCredentials ReadLogOn(KdcReply reply, PkinitExchange exchange, string realm, uint nonce)
+    private KerberosCredentials ReadLogOn(
+        KdcReply reply, PkinitExchange exchange, string realm, uint nonce, byte[] request)
     {
         var type = EncryptionType.Find(reply.Part.EncryptionType)
             ?? throw SspiError.NoCommonEncryption("the KDC answered with an encryption type that is not supported");
@@ -258,12 +261,43 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
 
         // Not the time of the KDC, which anyone could have told: a certificate that has expired would be valid again.
         using var key = exchange.ReadReply(answer, type, realm, nonce, Clock.GetUtcNow());
-        return ReadGranting(reply, reply.Part.Decrypt(key, KeyUsage.AuthenticationReply), nonce);
+        var clear = reply.Part.Decrypt(key, KeyUsage.AuthenticationReply);
+        return ReadGranting(reply, ReadPart(reply, clear, nonce, part => CheckClient(reply, part, key, realm, request)));
     }
 
-    private static KerberosCredentials ReadGranting(KdcReply reply, byte[] clear, uint nonce)
+    /// <summary>
+    /// Checks that the ticket is for the account that was asked for. The key does not tell, as it does with a password:
+    /// the KDC agrees on one with whoever signs the request.
+    /// </summary>
+    /// <param name="key">That of the encrypted part.</param>
+    /// <param name="request">The whole message to the KDC.</param>
+    private void CheckClient(KdcReply reply, KdcReplyPart part, KerberosKey key, string realm, byte[] request)
     {
-        var credentials = ReadPart(reply, clear, nonce);
+        var data = part.Data is null ? null : Find(PreAuthenticationData.Decode(part.Data), PreAuthenticationData.RequestChecksum);
+        if (data is not null)
+        {
+            var checksum = Checksum.Decode(data);
+            if (checksum.Type != key.Type.ChecksumType
+                || !key.VerifyChecksum(KeyUsage.AuthenticationRequest, checksum.Value, request))
+            {
+                throw SspiError.MessageAltered("the KDC answered to another request than the one that was sent");
+            }
+
+            return;
+        }
+
+        // Nothing protects this name, but a KDC takes the ticket only from the client that is named in it. The name that
+        // the KDC has for a user principal name could be any.
+        if (_client.Type == PrincipalName.Enterprise
+            || !reply.Client.Names(_client)
+            || !WindowsCapitals.AreSame(reply.ClientRealm, realm))
+        {
+            throw SspiError.UntrustedKdc("the KDC did not confirm that its ticket is for the account that was asked for");
+        }
+    }
+
+    private static KerberosCredentials ReadGranting(KdcReply reply, KerberosCredentials credentials)
+    {
         if (reply.Ticket.Service.TicketGrantingRealm is null)
         {
             credentials.Dispose();
@@ -379,25 +413,33 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
     /// <summary>
     /// Checks what the KDC has encrypted, which is what proves that it is the KDC, against the rest of its reply.
     /// </summary>
-    private static KerberosCredentials ReadPart(KdcReply reply, byte[] clear, uint nonce)
+    /// <param name="check">What else to check, if anything.</param>
+    private static KerberosCredentials ReadPart(
+        KdcReply reply, byte[] clear, uint nonce, Action<KdcReplyPart>? check = null)
     {
+        KerberosKey? sessionKey = null;
         try
         {
             var part = KdcReplyPart.Decode(clear);
+            sessionKey = part.SessionKey;
             if (part.Nonce != nonce)
             {
-                part.SessionKey.Dispose();
                 throw SspiError.MessageAltered("the KDC's reply is for another request");
             }
 
             if (!WindowsCapitals.AreSame(part.Realm, reply.Ticket.Realm)
                 || !part.Service.Names(reply.Ticket.Service))
             {
-                part.SessionKey.Dispose();
                 throw SspiError.MessageAltered("the KDC's ticket is not for the service that its reply names");
             }
 
+            check?.Invoke(part);
             return new KerberosCredentials(reply.ClientRealm, reply.Client, part.Realm, reply.Ticket, part.SessionKey);
+        }
+        catch
+        {
+            sessionKey?.Dispose();
+            throw;
         }
         finally
         {

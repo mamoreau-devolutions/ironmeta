@@ -72,11 +72,16 @@ internal static class TestPki
     }
 
     /// <param name="issuer">Null for a root.</param>
-    internal static X509Certificate2 CreateAuthority(string subject, X509Certificate2? issuer = null, bool isAuthority = true)
+    internal static X509Certificate2 CreateAuthority(string subject, X509Certificate2? issuer = null, bool isAuthority = true, string? purpose = null)
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var request = new CertificateRequest(subject, key, HashAlgorithmName.SHA256);
         request.CertificateExtensions.Add(new X509BasicConstraintsExtension(isAuthority, false, 0, critical: true));
+        if (purpose is not null)
+        {
+            request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension([new Oid(purpose)], critical: false));
+        }
+
         if (issuer is null)
         {
             return request.CreateSelfSigned(s_now.AddDays(-90), s_now.AddDays(90));

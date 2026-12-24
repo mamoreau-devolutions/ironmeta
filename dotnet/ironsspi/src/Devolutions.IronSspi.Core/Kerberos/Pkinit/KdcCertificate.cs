@@ -26,8 +26,8 @@ internal static class KdcCertificate
     {
         try
         {
-            CheckChain(signed, credential.Authorities, now);
-            CheckName(signed.Signer, realm, credential.KdcHostName);
+            var purpose = CheckName(signed.Signer, realm, credential.KdcHostName);
+            CheckChain(signed, purpose, credential.Authorities, now);
         }
         catch (CryptographicException e)
         {
@@ -35,7 +35,9 @@ internal static class KdcCertificate
         }
     }
 
-    private static void CheckChain(CmsSignedData signed, X509Certificate2Collection? authorities, DateTimeOffset now)
+    /// <param name="purpose">What every certificate of the chain must allow.</param>
+    private static void CheckChain(
+        CmsSignedData signed, string purpose, X509Certificate2Collection? authorities, DateTimeOffset now)
     {
         using var chain = new X509Chain();
         var policy = chain.ChainPolicy;
@@ -44,6 +46,7 @@ internal static class KdcCertificate
         policy.DisableCertificateDownloads = true;
         policy.RevocationMode = X509RevocationMode.NoCheck;
         policy.VerificationTime = now.LocalDateTime;
+        policy.ApplicationPolicy.Add(new Oid(purpose));
         policy.ExtraStore.AddRange(signed.Others);
         if (authorities is not null)
         {
@@ -64,7 +67,8 @@ internal static class KdcCertificate
         }
     }
 
-    private static void CheckName(X509Certificate2 certificate, string realm, string? hostName)
+    /// <returns>The purpose that makes it the certificate of a KDC.</returns>
+    private static string CheckName(X509Certificate2 certificate, string realm, string? hostName)
     {
         if (certificate.Extensions.OfType<X509KeyUsageExtension>().Any(static usage =>
             (usage.KeyUsages & X509KeyUsageFlags.DigitalSignature) == 0))
@@ -78,7 +82,7 @@ internal static class KdcCertificate
             .ToHashSet();
         if (purposes.Contains(KdcPurpose) && (GetDnsNames(certificate).Any(IsRealm) || NamesTicketGranting(certificate, realm)))
         {
-            return;
+            return KdcPurpose;
         }
 
         // Those that domain controllers had first are for any server, which only the name tells apart from others.
@@ -88,6 +92,8 @@ internal static class KdcCertificate
         {
             throw SspiError.UntrustedKdc("the certificate of the KDC is not for a KDC of the realm");
         }
+
+        return purposes.Contains(ServerPurpose) ? ServerPurpose : KdcPurpose;
 
         bool IsRealm(string name) => name.Equals(realm, StringComparison.OrdinalIgnoreCase);
     }

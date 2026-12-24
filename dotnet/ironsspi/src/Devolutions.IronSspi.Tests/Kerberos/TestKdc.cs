@@ -80,6 +80,17 @@ internal sealed class TestKdc : IKdcClient
     /// <summary>Answers to logons with a certificate; null when there are none.</summary>
     internal PkinitKdc? Pkinit { get; init; }
 
+    /// <summary>Whom the tickets are for, whoever asks.</summary>
+    internal string ClientName { get; init; } = "alice";
+
+    /// <summary>The name of the client in the replies, when it is not the one in the tickets.</summary>
+    internal string? OtherClient { get; init; }
+
+    /// <summary>
+    /// What the KDC took for the request with a certificate, for its checksum of it; null when the KDC has none.
+    /// </summary>
+    internal Func<byte[], byte[]?> Confirm { get; init; } = static request => request;
+
     internal string? Workstation { get; private set; }
 
     public string GetRealm(string domain) => domain.Equals("EXAMPLE", StringComparison.OrdinalIgnoreCase)
@@ -170,14 +181,19 @@ internal sealed class TestKdc : IKdcClient
         }
 
         return type == KdcRequest.Authentication
-            ? LogOn(realm, client!, data, encodedBody, nonce)
+            ? LogOn(realm, client!, data, message, encodedBody, nonce)
             : Grant(realm, service, data, encodedBody, nonce);
     }
 
     private DateTimeOffset Now => DateTimeOffset.UtcNow + ClockOffset;
 
     private byte[] LogOn(
-        string realm, PrincipalName client, Dictionary<int, byte[]> data, ReadOnlyMemory<byte> body, uint nonce)
+        string realm,
+        PrincipalName client,
+        Dictionary<int, byte[]> data,
+        ReadOnlyMemory<byte> message,
+        ReadOnlyMemory<byte> body,
+        uint nonce)
     {
         Authentications++;
         Assert.Contains(PreAuthenticationData.PacRequest, data.Keys);
@@ -194,7 +210,8 @@ internal sealed class TestKdc : IKdcClient
             }
 
             using var agreed = Pkinit.Answer(nonce, AccountKeyType, out var answer);
-            return Grant(agreed, [new(PreAuthenticationData.PublicKeyReply, answer)]);
+            var confirmed = data.ContainsKey(PreAuthenticationData.RequestChecksum) ? Confirm(message.ToArray()) : null;
+            return Grant(agreed, [new(PreAuthenticationData.PublicKeyReply, answer)], confirmed);
         }
 
         using var key = AccountKeyType.DeriveKey(Peers.Password, Salt, default);
@@ -224,12 +241,12 @@ internal sealed class TestKdc : IKdcClient
 
         return Grant(key, []);
 
-        byte[] Grant(KerberosKey key, PreAuthenticationData[] data)
+        byte[] Grant(KerberosKey key, PreAuthenticationData[] data, byte[]? confirmed = null)
         {
             using var session = KerberosKey.Generate(SessionKeyType);
             var ticketGranting = PrincipalName.OfTicketGranting(realm);
             var ticket = WriteTicket(realm, ticketGranting, _ticketGrantingKey, session);
-            return Reply(KdcReply.Authentication, 25, realm, ticketGranting, nonce, ticket, session, key, 3, data);
+            return Reply(KdcReply.Authentication, 25, realm, ticketGranting, nonce, ticket, session, key, 3, data, confirmed);
         }
     }
 
@@ -303,7 +320,7 @@ internal sealed class TestKdc : IKdcClient
             writer.WriteFlags(0, 0x00200000);
             SessionKeys.Write(writer, 1, session);
             writer.WriteText(2, Realm);
-            new PrincipalName(PrincipalName.Principal, ["alice"]).Write(writer, 3);
+            new PrincipalName(PrincipalName.Principal, [ClientName]).Write(writer, 3);
             writer.WriteField(4, () =>
             {
                 using (writer.PushSequence())
@@ -333,7 +350,8 @@ internal sealed class TestKdc : IKdcClient
         KerberosKey session,
         KerberosKey key,
         int usage,
-        params PreAuthenticationData[] data)
+        PreAuthenticationData[]? data = null,
+        byte[]? confirmed = null)
     {
         var part = KerberosAsn.Write(partType, writer =>
         {
@@ -352,18 +370,25 @@ internal sealed class TestKdc : IKdcClient
             WriteTimes(writer);
             writer.WriteText(9, realm);
             (OtherService is null ? service : new PrincipalName(2, OtherService.Split('/'))).Write(writer, 10);
+            if (confirmed is not null)
+            {
+                // Windows has something else first.
+                var checksum = new Checksum(key.Type.ChecksumType, key.ComputeChecksum(KeyUsage.AuthenticationRequest, confirmed));
+                PreAuthenticationData.Write(
+                    writer, 12, [new(165, [31, 0, 0, 0]), new(PreAuthenticationData.RequestChecksum, checksum.Encode())]);
+            }
         });
         return KerberosAsn.Write(type, writer =>
         {
             writer.WriteInteger(0, 5);
             writer.WriteInteger(1, type);
-            if (data.Length != 0)
+            if (data is not null and not [])
             {
                 PreAuthenticationData.Write(writer, 2, data);
             }
 
             writer.WriteText(3, Realm);
-            new PrincipalName(PrincipalName.Principal, ["alice"]).Write(writer, 4);
+            new PrincipalName(PrincipalName.Principal, [OtherClient ?? ClientName]).Write(writer, 4);
             writer.WriteField(5, () => writer.WriteEncodedValue(ticket));
             writer.WriteField(6, () => EncryptedData.Encrypt(key, usage, part).Write(writer));
         });

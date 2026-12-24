@@ -115,6 +115,9 @@ internal static class KdcRequest
     /// <summary>Asks for a <see cref="PreAuthenticationData.Freshness"/>.</summary>
     internal static PreAuthenticationData FreshnessRequest { get; } = new(PreAuthenticationData.Freshness, []);
 
+    /// <summary>Asks for a <see cref="PreAuthenticationData.RequestChecksum"/>.</summary>
+    internal static PreAuthenticationData ChecksumRequest { get; } = new(PreAuthenticationData.RequestChecksum, []);
+
     /// <summary>The time, encrypted with the key of the password (RFC 4120 5.2.7.2).</summary>
     internal static PreAuthenticationData EncryptTimestamp(KerberosKey key, DateTimeOffset now)
     {
@@ -150,6 +153,7 @@ internal static class KeyUsage
     internal const int AcceptorSign = 23;
     internal const int InitiatorSeal = 24;
     internal const int InitiatorSign = 25;
+    internal const int AuthenticationRequest = 56;
 }
 
 /// <summary>An AS-REP or a TGS-REP (RFC 4120 5.4.2).</summary>
@@ -188,7 +192,9 @@ internal sealed record KdcReply(
 }
 
 /// <summary>The part of a <see cref="KdcReply"/> that only the client can read (<c>EncKDCRepPart</c>).</summary>
-internal sealed record KdcReplyPart(KerberosKey SessionKey, uint Nonce, string Realm, PrincipalName Service)
+/// <param name="Data">What the KDC adds, still encoded (<c>encrypted-pa-data</c>, RFC 6806 11); null for nothing.</param>
+internal sealed record KdcReplyPart(
+    KerberosKey SessionKey, uint Nonce, string Realm, PrincipalName Service, byte[]? Data)
 {
     /// <summary>KDCs use either type for both replies (RFC 4120 5.4.2).</summary>
     private const int Authentication = 25;
@@ -254,8 +260,12 @@ internal sealed record KdcReplyPart(KerberosKey SessionKey, uint Nonce, string R
                 fields.Skip(tag);
             }
 
-            // Then come addresses and more data, which nothing here needs.
-            return new KdcReplyPart(key, nonce, fields.ReadText(9), PrincipalName.Read(fields, 10));
+            var realm = fields.ReadText(9);
+            var service = PrincipalName.Read(fields, 10);
+
+            // The addresses that the client may have.
+            fields.Skip(11);
+            return new KdcReplyPart(key, nonce, realm, service, fields.Enter(12)?.ReadEncodedValue().ToArray());
         }
         catch
         {

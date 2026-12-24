@@ -330,6 +330,79 @@ public sealed class PkinitTests
         }
     }
 
+    /// <summary>An authority may be one for some purposes only.</summary>
+    [Theory]
+    [InlineData(KdcCertificate.KdcPurpose, false, true)]
+    [InlineData(KdcCertificate.ServerPurpose, false, false)]
+    [InlineData(KdcCertificate.ServerPurpose, true, true)]
+    [InlineData(KdcCertificate.KdcPurpose, true, false)]
+    public async Task LooksAtThePurposesInBetween(string purpose, bool isServer, bool isAccepted)
+    {
+        using var between = TestPki.CreateAuthority($"CN=Only {purpose}", TestPki.Authority, purpose: purpose);
+        using var certificate = TestPki.Issue(
+            names: names => names.AddDnsName(isServer ? TestPki.KdcHostName : "example.com"),
+            purposes: isServer ? [KdcCertificate.ServerPurpose] : null,
+            issuer: between);
+        var pkinit = new PkinitKdc(certificate, TestPki.User) { AlterSigned = signed => AddCertificate(signed, between.RawData) };
+        using var client = Create(
+            new TestKdc { Pkinit = pkinit }, TestPki.User, hostName: isServer ? TestPki.KdcHostName : null);
+        if (isAccepted)
+        {
+            await client.StepAsync(default);
+            return;
+        }
+
+        var error = await RefusesAsync(client, SecurityError.Other);
+        Assert.Equal(UntrustedKdc, error.Status);
+    }
+
+    /// <summary>The ticket of another account would let the server take the user for that one.</summary>
+    [Theory]
+    [InlineData("alice@example.com", "", true, null)]
+    [InlineData("alice@example.com", "", false, SecurityError.Other)]
+    [InlineData("alice", "EXAMPLE", true, null)]
+    [InlineData("alice", "EXAMPLE", false, null)]
+    [InlineData("ALICE", "EXAMPLE", false, null)]
+    public async Task WantsTheKdcToConfirmTheAccount(string user, string domain, bool confirms, SecurityError? expected)
+    {
+        var kdc = new TestKdc
+        {
+            Pkinit = new PkinitKdc(TestPki.Kdc, TestPki.User),
+            Confirm = request => confirms ? request : null,
+        };
+        using var client = Create(kdc, TestPki.User, new NetworkCredential(user, string.Empty, domain));
+        if (expected is null)
+        {
+            await client.StepAsync(default);
+            return;
+        }
+
+        var error = await RefusesAsync(client, expected.Value);
+        Assert.Equal(UntrustedKdc, error.Status);
+    }
+
+    [Theory]
+    [InlineData("alice@example.com", "", true, false, SecurityError.MessageAltered)]
+    [InlineData("alice@example.com", "", true, true, SecurityError.MessageAltered)]
+    [InlineData("alice@example.com", "", false, true, SecurityError.Other)]
+    [InlineData("alice", "EXAMPLE", true, false, SecurityError.MessageAltered)]
+    [InlineData("alice", "EXAMPLE", false, false, SecurityError.Other)]
+    [InlineData("alice", "EXAMPLE", false, true, SecurityError.Other)]
+    public async Task RefusesTheTicketOfAnotherAccount(
+        string user, string domain, bool confirms, bool isHidden, SecurityError expected)
+    {
+        var kdc = new TestKdc
+        {
+            Pkinit = new PkinitKdc(TestPki.Kdc, TestPki.User),
+            ClientName = "mallory",
+            OtherClient = isHidden ? "alice" : null,
+            Confirm = request => confirms ? [.. request[..^1], (byte)(request[^1] ^ 1)] : null,
+        };
+        using var client = Create(kdc, TestPki.User, new NetworkCredential(user, string.Empty, domain));
+
+        await RefusesAsync(client, expected);
+    }
+
     [Theory]
     [InlineData("nonce", SecurityError.MessageAltered)]
     [InlineData("point off the curve", SecurityError.InvalidToken)]

@@ -5,7 +5,26 @@ using Devolutions.IronMeta.Core;
 namespace Devolutions.IronSspi.Kerberos;
 
 /// <summary>The checksum of an authenticator, or what GSS-API has in its place (RFC 4120 5.2.9).</summary>
-internal readonly record struct Checksum(int Type, byte[] Value);
+internal readonly record struct Checksum(int Type, byte[] Value)
+{
+    internal byte[] Encode()
+    {
+        var (type, value) = (Type, Value);
+        return KerberosAsn.Write(writer =>
+        {
+            writer.WriteInteger(0, type);
+            writer.WriteOctets(1, value);
+        });
+    }
+
+    internal static Checksum Decode(ReadOnlyMemory<byte> data)
+    {
+        var fields = KerberosAsn.ReadSequence(data);
+        var checksum = new Checksum(fields.ReadInt32(0), fields.ReadOctets(1));
+        fields.ThrowIfNotEmpty();
+        return checksum;
+    }
+}
 
 /// <summary>
 /// What proves that the client has the session key of its ticket (<c>Authenticator</c>, RFC 4120 5.5.1).

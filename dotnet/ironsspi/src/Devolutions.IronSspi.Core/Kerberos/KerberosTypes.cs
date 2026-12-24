@@ -256,6 +256,12 @@ internal sealed record PreAuthenticationData(int Type, byte[] Value)
     internal const int EncryptionTypeInfo = 19;
     internal const int PacRequest = 128;
 
+    /// <summary>
+    /// <c>PA-REQ-ENC-PA-REP</c> (RFC 6806 11): asks the KDC for a checksum of the whole request, which comes in the
+    /// encrypted part of the reply.
+    /// </summary>
+    internal const int RequestChecksum = 149;
+
     /// <summary>What shows the KDC that a signature is a new one (RFC 8070), and asks it for that.</summary>
     internal const int Freshness = 150;
 
