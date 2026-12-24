@@ -139,20 +139,28 @@ internal sealed class TlsPair : IDisposable
 
     internal static X509Certificate2 CreateCertificate(bool isRsa)
     {
-        using var rsa = RSA.Create(2048);
-        using var ec = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var key = CreateKey(isRsa);
+        using var certificate = CreateCertificate(key);
+
+        // The TLS of Windows does not take a key that is in memory only.
+        return X509CertificateLoader.LoadPkcs12(certificate.Export(X509ContentType.Pfx), null);
+    }
+
+    internal static AsymmetricAlgorithm CreateKey(bool isRsa) =>
+        isRsa ? RSA.Create(2048) : ECDsa.Create(ECCurve.NamedCurves.nistP256);
+
+    /// <summary>The certificate of a key that stays in memory.</summary>
+    internal static X509Certificate2 CreateCertificate(AsymmetricAlgorithm key)
+    {
         const string name = "CN=server.example.com";
-        var request = isRsa
+        var request = key is RSA rsa
             ? new CertificateRequest(name, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
-            : new CertificateRequest(name, ec, HashAlgorithmName.SHA256);
+            : new CertificateRequest(name, (ECDsa)key, HashAlgorithmName.SHA256);
         var names = new SubjectAlternativeNameBuilder();
         names.AddDnsName("server.example.com");
         names.AddIpAddress(IPAddress.Loopback);
         request.CertificateExtensions.Add(names.Build());
-        using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(2));
-
-        // The TLS of Windows does not take a key that is in memory only.
-        return X509CertificateLoader.LoadPkcs12(certificate.Export(X509ContentType.Pfx), null);
+        return request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(2));
     }
 
     public void Dispose()

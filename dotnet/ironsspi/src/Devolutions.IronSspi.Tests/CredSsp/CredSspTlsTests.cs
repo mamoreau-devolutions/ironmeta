@@ -1,8 +1,6 @@
 using System.Net;
 using System.Net.Security;
 using System.Security.Authentication;
-using System.Security.Cryptography;
-using System.Security.Cryptography.X509Certificates;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSspi.CredSsp;
 using Xunit;
@@ -22,9 +20,9 @@ public sealed class CredSspTlsTests
     [InlineData(true, true)]
     public async Task EndsTheHandshakeWithoutTheKeyOfTheCertificate(bool isTls13, bool isRsa)
     {
-        using var certificate = TlsPair.CreateCertificate(isRsa);
-        using var other = TlsPair.CreateCertificate(isRsa);
-        using var key = GetKey(other);
+        using var own = TlsPair.CreateKey(isRsa);
+        using var certificate = TlsPair.CreateCertificate(own);
+        using var key = TlsPair.CreateKey(isRsa);
         var (link, records) = MemoryLink.Create();
         using var tls = new SslStream(link);
         using var server = new ScriptedTlsServer(records, [certificate.RawData], key, isTls13);
@@ -51,8 +49,8 @@ public sealed class CredSspTlsTests
     [InlineData(false, true, false, 24)]
     public async Task LogsOn(bool isTls13, bool isRsa, bool hasTickets = false, int others = 0)
     {
-        using var certificate = TlsPair.CreateCertificate(isRsa);
-        using var key = GetKey(certificate);
+        using var key = TlsPair.CreateKey(isRsa);
+        using var certificate = TlsPair.CreateCertificate(key);
         var chain = Enumerable.Repeat(certificate.RawData, others + 1).ToArray();
         var (link, records) = MemoryLink.Create();
         using var tls = new SslStream(link);
@@ -84,8 +82,8 @@ public sealed class CredSspTlsTests
     [InlineData(true)]
     public async Task ReadsNothingAfterTheEnd(bool isTls13)
     {
-        using var certificate = TlsPair.CreateCertificate(isRsa: true);
-        using var key = GetKey(certificate);
+        using var key = TlsPair.CreateKey(isRsa: true);
+        using var certificate = TlsPair.CreateCertificate(key);
         var (link, records) = MemoryLink.Create();
         using var tls = new SslStream(link);
         using var server = new ScriptedTlsServer(records, [certificate.RawData], key, isTls13);
@@ -117,7 +115,4 @@ public sealed class CredSspTlsTests
         Assert.Equal(EarlyUserAuthorization.Success, await CredSspStream.ReadAuthorizationAsync(tls).WaitAsync(s_limit));
         Assert.Equal(0, await tls.ReadAsync(new byte[6]).AsTask().WaitAsync(s_limit));
     }
-
-    private static AsymmetricAlgorithm GetKey(X509Certificate2 certificate) =>
-        (AsymmetricAlgorithm?)certificate.GetRSAPrivateKey() ?? certificate.GetECDsaPrivateKey()!;
 }
