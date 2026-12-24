@@ -48,14 +48,28 @@ public sealed partial class GroupPolicyClient
 
     /// <summary>
     /// Goes on with a plan that was interrupted. The step that may have been done is looked at first. Use the same domain
-    /// controller.
+    /// controller. When somebody else changed the settings of the policy since then, this is refused with
+    /// <see cref="GroupPolicyError.Changed"/>: the rest of the plan would put older files over theirs.
     /// </summary>
     /// <param name="plan">The whole plan.</param>
     /// <param name="done">How many steps are done: <see cref="PolicyPlanInterruptedException.Done"/>.</param>
     /// <param name="cancellationToken">Interrupts it again.</param>
     /// <exception cref="PolicyPlanInterruptedException">It stopped before its end.</exception>
-    public Task ResumeAsync(PolicyPlan plan, int done, CancellationToken cancellationToken = default) =>
-        RunAsync(plan, done, true, cancellationToken);
+    public async Task ResumeAsync(PolicyPlan plan, int done, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        ArgumentOutOfRangeException.ThrowIfNegative(done);
+        try
+        {
+            await CheckVersionAsync(plan, done, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e)
+        {
+            throw new PolicyPlanInterruptedException(done, e);
+        }
+
+        await RunAsync(plan, done, true, cancellationToken).ConfigureAwait(false);
+    }
 
     /// <summary>
     /// Finds changes that were interrupted. All of them can also be on their way between domain controllers, or somebody may be at
@@ -169,6 +183,34 @@ public sealed partial class GroupPolicyClient
         }
     }
 
+    /// <summary>Whether the policy still has the version that the first steps of a plan gave it.</summary>
+    private async Task CheckVersionAsync(PolicyPlan plan, int done, CancellationToken cancellationToken)
+    {
+        const string VersionName = "versionNumber";
+
+        var (name, version) = plan.Steps.Take(done).Select(Given).LastOrDefault(item => item.Version is not null);
+        if (version is null)
+        {
+            return;
+        }
+
+        var now = await ReadAttributesAsync(name, cancellationToken).ConfigureAwait(false) ?? [];
+        if (!now.Any(item => item.Name.Equals(VersionName, StringComparison.OrdinalIgnoreCase)
+            && item.Value.AsSpan().SequenceEqual(version)))
+        {
+            throw Changed(name, null);
+        }
+
+        static (string Name, byte[]? Version) Given(PolicyStep step) => step switch
+        {
+            PolicyStep.AddObject(var name, var attributes) =>
+                (name, attributes.FirstOrDefault(item => item.Name == VersionName).Value),
+            PolicyStep.ModifyObject(var name, var changes) =>
+                (name, changes.FirstOrDefault(change => change.Name == VersionName)?.To),
+            _ => ("", null),
+        };
+    }
+
     private async Task RunAsync(PolicyPlan plan, int from, bool mayBeDone, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(plan);
@@ -199,7 +241,9 @@ public sealed partial class GroupPolicyClient
         {
             case PolicyStep.AddObject(var name, var attributes):
                 var found = await ReadAttributesAsync(name, cancellationToken).ConfigureAwait(false);
-                return found is not null && attributes.All(wanted => found.Any(item =>
+
+                // The directory adds an owner and what comes from above to the permissions.
+                return found is not null && attributes.Where(item => item.Name != DescriptorName).All(wanted => found.Any(item =>
                     item.Name.Equals(wanted.Name, StringComparison.OrdinalIgnoreCase)
                     && item.Value.AsSpan().SequenceEqual(wanted.Value)));
 
@@ -325,14 +369,15 @@ public sealed partial class GroupPolicyClient
         var policy = await ReadSecurityAsync(name, cancellationToken).ConfigureAwait(false);
         var folder = SysvolPermissions.Create(policy, SysvolItem.Folder);
         var file = SysvolPermissions.Create(policy, SysvolItem.File);
-        await PolicyShare.SetSecurityAsync(
-            _tree, path, true, SysvolPermissions.Create(policy, SysvolItem.Root), cancellationToken).ConfigureAwait(false);
+        var root = SysvolPermissions.Create(policy, SysvolItem.Root);
 
-        // The server does not pass the list on to what is there already.
+        // The server does not pass the list on to what is there already. The folder itself is last: an interruption shows in it.
         foreach (var (item, isFolder) in await PolicyShare.ListAsync(_tree, path, cancellationToken).ConfigureAwait(false))
         {
             await PolicyShare.SetSecurityAsync(_tree, item, isFolder, isFolder ? folder : file, cancellationToken)
                 .ConfigureAwait(false);
         }
+
+        await PolicyShare.SetSecurityAsync(_tree, path, true, root, cancellationToken).ConfigureAwait(false);
     }
 }

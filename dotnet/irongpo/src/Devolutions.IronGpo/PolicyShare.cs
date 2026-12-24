@@ -65,6 +65,15 @@ internal static class PolicyShare
         }
     }
 
+    /// <summary>
+    /// Whether to go into this. A linked folder is refused: what is in it is elsewhere, and not of the policy.
+    /// </summary>
+    public static bool IsFolder(string place, DirectoryEntry entry) =>
+        !entry.IsDirectory || !entry.FileAttributes.HasFlag(FileAttributes.ReparsePoint)
+            ? entry.IsDirectory
+            : throw new GroupPolicyException(
+                GroupPolicyError.Refused, $"The folder {entry.FileName} in {place} is a link to another place.");
+
     /// <summary>Reads everything in a folder.</summary>
     public static async Task<PolicyFiles> ReadFolderAsync(
         SmbTree tree, string folder, CancellationToken cancellationToken)
@@ -84,7 +93,7 @@ internal static class PolicyShare
             var listing = tree.ListAsync($@"{folder}\{place}".TrimEnd('\\'), cancellationToken: cancellationToken);
             await foreach (var entry in listing.ConfigureAwait(false))
             {
-                entries.Add((entry.FileName, entry.IsDirectory));
+                entries.Add((entry.FileName, IsFolder($@"{folder}\{place}", entry)));
                 if (files.Count + folders.Count + entries.Count > MaxFiles)
                 {
                     throw TooLarge($"the number of files of {folder}");

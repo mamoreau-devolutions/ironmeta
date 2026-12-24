@@ -323,6 +323,83 @@ public class ChangeTests
             GroupPolicyError.Refused, () => client.Plan.RestoreOverAsync(DefaultPolicies.Domain, backup));
     }
 
+    /// <summary>
+    /// A real directory adds an owner and what comes from above to the permissions that an object is made with.
+    /// </summary>
+    [Fact]
+    public async Task ResumeAfterTheDirectoryCompletedThePermissions()
+    {
+        using var domain = new TestDomain { IsWritable = true };
+        await using var client = await domain.ConnectAsync();
+        await SecureAsync(client);
+        var (id, plan) = await client.Plan.RestoreAsync(await client.BackUpAsync(Id(4)));
+        var made = Assert.IsType<PolicyStep.AddObject>(plan.Steps[0]);
+        var others = made.Attributes.Where(item => item.Name != "nTSecurityDescriptor").ToList();
+        Assert.NotEqual(made.Attributes.Count, others.Count);
+        await client.ApplyAsync(new PolicyPlan(
+            [made with { Attributes = [.. others, ("nTSecurityDescriptor", Descriptor(11, 9))] }], []));
+        await client.ResumeAsync(plan, 0);
+        Assert.Equal(PolicySides.None, (await client.GetPolicyAsync(id)).Versions?.Apart);
+    }
+
+    [Fact]
+    public async Task ResumeAfterSomebodyElseChangedThePolicy()
+    {
+        using var domain = new TestDomain { IsWritable = true };
+        await using var client = await domain.ConnectAsync();
+        await SecureAsync(client);
+        var edit = await client.Plan.EditAsync(Id(2));
+        edit.SetRegistry(PolicySides.User, Setting("Old"));
+        var plan = edit.ToPlan();
+        await client.ApplyAsync(First(plan, 1));
+        edit = await client.Plan.EditAsync(Id(2));
+        edit.SetRegistry(PolicySides.User, Setting("Newer"));
+        await client.ApplyAsync(edit.ToPlan());
+
+        await FailsAsync(GroupPolicyError.Changed, () => client.ResumeAsync(plan, 1), 1);
+        var files = await client.ReadFilesAsync((await client.GetPolicyAsync(Id(2))).Container);
+        Assert.Equal(Setting("Newer").ToBytes(), files.Registry(PolicySides.User)?.ToBytes());
+        Assert.Empty(await FindProblemsAsync(client));
+    }
+
+    /// <summary>
+    /// The permissions of the files are only looked at in the folder of the policy, which must be the last to get them.
+    /// </summary>
+    [Fact]
+    public async Task PermissionsOfAPartOfTheFiles()
+    {
+        using var domain = new TestDomain { IsWritable = true };
+        await using var client = await domain.ConnectAsync();
+        await SecureAsync(client);
+
+        // More folders in each other than are looked at, so that it stops in between.
+        Directory.CreateDirectory(domain.PathOf(3, Path.Combine([.. Enumerable.Repeat("a", 40)])));
+        var plan = await client.Plan.SetPermissionAsync(
+            Id(3), Sid.Parse("S-1-5-21-1-2-3-1200"), PermissionLevel.Edit, false);
+        var stopped = await Assert.ThrowsAsync<PolicyPlanInterruptedException>(() => client.ApplyAsync(plan));
+        Assert.Equal(1, stopped.Done);
+        Assert.Equal([new PolicyProblem.OtherPermissions(Id(3))], await FindProblemsAsync(client));
+    }
+
+    /// <summary>A comment on the policy is in its folder, but of no side.</summary>
+    [Fact]
+    public async Task RestoreAFileOfNoSide()
+    {
+        using var domain = new TestDomain { IsWritable = true };
+        var comment = domain.PathOf(4, "GPO.cmt");
+        await File.WriteAllTextAsync(comment, "Old");
+        await using var client = await domain.ConnectAsync();
+        await SecureAsync(client);
+        var backup = await client.BackUpAsync(Id(4));
+        await File.WriteAllTextAsync(comment, "New");
+        var version = (await client.GetPolicyAsync(Id(4))).Container.Version;
+        var plan = await client.Plan.RestoreOverAsync(Id(4), backup);
+        Assert.EndsWith("GPO.cmt", Assert.IsType<PolicyStep.WriteFile>(Assert.Single(plan.Steps)).Path, StringComparison.Ordinal);
+        await client.ApplyAsync(plan);
+        Assert.Equal("Old", await File.ReadAllTextAsync(comment));
+        Assert.Equal(version, (await client.GetPolicyAsync(Id(4))).Container.Version);
+    }
+
     [Fact]
     public async Task FilesThatAreGone()
     {
@@ -386,10 +463,10 @@ public class ChangeTests
     private static async Task RefusesAsync(GroupPolicyError error, Func<Task> action) =>
         Assert.Equal(error, (await Assert.ThrowsAsync<GroupPolicyException>(action)).Error);
 
-    private static async Task FailsAsync(GroupPolicyError error, Func<Task> action)
+    private static async Task FailsAsync(GroupPolicyError error, Func<Task> action, int done = 0)
     {
         var stopped = await Assert.ThrowsAsync<PolicyPlanInterruptedException>(action);
-        Assert.Equal(0, stopped.Done);
+        Assert.Equal(done, stopped.Done);
         Assert.Equal(error, Assert.IsType<GroupPolicyException>(stopped.InnerException).Error);
     }
 }

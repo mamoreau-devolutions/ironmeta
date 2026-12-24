@@ -5,6 +5,7 @@ using Devolutions.IronMeta.Common.Tests;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSmb.Connector;
+using Devolutions.IronSmb.Pdu;
 
 using Xunit;
 
@@ -15,6 +16,20 @@ namespace Devolutions.IronGpo.Tests;
 /// <summary>The policies of a domain on the test servers of ironldap and ironsmb.</summary>
 public class ClientTests
 {
+    /// <summary>The test server shows links as what they lead to.</summary>
+    [Fact]
+    public void LinkedFoldersAreNotRead()
+    {
+        const FileAttributes Link = FileAttributes.Directory | FileAttributes.ReparsePoint;
+        Assert.True(PolicyShare.IsFolder("", new DirectoryEntry { FileAttributes = FileAttributes.Directory }));
+        var refused = Assert.Throws<GroupPolicyException>(
+            () => PolicyShare.IsFolder("", new DirectoryEntry { FileAttributes = Link }));
+        Assert.Equal(GroupPolicyError.Refused, refused.Error);
+
+        // Such as one whose contents the server stores in parts.
+        Assert.False(PolicyShare.IsFolder("", new DirectoryEntry { FileAttributes = FileAttributes.ReparsePoint }));
+    }
+
     [Fact]
     public async Task PoliciesOfADomain()
     {
