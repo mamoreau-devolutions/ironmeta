@@ -114,6 +114,36 @@ public partial class TransportTests
         Assert.Equal("b", await next.WaitAsync(Limit));
     }
 
+    /// <summary>A request that waits for its turn while the transport is disposed opens no other connection.</summary>
+    [Fact]
+    public async Task DisposingOpensNoConnection()
+    {
+        for (var i = 0; i < 20; i++)
+        {
+            var server = new ScriptedServer();
+            var transport = new WinRmTransport(Options(server));
+            var (first, second) = (transport.SendAsync("a", Limit), transport.SendAsync("b", Limit));
+            await (await server.NextAsync()).AnswerAsync("a");
+            Assert.Equal("a", await first.WaitAsync(Limit));
+            await transport.DisposeAsync();
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => second.WaitAsync(Limit));
+            Assert.Equal(1, server.Connections);
+        }
+    }
+
+    /// <summary>A connector that does not look at its token gives a connection that nobody needs any more.</summary>
+    [Fact]
+    public async Task DisposingClosesTheConnectionBeingMade()
+    {
+        var server = new ScriptedServer { Opening = new(TaskCreationOptions.RunContinuationsAsynchronously) };
+        var transport = new WinRmTransport(Options(server));
+        var send = transport.SendAsync("a", Limit);
+        await transport.DisposeAsync();
+        server.Opening.SetResult();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => send.WaitAsync(Limit));
+        await server.Closed.Task.WaitAsync(Limit);
+    }
+
     /// <summary>The connector is asked for each connection, and the credential it gives wins.</summary>
     [Fact]
     public async Task EachConnectionHasItsCredential()
@@ -243,18 +273,28 @@ public partial class TransportTests
         private readonly Channel<ScriptedRequest> _requests = Channel.CreateUnbounded<ScriptedRequest>();
         private int _connections;
 
+        public int Connections => Volatile.Read(ref _connections);
+
+        /// <summary>What connecting waits for.</summary>
+        public TaskCompletionSource? Opening { get; init; }
+
+        /// <summary>The client closed a connection.</summary>
+        public TaskCompletionSource Closed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
         public Func<int, NetworkCredential?> Credential { get; init; } = _ => null;
 
         public async Task<ScriptedRequest> NextAsync() => await _requests.Reader.ReadAsync().AsTask().WaitAsync(Limit);
 
-        public ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken = default)
+        public async ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken = default)
         {
             var number = Interlocked.Increment(ref _connections);
+            await (Opening?.Task ?? Task.CompletedTask);
+
             // Inline: what waits for the server has seen it close once CloseAsync returns.
             var (up, down) = (new Pipe(), new Pipe(new PipeOptions(readerScheduler: PipeScheduler.Inline)));
             _ = ServeAsync(number, up.Reader.AsStream(), down.Writer);
             var stream = new DuplexStream(down.Reader.AsStream(), up.Writer.AsStream());
-            return new(new ConnectedStream(stream) { Credential = Credential(number) });
+            return new ConnectedStream(stream) { Credential = Credential(number) };
         }
 
         private async Task ServeAsync(int number, Stream input, PipeWriter output)
@@ -275,6 +315,8 @@ public partial class TransportTests
                 _requests.Writer.TryWrite(new(number, head.ToString(), Encoding.UTF8.GetString(body), output));
                 head.Clear();
             }
+
+            Closed.TrySetResult();
         }
     }
 

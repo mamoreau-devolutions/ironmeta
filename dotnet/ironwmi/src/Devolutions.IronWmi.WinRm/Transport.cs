@@ -377,6 +377,8 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
             Connection? connection;
             lock (_gate)
             {
+                // A request that waited for its turn meanwhile must not open a connection.
+                ObjectDisposedException.ThrowIf(_disposed, this);
                 if (!_idle.TryPop(out connection))
                 {
                     return null;
