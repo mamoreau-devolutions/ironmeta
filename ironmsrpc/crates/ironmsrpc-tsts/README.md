@@ -53,7 +53,7 @@ The example `sessions` prints them, and the listeners: `cargo run -p ironmsrpc-t
 ## Waiting
 
 The server answers `wait_for_session_state`, `wait_notification`, `wait_system_event` and
-`SessionEnvironmentClient::shadow` late. They are ordinary calls:
+`SessionEnvironmentClient::shadow` and `request_shadow` late. They are ordinary calls:
 
 - Put `tokio::time::timeout` around them. A future that is dropped leaves the connection usable, and its answer is
   discarded when it comes.
@@ -61,6 +61,39 @@ The server answers `wait_for_session_state`, `wait_notification`, `wait_system_e
   a wait a connection of its own.
 - The server still has a wait that the client gave up. End it with `unregister_notification`, with
   `wait_system_event` for `system_event::NONE`, or by closing the connection.
+
+## Shadowing a session
+
+`SessionEnvironmentClient::request_shadow` asks to view a session, or to control it too, with or without asking its user:
+
+```rust,ignore
+let request = client.request_shadow(session_id, ShadowControl::View, ShadowPermission::RequestPermission);
+match timeout(Duration::from_secs(60), request).await? {
+    Ok(invitation) => connect_rdp(&invitation).await?,
+    Err(ShadowError::Refused(refusal)) => println!("{refusal}"),
+    Err(error) => return Err(error.into()),
+}
+```
+
+A `ShadowRefusal` is there for each answer of the specification: the user declined, the policy of the server wants the user to
+be asked, allows viewing only or nothing, or somebody else controls the session already. The call asks once: to ask for less
+after a refusal is up to the caller.
+
+The `Invitation` is what the RDP client connects with. It is not the usual port and logon, so an RDP client such as IronRDP has
+to do this ([MS-RA] 2.2.7.2, 3.1.5 and 3.5.5):
+
+1. Try the `listeners()` and keep the first that connects. The server chose them: connect only to where the user may go anyway.
+2. Fill the Client Info PDU: `authentication()` in `WorkingDir`, `*` in `AlternateShell` and in `Password`, and any name in
+   `UserName`. The authentication string takes the place of a logon.
+3. When the server chooses RDP encryption (a nonzero `encryptionMethod` in `TS_UD_SC_SEC1`), hash the `PublicKeyBlob` of its
+   certificate with the algorithm of `key_hash()`, compare the digest, and disconnect if it is another one.
+4. Take part in the `remdesk` channel, whose handshake proves that the client has the whole invitation (`text()`), and in
+   `encomsp` ([MS-RDPEMC]), where the client asks for control.
+
+IronRDP has both channels in `ironrdp-assistance`, which also reads the same text; it keeps the key hashes as text, and step 3
+is left to the program that uses it. None of these steps was tried with a real session here.
+
+An invitation lets whoever has it into the session: `Debug` leaves out its secret parts, so do not log `text()` either.
 
 ## Reading and acting
 
@@ -103,4 +136,6 @@ message boxes in that session, disconnects it and logs it off.
   driver returns: the specification has none, so they are bytes.
 - The opnums that the specification marks as not used on the wire.
 
+[MS-RA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-ra/
+[MS-RDPEMC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
 [MS-TSTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tsts/

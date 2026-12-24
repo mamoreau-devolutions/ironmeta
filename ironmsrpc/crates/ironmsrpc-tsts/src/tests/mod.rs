@@ -2,6 +2,7 @@
 
 mod bytes;
 mod information;
+mod invitation;
 mod messages;
 
 use ironmsrpc_ndr::{ContextHandle, NdrEncoder, NdrSyntax, RpcUnicodeString, WideString};

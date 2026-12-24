@@ -597,6 +597,9 @@ pub(crate) fn vip_service(syntax: NdrSyntax, opnum: u16, stub: &[u8]) -> Answer 
     }
 }
 
+const INVITATION: &str = "<E><A KH=\"YiKwWUY8Ioq5NB3wAQHSbs5kwrM=\" ID=\"secret\"/><C><T ID=\"1\" SID=\"7\">\
+    <L P=\"49751\" N=\"192.0.2.7\"/></T></C></E>";
+
 pub(crate) fn environment_service(syntax: NdrSyntax, opnum: u16, stub: &[u8]) -> Answer {
     match opnum {
         Shadow2Request::OPNUM => run(syntax, stub, |q: Shadow2Request| {
@@ -604,9 +607,15 @@ pub(crate) fn environment_service(syntax: NdrSyntax, opnum: u16, stub: &[u8]) ->
                 1 if q.permission == ShadowPermission::Silent.into() => ShadowAnswer::PolicyPermissionRequired,
                 1 => ShadowAnswer::Allow,
                 3 => ShadowAnswer::Decline,
+                // An answer for each session, and an invitation with 100.
+                id @ 100..200 => NdrEnum(u16::try_from(id - 100).unwrap()).into(),
                 _ => return Err(WINSTATION_NOT_FOUND),
             };
-            let invitation = if answer == ShadowAnswer::Allow { "<E/>" } else { "" };
+            let invitation = match (answer, q.target_session_id) {
+                (ShadowAnswer::Allow, 100) => INVITATION,
+                (ShadowAnswer::Allow, _) => "<E/>",
+                _ => "",
+            };
             Ok(Shadow2Response {
                 answer: answer.into(),
                 invitation: RoomyText::new(usize::try_from(q.invitation_size).unwrap(), invitation),

@@ -14,7 +14,7 @@ pub use self::rcm::{RemoteConnectionClient, UserCertificates};
 pub use self::server_sessions::{
     Processes, ServerSession, ServerSessions, SessionFailure, SessionProcess, server_sessions,
 };
-pub use self::sessenv::SessionEnvironmentClient;
+pub use self::sessenv::{SessionEnvironmentClient, ShadowError, ShadowRefusal};
 pub use self::vip::VirtualIpClient;
 pub use self::winstation::WinStationClient;
 use crate::message::{Message as _, Request, Response as _};

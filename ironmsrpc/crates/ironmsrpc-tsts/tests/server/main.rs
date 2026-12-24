@@ -1210,6 +1210,34 @@ async fn sessions_states_and_handles() {
         assert_eq!(answer, ShadowAnswer::PolicyPermissionRequired);
         let error = client.shadow(42, view, ask).await.unwrap_err();
         assert_eq!(status_of(error), WINSTATION_NOT_FOUND);
+
+        let take = ShadowControl::TakeControl;
+        let invitation = client.request_shadow(100, take, ask).await.unwrap();
+        assert_eq!(invitation.authentication(), "secret");
+        assert_eq!(invitation.listeners()[0].endpoint, ShadowEndpoint::Port(49751));
+        for (session, expected) in [
+            (101, ShadowRefusal::Declined),
+            (102, ShadowRefusal::PermissionRequired),
+            (103, ShadowRefusal::Disabled),
+            (104, ShadowRefusal::ViewOnly),
+            (105, ShadowRefusal::ViewOnlyPermissionRequired),
+            (106, ShadowRefusal::AlreadyControlled),
+            (107, ShadowRefusal::Unknown(7)),
+        ] {
+            match client.request_shadow(session, take, ask).await {
+                Err(ShadowError::Refused(refusal)) => assert_eq!(refusal, expected),
+                other => panic!("{other:?}"),
+            }
+        }
+        let unusable = client.request_shadow(1, view, ask).await;
+        assert!(
+            matches!(unusable, Err(ShadowError::Invitation(InvitationError::Missing("A")))),
+            "{unusable:?}"
+        );
+        match client.request_shadow(42, view, ask).await {
+            Err(ShadowError::Rpc(error)) => assert_eq!(status_of(error), WINSTATION_NOT_FOUND),
+            other => panic!("{other:?}"),
+        }
         client.into_rpc().close().await.unwrap();
     }
 }
