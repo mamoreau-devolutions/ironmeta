@@ -187,6 +187,25 @@ impl IniFile {
         before - self.lines.len()
     }
 
+    /// Writes each line of a section that is neither empty nor a comment in another way. `map` gets the name of the section.
+    pub(crate) fn map_lines(&mut self, mut map: impl FnMut(&str, &str) -> String) -> Result<()> {
+        let mut section = String::new();
+        let mut lines = self.lines.clone();
+        for line in &mut lines {
+            if let Some(name) = section_name(&line.text) {
+                name.clone_into(&mut section);
+            } else if item(&line.text).is_some() {
+                let new = map(&section, &line.text);
+                if new != line.text {
+                    self.check(&section, &new)?;
+                    line.text = new;
+                }
+            }
+        }
+        self.lines = lines;
+        Ok(())
+    }
+
     /// Takes a key out of a section.
     pub fn remove_key(&mut self, section: &str, key: &str) -> bool {
         self.remove(

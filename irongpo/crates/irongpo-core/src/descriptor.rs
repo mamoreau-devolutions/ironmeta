@@ -106,6 +106,61 @@ pub(crate) fn set_permission(
     descriptor(kept, owner.as_ref(), group(from).as_ref(), &entries)
 }
 
+/// The access list of a backup with other accounts, for a policy that has the descriptor `now`, or for a new one. The directory
+/// gives a new one its owner, and the entries from above.
+pub(crate) fn with_accounts(
+    backup: &[u8],
+    now: Option<&[u8]>,
+    mut map: impl FnMut(&Sid) -> Result<Sid>,
+) -> Result<Vec<u8>> {
+    let malformed = || Error::malformed("security descriptor", "it cannot be read");
+    let list = |descriptor| match acl(descriptor).ok_or_else(malformed)? {
+        (Some(list), owner) => Ok((list, owner)),
+        (None, _) => Err(error("there is no list, and everybody may do everything")),
+    };
+    let control = u16::from_le_bytes([backup.get(2).copied().unwrap_or(0), backup.get(3).copied().unwrap_or(0)]);
+    let is_protected = control & DACL_PROTECTED != 0;
+    let mut entries = Vec::new();
+    for item in list(backup)?.0 {
+        let item = item.ok_or_else(malformed)?;
+        if item.flags & INHERITED != 0 && !is_protected {
+            continue;
+        }
+        let contents = match item.form {
+            None => item.contents.to_vec(),
+            Some(form) => {
+                let body = item.body(form).ok_or_else(malformed)?;
+                let mut at = 4;
+                if form.has_object {
+                    let objects = item.contents.get(4).copied().unwrap_or(0) & 3;
+                    at += 4 + 16 * usize::try_from(objects.count_ones()).unwrap_or(0);
+                }
+                let before = item.contents.get(..at).ok_or_else(malformed)?;
+                let after = item
+                    .contents
+                    .get(at + body.sid.to_bytes().len()..)
+                    .ok_or_else(malformed)?;
+                [before, &map(&body.sid)?.to_bytes(), after].concat()
+            }
+        };
+        entries.push(entry(item.kind, item.flags, &contents)?);
+    }
+    let Some(now) = now else {
+        return descriptor(control & DACL_PROTECTED, None, None, &entries);
+    };
+    let (list, owner) = list(now)?;
+    if !is_protected {
+        for item in list {
+            let item = item.ok_or_else(malformed)?;
+            if item.flags & INHERITED != 0 {
+                entries.push(entry(item.kind, item.flags, item.contents)?);
+            }
+        }
+    }
+    let kept = control & (DACL_PROTECTED | DACL_AUTO_INHERITED);
+    descriptor(kept, owner.as_ref(), group(now).as_ref(), &entries)
+}
+
 /// What the access list of the policy in the directory is for in SYSVOL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SysvolItem {

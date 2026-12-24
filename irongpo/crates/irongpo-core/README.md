@@ -16,6 +16,7 @@ bytes of files in SYSVOL and the values of attributes in Active Directory.
 | `RegistryPolicy::loopback` | whether a computer gives its users the policies of its own place |
 | `PolicyFiles`, `Backup` | all files of a policy, and a backup of it as a list of files |
 | `Plan`, `Edit`, `NewPolicy` | the steps of a change, in their order, and what to know before |
+| `NewPolicy::from_backup`, `Edit::plan_restore` | a backup as a new policy or over another, with a map for its accounts and paths |
 | `sysvol_descriptor` | the permissions of the files, from those of the policy |
 | `applied_policies` | which policies apply, in which order, and why the others do not |
 

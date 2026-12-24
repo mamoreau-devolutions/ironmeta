@@ -99,6 +99,28 @@ A backup has all attributes of the policy, all its files, and where it was linke
 `backup.ini` and, below `Files`, the files as they are in SYSVOL. The format is our own: the Group Policy Management Console
 does not read it. File permissions are not in it, as those in SYSVOL follow from the security descriptor in the directory.
 
+`Planner::restore` makes a new policy from a backup, and `restore_over` puts one in place of all settings of a policy. Both are
+plans like the others, and `read_backup` reads the folder.
+
+```rust,ignore
+let options = RestoreOptions {
+    accounts: vec![(r"OLD\Staff".into(), r"NEW\Staff".into())],
+    paths: vec![(r"\\old-server\share".into(), r"\\new-server\share".into())],
+    ..RestoreOptions::default()
+};
+let (id, plan) = client.plan().restore(&backup, Some("Staff"), &options).await?;
+print!("{plan}"); // also the accounts and paths that the map does not have
+```
+
+- The map is for the permissions, the security template, the scripts and the texts of `registry.pol`. Other files, such as
+  preferences, are not searched, and the plan names them.
+- SIDs are mapped to SIDs, and names to names or SIDs. The names are those of the files: the client does not look them up, so a
+  group that has its SID in one file and its name in another needs both in the map.
+- Without a map, the groups that every domain has, such as "Domain Admins", the path of the policy itself, and `SYSVOL` and
+  `NETLOGON` of the old domain become those of the new one.
+- A restore over a policy keeps its name and its links, and its versions go up. A new policy has no links. A WMI filter of
+  another domain is left out, and the plan warns of it, as the policy applies to more computers without it.
+
 ## Tests
 
 `tests/policies.rs` and `tests/changes.rs` run against the test servers of ironldap and ironsmb. `tests/live.rs` reads the policies of a real

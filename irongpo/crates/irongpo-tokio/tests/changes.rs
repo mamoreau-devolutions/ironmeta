@@ -463,3 +463,59 @@ async fn an_empty_gpt_ini() {
     let files = client.files(&policy.container).await.unwrap();
     assert!(files.registry(Side::Machine).unwrap().is_some());
 }
+
+#[tokio::test]
+async fn restore() {
+    let domain = writable();
+    let (_server, client) = domain.connect().await;
+    secure(&client).await;
+    let backup = client.backup(id(4)).await.unwrap();
+    let options = RestoreOptions::default();
+
+    // A new one, which needs no permissions from the directory.
+    let (new, plan) = client.plan().restore(&backup, Some("Copy"), &options).await.unwrap();
+    assert_eq!(plan.warnings, []);
+    client.apply(&plan).await.unwrap();
+    let copy = client.backup(new).await.unwrap();
+    let container = copy.container().unwrap();
+    assert_eq!(container.display_name.as_deref(), Some("Copy"));
+    assert_eq!(container.version, GpoVersion { machine: 1, user: 0 });
+    let file = r"Machine\registry.pol";
+    assert_eq!(copy.files.get(file), backup.files.get(file));
+
+    // Over the same one, after changes, with an interruption at every step.
+    let group = "S-1-5-21-1-2-3-1200".parse().unwrap();
+    for stop in 1..7 {
+        let plan = client
+            .plan()
+            .set_permission(id(4), &group, Some((PermissionLevel::Full, true)));
+        client.apply(&plan.await.unwrap()).await.unwrap();
+        let mut edit = client.plan().edit(id(4)).await.unwrap();
+        edit.set_registry(Side::Machine, &RegistryPolicy::default()).unwrap();
+        edit.set_registry(Side::User, &setting("Other")).unwrap();
+        client.apply(&edit.plan().unwrap()).await.unwrap();
+
+        let plan = client.plan().restore_over(id(4), &backup, &options).await.unwrap();
+        assert_eq!(plan.steps.len(), 6, "{plan}");
+        client.apply(&first(&plan, stop.min(5))).await.unwrap();
+        assert!(!problems(&client).await.is_empty());
+        client.resume(&plan, stop - 1).await.unwrap();
+        assert_eq!(problems(&client).await, []);
+        let now = client.backup(id(4)).await.unwrap();
+        assert_eq!(
+            (now.files.get(file), now.files.get(r"User\registry.pol")),
+            (backup.files.get(file), None)
+        );
+        let permissions = |backup: &Backup| backup.container().unwrap().security_descriptor.unwrap();
+        assert!(is_same_security(&permissions(&now), &permissions(&backup)));
+        assert_eq!(
+            client.plan().restore_over(id(4), &backup, &options).await.unwrap(),
+            Plan::default()
+        );
+    }
+    let refused = client
+        .plan()
+        .restore_over(default_policy::DOMAIN, &backup, &options)
+        .await;
+    assert!(matches!(refused, Err(Error::Refused(_))));
+}

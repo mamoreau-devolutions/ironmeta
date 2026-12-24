@@ -41,6 +41,8 @@ The join of the two protocols belongs in `irongpo-tokio`, and nowhere else: neit
   value that is already the new one was written by somebody else, who raised the version to the same number.
 - **A new policy has `gpt.ini` last, and a deleted one loses its folder last.** Before, computers do not find the policy, or
   ignore it.
+- **A restore says what it does not know.** An account or a path of the old domain that has no place in the map is kept and named,
+  not dropped or guessed: a right that vanishes in silence is worse than a SID that nobody has.
 - **Permissions of files are computed, not copied**, from the entries of the policy that are for the whole object. "Apply Group
   Policy" and entries for one property have no meaning for a file. A problem is reported when the folder gives other rights
   than that. On a real domain this is what `IsAclConsistent` of Windows says too, also of the two default policies, which a new

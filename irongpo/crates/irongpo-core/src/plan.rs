@@ -109,6 +109,11 @@ pub enum Warning {
     PathNotMapped { place: String, path: String },
     /// A file of a backup in which accounts and paths are not looked for.
     FileNotSearched(String),
+    /// The policy gets the permissions of any new policy, or keeps those that it has: the backup has none, or they are not
+    /// wanted. It may apply to more accounts than before.
+    PermissionsLeftOut,
+    /// The policy does not get its WMI filter, which is in another domain, and applies without it.
+    WmiFilterLeftOut,
 }
 
 impl fmt::Display for Warning {
@@ -123,6 +128,8 @@ impl fmt::Display for Warning {
             Self::AccountNotMapped { place, account } => write!(f, "{place}: account {account} is not in the map"),
             Self::PathNotMapped { place, path } => write!(f, "{place}: path {path} is not in the map"),
             Self::FileNotSearched(path) => write!(f, "{path}: accounts and paths are not looked for"),
+            Self::PermissionsLeftOut => f.write_str("the permissions of the backup are not restored"),
+            Self::WmiFilterLeftOut => f.write_str("the WMI filter is in another domain, and is left out"),
         }
     }
 }

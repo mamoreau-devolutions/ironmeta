@@ -148,6 +148,37 @@ impl Edit {
         }
     }
 
+    /// Puts all files and extensions of another policy in place of those of this one.
+    pub(crate) fn replace(&mut self, files: &PolicyFiles, machine: Extensions, user: Extensions) {
+        let is_gone = |path: &str| files.get(path).is_none() && !path.eq_ignore_ascii_case(file::GPT_INI);
+        let gone: Vec<_> = self.files.files().iter().map(|file| file.path.clone()).collect();
+        for path in gone.iter().filter(|path| is_gone(path)) {
+            self.files.set(path, None);
+        }
+        for file in files.files() {
+            if !file.path.eq_ignore_ascii_case(file::GPT_INI) {
+                self.files.set(&file.path, Some(file.data.clone()));
+            }
+        }
+        (self.machine, self.user) = (machine, user);
+    }
+
+    pub(crate) fn dn(&self) -> &str {
+        &self.dn
+    }
+
+    pub(crate) fn folder(&self) -> &str {
+        &self.folder
+    }
+
+    pub(crate) fn attributes(&self) -> &[(String, Vec<u8>)] {
+        &self.attributes
+    }
+
+    pub(crate) fn container(&self) -> Result<GroupPolicyContainer> {
+        container(&self.dn, &self.attributes)
+    }
+
     /// Writes the changes: first the versions and the extensions in the directory, then the files, and `gpt.ini` last. Without
     /// changes, there are no steps.
     pub fn plan(&self) -> Result<Plan> {

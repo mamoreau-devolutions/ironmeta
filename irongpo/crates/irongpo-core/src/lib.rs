@@ -18,6 +18,7 @@ mod permissions;
 mod plan;
 mod policy_files;
 mod registry_policy;
+mod restore;
 mod scripts;
 mod security_template;
 mod text;
@@ -45,6 +46,7 @@ pub use permissions::{AccountPermission, PermissionEntry, PermissionLevel, Permi
 pub use plan::{AttributeChange, NewPolicy, Plan, Step, Warning};
 pub use policy_files::{PolicyFile, PolicyFiles};
 pub use registry_policy::{Instruction, RegistryEntry, RegistryPolicy, RegistryValue};
+pub use restore::RestoreOptions;
 pub use scripts::{PowerShellOrder, Script, ScriptEvent, ScriptLocation, Scripts};
 pub use security_template::{ObjectSecurity, SecurityTemplate, section};
 pub use text::Encoding;

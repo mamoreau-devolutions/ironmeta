@@ -1,8 +1,9 @@
 use std::hash::{BuildHasher, RandomState};
 
 use irongpo_core::{
-    Edit, GpoLink, GpoLinks, GpoPath, GpoVersion, GptIni, Guid, NewPolicy, PermissionLevel, Plan, PolicyFiles,
-    ScopeKind, Sid, Side, Sides, Step, Warning, default_policy, domain_of, is_same_dn, is_sysvol_in_step,
+    Backup, Edit, GpoLink, GpoLinks, GpoPath, GpoVersion, GptIni, Guid, NewPolicy, PermissionLevel, Plan, PolicyFiles,
+    RestoreOptions, ScopeKind, Sid, Side, Sides, Step, Warning, default_policy, domain_of, is_same_dn,
+    is_sysvol_in_step,
 };
 
 use crate::{Client, Error, Result, Sysvol, sysvol};
@@ -162,6 +163,42 @@ impl Planner<'_> {
         let (dn, folder, attributes) = self.object(id).await?;
         let files = sysvol::read_folder(&self.client.tree, &folder).await?;
         Ok(Edit::new(dn, folder, attributes, files)?)
+    }
+
+    /// A new policy from a backup, with another identifier, and with this name or that of the backup. It gets no links: see
+    /// [`Backup::links`](Backup). Gives its identifier too.
+    pub async fn restore(self, backup: &Backup, name: Option<&str>, options: &RestoreOptions) -> Result<(Guid, Plan)> {
+        let id = new_id();
+        let options = self.with_domain(options).await?;
+        let domain = &self.client.controller().domain;
+        let (policy, warnings) = NewPolicy::from_backup(backup, self.client.policy_dn(id), domain, id, name, &options)?;
+        let mut plan = policy.plan()?;
+        plan.warnings = warnings;
+        Ok((id, plan))
+    }
+
+    /// Puts a backup in place of all settings of a policy, which may be another one than that of the backup. Its name and its
+    /// links stay.
+    pub async fn restore_over(self, id: Guid, backup: &Backup, options: &RestoreOptions) -> Result<Plan> {
+        let options = self.with_domain(options).await?;
+        let edit = self.edit(id).await?;
+        Ok(edit.plan_restore(backup, &self.client.controller().domain, &options)?)
+    }
+
+    async fn with_domain(self, options: &RestoreOptions) -> Result<RestoreOptions> {
+        let mut options = options.clone();
+        if options.domain_sid.is_none() {
+            let attributes = self
+                .client
+                .attributes(self.client.domain_dn())
+                .await?
+                .unwrap_or_default();
+            let sid = attributes
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("objectSid"));
+            options.domain_sid = sid.and_then(|(_, sid)| Sid::from_bytes(sid));
+        }
+        Ok(options)
     }
 
     pub async fn rename(self, id: Guid, name: &str) -> Result<Plan> {
