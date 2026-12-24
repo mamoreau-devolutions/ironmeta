@@ -60,7 +60,7 @@ public class CopyTests
         var tree = await ConnectAsync(server, copying);
         await tree.WriteAllBytesAsync("from.bin", new byte[(16 << 20) + 1]);
         var copy = tree.CopyFileAsync(
-            "from.bin", "to.bin", progress: new Reporter(isCancelled ? stop.Cancel : () => { }), cancellationToken: stop.Token);
+            "from.bin", "to.bin", progress: new Reporter(_ => (isCancelled ? stop : null)?.Cancel()), cancellationToken: stop.Token);
         if (isCancelled)
         {
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => copy);
@@ -92,9 +92,9 @@ public class CopyTests
         server.ConnectTreeAsync(o => o with { Connector = copying.Relay, AlwaysSign = false });
 
     /// <summary>Told at once, unlike with <see cref="Progress{T}"/>.</summary>
-    private sealed class Reporter(Action report) : IProgress<long>
+    internal sealed class Reporter(Action<long> report) : IProgress<long>
     {
-        public void Report(long value) => report();
+        public void Report(long value) => report(value);
     }
 
     /// <summary>Answers the control codes of a copy in the place of the server.</summary>

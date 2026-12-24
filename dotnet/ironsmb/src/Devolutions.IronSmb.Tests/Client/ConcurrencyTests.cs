@@ -283,7 +283,7 @@ public class ConcurrencyTests
     }
 
     /// <summary>Opens connections whose reads and writes the test can hold.</summary>
-    private sealed class HeldConnector : IStreamConnector
+    internal sealed class HeldConnector : IStreamConnector
     {
         public List<HeldStream> Streams { get; } = [];
 
@@ -303,7 +303,7 @@ public class ConcurrencyTests
         }
     }
 
-    private sealed class HeldStream(Stream inner) : TestStream, IPeerStream
+    internal sealed class HeldStream(Stream inner) : TestStream, IPeerStream
     {
         private readonly TaskCompletionSource _disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _writeStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);

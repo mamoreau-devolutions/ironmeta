@@ -129,6 +129,105 @@ public class LiveTests
                 await breaks.ReadAsync().AsTask().WaitAsync(TestServer.Patience));
         });
 
+    /// <summary>
+    /// The closings of callers that leave are made, on a connection that stays: with <c>IRONSMB_TEST_LINGER</c>
+    /// (seconds) that long, to look at what the server has open.
+    /// </summary>
+    [SkippableFact]
+    public async Task ClosingsWhoseCallersLeave() => await WithDirectoryAsync(
+        o => o,
+        async (tree, directory) =>
+        {
+            var alone = SmbOpenOptions.Create(FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            var clients = new List<SmbClient>();
+            foreach (var closing in new[] { "file", "tree", "session" })
+            {
+                var network = new ConcurrencyTests.HeldConnector();
+                var leaving = await ConnectAsync(o => o with { Connector = network });
+                clients.Add(leaving.Session.Client);
+                var file = await leaving.OpenAsync($"{directory}/alone.bin", alone);
+                var release = network.Streams[0].HoldWrites();
+                var echo = leaving.Session.Client.EchoAsync();
+                await network.Streams[0].WriteStarted.WaitAsync(TestServer.Patience);
+                using var left = new CancellationTokenSource();
+                var closed = closing switch
+                {
+                    "file" => file.CloseAsync(left.Token),
+                    "tree" => leaving.DisconnectAsync(left.Token),
+                    _ => leaving.Session.LogoffAsync(left.Token),
+                };
+                await left.CancelAsync();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => closed);
+                release();
+                await echo.WaitAsync(TestServer.Patience);
+                var clock = Stopwatch.StartNew();
+                while (true)
+                {
+                    try
+                    {
+                        await (await tree.OpenAsync($"{directory}/alone.bin", alone)).CloseAsync();
+                        break;
+                    }
+                    catch (SmbStatusException e) when (
+                        e.Status == NtStatus.SharingViolation && clock.Elapsed < TimeSpan.FromSeconds(5))
+                    {
+                        await Task.Delay(20);
+                    }
+                }
+
+                await leaving.Session.Client.EchoAsync();
+            }
+
+            if (int.TryParse(Environment.GetEnvironmentVariable("IRONSMB_TEST_LINGER"), out var linger))
+            {
+                await Task.Delay(TimeSpan.FromSeconds(linger));
+            }
+
+            clients.ForEach(client => client.Dispose());
+        });
+
+    /// <summary>
+    /// A copy of many requests; one that is given up halfway leaves no file, whether it was to replace one or not.
+    /// </summary>
+    [SkippableFact]
+    public async Task LargeCopies() => await WithDirectoryAsync(
+        o => o,
+        async (tree, directory) =>
+        {
+            var data = TestData.Pattern((200 << 20) + 12_345, 7);
+            string from = $"{directory}/from.bin", to = $"{directory}/to.bin";
+            await tree.WriteAllBytesAsync(from, data);
+            await tree.CopyFileAsync(from, to);
+            Same(data, await tree.ReadAllBytesAsync(to));
+            await tree.WriteAllBytesAsync(to, new byte[(210 << 20) + 1]);
+            await tree.CopyFileAsync(from, to, replaceIfExists: true);
+            Same(data, await tree.ReadAllBytesAsync(to));
+            foreach (var isThere in new[] { true, false })
+            {
+                Assert.Equal(isThere, await tree.ExistsAsync(to));
+                using var stop = new CancellationTokenSource();
+                var seen = new List<long>();
+                var copy = tree.CopyFileAsync(
+                    from,
+                    to,
+                    replaceIfExists: true,
+                    new CopyTests.Reporter(copied =>
+                    {
+                        seen.Add(copied);
+                        if (copied > data.Length / 2)
+                        {
+                            stop.Cancel();
+                        }
+                    }),
+                    stop.Token);
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => copy);
+                Assert.InRange(seen[^1], data.Length / 2, data.Length - 1);
+                Assert.False(await tree.ExistsAsync(to));
+            }
+
+            Same(data, await tree.ReadAllBytesAsync(from));
+        });
+
     /// <summary>A copy onto itself does not empty the file.</summary>
     [SkippableFact]
     public async Task ACopyOntoItself() => await WithDirectoryAsync(
