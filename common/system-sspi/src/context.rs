@@ -18,7 +18,7 @@ use windows_sys::Win32::Security::Credentials::SecHandle;
 
 use crate::buffer::{Allocated, Input, describe, empty, raw, raw_buffers, to_usize};
 use crate::credentials::{SharedCredentials, wide};
-use crate::{Buffer, Error, Identity, Lengths, Package};
+use crate::{Buffer, Error, Identity, KdcProxy, Lengths, Package};
 
 /// What the messages after the login need.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -39,6 +39,7 @@ pub struct Options {
     dce_style: bool,
     delegate: bool,
     channel_bindings: Option<Vec<u8>>,
+    kdc_proxy: Option<KdcProxy>,
 }
 
 impl Options {
@@ -67,6 +68,16 @@ impl Options {
     #[must_use]
     pub fn with_channel_bindings(mut self, channel_bindings: Option<Vec<u8>>) -> Self {
         self.channel_bindings = channel_bindings;
+        self
+    }
+
+    /// Gets the Kerberos tickets through a KDC proxy, instead of from the KDC that Windows finds. NTLM needs neither.
+    ///
+    /// Not for a user of a logon that only counts on the network, such as that of `runas /netonly`: Kerberos fails then, and
+    /// Negotiate takes NTLM, as it does when the proxy does not answer.
+    #[must_use]
+    pub fn with_kdc_proxy(mut self, kdc_proxy: Option<KdcProxy>) -> Self {
+        self.kdc_proxy = kdc_proxy;
         self
     }
 
@@ -182,7 +193,7 @@ impl Context {
     /// May block: with an account, it may wait for a running [`step`](Self::step) of another login of that account.
     pub fn new(identity: Identity<'_>, package: Package, target_name: &str, options: Options) -> Result<Self, Error> {
         Ok(Self {
-            credentials: SharedCredentials::acquire(identity, package)?,
+            credentials: SharedCredentials::acquire(identity, package, options.kdc_proxy.as_ref())?,
             package,
             handle: None,
             target: wide(target_name),

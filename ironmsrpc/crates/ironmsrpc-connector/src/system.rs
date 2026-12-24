@@ -42,7 +42,7 @@ impl SystemProvider {
             AuthPackage::Ntlm => (Package::Ntlm, AuthType::WINNT),
             AuthPackage::Kerberos => (Package::Kerberos, AuthType::GSS_KERBEROS),
         };
-        let options = Options::new(Protection::IntegrityAndPrivacy);
+        let options = Options::new(Protection::IntegrityAndPrivacy).with_kdc_proxy(credentials.system_kdc_proxy()?);
         let options = match usage {
             SecurityUse::Rpc => options.with_dce_style(true),
             SecurityUse::Http { channel_bindings } => options.with_channel_bindings(channel_bindings),

@@ -104,14 +104,14 @@ pub enum AuthPackage {
 /// The security library that authenticates, chosen for each connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SspiBackend {
-    /// The system's when no user name is given (to log in as the current user), the platform has one and no KDC is given;
-    /// sspi-rs otherwise.
+    /// The system's when no user name is given (to log in as the current user) and the platform has one; sspi-rs otherwise.
     Auto,
     /// sspi-rs: portable, needs a user name and a password.
     #[default]
     Portable,
-    /// Windows' own SSPI. It uses the Kerberos tickets, the KDC discovery and the policies of the machine, so it takes no
-    /// [`Credentials::kdc_url`]. An error on other systems.
+    /// Windows' own SSPI. It uses the Kerberos tickets, the KDC discovery and the policies of the machine: as
+    /// [`Credentials::kdc_url`], it takes only that of a KDC proxy (`https://`) whose certificate the machine trusts. An
+    /// error on other systems.
     System,
 }
 
@@ -124,11 +124,7 @@ impl SspiBackend {
     /// The library that `Auto` stands for with these credentials.
     pub fn resolve(self, credentials: &Credentials) -> Self {
         match self {
-            Self::Auto
-                if credentials.username.is_empty() && credentials.kdc_url.is_none() && Self::system_available() =>
-            {
-                Self::System
-            }
+            Self::Auto if credentials.username.is_empty() && Self::system_available() => Self::System,
             Self::Auto => Self::Portable,
             other => other,
         }
@@ -259,18 +255,25 @@ impl Credentials {
                     "the system's SSPI library was asked for, and only Windows has one: choose sspi-rs",
                 ));
             }
-            if self.kdc_url.is_some() {
-                return Err(ConnectorError::config(
-                    "the system's SSPI library finds the KDC by itself: it takes no KDC URL. Choose sspi-rs, or remove the URL",
-                ));
-            }
+            #[cfg(windows)]
+            self.system_kdc_proxy()?;
         } else if self.username.is_empty() {
             return Err(ConnectorError::config(
-                "sspi-rs needs a user name: only the system's SSPI library of Windows, without a KDC URL, logs in as the \
-                 current user",
+                "sspi-rs needs a user name: only the system's SSPI library of Windows logs in as the current user",
             ));
         }
         Ok(backend)
+    }
+
+    /// The KDC proxy for Windows, which finds a KDC by itself.
+    #[cfg(windows)]
+    pub(crate) fn system_kdc_proxy(&self) -> ConnectorResult<Option<system_sspi::KdcProxy>> {
+        let proxy = self.kdc_url.as_deref().map(system_sspi::KdcProxy::from_url).transpose();
+        proxy.map_err(|e| {
+            ConnectorError::config(format!(
+                "the system's SSPI library finds the KDC by itself, or takes the URL of a KDC proxy: {e}"
+            ))
+        })
     }
 
     #[must_use]
@@ -360,15 +363,18 @@ mod tests {
 
         let url = "https://gw.example.com/KdcProxy";
         let anyone = Credentials::new("", "").with_backend(SspiBackend::Auto);
-        assert!(refusal(&anyone.clone().with_kdc_url(url)).contains("without a KDC URL"));
+        let kdc = "tcp://dc.example.com:88";
         let system = account.with_backend(SspiBackend::System);
         if SspiBackend::system_available() {
             assert_eq!(system.checked_backend().unwrap(), SspiBackend::System);
             assert_eq!(anyone.checked_backend().unwrap(), SspiBackend::System);
             assert!(anyone.is_current_user() && Credentials::current_user().is_current_user());
             assert!(!system.is_current_user());
-            assert!(refusal(&system.with_kdc_url(url)).contains("takes no KDC URL"));
-            assert!(refusal(&Credentials::current_user().with_kdc_url(url)).contains("takes no KDC URL"));
+            for credentials in [system, anyone, Credentials::current_user()] {
+                let proxied = credentials.clone().with_kdc_url(url);
+                assert_eq!(proxied.checked_backend().unwrap(), SspiBackend::System);
+                assert!(refusal(&credentials.with_kdc_url(kdc)).contains("finds the KDC by itself"));
+            }
         } else {
             assert!(refusal(&system).contains("only Windows has one"));
             assert!(refusal(&Credentials::current_user()).contains("only Windows has one"));

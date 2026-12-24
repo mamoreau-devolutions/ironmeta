@@ -3,7 +3,7 @@
 Client security contexts of Windows' own SSPI (`secur32.dll`): NTLM, Kerberos and Negotiate. It is what the protocols of this
 repository use when their caller chooses the system's security library instead of [sspi-rs](https://github.com/Devolutions/sspi-rs).
 Only this library can log in as the current user, without a password. It uses the Kerberos tickets, the KDC discovery and the
-policies of the machine, so it takes no KDC address.
+policies of the machine, so it takes no KDC address, but it can be told to go through a KDC proxy (MS-KKDCP).
 
 The crate is empty on other systems. All of its `unsafe` code is calls to Windows.
 
@@ -12,7 +12,10 @@ The crate is empty on other systems. All of its `unsafe` code is calls to Window
   `unwrap_signed` takes the ones that a protocol does not encrypt.
 - `Identity`: the user of the calling thread, a user captured earlier, or an account with its password.
 - `CurrentUser`: the user of the thread that made it, for a connection that opens later on another thread.
-- `Options`: what the protocol asks for: signing, sealing, DCE style, delegation, channel bindings.
+- `Options`: what the protocol asks for: signing, sealing, DCE style, delegation, channel bindings, a KDC proxy.
+- `KdcProxy`: from its `https://` URL, for an account or the current user. The machine must trust its certificate. Windows
+  remembers for a while, and for the whole machine, which proxy it reached a realm through, and asks that one instead of
+  another given meanwhile. It does not use a proxy for a user of a logon that only counts on the network (`runas /netonly`).
 
 Credentials handles are shared by all the contexts of one identity in the process. Windows makes a login fail when credentials
 of the same account are acquired during its first step, even with another password or package: the crate keeps the two apart,

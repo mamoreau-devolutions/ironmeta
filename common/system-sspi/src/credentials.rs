@@ -15,7 +15,7 @@ use windows_sys::Win32::System::Rpc::SEC_WINNT_AUTH_IDENTITY_UNICODE;
 
 use crate::buffer::to_u32;
 use crate::context::check;
-use crate::{CurrentUser, Error, Impersonation};
+use crate::{CurrentUser, Error, Impersonation, KdcProxy};
 
 /// Who logs in.
 #[derive(Clone, Copy)]
@@ -89,6 +89,7 @@ struct Key {
     password_hash: u64,
     /// The logon session of a current user: another thread may run as another one.
     logon: Option<u64>,
+    kdc_proxy: Option<KdcProxy>,
 }
 
 /// A handle, freed with its last user.
@@ -137,7 +138,12 @@ pub(crate) struct SharedCredentials {
 }
 
 impl SharedCredentials {
-    pub(crate) fn acquire(identity: Identity<'_>, package: Package) -> Result<Self, Error> {
+    pub(crate) fn acquire(
+        identity: Identity<'_>,
+        package: Package,
+        kdc_proxy: Option<&KdcProxy>,
+    ) -> Result<Self, Error> {
+        let kdc_proxy = kdc_proxy.filter(|_| package != Package::Ntlm).cloned();
         let current;
         let user = match identity {
             Identity::CurrentUser => {
@@ -152,6 +158,7 @@ impl SharedCredentials {
                     domain: domain.encode_utf16().collect(),
                     password_hash: password_hash(password),
                     logon: None,
+                    kdc_proxy,
                 };
                 let gate = gate(user, domain);
                 return Self::share(key, Some(gate), |key| {
@@ -171,6 +178,7 @@ impl SharedCredentials {
             domain: Vec::new(),
             password_hash: 0,
             logon: Some(user.logon_id()),
+            kdc_proxy,
         };
         Self::share(key, None, |key| {
             let _impersonation = user.impersonate()?;
@@ -207,11 +215,7 @@ impl SharedCredentials {
         }
     }
 
-    fn share(
-        key: Key,
-        gate: Option<Gate>,
-        acquire: impl FnOnce(&Key) -> Result<SecHandle, Error>,
-    ) -> Result<Self, Error> {
+    fn share(key: Key, gate: Option<Gate>, acquire: impl FnOnce(&Key) -> Result<Handle, Error>) -> Result<Self, Error> {
         let shared = {
             let handles = HANDLES.lock().unwrap_or_else(PoisonError::into_inner);
             handles.as_ref().and_then(|handles| handles.get(&key)?.upgrade())
@@ -229,7 +233,7 @@ impl SharedCredentials {
         let handle = match handles.get(&key).and_then(Weak::upgrade) {
             Some(handle) => handle,
             None => {
-                let handle = Arc::new(Handle(acquire(&key)?));
+                let handle = Arc::new(acquire(&key)?);
                 handles.insert(key.clone(), Arc::downgrade(&handle));
                 handle
             }
@@ -275,7 +279,7 @@ impl Drop for Secret {
 }
 
 /// Acquires credentials for the account of `key`, or for the user of the calling thread without a password.
-fn acquire_handle(key: &Key, password: Option<&str>) -> Result<SecHandle, Error> {
+fn acquire_handle(key: &Key, password: Option<&str>) -> Result<Handle, Error> {
     // SSPI takes mutable pointers to the identity strings but copies them; these copies keep that sound.
     let mut user = key.user.clone();
     let mut domain = key.domain.clone();
@@ -325,6 +329,10 @@ fn acquire_handle(key: &Key, password: Option<&str>) -> Result<SecHandle, Error>
         )
     };
     check("AcquireCredentialsHandleW", status)?;
+    let handle = Handle(handle);
+    if let Some(kdc_proxy) = &key.kdc_proxy {
+        kdc_proxy.set(&handle.0)?;
+    }
     Ok(handle)
 }
 
@@ -352,7 +360,7 @@ mod tests {
     }
 
     fn acquire(identity: Identity<'_>) -> Result<SharedCredentials, Error> {
-        SharedCredentials::acquire(identity, Package::Ntlm)
+        SharedCredentials::acquire(identity, Package::Ntlm, None)
     }
 
     fn is_shared(a: &SharedCredentials, b: &SharedCredentials) -> bool {
@@ -406,9 +414,18 @@ mod tests {
         assert!(!is_shared(&first, &acquire(account("two")).unwrap()));
         assert!(!is_shared(
             &first,
-            &SharedCredentials::acquire(account("one"), Package::Negotiate).unwrap()
+            &SharedCredentials::acquire(account("one"), Package::Negotiate, None).unwrap()
         ));
         assert!(!is_shared(&first, &acquire(Identity::CurrentUser).unwrap()));
+
+        // Nor with another KDC proxy, except for NTLM, which asks none.
+        let proxy = KdcProxy::from_url("https://gateway.example.com/KdcProxy").unwrap();
+        let through = |package| SharedCredentials::acquire(account("one"), package, Some(&proxy)).unwrap();
+        assert!(is_shared(&first, &through(Package::Ntlm)));
+        let kerberos = SharedCredentials::acquire(account("one"), Package::Kerberos, None).unwrap();
+        let proxied = through(Package::Kerberos);
+        assert!(!is_shared(&kerberos, &proxied));
+        assert!(is_shared(&proxied, &through(Package::Kerberos)));
 
         // Freed with the last one.
         let key = first.key.clone();

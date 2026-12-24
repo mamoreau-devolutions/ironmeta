@@ -6,8 +6,9 @@ integrity and privacy with header signing, fragmentation and reassembly, call ID
 mapper client (`epm`).
 
 On Windows, `Credentials::with_backend(SspiBackend::System)` logs in with Windows' own SSPI instead, and
-`Credentials::current_user()` as the current user, without a password. That library finds the KDC itself: with a KDC URL, or on
-another system, the choice is an error.
+`Credentials::current_user()` as the current user, without a password. That library finds the KDC itself, or asks a
+KDC proxy whose certificate the machine trusts (`kdc_url` with `https://`): with the URL of a KDC, or on another system, the
+choice is an error.
 
 This crate performs no I/O, except that Windows' SSPI may ask a domain controller during a step: `Binder` and `Association` take the PDUs received and return the PDUs to send.
 

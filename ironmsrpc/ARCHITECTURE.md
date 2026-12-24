@@ -95,7 +95,7 @@ parses the body before it. The PDU layer stays a codec:
 - `security_provider` makes the provider that `Credentials::backend` names: `SspiProvider`, or on Windows
   `SystemProvider`, which calls Windows' own SSPI through the `system-sspi` crate. The choice is made at run time
   (`SspiBackend`), sspi-rs unless the caller says otherwise. What the system's library cannot do, such as
-  a KDC URL or another system than Windows, is an error and never a change of library. The current user is that of the
+  the URL of a KDC (it takes that of a KDC proxy) or another system than Windows, is an error and never a change of library. The current user is that of the
   thread that calls; `DcomClient` and `ProxyAuth` capture it when they are made, as their logins run on other threads
   later. Windows' Negotiate sends raw NTLM messages, without SPNEGO, when only NTLM can do: `SspiAcceptor`
   accepts both.

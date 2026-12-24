@@ -406,9 +406,9 @@ async fn a_library_that_cannot_do_it_is_an_error() {
         refused.expect_err("an error").to_string()
     };
     let system = credentials(AuthPackage::Negotiate, "Passw0rd!").with_backend(SspiBackend::System);
-    let with_kdc = refusal(system.clone().with_kdc_url("https://gw.example.com/KdcProxy"));
+    let with_kdc = refusal(system.clone().with_kdc_url("tcp://dc.example.com:88"));
     if SspiBackend::system_available() {
-        assert!(with_kdc.contains("takes no KDC URL"), "{with_kdc}");
+        assert!(with_kdc.contains("finds the KDC by itself"), "{with_kdc}");
     } else {
         assert!(refusal(system).contains("only Windows has one"));
     }
