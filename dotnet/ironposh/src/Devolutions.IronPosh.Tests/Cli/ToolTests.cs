@@ -63,7 +63,8 @@ public class ToolTests
     [SkippableFact]
     public async Task Screen_calls_are_harmless_without_a_screen()
     {
-        var result = await RunLocalAsync("q", "run", "Clear-Host; $Host.UI.RawUI.WindowTitle = 'x'; $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown').Character");
+        // On Unix, Clear-Host runs a program that fails without a type of terminal.
+        var result = await RunLocalAsync("q", "run", "if (!$env:TERM) { $env:TERM = 'xterm' }; Clear-Host; $Host.UI.RawUI.WindowTitle = 'x'; $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown').Character");
         Assert.Equal((0, "q\n"), (result.Code, result.Output));
     }
 

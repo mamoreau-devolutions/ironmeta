@@ -412,6 +412,7 @@ public class LocalPowerShellTests
         await using var pool = await OpenAsync(executable, new() { Host = host });
         var result = await pool.InvokeAsync("""
             $ui = $Host.UI.RawUI
+            if (!$env:TERM) { $env:TERM = 'xterm' } # On Unix, Clear-Host runs a program that fails without it.
             Clear-Host
             $ui.WindowTitle = 'x'
             $ui.ForegroundColor, $ui.BackgroundColor = 'Red', 'Blue'
