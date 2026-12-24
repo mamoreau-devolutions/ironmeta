@@ -1,3 +1,4 @@
+using Devolutions.IronWmi.Pdu;
 using Devolutions.IronWmi.Server;
 using Devolutions.IronWmi.Tests.Server;
 using Devolutions.IronWmi.Wmio;
@@ -14,6 +15,19 @@ public partial class WmiQueryClientTests
     private const string Cluster = @"root\MSCluster";
     private const string Reports = @"root\Microsoft\SQLServer\ReportServer\RS_SSRS\v15\Admin";
     private const uint LocalMachine = 0x8000_0002;
+
+    /// <summary>The classes of a cluster that are only read, besides the resources and their disks.</summary>
+    private static readonly string[] ClusterClasses =
+    [
+        "MSCluster_Cluster",
+        "MSCluster_Node",
+        "MSCluster_ResourceGroup",
+        "MSCluster_ResourceType",
+        "MSCluster_Network",
+        "MSCluster_NetworkInterface",
+        "MSCluster_AvailableDisk",
+        "MSCluster_ClusterSharedVolume",
+    ];
 
     /// <summary>
     /// The server of the live tests, or that of SQL Server (<c>IRONWMI_SQLSERVER_TEST_HOST</c>), whose firewall lets DCOM in if
@@ -182,6 +196,109 @@ public partial class WmiQueryClientTests
         }
     }
 
+    /// <summary>A service that Windows has only for old programs, and that does nothing: it is stopped before and after.</summary>
+    /// <remarks>On <c>IRONWMI_SERVICE_TEST_HOST</c> only, which is not the server of the other tests by default.</remarks>
+    [SkippableFact]
+    public async Task AServiceThatDbatoolsStartsAndStops()
+    {
+        const string Service = "Win32_Service.Name='RpcLocator'";
+        var server = Environment.GetEnvironmentVariable("IRONWMI_SERVICE_TEST_HOST");
+        Skip.If(string.IsNullOrEmpty(server), "IRONWMI_SERVICE_TEST_HOST is not set");
+        var (first, second) = await ConnectToWindowsAsync(server);
+        await using (first)
+        await using (second)
+        {
+            foreach (var client in new[] { first, second })
+            {
+                var before = await client.GetAsync(Service);
+                Assert.Equal("Stopped", before.GetString("State"));
+                try
+                {
+                    Assert.Equal(0u, (await client.InvokeAsync(Service, "StartService"))["ReturnValue"]);
+                    await WaitForAsync(client, "Running");
+                }
+                finally
+                {
+                    Assert.Equal(0u, (await client.InvokeAsync(Service, "StopService"))["ReturnValue"]);
+                    await WaitForAsync(client, "Stopped");
+                }
+
+                // Its exit code was that it never ran.
+                var after = await client.GetAsync(Service);
+                Assert.Equal(before.GetString("StartMode"), after.GetString("StartMode"));
+                Assert.Equal(0u, after["ExitCode"]);
+            }
+        }
+
+        static async Task WaitForAsync(WmiQueryClient client, string state)
+        {
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            while ((await client.GetAsync(Service, limit.Token)).GetString("State") != state)
+            {
+                await Task.Delay(500, limit.Token);
+            }
+        }
+    }
+
+    /// <summary>
+    /// An alias of the clients on the computer of SQL Server, which nothing uses: with <c>IRONWMI_SQLSERVER_TEST_WRITE</c>.
+    /// A computer without protocols of clients takes no alias, from Windows' own client neither.
+    /// </summary>
+    [SkippableFact]
+    public async Task AnAliasThatDbatoolsCreatesAndRemoves()
+    {
+        var server = Environment.GetEnvironmentVariable("IRONWMI_SQLSERVER_TEST_HOST");
+        Skip.If(
+            string.IsNullOrEmpty(server)
+                || Environment.GetEnvironmentVariable("IRONWMI_SQLSERVER_TEST_DCOM") is null
+                || Environment.GetEnvironmentVariable("IRONWMI_SQLSERVER_TEST_WRITE") != "1",
+            "no SQL Server to write to");
+        var (first, second) = await ConnectToWindowsAsync(server);
+        await using (first)
+        await using (second)
+        {
+            foreach (var client in new[] { first, second })
+            {
+                const string Names = "SELECT Name FROM __NAMESPACE WHERE Name LIKE 'ComputerManagement%'";
+                var ns = $@"{SqlServer}\{(await client.QueryAsync(Names, SqlServer).ToListAsync())[^1].GetString("Name")}";
+                var before = await PathsAsync();
+                var alias = $"ironwmi-test-{client.Transport}-{Environment.ProcessId}";
+                (string Name, object? Value)[] properties =
+                [
+                    ("AliasName", alias),
+                    ("ServerName", "ironwmi.invalid"),
+                    ("ProtocolName", "tcp"),
+                    ("ConnectionString", "51433"),
+                ];
+                if (await client.QueryAsync("SELECT * FROM ClientNetworkProtocol", ns).CountAsync() == 0)
+                {
+                    var error = await Assert.ThrowsAnyAsync<Exception>(() => client.CreateAsync($"{ns}:SqlServerAlias", properties));
+                    Assert.Equal(CimStatus.InvalidParameter, WmiError.StatusOf(error));
+                    Assert.Equal(before, await PathsAsync());
+                    continue;
+                }
+
+                var path = await client.CreateAsync($"{ns}:SqlServerAlias", properties);
+                try
+                {
+                    var query = $"SELECT * FROM SqlServerAlias WHERE AliasName = '{alias}'";
+                    var row = Assert.Single(await client.QueryAsync(query, ns).ToListAsync());
+                    AssertSame(row, await client.GetAsync(path));
+                    Assert.All(properties, property => Assert.Equal(property.Value, row[property.Name]));
+                }
+                finally
+                {
+                    await client.DeleteAsync(path);
+                }
+
+                Assert.Equal(before, await PathsAsync());
+
+                async Task<List<string?>> PathsAsync() =>
+                    [.. (await client.QueryAsync("SELECT * FROM SqlServerAlias", ns).ToListAsync()).Select(row => row.Path)];
+            }
+        }
+    }
+
     /// <summary>The lab of the live tests has neither a failover cluster nor Reporting Services.</summary>
     [Theory]
     [InlineData(WmiTransport.WinRm)]
@@ -196,6 +313,16 @@ public partial class WmiQueryClientTests
             : winRm.Client() with { Connector = new Failing(new IOException()) };
         await using var client = await WmiQueryClient.ConnectAsync(options, dcom.Client with { Namespace = Cluster });
         Assert.Equal(transport, client.Transport);
+
+        foreach (var name in ClusterClasses)
+        {
+            var only = Assert.Single(await client.QueryAsync($"SELECT * FROM {name}").ToListAsync());
+            Assert.Equal((name, $"of {name}"), (only.ClassName, only["Name"]));
+        }
+
+        var error = await Assert.ThrowsAnyAsync<Exception>(
+            async () => await client.QueryAsync("SELECT * FROM MSCluster_Nodes").ToListAsync());
+        Assert.Equal(CimStatus.InvalidClass, WmiError.StatusOf(error));
 
         const string Witness = """SELECT * FROM MSCluster_Resource WHERE Type = "File Share Witness" """;
         Assert.Equal("Witness", Assert.Single(await client.QueryAsync(Witness).ToListAsync())["Name"]);
@@ -232,6 +359,12 @@ public partial class WmiQueryClientTests
 
         static Value End((string Class, string Key, string Value) end) =>
             new Value.ReferenceValue(Reference.New(Cluster, end.Class, [(end.Key, end.Value)]));
+
+        foreach (var name in ClusterClasses)
+        {
+            AddClass(Cluster, name, "Name");
+            repository.Add(Cluster, Instance.New(name, "").With("Name", Value.Text($"of {name}")));
+        }
 
         AddClass(Cluster, "MSCluster_Resource", "Name");
         AddClass(Cluster, "MSCluster_Disk", "ID");

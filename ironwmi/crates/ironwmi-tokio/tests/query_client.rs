@@ -773,11 +773,124 @@ async fn what_dbatools_calls() {
     }
 }
 
+/// A service that Windows has only for old programs, and that does nothing: it is stopped before and after. On
+/// `IRONWMI_SERVICE_TEST_HOST` only, which is not the server of the other tests by default.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_that_dbatools_starts_and_stops() {
+    const SERVICE: &str = "Win32_Service.Name='RpcLocator'";
+    let Some(server) = variable("IRONWMI_SERVICE_TEST_HOST") else {
+        return;
+    };
+    let Some(clients) = connect_to(&server).await else {
+        return;
+    };
+    for mut client in clients {
+        let before = client.get(SERVICE).await.expect("get");
+        assert_eq!(before.get("State").and_then(CimValue::as_str), Some("Stopped"));
+        let started = client.invoke(SERVICE, "StartService", &[]).await;
+        let running = waits_for_state(&mut client, SERVICE, "Running").await;
+        let stopped = client.invoke(SERVICE, "StopService", &[]).await;
+        let is_stopped = waits_for_state(&mut client, SERVICE, "Stopped").await;
+        for (output, method) in [(started, "StartService"), (stopped, "StopService")] {
+            let output = output.expect(method);
+            assert_eq!(output.get("ReturnValue"), Some(&CimValue::Uint32(0)), "{method}");
+        }
+        assert!(running && is_stopped, "running: {running}, stopped: {is_stopped}");
+        // Its exit code was that it never ran.
+        let after = client.get(SERVICE).await.expect("get");
+        assert_eq!(after.get("StartMode"), before.get("StartMode"));
+        assert_eq!(after.get("ExitCode"), Some(&CimValue::Uint32(0)));
+    }
+}
+
+async fn waits_for_state(client: &mut WmiQueryClient, path: &str, state: &str) -> bool {
+    for _ in 0..60 {
+        let service = client.get(path).await;
+        if service.is_ok_and(|service| service.get("State").and_then(CimValue::as_str) == Some(state)) {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    false
+}
+
+/// An alias of the clients on the computer of SQL Server, which nothing uses: with `IRONWMI_SQLSERVER_TEST_WRITE`. A computer
+/// without protocols of clients takes no alias, from Windows' own client neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alias_that_dbatools_creates_and_removes() {
+    let (Some(server), Some(_), Some(_)) = (
+        variable("IRONWMI_SQLSERVER_TEST_HOST"),
+        variable("IRONWMI_SQLSERVER_TEST_DCOM"),
+        variable("IRONWMI_SQLSERVER_TEST_WRITE"),
+    ) else {
+        return;
+    };
+    let Some(clients) = connect_to(&server).await else {
+        return;
+    };
+    for mut client in clients {
+        let query = "SELECT Name FROM __NAMESPACE WHERE Name LIKE 'ComputerManagement%'";
+        let names = client
+            .query_in(r"root\Microsoft\SQLServer", query)
+            .await
+            .expect("names");
+        let name = names.last().and_then(|row| row.get("Name")?.as_str()).expect("a name");
+        let namespace = format!(r"root\Microsoft\SQLServer\{name}");
+        let before = client.query_in(&namespace, "SELECT * FROM SqlServerAlias").await;
+        let before = before.expect("aliases");
+        let alias = format!("ironwmi-test-{:?}-{}", client.transport(), std::process::id());
+        let properties = [
+            ("AliasName", alias.as_str()),
+            ("ServerName", "ironwmi.invalid"),
+            ("ProtocolName", "tcp"),
+            ("ConnectionString", "51433"),
+        ]
+        .map(|(name, value)| (name, CimValue::String(value.to_owned())));
+        let protocols = client.query_in(&namespace, "SELECT * FROM ClientNetworkProtocol").await;
+        let created = client.create(&format!("{namespace}:SqlServerAlias"), &properties).await;
+        if protocols.expect("protocols").is_empty() {
+            let error = created.expect_err("no protocol for it");
+            assert_eq!(error.cim_status(), CimStatus::INVALID_PARAMETER, "{error}");
+            let after = client.query_in(&namespace, "SELECT * FROM SqlServerAlias").await;
+            assert_eq!(after.expect("aliases"), before);
+            continue;
+        }
+        let created = created.expect("create");
+        let query = format!("SELECT * FROM SqlServerAlias WHERE AliasName = '{alias}'");
+        let rows = client.query_in(&namespace, &query).await;
+        let stored = client.get(&created).await;
+        client.delete(&created).await.expect("delete");
+
+        let (rows, stored) = (rows.expect("query"), stored.expect("get"));
+        assert_eq!(rows.len(), 1);
+        for (name, value) in &properties {
+            assert_eq!(
+                (rows[0].get(name), stored.get(name)),
+                (Some(value), Some(value)),
+                "{name}"
+            );
+        }
+        let after = client.query_in(&namespace, "SELECT * FROM SqlServerAlias").await;
+        assert_eq!(after.expect("aliases"), before);
+    }
+}
+
 /// What dbatools does with a failover cluster and with Reporting Services: the lab of the live tests has neither.
 #[tokio::test(flavor = "multi_thread")]
 async fn clusters_and_reporting_services() {
     const CLUSTER: &str = r"root\MSCluster";
     const REPORTS: &str = r"root\Microsoft\SQLServer\ReportServer\RS_SSRS\v15\Admin";
+    // Those that are only read, besides the resources and their disks.
+    const READ: [&str; 8] = [
+        "MSCluster_Cluster",
+        "MSCluster_Node",
+        "MSCluster_ResourceGroup",
+        "MSCluster_ResourceType",
+        "MSCluster_Network",
+        "MSCluster_NetworkInterface",
+        "MSCluster_AvailableDisk",
+        "MSCluster_ClusterSharedVolume",
+    ];
     let repository = || {
         let mut repository = Repository::new();
         let class = |name: &str, key: &str| {
@@ -799,6 +912,11 @@ async fn clusters_and_reporting_services() {
             ("MSCluster_DiskPartition", "Path"),
         ] {
             repository.add_class(CLUSTER, &class(name, key)).expect("class");
+        }
+        for name in READ {
+            repository.add_class(CLUSTER, &class(name, "Name")).expect("class");
+            let instance = Instance::new(name, "").with("Name", Value::Text(format!("of {name}")));
+            repository.add(CLUSTER, instance.with("State", Value::Text("3".to_owned())));
         }
         let links = [
             ("MSCluster_ResourceToDisk", "MSCluster_Resource", "MSCluster_Disk"),
@@ -843,6 +961,19 @@ async fn clusters_and_reporting_services() {
         let dcom = DcomClient::new("127.0.0.1", credentials("s3cret!")).with_connector(dcom.connector());
         let mut client = WmiQueryClient::connect(winrm, dcom, CLUSTER).await.expect("connect");
 
+        for class in READ {
+            let rows = client.query(&format!("SELECT * FROM {class}")).await.expect(class);
+            assert_eq!(rows.len(), 1, "{class}");
+            assert_eq!(rows[0].class_name(), class);
+            let name = rows[0].get("Name").and_then(CimValue::as_str);
+            assert_eq!(name, Some(format!("of {class}").as_str()));
+            assert_eq!(rows[0].get("State"), Some(&CimValue::Uint32(3)));
+        }
+        let error = client
+            .query("SELECT * FROM MSCluster_Nodes")
+            .await
+            .expect_err("no class");
+        assert_eq!(error.cim_status(), CimStatus::INVALID_CLASS);
         let query = r#"SELECT * FROM MSCluster_Resource WHERE Type = "File Share Witness""#;
         assert_eq!(client.query(query).await.expect("query").len(), 1);
         let query = "SELECT Name FROM MSCluster_Resource WHERE Type = 'Physical Disk'";

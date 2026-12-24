@@ -212,10 +212,32 @@ async fn environment_put_and_delete() {
 /// `New-NetFirewallRule -LocalPort 51433,51434`, disabled: the provider takes the ports as an array in the context.
 #[tokio::test]
 async fn firewall_rule() {
+    let context = ironwmi_tokio::new_context()
+        .with("Protocol", "TCP".into())
+        .with("LocalPort", vec!["51433", "51434"].into());
+    let ports = ["51433", "51434"].map(|port| CimValue::String(port.into()));
+    let class = "MSFT_NetFirewallRuleFilterByProtocolPort";
+    creates_a_rule(context, class, "LocalPort", CimValue::Array(ports.to_vec())).await;
+}
+
+/// `New-NetFirewallRule -Program`, disabled.
+#[tokio::test]
+async fn firewall_rule_of_a_program() {
+    const PROGRAM: &str = r"C:\ironwmi-test\none.exe";
+    let context = ironwmi_tokio::new_context()
+        .with("Protocol", "TCP".into())
+        .with("Program", PROGRAM.into());
+    let class = "MSFT_NetFirewallRuleFilterByApplication";
+    creates_a_rule(context, class, "AppPath", CimValue::String(PROGRAM.into())).await;
+}
+
+/// A rule with `context`, whose filter of the association `class` has the value.
+async fn creates_a_rule(context: ironwmi_tokio::WbemContext, class: &str, property: &str, expected: CimValue) {
     let Some((server, credentials)) = target() else { return };
+    let association = class;
     let client = WmiClient::connect(&server, credentials, r"root\StandardCimv2").await;
     let mut client = client.expect("connect");
-    let name = format!("ironwmi-test-{}", std::process::id());
+    let name = format!("ironwmi-test-{property}-{}", std::process::id());
     let class = client.get_class("MSFT_NetFirewallRule").await.expect("class");
     let mut rule = class.spawn_instance();
     for (property, value) in [
@@ -228,9 +250,6 @@ async fn firewall_rule() {
     ] {
         rule.set(property, value).expect(property);
     }
-    let context = ironwmi_tokio::new_context()
-        .with("Protocol", "TCP".into())
-        .with("LocalPort", vec!["51433", "51434"].into());
     let mut put = ironwmi_tokio::connector::PutInstance::new(rule);
     put.flags = ironwmi_tokio::pdu::flags::CREATE_ONLY;
     let created = client.with_context(Some(context)).put_instance(&put).await;
@@ -242,18 +261,14 @@ async fn firewall_rule() {
     );
     let stored = client.get_instance(&path).await;
     let filters = match &stored {
-        Ok(rule) => {
-            let class = Some("MSFT_NetFirewallRuleFilterByProtocolPort");
-            client.associators(rule, class, None).await
-        }
+        Ok(rule) => client.associators(rule, Some(association), None).await,
         Err(_) => Ok(Vec::new()),
     };
     client.delete_instance(&path).await.expect("DeleteInstance");
     let stored = stored.expect("the rule");
     assert_eq!(stored.get("ElementName").and_then(CimValue::as_str), Some(&*name));
-    let filters = filters.expect("the ports");
-    let ports = ["51433", "51434"].map(|port| CimValue::String(port.into()));
-    assert_eq!(filters[0].get("LocalPort"), Some(&CimValue::Array(ports.to_vec())));
+    let filters = filters.expect("the filter");
+    assert_eq!(filters[0].get(property), Some(&expected));
 }
 
 #[tokio::test(flavor = "multi_thread")]
