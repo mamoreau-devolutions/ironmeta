@@ -53,6 +53,10 @@ The Tokio LDAP client on top of `ironldap-connector`:
   domain, inside the forest and outside. `ForestDomain::of_entry` tells the domain of an account found on a global
   catalog, whose own port does not list the domains: ask the LDAP port. They were tried on a forest of one domain without a trust: several domains and
   trusts are tested with the test server only.
+- `Client::site_topology`: the sites of the forest, their controllers, subnets and links, and the site of an address
+  (`SiteTopology::site_of`). `Client::create_site` and `remove_site` change several entries; the types themselves make the
+  requests for subnets and links, and for what a changed copy has different (`changes_to`). Changes were tried on the test
+  server only.
 - `Client::read_laps_password`: the password that Windows LAPS manages for a computer, from its attribute to the clear
   text. The application decrypts the blob of an encrypted one (DPAPI-NG): this crate has no function for it. No value
   that Windows LAPS stored has been read.

@@ -8,14 +8,14 @@ use ironldap_connector::{Bind, BindStep, ResultLimits, ResultTally, RootDse, req
 use ironldap_pdu::ad::{
     AccountName, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, DomainTrust, ForestDomain,
     LDAP_SERVER_RANGE_OPTION_OID, LapsEncryptedPassword, LapsPassword, LogonIdentity, ManagedPassword,
-    NetlogonResponse, Principal, PrincipalKind,
+    NetlogonResponse, Principal, PrincipalKind, Site, SiteLink, SiteTopology,
 };
 use ironldap_pdu::controls::PagedResults;
 use ironldap_pdu::extended::{BatchResponse, TtlRefreshResponse};
 use ironldap_pdu::{
     AddRequest, BindResponse, CompareRequest, Control, DelRequest, ExtendedRequest, ExtendedResponse, Filter,
-    LdapMessage, LdapResult, MAX_INT, ModifyDnRequest, ModifyRequest, ProtocolOp, ResultCode, SearchRequest,
-    SearchResultEntry, SearchScope, ValueRange, find_control,
+    LdapMessage, LdapResult, MAX_INT, ModifyDnRequest, ModifyRequest, PartialAttribute, ProtocolOp, ResultCode,
+    SearchRequest, SearchResultEntry, SearchScope, ValueRange, find_control,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -802,6 +802,99 @@ impl Client {
         let search = self.search(DomainTrust::request(&domain), Vec::new()).await?;
         let (entries, _) = search.collect().await?;
         Ok(entries.iter().filter_map(DomainTrust::from_entry).collect())
+    }
+
+    /// The sites of the forest, with their controllers, their subnets and the links between them. What it gives makes the
+    /// requests that change them:
+    ///
+    /// ```ignore
+    /// let topology = client.site_topology().await?;
+    /// let subnet = SiteSubnet::new(&topology.configuration_naming_context, "10.1.0.0/16".parse()?, topology.site("Paris"));
+    /// client.add(subnet.add_request(), Vec::new()).await?;
+    /// let mut new = topology.links[0].clone();
+    /// new.interval = 15;
+    /// if let Some(request) = topology.links[0].changes_to(&new) {
+    ///     client.modify(request, Vec::new()).await?;
+    /// }
+    /// ```
+    ///
+    /// A subnet and a link are removed with [`delete`](Self::delete); a site is created and removed with
+    /// [`create_site`](Self::create_site) and [`remove_site`](Self::remove_site).
+    pub async fn site_topology(&self) -> Result<SiteTopology> {
+        let configuration = self
+            .root_dse()
+            .await?
+            .configuration_naming_context
+            .ok_or_else(|| Error::Protocol(String::from("the server has no configuration of a forest")))?;
+        let request = SiteTopology::request(&configuration);
+        let mut entries = self.search_paged(request, 500, Vec::new()).collect().await?;
+        for entry in &mut entries {
+            let attribute = SiteTopology::RANGED_ATTRIBUTE;
+            let is_whole = |(_, range): (_, ValueRange)| range.high.is_none();
+            if entry.ranged_attribute(attribute).is_none_or(is_whole) {
+                continue;
+            }
+            let values = self.read_all_values(&entry.object_name, attribute, None).await?;
+            entry
+                .attributes
+                .retain(|other| ValueRange::parse_description(&other.attr_type).is_none());
+            entry
+                .attributes
+                .retain(|other| !other.attr_type.eq_ignore_ascii_case(attribute));
+            entry.attributes.push(PartialAttribute::new(attribute, values));
+        }
+        Ok(SiteTopology::from_entries(&configuration, &entries))
+    }
+
+    /// Creates a site with its settings and the container of its servers, and adds it to a link, without which its
+    /// controllers do not replicate with others. When a step fails, removes what the others created.
+    pub async fn create_site(&self, site: &Site, link: Option<&SiteLink>) -> Result<()> {
+        let mut created = Vec::new();
+        let mut result = Ok(());
+        for request in site.add_requests() {
+            let dn = request.entry.clone();
+            result = self.add(request, Vec::new()).await.map(drop);
+            if result.is_err() {
+                break;
+            }
+            created.push(dn);
+        }
+        if result.is_ok()
+            && let Some(link) = link
+        {
+            let mut new = link.clone();
+            new.sites.push(site.dn.clone());
+            if let Some(request) = link.changes_to(&new) {
+                result = self.modify(request, Vec::new()).await.map(drop);
+            }
+        }
+        if result.is_err() {
+            for dn in created.into_iter().rev() {
+                // What matters is why the site was not created.
+                if let Err(error) = self.delete(dn.as_str(), Vec::new()).await {
+                    tracing::warn!(%dn, %error, "Cannot remove a part of a site that was not created");
+                }
+            }
+        }
+        result
+    }
+
+    /// Removes a site that has no controller; an error, with nothing removed, for one that has. Its subnets stay, without a
+    /// site, and its links, without it.
+    pub async fn remove_site(&self, dn: &str) -> Result<()> {
+        let request = SearchRequest::new(dn, SearchScope::SingleLevel, Filter::present("objectClass"))
+            .with_attributes(["objectClass"]);
+        let (mut children, _) = self.search(request, Vec::new()).await?.collect().await?;
+        // First the containers of servers: a server refuses to delete one that has any, and then nothing is lost.
+        let is_container = |entry: &SearchResultEntry| {
+            let classes = entry.attribute("objectClass");
+            classes.is_some_and(|c| c.str_values().any(|c| c.eq_ignore_ascii_case("serversContainer")))
+        };
+        children.sort_by_key(|entry| !is_container(entry));
+        for child in children {
+            self.delete(child.object_name, Vec::new()).await?;
+        }
+        self.delete(dn, Vec::new()).await.map(drop)
     }
 
     /// Starts a search; its results arrive through the returned [`Search`]. Each must come within the operation

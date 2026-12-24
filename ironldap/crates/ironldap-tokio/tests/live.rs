@@ -3423,6 +3423,33 @@ async fn logon_identity() {
     assert!(matches!(error.logon_error(), Some(0x525 | 0x52E)));
 }
 
+/// The sites of the forest, only read.
+#[tokio::test]
+async fn sites() {
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    let client = Client::connect(&config).await.unwrap();
+    let topology = client.site_topology().await.unwrap();
+    let own = client.ping(None).await.unwrap().unwrap().site_name;
+    let site = topology.site(&own).unwrap();
+    assert!(site.settings.is_some());
+    let is_host = |name: &str| name.eq_ignore_ascii_case(&lab.host);
+    assert!(
+        site.servers
+            .iter()
+            .any(|s| s.dns_host_name.as_deref().is_some_and(is_host))
+    );
+    for link in &topology.links {
+        assert!(link.cost > 0 && link.interval >= 15);
+        assert!(link.sites.iter().all(|dn| topology.site(dn).is_some()));
+    }
+    for subnet in &topology.subnets {
+        assert!(subnet.subnet().is_some(), "{}", subnet.name);
+    }
+}
+
 /// A window to select a user, in one domain and in the forest.
 #[tokio::test]
 async fn principals() {

@@ -19,6 +19,7 @@ BER primitives of `ironldap-core`.
   with DPAPI-NG; tested with values made by hand, not with one that Windows LAPS stored) and group managed service accounts; `NetlogonResponse`, the
   answer to an LDAP ping; and `Principal`, the search for the users, computers and groups that a typed name may mean;
   `ForestDomain`, `DomainTrust` and `AccountName`: the domains that a user may belong to, and the forms of a name.
+  `SiteTopology`, `Site`, `SiteSubnet` and `SiteLink`: the sites of a forest, and the requests that change them.
 - `dns`: the DNS messages of a query for SRV records ([RFC 2782]).
 - `sddl`: the SDDL text of security descriptors and SIDs ([MS-DTYP] 2.5.1), the same as Windows writes, for
   reading `nTSecurityDescriptor`.

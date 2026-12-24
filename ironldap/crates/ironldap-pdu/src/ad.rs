@@ -1097,6 +1097,10 @@ pub use crate::logon::LogonIdentity;
 pub use crate::managed_password::{AccountPassword, LapsEncryptedPassword, LapsPassword, ManagedPassword};
 pub use crate::netlogon::{DomainControllerFlags, NetlogonResponse};
 pub use crate::principal::{Principal, PrincipalKind};
+pub use crate::sites::{
+    InvalidSiteName, InvalidSubnet, Schedule, Site, SiteLink, SiteLinkOptions, SiteOptions, SiteServer, SiteSettings,
+    SiteSubnet, SiteTopology, SiteTransport, Subnet,
+};
 pub(crate) use crate::values::file_time;
 pub use crate::values::{
     UserAccountControl, format_file_time, format_generalized_time, logon_error, parse_file_time,
