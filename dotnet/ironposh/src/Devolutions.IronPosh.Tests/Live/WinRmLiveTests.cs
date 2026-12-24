@@ -15,10 +15,11 @@ namespace Devolutions.IronPosh.Tests.Live;
 
 /// <summary>
 /// Against the PowerShell of a Windows server: <c>IRONPOSH_TEST_SERVER</c> and <c>IRONPOSH_TEST_HTTPS_SERVER</c> (full
-/// names), <c>IRONPOSH_TEST_USER</c> (<c>DOMAIN\user</c>), <c>IRONPOSH_TEST_PASSWORD</c>, and <c>IRONPOSH_TEST_KDC</c>, the
-/// URL of a KDC or a KDC proxy. Optional: <c>IRONPOSH_TEST_KDC_CA</c>, the file of the certificate that a KDC proxy is
-/// trusted by; <c>IRONPOSH_TEST_CONFIGURATION</c>, a configuration besides that of Windows PowerShell, such as
-/// <c>PowerShell.7</c>; and <c>IRONPOSH_TEST_SILENCE</c>, for how many seconds a command says nothing.
+/// names), <c>IRONPOSH_TEST_USER</c> (<c>DOMAIN\user</c>, with the DNS name of the domain: outside of it, Windows finds no KDC
+/// for the short one), <c>IRONPOSH_TEST_PASSWORD</c>, and <c>IRONPOSH_TEST_KDC</c>, the URL of a KDC or a KDC proxy. Optional:
+/// <c>IRONPOSH_TEST_KDC_CA</c>, the file of the certificate that a KDC proxy is trusted by; <c>IRONPOSH_TEST_CONFIGURATION</c>,
+/// a configuration besides that of Windows PowerShell, such as <c>PowerShell.7</c>; and <c>IRONPOSH_TEST_SILENCE</c>, for how
+/// many seconds a command says nothing.
 /// </summary>
 // The KDC may be a proxy, which needs the HTTP client that some tests replace.
 [Collection(NativeHttpTests.Name)]
@@ -42,6 +43,14 @@ public class WinRmLiveTests
             MaxConnections = connections,
         };
     }
+
+    private static WinRmOptions With(WinRmAuthentication authentication, WinRmOptions connection) =>
+        authentication == WinRmAuthentication.Ntlm ? connection : connection with
+        {
+            Authentication = authentication,
+            KdcUrl = new Uri(Variable("IRONPOSH_TEST_KDC")),
+            SecurityContextFactory = KdcAuthorities.OfVariable(),
+        };
 
     private static NetworkCredential Account(string user, string password) => user.Split('\\', 2) is [var domain, var name]
         ? new NetworkCredential(name, password, domain)
@@ -75,12 +84,14 @@ public class WinRmLiveTests
     }
 
     [SkippableTheory]
-    [InlineData(1)]
-    [InlineData(2)]
-    [InlineData(5)]
-    public async Task Session_does_everything(int connections)
+    [InlineData(1, WinRmAuthentication.Ntlm)]
+    [InlineData(2, WinRmAuthentication.Ntlm)]
+    [InlineData(5, WinRmAuthentication.Ntlm)]
+    [InlineData(1, WinRmAuthentication.Kerberos)]
+    [InlineData(5, WinRmAuthentication.Kerberos)]
+    public async Task Session_does_everything(int connections, WinRmAuthentication authentication)
     {
-        await using var pool = await OpenAsync(Connection(connections), new() { MaxRunspaces = 3 });
+        await using var pool = await OpenAsync(With(authentication, Connection(connections)), new() { MaxRunspaces = 3 });
 
         var result = await pool.InvokeAsync(PsPipeline.Script("param($s) $s.Length; Write-Error 'bad'; Write-Warning 'careful'")
             .AddParameter("s", PsSecureString.From("secret")));
@@ -183,21 +194,23 @@ public class WinRmLiveTests
 
     /// <summary>Windows keeps the answers of a client that loses its connections: the output comes once, and nothing runs twice.</summary>
     [SkippableTheory]
-    [InlineData(1, false)]
-    [InlineData(1, true)]
-    [InlineData(5, false)]
-    [InlineData(5, true)]
-    public async Task Robust_connections_lose_nothing(int connections, bool isAnswered)
+    [InlineData(1, false, WinRmAuthentication.Ntlm)]
+    [InlineData(1, true, WinRmAuthentication.Ntlm)]
+    [InlineData(5, false, WinRmAuthentication.Ntlm)]
+    [InlineData(5, true, WinRmAuthentication.Ntlm)]
+    [InlineData(5, true, WinRmAuthentication.Kerberos)]
+    public async Task Robust_connections_lose_nothing(int connections, bool isAnswered, WinRmAuthentication authentication)
     {
         var (isOpen, requests, cuts) = (false, 0, 0);
 
-        // The messages of the authentication are smaller.
+        // Not those of the authentication: with Kerberos they are large too.
         bool IsCut(string request) => Volatile.Read(ref isOpen) && request.Length > 2000
+            && !request.Contains("Authorization:", StringComparison.OrdinalIgnoreCase)
             && Interlocked.Increment(ref requests) % 4 == 0 && Interlocked.Increment(ref cuts) > 0;
         var connector = new CutConnector(TestShellServer.CutDuring(IsCut, isAnswered));
         await using var pool = await RunspacePool.OpenAsync(new WinRmShellTransport(new()
         {
-            Connection = Connection(connections) with { Connector = connector },
+            Connection = With(authentication, Connection(connections)) with { Connector = connector },
             RobustConnections = true,
         }));
         await pool.InvokeAsync("$runs = 0");
@@ -266,12 +279,7 @@ public class WinRmLiveTests
     [InlineData(WinRmAuthentication.Negotiate)]
     public async Task Kerberos(WinRmAuthentication authentication)
     {
-        await using var pool = await OpenAsync(Connection() with
-        {
-            Authentication = authentication,
-            KdcUrl = new Uri(Variable("IRONPOSH_TEST_KDC")),
-            SecurityContextFactory = KdcAuthorities.OfVariable(),
-        });
+        await using var pool = await OpenAsync(With(authentication, Connection()));
         var type = await pool.InvokeAsync("$PSSenderInfo.UserInfo.Identity.AuthenticationType");
         Assert.Equal("Kerberos", type.EnsureNoErrors().Output[0].AsString());
     }
