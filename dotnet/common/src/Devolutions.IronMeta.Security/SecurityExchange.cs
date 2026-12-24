@@ -97,6 +97,9 @@ internal abstract class SecurityExchange : ISecurityContext
 
     protected virtual bool HasDelegated => false;
 
+    protected virtual ClientIdentity? ReadClientIdentity() =>
+        throw new NotSupportedException("only the server of a Kerberos client knows the client's groups");
+
     /// <summary>Whether <see cref="Seal"/> and <see cref="Wrap"/> are allowed, and what the peer's NTLM messages are.</summary>
     protected abstract bool IsConfidential { get; }
 
@@ -208,6 +211,12 @@ internal abstract class SecurityExchange : ISecurityContext
             // Such as that of an exchange with the KDC, which disposing ends.
             throw new ObjectDisposedException("the security context was disposed during the authentication", exception);
         }
+    }
+
+    public ClientIdentity? GetClientIdentity()
+    {
+        ThrowIfUnusable();
+        return ReadClientIdentity();
     }
 
     public abstract byte[] GetSessionKey();

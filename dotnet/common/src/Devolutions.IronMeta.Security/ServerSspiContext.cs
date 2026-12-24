@@ -25,6 +25,7 @@ internal sealed class ServerSspiContext : SspiContext
     private const uint UseDceStyle = 0x200;
     private const uint AllocateMemoryClient = 0x100;
 
+    private readonly bool _acceptsNtlm;
     private bool _isNegotiate;
     private readonly IReadOnlyList<NetworkCredential> _accounts;
     private readonly byte[]? _channelBindings;
@@ -40,7 +41,8 @@ internal sealed class ServerSspiContext : SspiContext
     private KerberosRequest? _request;
     private string? _principal;
 
-    internal ServerSspiContext(ServerSecurityOptions options)
+    /// <param name="acceptsNtlm">False to choose Kerberos also when the client prefers NTLM.</param>
+    internal ServerSspiContext(ServerSecurityOptions options, bool acceptsNtlm = true)
         : base(SspiLibrary.SspiRs)
     {
         if (options.Package == SecurityPackage.Kerberos && options.KerberosKey is null)
@@ -53,6 +55,7 @@ internal sealed class ServerSspiContext : SspiContext
             throw new ArgumentException("requiring a channel binding takes the channel's own", nameof(options));
         }
 
+        _acceptsNtlm = acceptsNtlm;
         _isNegotiate = options.Package == SecurityPackage.Negotiate;
         _accounts = [.. options.Accounts];
         _channelBindings = NativeChannelBindings.Encode(options.ChannelBinding);
@@ -105,6 +108,11 @@ internal sealed class ServerSspiContext : SspiContext
 
     protected override bool? EncryptionRequested => _isKerberos ? _request?.Confidentiality : _authenticate.CanSeal;
 
+    protected override ClientIdentity? ReadClientIdentity() =>
+        !_isKerberos ? base.ReadClientIdentity()
+        : SspiCalls.QueryClientPac(Context) is { } pac ? PacReader.Read(pac)
+        : null;
+
     protected override bool IsConfidential => EncryptionRequested == true;
 
     protected override bool IsServer => true;
@@ -141,7 +149,7 @@ internal sealed class ServerSspiContext : SspiContext
         }
 
         var chosen = NegotiationToken.ParseInit(token).Mechanisms.Find(
-            static mechanism => mechanism == NegotiationToken.NtlmOid || KerberosToken.IsMechanism(mechanism));
+            mechanism => (_acceptsNtlm && mechanism == NegotiationToken.NtlmOid) || KerberosToken.IsMechanism(mechanism));
         return KerberosToken.IsMechanism(chosen);
     }
 

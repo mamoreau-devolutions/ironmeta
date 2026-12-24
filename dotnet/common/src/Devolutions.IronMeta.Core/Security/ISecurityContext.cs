@@ -37,6 +37,11 @@ public interface ISecurityContext : IDisposable
     /// On the server side, the authenticated client as it named itself to NTLM (<c>DOMAIN\user</c>, a UPN or <c>user</c>), or as
     /// its Kerberos ticket names it (<c>user@REALM</c>). <see cref="ClientAccounts"/> compares it with the accounts of a server.
     /// </summary>
+    /// <remarks>
+    /// Do not authorize a client of Active Directory on this name, which is for display: authorize on the SID of
+    /// <see cref="GetClientIdentity"/>. A domain controller also finds an account by its <c>userPrincipalName</c>, which those who
+    /// manage the account choose, and the ticket can have that name. <see cref="ClientIdentity.TicketName"/> tells which name it is.
+    /// </remarks>
     string? ClientName { get; }
 
     /// <summary>
@@ -63,6 +68,18 @@ public interface ISecurityContext : IDisposable
     /// <see cref="ClientSecurityOptions.Delegate"/> asks for and the domain decides. False where that cannot be asked for.
     /// </summary>
     bool IsDelegated => false;
+
+    /// <summary>
+    /// On the server side, the SIDs of the client's account and of its groups, from the ticket of a Kerberos client.
+    /// </summary>
+    /// <returns>Null if the ticket has none, as those of some KDCs that are not Active Directory.</returns>
+    /// <exception cref="SecurityContextException">
+    /// What the ticket has of it failed a check. Do not go on as if there were none. The other members do not tell: a server that
+    /// uses <see cref="ClientName"/> only is not concerned.
+    /// </exception>
+    /// <exception cref="NotSupportedException">The client used NTLM, which does not tell its groups, or this is a client.</exception>
+    ClientIdentity? GetClientIdentity() =>
+        throw new NotSupportedException("only the server of a Kerberos client knows the client's groups");
 
     /// <summary>The session key, from which SMB derives its own keys.</summary>
     byte[] GetSessionKey();

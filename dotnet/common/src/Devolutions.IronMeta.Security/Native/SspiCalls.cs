@@ -58,6 +58,7 @@ internal static unsafe class SspiCalls
     private const uint NegotiationInfoAttribute = 12;
     private const uint ClientPrincipalAttribute = 501;
     private const uint InitiatorRequestAttribute = 502;
+    private const uint ClientPacAttribute = 503;
     private const uint NegotiationPackageAttribute = 0x80000081;
     internal const uint OutboundCredentials = 2;
 
@@ -469,6 +470,37 @@ internal static unsafe class SspiCalls
         var copy = new string(name);
         _ = context.Library.FreeContextBuffer(name);
         return copy;
+    }
+
+    /// <summary>The PAC of the client's ticket, which the library has checked; null when the ticket has none.</summary>
+    /// <exception cref="SecurityContextException">The PAC failed a check.</exception>
+    internal static byte[]? QueryClientPac(SafeContextHandle context)
+    {
+        using var lease = context.Use();
+
+        // The layout is the same.
+        ContextSessionKey pac = default;
+        var status = context.Library.QueryContextAttributes(lease.Pointer, ClientPacAttribute, &pac);
+        if (status == SspiStatus.InvalidToken)
+        {
+            throw new SecurityContextException(
+                SecurityError.InvalidToken, "the PAC of the client's ticket failed a check", status);
+        }
+
+        Check("QueryContextAttributes", status);
+        if (pac.Key is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            return new ReadOnlySpan<byte>(pac.Key, checked((int)pac.Length)).ToArray();
+        }
+        finally
+        {
+            _ = context.Library.FreeContextBuffer(pac.Key);
+        }
     }
 
     /// <summary>What the client of a Kerberos server asked for; null when it did not tell.</summary>

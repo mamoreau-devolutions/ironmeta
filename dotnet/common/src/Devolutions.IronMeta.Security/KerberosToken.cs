@@ -20,10 +20,22 @@ internal static class KerberosToken
     private const int ApRepType = 15;
     private const ushort ApReqTokenId = 0x0100;
 
+    /// <summary>The encoding of <see cref="Oid"/>.</summary>
+    private static ReadOnlySpan<byte> MechanismPrefix => [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02];
+
     private static readonly Asn1Tag s_framing = Application(0);
     private static readonly Asn1Tag s_generalString = new(UniversalTagNumber.GeneralString);
 
     internal static bool IsMechanism(string? oid) => oid is Oid or MicrosoftOid;
+
+    /// <summary>Whether this starts as a token of Kerberos without SPNEGO, which <see cref="CheckRequest"/> then checks.</summary>
+    internal static bool IsFramed(ReadOnlySpan<byte> token) =>
+        AsnDecoder.TryReadEncodedValue(
+            token, AsnEncodingRules.BER, out var tag, out var offset, out var length, out _)
+        && tag == s_framing
+        && Asn1Tag.TryDecode(token.Slice(offset, length), out var inner, out _)
+        && inner == Asn1Tag.ObjectIdentifier
+        && token.Slice(offset, length).StartsWith(MechanismPrefix);
 
     /// <summary>Whether this starts as an AP-REP, which <see cref="CheckReply"/> then checks.</summary>
     internal static bool IsReply(ReadOnlySpan<byte> token) =>

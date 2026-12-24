@@ -62,6 +62,12 @@ internal sealed partial class TestKdc : IAsyncDisposable
     /// <summary>Added to the start and the end of the service's tickets.</summary>
     internal TimeSpan TicketShift { get; init; }
 
+    /// <summary>
+    /// Makes the authorization data of the service's tickets, from the key of the service and the time of the logon. See
+    /// <c>TestPac</c>.
+    /// </summary>
+    internal Func<byte[], DateTimeOffset, byte[]>? AuthorizationData { get; init; }
+
     /// <summary>For the other part of this class, in tests that have it.</summary>
     partial void Forget();
 
@@ -163,7 +169,7 @@ internal sealed partial class TestKdc : IAsyncDisposable
             return Error(PreauthenticationFailed, name);
         }
 
-        var ticket = Ticket(name, _ticketGrantingKey, _sessionKey, TimeSpan.Zero);
+        var ticket = Ticket(name, _ticketGrantingKey, _sessionKey, TimeSpan.Zero, null);
         return Reply(11, 25, name, nonce, ticket, _sessionKey, key, 3, TimeSpan.Zero);
     }
 
@@ -202,12 +208,18 @@ internal sealed partial class TestKdc : IAsyncDisposable
 
         var keys = KerberosServiceKeys.Of(Service);
         var session = RandomNumberGenerator.GetBytes(32);
-        var ticket = Ticket(name, ServiceKeyLength == 32 ? keys.Aes256 : keys.Aes128, session, TicketShift);
+        var ticket = Ticket(name, ServiceKeyLength == 32 ? keys.Aes256 : keys.Aes128, session, TicketShift, AuthorizationData);
         return Reply(13, 26, name, nonce, ticket, session, subkey ?? _sessionKey, subkey is null ? 8 : 9, TicketShift);
     }
 
-    private static byte[] Ticket(string[] service, byte[] key, byte[] sessionKey, TimeSpan shift)
+    private static byte[] Ticket(
+        string[] service,
+        byte[] key,
+        byte[] sessionKey,
+        TimeSpan shift,
+        Func<byte[], DateTimeOffset, byte[]>? authorizationData)
     {
+        var start = DateTimeOffset.UtcNow + shift;
         var clear = Write(Application(3), writer =>
         {
             Field(writer, 0, () => WriteFlags(writer));
@@ -222,7 +234,11 @@ internal sealed partial class TestKdc : IAsyncDisposable
                     Field(writer, 1, () => writer.WriteOctetString([]));
                 }
             });
-            WriteTimes(writer, 5, shift);
+            WriteTimes(writer, 5, start);
+            if (authorizationData is not null)
+            {
+                Field(writer, 10, () => writer.WriteEncodedValue(authorizationData(key, start)));
+            }
         });
         return Write(Application(1), writer =>
         {
@@ -251,7 +267,7 @@ internal sealed partial class TestKdc : IAsyncDisposable
             });
             Field(writer, 2, () => writer.WriteInteger(nonce));
             Field(writer, 4, () => WriteFlags(writer));
-            WriteTimes(writer, 5, shift);
+            WriteTimes(writer, 5, DateTimeOffset.UtcNow + shift);
             Field(writer, 9, () => WriteString(writer, Realm));
             Field(writer, 10, () => WriteName(writer, 2, service));
         });
@@ -367,9 +383,8 @@ internal sealed partial class TestKdc : IAsyncDisposable
     /// <summary>A pre-authenticated ticket.</summary>
     private static void WriteFlags(AsnWriter writer) => writer.WriteBitString([0, 0x20, 0, 0]);
 
-    private static void WriteTimes(AsnWriter writer, int firstTag, TimeSpan shift)
+    private static void WriteTimes(AsnWriter writer, int firstTag, DateTimeOffset now)
     {
-        var now = DateTimeOffset.UtcNow + shift;
         Field(writer, firstTag, () => WriteTime(writer, now));
         Field(writer, firstTag + 1, () => WriteTime(writer, now));
         Field(writer, firstTag + 2, () => WriteTime(writer, now.AddHours(1)));
