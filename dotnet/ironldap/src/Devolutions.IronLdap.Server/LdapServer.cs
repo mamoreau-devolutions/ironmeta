@@ -151,7 +151,7 @@ public sealed class LdapServer
         }
 
         await using var owned = stream.ConfigureAwait(false);
-        var connection = new ServerConnection(this);
+        var connection = new ServerConnection(this) { IsAdws = true };
         await using var disposed = connection.ConfigureAwait(false);
         await new AdwsSession(this, connection).RunAsync(stream, cancellationToken).ConfigureAwait(false);
     }

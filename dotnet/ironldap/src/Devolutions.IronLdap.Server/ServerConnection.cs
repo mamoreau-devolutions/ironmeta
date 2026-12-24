@@ -57,7 +57,10 @@ internal sealed partial class ServerConnection : IAsyncDisposable
     private int MaxReceive => _user is null ? Options.MaxPreAuthReceiveBuffer : Options.MaxReceiveBuffer;
 
     /// <summary>Whether TLS or a security layer in use encrypts the connection.</summary>
-    private bool IsEncrypted => _isTls || (_layer is not null && _isSealed == true);
+    /// <summary>The connection is one of Active Directory Web Services, which encrypts every message.</summary>
+    internal bool IsAdws { get; init; }
+
+    private bool IsEncrypted => IsAdws || _isTls || (_layer is not null && _isSealed == true);
 
     private bool MayRead => _user is not null || Options.AllowAnonymousSearch;
 

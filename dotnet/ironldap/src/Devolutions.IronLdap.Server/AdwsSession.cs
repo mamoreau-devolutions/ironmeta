@@ -176,7 +176,9 @@ internal sealed class AdwsSession(LdapServer server, ServerConnection connection
     {
         if (service is AdwsService.AccountManagement or AdwsService.TopologyManagement)
         {
-            return server.Access(directory => Act(message, service, new AdwsTopology(directory))) ?? throw NoAction();
+            return server.Access(directory => Act(message, service, new AdwsTopology(directory)))
+                ?? ActChanging(message, service)
+                ?? throw NoAction();
         }
 
         var request = AdwsRequest.Read(message);
@@ -243,6 +245,56 @@ internal sealed class AdwsSession(LdapServer server, ServerConnection connection
                 ?? Act<DomainControllersAction, DomainControllersResponse>(message, topology.GetDomainControllers)
                 ?? AdwsAction.TryRead<VersionAction>(message)?.Respond(message, AdwsTopology.Version);
 
+    /// <summary>Runs a custom action that changes something; null when the service does not have it.</summary>
+    private SoapMessage? ActChanging(SoapMessage message, AdwsService service) =>
+        service == AdwsService.AccountManagement
+            ? Act<SetPasswordAction, ChangedResponse>(message, request =>
+                {
+                    CheckAccount(request.Partition, request.Account);
+                    Change(ModifyRequest.ResetPassword(request.Account, request.NewPassword), []);
+                    return new();
+                })
+                ?? Act<ChangePasswordAction, ChangedResponse>(message, request =>
+                {
+                    CheckAccount(request.Partition, request.Account);
+                    var change = ModifyRequest.ChangePassword(request.Account, request.OldPassword, request.NewPassword);
+                    Change(change, []);
+                    return new();
+                })
+            : Act<MoveOperationMasterRoleAction, MoveOperationMasterRoleResponse>(message, MoveRole)
+                ?? Act<ChangeOptionalFeatureAction, ChangedResponse>(message, ChangeFeature);
+
+    private void CheckAccount(string partition, string account) =>
+        server.Access(directory => new AdwsTopology(directory).Principal(partition, account));
+
+    /// <summary>Gives a role to the server. Its holder gives it when the directory knows that one.</summary>
+    private MoveOperationMasterRoleResponse MoveRole(MoveOperationMasterRoleAction request)
+    {
+        var host = server.Options.Netlogon?.DnsHostName is { Length: > 0 } name ? name : null;
+        var (change, hasHolder) = server.Access(d => new AdwsTopology(d).MoveRole(request.Role, host));
+        if (!hasHolder && !request.Seize)
+        {
+            throw new LdapResultException(
+                "transfer", new(ResultCode.UnwillingToPerform, "the holder of the role cannot be reached"));
+        }
+
+        Change(change, []);
+        return new() { WasSeized = !hasHolder };
+    }
+
+    private ChangedResponse ChangeFeature(ChangeOptionalFeatureAction request)
+    {
+        var feature = server.Access(directory => new AdwsTopology(directory).Feature(request));
+        ModifyRequest Of(string target, string attribute, string value) => new(
+            target,
+            [new(request.Enable ? ModifyOperation.Add : ModifyOperation.Delete, new PartialAttribute(attribute, value))]);
+
+        // The directory does not make the back link by itself. The first change fails when there is nothing to change.
+        Change(Of(request.Scope, "msDS-EnabledFeature", feature), []);
+        Change(Of(feature, "msDS-EnabledFeatureBL", request.Scope), []);
+        return new();
+    }
+
     /// <summary>Answers <paramref name="message"/> when it is a <typeparamref name="TAction"/>.</summary>
     private static SoapMessage? Act<TAction, TResponse>(SoapMessage message, Func<TAction, TResponse> run)
         where TAction : AdwsAction<TResponse>, new()
@@ -267,6 +319,11 @@ internal sealed class AdwsSession(LdapServer server, ServerConnection connection
         catch (AdwsActionException e)
         {
             error = e.Error;
+        }
+        catch (LdapResultException e)
+        {
+            var details = ErrorOf(e.Result);
+            error = new(details.Message) { DirectoryError = details };
         }
         catch (WireFormatException e)
         {
@@ -485,23 +542,24 @@ internal sealed class AdwsSession(LdapServer server, ServerConnection connection
         }
 
         var (space, action, subcode) = SubcodeOf(result.ResultCode);
-        var details = new AdwsDirectoryError
-        {
-            ResultCode = result.ResultCode,
-            Win32Error = result.DiagnosticMessage is { Length: >= 8 } text
-                && uint.TryParse(text.AsSpan(0, 8), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var code)
-                    ? code
-                    : null,
-            Message = result.ResultCode.ToString(),
-            DiagnosticMessage = result.DiagnosticMessage,
-            MatchedDn = result.MatchedDn,
-            Referrals = result.Referral ?? [],
-        };
         var directory = new Refusal(
             space, action, subcode, "The directory refused the operation.");
-        directory.Fault = directory.Fault with { Detail = details.ToDetail() };
+        directory.Fault = directory.Fault with { Detail = ErrorOf(result).ToDetail() };
         return directory;
     }
+
+    private static AdwsDirectoryError ErrorOf(LdapResult result) => new()
+    {
+        ResultCode = result.ResultCode,
+        Win32Error = result.DiagnosticMessage is { Length: >= 8 } text
+            && uint.TryParse(text.AsSpan(0, 8), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var code)
+                ? code
+                : null,
+        Message = result.ResultCode.ToString(),
+        DiagnosticMessage = result.DiagnosticMessage,
+        MatchedDn = result.MatchedDn,
+        Referrals = result.Referral ?? [],
+    };
 
     private static (XNamespace Namespace, string Action, string Subcode) SubcodeOf(ResultCode code)
     {

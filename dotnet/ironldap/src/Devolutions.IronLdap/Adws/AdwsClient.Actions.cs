@@ -6,7 +6,7 @@ namespace Devolutions.IronLdap.Adws;
 /// <content>The custom actions.</content>
 public sealed partial class AdwsClient
 {
-    /// <summary>Runs a custom action and gives its answer. The methods below are for those that read.</summary>
+    /// <summary>Runs a custom action and gives its answer.</summary>
     /// <exception cref="AdwsFaultException">The server refused: <see cref="SoapFault.ActionError"/> says why.</exception>
     /// <exception cref="AdwsLogonException">The server refused the credentials.</exception>
     public async Task<TResponse> RunAsync<TResponse>(
@@ -131,6 +131,118 @@ public sealed partial class AdwsClient
         var found = await SearchAsync(OptionalFeature.Request(configuration), cancellationToken: cancellationToken)
             .ConfigureAwait(false);
         return [.. found.Select(o => OptionalFeature.FromEntry(o.Entry)).OfType<OptionalFeature>()];
+    }
+
+    /// <summary>Gives an account another password, without the old one. The session is always encrypted.</summary>
+    /// <param name="partition">The DN of the naming context that the account is in.</param>
+    /// <param name="account">The DN of the account.</param>
+    /// <param name="newPassword">The password.</param>
+    /// <param name="cancellationToken">Gives the request up, and closes the session.</param>
+    /// <exception cref="AdwsFaultException">The server refused.</exception>
+    public Task SetPasswordAsync(
+        string partition,
+        string account,
+        string newPassword,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(partition);
+        ArgumentException.ThrowIfNullOrEmpty(account);
+        ArgumentNullException.ThrowIfNull(newPassword);
+        return RunAsync(
+            new SetPasswordAction { Partition = partition, Account = account, NewPassword = newPassword },
+            cancellationToken);
+    }
+
+    /// <summary>Changes the password of an account, with the old one.</summary>
+    /// <param name="partition">The DN of the naming context that the account is in.</param>
+    /// <param name="account">The DN of the account.</param>
+    /// <param name="oldPassword">The password that it has.</param>
+    /// <param name="newPassword">The password to give it.</param>
+    /// <param name="cancellationToken">Gives the request up, and closes the session.</param>
+    /// <exception cref="AdwsFaultException">The server refused.</exception>
+    public Task ChangePasswordAsync(
+        string partition,
+        string account,
+        string oldPassword,
+        string newPassword,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(partition);
+        ArgumentException.ThrowIfNullOrEmpty(account);
+        ArgumentNullException.ThrowIfNull(oldPassword);
+        ArgumentNullException.ThrowIfNull(newPassword);
+        var action = new ChangePasswordAction
+        {
+            Partition = partition,
+            Account = account,
+            OldPassword = oldPassword,
+            NewPassword = newPassword,
+        };
+        return RunAsync(action, cancellationToken);
+    }
+
+    /// <summary>
+    /// Moves a role to the domain controller that this client is connected to. Its holder gives it, or the call fails.
+    /// </summary>
+    /// <remarks>
+    /// The whole domain, or forest, then depends on this domain controller for it. Nothing moves the role back but another
+    /// transfer.
+    /// </remarks>
+    /// <exception cref="AdwsFaultException">The server refused.</exception>
+    public Task TransferOperationMasterRoleForGoodAsync(
+        OperationMasterRole role,
+        CancellationToken cancellationToken = default) =>
+        RunAsync(new MoveOperationMasterRoleAction { Role = role }, cancellationToken);
+
+    /// <summary>
+    /// Moves a role to the domain controller that this client is connected to, also when its holder does not answer: gives
+    /// whether it was taken without the holder.
+    /// </summary>
+    /// <remarks>
+    /// This cannot be undone. A holder whose role was taken must never come back on the network.
+    /// </remarks>
+    /// <exception cref="AdwsFaultException">The server refused.</exception>
+    public async Task<bool> SeizeOperationMasterRoleForGoodAsync(
+        OperationMasterRole role,
+        CancellationToken cancellationToken = default)
+    {
+        var action = new MoveOperationMasterRoleAction { Role = role, Seize = true };
+        return (await RunAsync(action, cancellationToken).ConfigureAwait(false)).WasSeized;
+    }
+
+    /// <summary>
+    /// Enables an optional feature. Most, such as the recycle bin, can never be disabled again
+    /// (<see cref="OptionalFeatureScopes.Disablable"/>).
+    /// </summary>
+    /// <param name="scope">
+    /// The DN of what it is for: <c>CN=Partitions</c> of the configuration for a forest.
+    /// </param>
+    /// <param name="feature">Its GUID.</param>
+    /// <param name="cancellationToken">Gives the request up, and closes the session.</param>
+    /// <exception cref="AdwsFaultException">The server refused.</exception>
+    public Task EnableOptionalFeatureForGoodAsync(
+        string scope,
+        Guid feature,
+        CancellationToken cancellationToken = default) =>
+        ChangeOptionalFeatureAsync(scope, feature, enable: true, cancellationToken);
+
+    /// <summary>Disables an optional feature, when it is one that can be.</summary>
+    /// <param name="scope">As for <see cref="EnableOptionalFeatureForGoodAsync"/>.</param>
+    /// <param name="feature">Its GUID.</param>
+    /// <param name="cancellationToken">Gives the request up, and closes the session.</param>
+    /// <exception cref="AdwsFaultException">The server refused.</exception>
+    public Task DisableOptionalFeatureAsync(
+        string scope,
+        Guid feature,
+        CancellationToken cancellationToken = default) =>
+        ChangeOptionalFeatureAsync(scope, feature, enable: false, cancellationToken);
+
+    private Task ChangeOptionalFeatureAsync(string scope, Guid feature, bool enable, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(scope);
+        return RunAsync(
+            new ChangeOptionalFeatureAction { Scope = scope, Feature = feature.ToString(), Enable = enable },
+            cancellationToken);
     }
 
     private async Task<(string Domain, string Configuration)> ReadContextsAsync(CancellationToken cancellationToken)

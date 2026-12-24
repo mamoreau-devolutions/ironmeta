@@ -7,7 +7,8 @@ using Devolutions.IronLdap.Pdu;
 namespace Devolutions.IronLdap.Server;
 
 /// <summary>
-/// The custom actions of Active Directory Web Services that read, from what the entries of the directory say.
+/// The custom actions of Active Directory Web Services: the answers of those that read, from what the entries of the directory say,
+/// and what the others need.
 /// </summary>
 internal sealed class AdwsTopology(LdapDirectory directory)
 {
@@ -332,7 +333,7 @@ internal sealed class AdwsTopology(LdapDirectory directory)
     }
 
     /// <summary>The entry of an account or a group, which is in the naming context <paramref name="partition"/>.</summary>
-    private LdapEntry Principal(string partition, string dn)
+    public LdapEntry Principal(string partition, string dn)
     {
         var context = Partition(partition);
         return Key(dn) is { } key
@@ -449,6 +450,36 @@ internal sealed class AdwsTopology(LdapDirectory directory)
         RoleObject(role) is { } dn && directory[dn] is { } entry && Text(entry, "fSMORoleOwner") is { } owner
             ? Key(owner)
             : null;
+
+    /// <summary>
+    /// The change that gives a role to a domain controller, by its name in DNS (the first one when null), and whether its
+    /// holder is there to give it.
+    /// </summary>
+    public (ModifyRequest Change, bool HasHolder) MoveRole(OperationMasterRole role, string? host)
+    {
+        var target = RoleObject(role) ?? throw Refusal("The server has no forest.");
+        var settings = OfClass(Configuration, "nTDSDSA")
+            .FirstOrDefault(s => host is null || string.Equals(HostOf(s.Dn), host, StringComparison.OrdinalIgnoreCase))
+            ?? throw Refusal("The server is no domain controller of the directory.");
+        return (new(target, [Change.Replace("fSMORoleOwner", settings.Dn)]), Master(role) is not null);
+    }
+
+    /// <summary>The DN of the optional feature that a request is for, when it may be changed there.</summary>
+    public string Feature(ChangeOptionalFeatureAction request)
+    {
+        var feature = OfClass(Configuration, "msDS-OptionalFeature").FirstOrDefault(entry => string.Equals(
+            GuidOf(entry, "msDS-OptionalFeatureGUID"), request.Feature, StringComparison.OrdinalIgnoreCase))
+            ?? throw Refusal("There is no such optional feature.");
+        var flags = (OptionalFeatureScopes)(Number(feature, "msDS-OptionalFeatureFlags") ?? 0);
+        var scope = Key(request.Scope);
+        var isFor = (flags.HasFlag(OptionalFeatureScopes.Forest) && scope == Key($"CN=Partitions,{Configuration}"))
+            || (flags.HasFlag(OptionalFeatureScopes.Domain) && directory.NamingContexts.Any(c => Key(c) == scope))
+            || (flags.HasFlag(OptionalFeatureScopes.Server) && directory[request.Scope]?.HasClass("nTDSDSA") == true);
+        return !isFor ? throw Refusal("The optional feature is not for this scope.")
+            : !request.Enable && !flags.HasFlag(OptionalFeatureScopes.Disablable)
+                ? throw Refusal("The optional feature cannot be disabled.")
+                : feature.Dn;
+    }
 
     private string? Master(OperationMasterRole role) => Holder(role) is { } settings ? HostOf(settings) : null;
 

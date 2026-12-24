@@ -98,7 +98,6 @@ internal static class TestForest
                 new("objectClass", "msDS-OptionalFeature"),
                 new("cn", "Recycle Bin Feature"),
                 new("msDS-OptionalFeatureGUID", [OptionalFeature.RecycleBin.ToByteArray()]),
-                new("msDS-OptionalFeatureFlags", "1"),
-                new("msDS-EnabledFeatureBL", $"CN=Partitions,{Configuration}")));
+                new("msDS-OptionalFeatureFlags", "1")));
     }
 }

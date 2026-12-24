@@ -110,7 +110,7 @@ public abstract class AdwsAction<TResponse> : AdwsAction
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(response);
         var message = SoapMessage.Response($"{request.Action}Response", request.MessageId);
-        message.Body.Add(response.Write());
+        message.Body.Add(response.Write($"{Name}Response"));
         return message;
     }
 
@@ -120,7 +120,15 @@ public abstract class AdwsAction<TResponse> : AdwsAction
     public TResponse ReadResponse(SoapMessage message)
     {
         ArgumentNullException.ThrowIfNull(message);
-        return Read<TResponse>(message.Result(Namespace + new TResponse().ElementName));
+        var response = new TResponse();
+        if (response is ChangedResponse)
+        {
+            // The change was made, whatever the name of the element that says so.
+            message.Check();
+            return response;
+        }
+
+        return Read<TResponse>(message.Result(Namespace + response.ElementName));
     }
 }
 

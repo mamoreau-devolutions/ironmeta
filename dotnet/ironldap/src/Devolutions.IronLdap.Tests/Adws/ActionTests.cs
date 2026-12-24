@@ -1,8 +1,11 @@
+using System.Net;
 using System.Xml.Linq;
 using Devolutions.IronLdap.Adws;
+using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
 using Devolutions.IronLdap.Tests.Server;
 using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
 using Xunit;
 
 namespace Devolutions.IronLdap.Tests.Adws;
@@ -89,7 +92,7 @@ public class ActionTests
 
         var feature = Assert.Single(await client.GetOptionalFeaturesAsync());
         Assert.Equal((OptionalFeature.RecycleBin, OptionalFeatureScopes.Forest), (feature.Id, feature.Flags));
-        Assert.Single(feature.EnabledScopes);
+        Assert.Empty(feature.EnabledScopes);
         Assert.Equal(1, (await client.RunAsync(new VersionAction())).Major);
     }
 
@@ -107,6 +110,69 @@ public class ActionTests
         var found = await client.TranslateNamesAsync(
             ["example.com/admin", "example.com/Gone"], AdwsNameFormat.CanonicalName, AdwsNameFormat.DistinguishedName);
         Assert.Equal([(Admin, 0), (null, 2)], found.Select(name => (name.Name, name.Result)));
+    }
+
+    [Fact]
+    public async Task SetsAndChangesPasswords()
+    {
+        const string Last = "Third-\u00e9<1";
+        var options = ClientTests.OptionsOf(TestForest.Create());
+        await using var client = new AdwsClient(options);
+        await client.SetPasswordAsync(Base, Admin, "Second-1");
+        await client.ChangePasswordAsync(Base, Admin, "Second-1", Last);
+
+        var error = await Assert.ThrowsAsync<AdwsFaultException>(
+            () => client.ChangePasswordAsync(Base, Admin, "Second-1", "Fourth-1"));
+        Assert.Equal("ChangePasswordFault", error.Fault.Subcode);
+        Assert.Equal((ResultCode.ConstraintViolation, 0x56u), (error.Fault.DirectoryError?.ResultCode, error.Fault.DirectoryError?.Win32Error));
+        Assert.DoesNotContain("Fourth", error.ToString(), StringComparison.Ordinal);
+        await Assert.ThrowsAsync<AdwsFaultException>(() => client.SetPasswordAsync(Base, $"CN=Gone,{Base}", "Second-1"));
+
+        // The next session needs the new one.
+        await using var old = new AdwsClient(options);
+        await Assert.ThrowsAsync<AdwsLogonException>(() => old.GetDomainAsync());
+        var credential = new NetworkCredential("admin", Last, "EXAMPLE");
+        var credentials = new LdapCredentials { Credential = credential, Package = SecurityPackage.Ntlm };
+        await using var next = new AdwsClient(options with { Credentials = credentials });
+        Assert.Equal(Base, (await next.GetDomainAsync()).DistinguishedName);
+    }
+
+    [Fact]
+    public async Task MovesRolesAndEnablesFeatures()
+    {
+        const string Partitions = $"CN=Partitions,CN=Configuration,{Base}";
+        var directory = TestForest.Create()
+            .Put($"CN=Schema,CN=Configuration,{Base}", new PartialAttribute("objectClass", "dMD"));
+        await using var client = new AdwsClient(ClientTests.OptionsOf(directory));
+        await client.TransferOperationMasterRoleForGoodAsync(OperationMasterRole.PdcEmulator);
+
+        // No one has this role: it can only be taken.
+        const OperationMasterRole Role = OperationMasterRole.SchemaMaster;
+        var error = await Assert.ThrowsAsync<AdwsFaultException>(
+            () => client.TransferOperationMasterRoleForGoodAsync(Role));
+        Assert.Equal(
+            ("MoveADOperationMasterRoleFault", ResultCode.UnwillingToPerform),
+            (error.Fault.Subcode, error.Fault.DirectoryError?.ResultCode));
+        Assert.True(await client.SeizeOperationMasterRoleForGoodAsync(Role));
+        Assert.Equal("dc1.example.com", (await client.GetForestAsync()).SchemaMaster);
+        Assert.False(await client.SeizeOperationMasterRoleForGoodAsync(Role));
+
+        var feature = OptionalFeature.RecycleBin;
+        Func<Task>[] refused =
+        [
+            () => client.EnableOptionalFeatureForGoodAsync(Base, feature),
+            () => client.EnableOptionalFeatureForGoodAsync(Partitions, Guid.Empty),
+            () => client.DisableOptionalFeatureAsync(Partitions, feature),
+        ];
+        foreach (var change in refused)
+        {
+            var refusal = await Assert.ThrowsAsync<AdwsFaultException>(change);
+            Assert.Equal("ChangeOptionalFeatureFault", refusal.Fault.Subcode);
+        }
+
+        Assert.Empty((await client.GetOptionalFeaturesAsync())[0].EnabledScopes);
+        await client.EnableOptionalFeatureForGoodAsync(Partitions, feature);
+        Assert.Equal([Partitions], (await client.GetOptionalFeaturesAsync())[0].EnabledScopes);
     }
 
     /// <summary>An answer as Windows writes it: other prefixes, null elements, and one that is not known.</summary>
