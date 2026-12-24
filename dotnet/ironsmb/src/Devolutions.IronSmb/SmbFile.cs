@@ -634,16 +634,7 @@ public sealed class SmbFile : IAsyncDisposable
     public async Task<ReadOnlyMemory<byte>> ControlAsync(
         ControlCode code, ReadOnlyMemory<byte> input, uint maxOutput, CancellationToken cancellationToken = default)
     {
-        var response = await SendAsync(
-            id => new IoctlRequest
-            {
-                ControlCode = code,
-                FileId = id,
-                Input = input,
-                MaxOutputResponse = maxOutput,
-                Flags = IoctlFlags.IsFsctl,
-            },
-            cancellationToken).ConfigureAwait(false);
+        var response = await SendControlAsync(code, input, maxOutput, cancellationToken).ConfigureAwait(false);
         return response.Within(maxOutput, response.Expect<IoctlResponse>(Command.Ioctl).Output);
     }
 
@@ -775,16 +766,18 @@ public sealed class SmbFile : IAsyncDisposable
     internal async Task CopyFromServerAsync(
         SmbFile source, ReadOnlyMemory<byte> key, IProgress<long>? progress, CancellationToken cancellationToken)
     {
-        // The limits of Windows servers: 16 chunks of 1 MiB.
-        const int MaxChunks = 16;
         const int ChunkSize = 24;
         const int ResponseSize = 12;
+
+        // The limits of Windows servers: 16 chunks of 1 MiB. One with others says which when it is asked for too much.
+        (uint Chunks, uint Chunk, uint Total) limits = (16, MaxChunk, 16 * MaxChunk);
         var size = (await source.GetMetadataAsync(cancellationToken).ConfigureAwait(false)).Length;
         ulong copied = 0;
         while (copied < size)
         {
             // SRV_COPYCHUNK_COPY ([MS-SMB2] 2.2.31.1).
-            var count = (int)Math.Min(MaxChunks, ((size - copied - 1) / MaxChunk) + 1);
+            var part = Math.Min(size - copied, limits.Total);
+            var count = (int)Math.Min(limits.Chunks, ((part - 1) / limits.Chunk) + 1);
             var writer = new WireWriter(ResumeKeySize + 8 + (count * ChunkSize));
             writer.WriteBytes(key.Span);
             writer.WriteUInt32LittleEndian((uint)count);
@@ -792,7 +785,7 @@ public sealed class SmbFile : IAsyncDisposable
             ulong asked = 0;
             for (var i = 0; i < count; i++)
             {
-                var length = (uint)Math.Min(MaxChunk, size - copied - asked);
+                var length = (uint)Math.Min(limits.Chunk, part - asked);
                 writer.WriteUInt64LittleEndian(copied + asked);
                 writer.WriteUInt64LittleEndian(copied + asked);
                 writer.WriteUInt32LittleEndian(length);
@@ -800,9 +793,26 @@ public sealed class SmbFile : IAsyncDisposable
                 asked += length;
             }
 
-            var output = await ControlAsync(
+            var response = await SendControlAsync(
                 ControlCode.SrvCopyChunk, writer.WrittenMemory, ResponseSize, cancellationToken)
                 .ConfigureAwait(false);
+
+            // [MS-SMB2] 3.2.5.14.3: SRV_COPYCHUNK_RESPONSE has the limits then.
+            if (response is
+                { Header.Status: NtStatus.InvalidParameter, Body: IoctlResponse { Output.Length: ResponseSize } refused })
+            {
+                var known = limits;
+                limits = (
+                    Math.Min(known.Chunks, BinaryPrimitives.ReadUInt32LittleEndian(refused.Output.Span)),
+                    Math.Min(known.Chunk, BinaryPrimitives.ReadUInt32LittleEndian(refused.Output.Span[4..])),
+                    Math.Min(known.Total, BinaryPrimitives.ReadUInt32LittleEndian(refused.Output.Span[8..])));
+                if (limits != known && limits is { Chunks: > 0, Chunk: > 0, Total: > 0 })
+                {
+                    continue;
+                }
+            }
+
+            var output = response.Within(ResponseSize, response.Expect<IoctlResponse>(Command.Ioctl).Output);
             if (output.Length < ResponseSize)
             {
                 throw new SmbProtocolException("short copy response");
@@ -818,6 +828,18 @@ public sealed class SmbFile : IAsyncDisposable
             progress?.Report((long)copied);
         }
     }
+
+    private Task<Response> SendControlAsync(
+        ControlCode code, ReadOnlyMemory<byte> input, uint maxOutput, CancellationToken cancellationToken) => SendAsync(
+            id => new IoctlRequest
+            {
+                ControlCode = code,
+                FileId = id,
+                Input = input,
+                MaxOutputResponse = maxOutput,
+                Flags = IoctlFlags.IsFsctl,
+            },
+            cancellationToken);
 
     private static LockFlags LockKind(bool exclusive) =>
         exclusive ? LockFlags.ExclusiveLock : LockFlags.SharedLock;

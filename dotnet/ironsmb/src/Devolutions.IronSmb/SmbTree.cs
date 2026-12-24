@@ -367,7 +367,8 @@ public sealed class SmbTree : IAsyncDisposable
             cancellationToken);
 
     /// <summary>
-    /// Copies a file within the share, on the server: its data does not come and go ([MS-SMB2] 3.2.4.20.2).
+    /// Copies a file within the share, on the server: its data does not come and go ([MS-SMB2] 3.2.4.20.2). A copy that
+    /// fails halfway, or is given up, is deleted.
     /// </summary>
     /// <param name="path">The file.</param>
     /// <param name="newPath">Its copy.</param>
@@ -392,17 +393,29 @@ public sealed class SmbTree : IAsyncDisposable
                 var key = await source.GetResumeKeyAsync(cancellationToken).ConfigureAwait(false);
 
                 // Shared with nobody, which fails when the target is the source under this name or another.
-                return await WithOpenAsync(
-                    newPath,
-                    SmbOpenOptions.Create(
-                        replaceIfExists ? FileMode.Create : FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None),
-                    async target =>
-                    {
-                        await target.CopyFromServerAsync(source, key, progress, cancellationToken)
-                            .ConfigureAwait(false);
-                        return true;
-                    },
-                    cancellationToken).ConfigureAwait(false);
+                var isBegun = false;
+                try
+                {
+                    return await WithOpenAsync(
+                        newPath,
+                        SmbOpenOptions.Create(
+                            replaceIfExists ? FileMode.Create : FileMode.CreateNew,
+                            FileAccess.ReadWrite,
+                            FileShare.None),
+                        async target =>
+                        {
+                            isBegun = true;
+                            await target.CopyFromServerAsync(source, key, progress, cancellationToken)
+                                .ConfigureAwait(false);
+                            return true;
+                        },
+                        cancellationToken).ConfigureAwait(false);
+                }
+                catch when (isBegun)
+                {
+                    await DeletePartAsync(newPath).ConfigureAwait(false);
+                    throw;
+                }
             },
             cancellationToken);
 
@@ -530,6 +543,20 @@ public sealed class SmbTree : IAsyncDisposable
             var result = await action(file).ConfigureAwait(false);
             await file.CloseAsync(cancellationToken).ConfigureAwait(false);
             return result;
+        }
+    }
+
+    /// <summary>Deletes what a copy left, if it can: the caller hears why the copy failed.</summary>
+    private async Task DeletePartAsync(string path)
+    {
+        using var limit = new CancellationTokenSource(SmbSession.DisposeTimeout);
+        try
+        {
+            await DeleteFileAsync(path, limit.Token).ConfigureAwait(false);
+        }
+        catch (Exception e) when (SmbSession.IsConnectionFailure(e) || e is OperationCanceledException)
+        {
+            // It stays.
         }
     }
 
