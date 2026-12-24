@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
 using Devolutions.IronMeta.Core;
@@ -128,6 +130,23 @@ public class ClientTests
         await server.SendAsync(id, Done, new Control(ControlOids.PagedResults, false, [1, 2, 3]));
         await Assert.ThrowsAsync<LdapFormatException>(() => Soon(reading));
         Assert.Null(await paged.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(1)));
+    }
+
+    /// <summary>
+    /// A server that goes without a word, as when it loses power, ends no search that may stay quiet: only TCP finds
+    /// out.
+    /// </summary>
+    [Fact]
+    public async Task ConnectionsProbeASilentServer()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var connected = await new LdapClientOptions { ServerName = "dc.example.com" }.Connector
+            .ConnectAsync("127.0.0.1", port);
+        await using var stream = Assert.IsType<NetworkStream>(connected.Stream);
+        Assert.NotEqual(0, stream.Socket.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive));
+        Assert.Equal(60, stream.Socket.GetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime));
     }
 
     /// <summary>What a search found before an error, such as the size limit, is not lost.</summary>

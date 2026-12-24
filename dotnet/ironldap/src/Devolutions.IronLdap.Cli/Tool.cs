@@ -24,7 +24,7 @@ internal sealed partial class Tool
     public required Func<string, string?> Variable { get; init; }
 
     /// <summary>Opens the connections to the server.</summary>
-    public IStreamConnector Connector { get; init; } = TcpStreamConnector.Instance;
+    public IStreamConnector Connector { get; init; } = LdapTcpConnector.Instance;
 
     /// <summary>Runs a command line; returns the exit code.</summary>
     public async Task<int> RunAsync(IReadOnlyList<string> args, CancellationToken cancellationToken = default)

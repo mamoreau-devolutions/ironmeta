@@ -62,7 +62,7 @@ public sealed record LdapClientOptions
     public int? Port { get; init; }
 
     /// <summary>Opens the connection: directly over TCP by default.</summary>
-    public IStreamConnector Connector { get; init; } = TcpStreamConnector.Instance;
+    public IStreamConnector Connector { get; init; } = LdapTcpConnector.Instance;
 
     public LdapTlsMode Tls { get; init; }
 
