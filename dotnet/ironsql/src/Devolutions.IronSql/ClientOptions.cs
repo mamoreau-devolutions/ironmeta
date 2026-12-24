@@ -35,6 +35,12 @@ public sealed record ClientOptions
     public ISecurityContextFactory SecurityContextFactory { get; init; } = SspiSecurityContextFactory.Instance;
 
     /// <summary>
+    /// Makes the tokens of all Windows logins instead of <see cref="SecurityContextFactory"/>, that of the current user too.
+    /// It gets no channel binding, and finds the KDC itself.
+    /// </summary>
+    public SspiContextProvider? SspiContextProvider { get; init; }
+
+    /// <summary>
     /// The key stores of Always Encrypted, for connections with <c>Column Encryption Setting=Enabled</c>. Without them: the
     /// certificate store of Windows.
     /// </summary>

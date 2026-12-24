@@ -121,6 +121,13 @@ public sealed class SqlConnection : DbConnection, ICloneable
         }
     }
 
+    /// <summary>The same as <see cref="ClientOptions.SspiContextProvider"/> in <see cref="Options"/>, under SqlClient's name.</summary>
+    public SspiContextProvider? SspiContextProvider
+    {
+        get => _options.SspiContextProvider;
+        set => Options = _options with { SspiContextProvider = value };
+    }
+
     public override string Database => CurrentClient?.Database ?? _config.Database ?? "";
 
     public override string DataSource

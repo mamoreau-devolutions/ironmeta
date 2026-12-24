@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Net;
 using System.Net.Security;
 using System.Security.Authentication.ExtendedProtection;
@@ -9,7 +10,8 @@ using Devolutions.IronSql.Connector;
 namespace Devolutions.IronSql;
 
 /// <summary>
-/// The exchange of a Windows login: with <see cref="ClientOptions.SecurityContextFactory"/>, or, for the current user
+/// The exchange of a Windows login: with <see cref="ClientOptions.SecurityContextFactory"/>, with
+/// <see cref="ClientOptions.SspiContextProvider"/>, or, for the current user
 /// outside of Windows, with the operating system through .NET.
 /// </summary>
 internal sealed class WindowsLogin : IDisposable
@@ -17,11 +19,17 @@ internal sealed class WindowsLogin : IDisposable
     private readonly ISecurityContext? _context;
     private readonly X509Certificate2Collection? _authorities;
     private readonly NegotiateAuthentication? _system;
+    private readonly SqlCredentials? _credentials;
+    private readonly SspiContextProvider? _provider;
+    private readonly SspiAuthenticationParameters? _parameters;
 
     private WindowsLogin(ISecurityContext context, X509Certificate2Collection? authorities) =>
         (_context, _authorities) = (context, authorities);
 
     private WindowsLogin(NegotiateAuthentication system) => _system = system;
+
+    private WindowsLogin(SqlCredentials credentials, SspiContextProvider provider, SspiAuthenticationParameters parameters) =>
+        (_credentials, _provider, _parameters) = (credentials, provider, parameters);
 
     /// <summary>
     /// Starts the exchange, trying each service principal name in turn while the KDC does not know them.
@@ -30,19 +38,18 @@ internal sealed class WindowsLogin : IDisposable
     /// <param name="binding">The same for .NET.</param>
     public static async ValueTask<(WindowsLogin Login, byte[] Token)> Start(
         bool async,
-        SspiCredentials credentials,
+        SqlConfig config,
         IReadOnlyList<string> servicePrincipalNames,
         byte[]? certificate,
         ChannelBinding? binding,
         ClientOptions options,
         CancellationToken cancellationToken)
     {
+        var credentials = ((SqlCredentials.Integrated)config.Credentials).Options;
         for (var i = 0; ; i++)
         {
             var name = servicePrincipalNames[i];
-            var login = CurrentUser.Run(
-                new SqlCredentials.Integrated(credentials),
-                () => Create(credentials, name, certificate, binding, options));
+            var login = CurrentUser.Run(config.Credentials, () => Create(config, name, certificate, binding, options));
             try
             {
                 return (login, await login.Step(async, [], cancellationToken).ConfigureAwait(false));
@@ -69,6 +76,24 @@ internal sealed class WindowsLogin : IDisposable
             return (async ? await step.ConfigureAwait(false) : step.AsTask().GetAwaiter().GetResult()).Token.ToArray();
         }
 
+        if (_provider is not null)
+        {
+            var writer = new ArrayBufferWriter<byte>();
+            bool found;
+            try
+            {
+                found = CurrentUser.Run(_credentials!, () => _provider.Generate(token, writer, _parameters!));
+            }
+            catch (Exception e) when (e is not SecurityContextException)
+            {
+                throw new SecurityContextException(SecurityError.LogonDenied, e.Message, innerException: e);
+            }
+
+            return found
+                ? writer.WrittenSpan.ToArray()
+                : throw new SecurityContextException(SecurityError.UnknownTarget, "the application has no context for the server");
+        }
+
         var answer = _system!.GetOutgoingBlob(token, out var status);
         return status is NegotiateAuthenticationStatusCode.Completed or NegotiateAuthenticationStatusCode.ContinueNeeded
             ? answer ?? []
@@ -87,12 +112,13 @@ internal sealed class WindowsLogin : IDisposable
     }
 
     private static WindowsLogin Create(
-        SspiCredentials credentials,
+        SqlConfig config,
         string servicePrincipalName,
         byte[]? certificate,
         ChannelBinding? binding,
         ClientOptions options)
     {
+        var credentials = ((SqlCredentials.Integrated)config.Credentials).Options;
         var current = credentials.UseCurrentUser;
         if (current && (credentials.UserName.Length != 0 || credentials.Password.Length != 0))
         {
@@ -103,6 +129,23 @@ internal sealed class WindowsLogin : IDisposable
         {
             throw new InvalidOperationException(
                 $"a Windows login needs a user name, or {nameof(SspiCredentials.UseCurrentUser)} for the current user");
+        }
+
+        if (options.SspiContextProvider is { } provider)
+        {
+            if (credentials.KdcUrl is not null)
+            {
+                throw new NotSupportedException("an SspiContextProvider finds the KDC itself: do not give its URL");
+            }
+
+            return new WindowsLogin(config.Credentials, provider, new SspiAuthenticationParameters(config.Host, servicePrincipalName)
+            {
+                UserId = current ? null
+                    : string.IsNullOrEmpty(credentials.Domain) ? credentials.UserName
+                    : $@"{credentials.Domain}\{credentials.UserName}",
+                Password = current ? null : credentials.Password,
+                DatabaseName = config.Database,
+            });
         }
 
         if (current && credentials.Backend == SecurityBackend.Portable)

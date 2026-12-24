@@ -80,6 +80,9 @@ An `IStreamConnector` can give the account and the KDC of one connection. They w
 whether of a Windows or a SQL Server login. When the security package fails, the `SqlException` has its status in
 `SecurityStatus`, and the `SecurityContextException`, with the kind of error, as its `InnerException`.
 
+A provider written for `SqlConnection.SspiContextProvider` of SqlClient needs no change but its `using`: the classes and the
+property have the same names here.
+
 ### Named pipes
 
 An instance of this computer given without a port is reached through its named pipe first, then TCP. SQL Server always has

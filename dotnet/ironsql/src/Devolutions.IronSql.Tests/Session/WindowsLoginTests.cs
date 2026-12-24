@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Net;
@@ -72,6 +73,53 @@ public sealed class WindowsLoginTests
             Assert.False(error.IsConnectionError);
             Assert.StartsWith("Failed to generate SSPI context: it does not work", error.Message);
             Assert.DoesNotContain("Secr3t", error.ToString());
+        }
+    }
+
+    /// <summary>
+    /// A provider of the application gets the same parameters at each step of a login, a new name when it does not know one,
+    /// and its errors are those of the login.
+    /// </summary>
+    [Fact]
+    public async Task A_provider_makes_the_tokens()
+    {
+        await using var server = Start();
+        var port = server.DataSource.Split(',')[1];
+        await using var memory = new MemoryListener(server.ServeAsync);
+        var config = SqlConfig.FromConnectionString(
+            $@"Server=localhost\instance,{port};Database=db;TrustServerCertificate=True;Domain=D;User ID=alice;Password=Secr3t;Integrated Security=SSPI");
+        foreach (var async in new[] { true, false })
+        {
+            var asked = new List<SspiAuthenticationParameters>();
+            var options = new ClientOptions
+            {
+                StreamConnector = memory,
+                SspiContextProvider = new Provider((token, parameters) =>
+                {
+                    Assert.Empty(token);
+                    asked.Add(parameters);
+                    return asked.Count == 1 ? null : throw new InvalidDataException("no such user");
+                }),
+            };
+            var error = await Assert.ThrowsAsync<SqlException>(() => Client.Connect(async, config, options, default).AsTask());
+            Assert.Equal("Failed to generate SSPI context: no such user", error.Message);
+            Assert.IsType<InvalidDataException>(error.GetBaseException());
+            Assert.Equal([port, "instance"], asked.Select(parameters => parameters.Resource.Split(':')[1]));
+            Assert.All(asked, parameters => Assert.Equal(
+                ("localhost", @"D\alice", "Secr3t", "db"),
+                (parameters.ServerName, parameters.UserId, parameters.Password, parameters.DatabaseName)));
+
+            asked.Clear();
+            var current = config with { Credentials = new SqlCredentials.Integrated(CurrentUser) };
+            await Assert.ThrowsAsync<SqlException>(() => Client.Connect(async, current, options, default).AsTask());
+            Assert.All(asked, parameters => Assert.Equal((null, null), (parameters.UserId, parameters.Password)));
+
+            // The provider would not know that it was given.
+            var kdc = config with
+            {
+                Credentials = new SqlCredentials.Integrated(new() { UserName = "alice", KdcUrl = "https://gateway.example.com/KdcProxy" }),
+            };
+            await Assert.ThrowsAsync<NotSupportedException>(() => Client.Connect(async, kdc, options, default).AsTask());
         }
     }
 
@@ -564,6 +612,18 @@ public sealed class WindowsLoginTests
         public ISecurityContext CreateClient(ClientSecurityOptions options) => create(options);
 
         public ISecurityContext CreateServer(ServerSecurityOptions options) => throw new NotSupportedException();
+    }
+
+    /// <summary>A provider that tells its next token, or null when it does not know the server.</summary>
+    private sealed class Provider(Func<byte[], SspiAuthenticationParameters, byte[]?> next) : SspiContextProvider
+    {
+        protected override bool GenerateContext(
+            ReadOnlySpan<byte> incomingBlob, IBufferWriter<byte> outgoingBlobWriter, SspiAuthenticationParameters authParams)
+        {
+            var token = next(incomingBlob.ToArray(), authParams);
+            outgoingBlobWriter.Write(token);
+            return token is not null;
+        }
     }
 
     /// <summary>A security context that has one token to send.</summary>

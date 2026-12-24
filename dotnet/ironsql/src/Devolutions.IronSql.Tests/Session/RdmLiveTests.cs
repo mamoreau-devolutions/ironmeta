@@ -1,5 +1,9 @@
+using System.Buffers;
 using System.Data;
 using System.Data.Common;
+using System.Net;
+using System.Runtime.CompilerServices;
+using Devolutions.IronMeta.Security;
 using Xunit;
 
 namespace Devolutions.IronSql.Tests.Session;
@@ -237,6 +241,18 @@ public sealed class RdmLiveTests
         Assert.Contains(instances, found => name.Equals(found.ServerName, StringComparison.OrdinalIgnoreCase));
     }
 
+    /// <summary>As written for SqlClient: a context for the parameters of each login, on top of sspi-rs.</summary>
+    [SkippableFact]
+    public void Logs_in_with_a_provider_written_for_SqlClient()
+    {
+        var text = Open("Pooling=False;Persist Security Info=True").ConnectionString;
+        var provider = new ContextProvider();
+        using var connection = new SqlConnection(text) { SspiContextProvider = provider };
+        connection.Open();
+        Assert.Equal("NTLM", Command(connection, "SELECT auth_scheme FROM sys.dm_exec_connections WHERE session_id = @@SPID").ExecuteScalar());
+        Assert.Equal(2, provider.Steps);
+    }
+
     [SkippableFact]
     public void Clears_a_pool()
     {
@@ -311,4 +327,28 @@ public sealed class RdmLiveTests
 
     private static SqlCommand Command(SqlConnection connection, string sql, SqlTransaction? transaction = null) =>
         new(sql, connection, transaction);
+
+    private sealed class ContextProvider : SspiContextProvider
+    {
+        private readonly ConditionalWeakTable<SspiAuthenticationParameters, ISecurityContext> _contexts = [];
+
+        public int Steps { get; private set; }
+
+        protected override bool GenerateContext(
+            ReadOnlySpan<byte> incomingBlob, IBufferWriter<byte> outgoingBlobWriter, SspiAuthenticationParameters authParams)
+        {
+            var context = _contexts.GetValue(authParams, parameters => SspiSecurityContextFactory.Instance.CreateClient(new()
+            {
+                Package = SecurityPackage.Ntlm,
+                Credential = new NetworkCredential(parameters.UserId, parameters.Password),
+                TargetName = parameters.Resource,
+                Sign = false,
+                Encrypt = false,
+            }));
+            var step = context.StepAsync(incomingBlob.ToArray()).AsTask().GetAwaiter().GetResult();
+            outgoingBlobWriter.Write(step.Token.Span);
+            Steps++;
+            return true;
+        }
+    }
 }

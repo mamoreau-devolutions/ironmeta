@@ -683,7 +683,7 @@ internal static class Establish
 
             (_windows, var token) = await WindowsLogin.Start(
                 async,
-                credentials,
+                config,
                 connector.ServicePrincipalNames,
                 bound ? _certificate : null,
                 _binding,
