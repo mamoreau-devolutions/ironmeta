@@ -69,6 +69,22 @@ public class TerminateEndTests
     }
 
     /// <summary>
+    /// A server that accepts the connection and never answers: the client learns it once the connect timeout is over.
+    /// </summary>
+    [Fact]
+    public async Task Gives_up_on_a_server_that_does_not_answer()
+    {
+        await using var mute = new Listener((_, stop) => Task.Delay(Timeout.Infinite, stop));
+        await using var proxy = Terminate(new SqlProxyOptions
+        {
+            Upstream = UpstreamConfig(mute.Address) with { ConnectTimeout = TimeSpan.FromMilliseconds(300) },
+        });
+        await Assert.ThrowsAsync<SqlException>(
+            () => Client.ConnectAsync(ClientConfig(proxy.Address, EncryptionMode.On), TrustAnyCertificate).WaitAsync(Limit));
+        Assert.True(await EndsAsync(proxy.Connections.Single()));
+    }
+
+    /// <summary>
     /// A client that sends nothing, part of PRELOGIN, no TLS after it or part of a ClientHello does not keep its connection.
     /// </summary>
     [Fact]

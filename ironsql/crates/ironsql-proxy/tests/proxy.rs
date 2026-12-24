@@ -1933,6 +1933,34 @@ async fn terminate_notices_a_client_that_leaves_during_the_upstream_login() {
     }
 }
 
+/// A server that accepts the connection and never answers: the client learns it once the connect timeout is over.
+#[tokio::test]
+async fn terminate_gives_up_on_a_server_that_does_not_answer() {
+    use std::time::Duration;
+
+    let mut mute = MemoryListener::bind();
+    let address = format!("127.0.0.1,{}", mute.address().port());
+    let mut upstream = client_config(&address, EncryptionMode::On, SERVER_USER, SERVER_PASSWORD);
+    upstream.connect_timeout = Duration::from_millis(300);
+    let config = TerminateConfig::new(upstream).with_tls(tls());
+    let mut listener = MemoryListener::bind();
+    let proxy = format!("127.0.0.1,{}", listener.address().port());
+    let served = tokio::spawn(async move {
+        let client = listener.accept().await;
+        terminate(client, &config, proxy_authenticator, ForwardAll)
+            .await
+            .is_ok()
+    });
+
+    let login = client_config(&proxy, EncryptionMode::On, PROXY_USER, PROXY_PASSWORD);
+    let client = tokio::spawn(connect(login));
+    let _silent = mute.accept().await;
+    let ended = tokio::time::timeout(Duration::from_secs(10), async { (client.await, served.await) });
+    let (client, served) = ended.await.expect("the proxy waits for the server");
+    assert!(client.unwrap().is_err());
+    assert!(served.unwrap());
+}
+
 /// A client that stops halfway through its login does not hold a connection forever; the time the server takes is not
 /// held against it.
 #[tokio::test]
