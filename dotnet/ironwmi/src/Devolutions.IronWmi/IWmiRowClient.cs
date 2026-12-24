@@ -50,3 +50,10 @@ public interface IWmiRowClient
     /// </summary>
     IAsyncEnumerable<WmiRow> WatchRowsAsync(string wql, CancellationToken cancellationToken = default);
 }
+
+/// <summary>A client that also tells when the server answers a subscription without events.</summary>
+internal interface IWmiEventBatches
+{
+    /// <summary>The events of each answer: none in the first one, which is that the subscription is there.</summary>
+    IAsyncEnumerable<IReadOnlyList<WmiRow>> WatchBatchesAsync(string wql, CancellationToken cancellationToken);
+}

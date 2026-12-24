@@ -10,6 +10,7 @@
     <Project Path="src/Devolutions.IronWmi.WsCim/Devolutions.IronWmi.WsCim.csproj" />
     <Project Path="src/Devolutions.IronWmi.WinRm/Devolutions.IronWmi.WinRm.csproj" />
     <Project Path="src/Devolutions.IronWmi/Devolutions.IronWmi.csproj" />
+    <Project Path="src/Devolutions.IronWmi.Events/Devolutions.IronWmi.Events.csproj" />
     <Project Path="src/Devolutions.IronWmi.WinRm.Server/Devolutions.IronWmi.WinRm.Server.csproj" />
     <Project Path="src/Devolutions.IronWmi.Server/Devolutions.IronWmi.Server.csproj" />
     <Project Path="src/Devolutions.IronWmi.Proxy/Devolutions.IronWmi.Proxy.csproj" />

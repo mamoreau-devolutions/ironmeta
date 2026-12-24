@@ -11,6 +11,7 @@ It is a peer of the Rust code: [PORTING.md](../PORTING.md) has the rules.
 | `ironwmi-pdu`, `ironwmi-connector`, `ironwmi-tokio` (DCOM) | `Devolutions.IronWmi.Pdu`, `.Connector`, `Devolutions.IronWmi` | done, except sinks that the client hosts |
 | `ironwmi-server` | `Devolutions.IronWmi.WinRm.Server` (any service), `Devolutions.IronWmi.Server` (WMI) | done, except CredSSP and calls to sinks |
 | `ironwmi-proxy` | `Devolutions.IronWmi.Proxy` | done |
+| `ironwmi-events` | `Devolutions.IronWmi.Events`: subscriptions to event logs and WMI events that go on after a break | done |
 | `ironwmi-sqlserver` | `Devolutions.IronWmi.SqlServer`: the configuration of SQL Server | done |
 | `ironwmi-cli` | `Devolutions.IronWmi.Cli` (`ironwmi`) | done |
 | `ironwmi-web` | none: the client takes any `Stream` | |
@@ -34,6 +35,35 @@ It is a peer of the Rust code: [PORTING.md](../PORTING.md) has the rules.
   message, so that PowerShell remoting can use them too: `WinRmTransport.SendAsync` takes an envelope and returns one.
   What is about WMI is in `Devolutions.IronWmi.WsCim` and above. `Devolutions.IronWmi.WinRm.Server` is its counterpart:
   it authenticates the clients and gives each envelope to an `IWinRmService`. The proxy is one.
+
+## Events that must not be missed
+
+`WatchRowsAsync` ends with its connection. For a program that runs for months, `Devolutions.IronWmi.Events` connects again by
+itself, with growing waits; a refused login ends it at the first time.
+
+```csharp
+var subscription = new EventLogSubscription(
+    token => RpcConnection.ConnectAsync(server, WindowsEventService.Interface, options, token),
+    new EventLogSource("System", "*[System[Level=2]]"),
+    stored is null ? EventLogStart.Now : EventLogStart.After(EventBookmark.Parse(stored)));
+await foreach (var item in subscription.ReadAllAsync(cancellationToken))
+{
+    switch (item)
+    {
+        case EventLogItem.Event(var value, var bookmark):
+            Handle(value);
+            Store(bookmark.ToString());
+            break;
+        case EventLogItem.Lost lost:
+            Warn($"events of {lost.Channel} are missing from {lost.First} on: {lost.Reason}");
+            break;
+    }
+}
+```
+
+`WmiEventSubscription` does the same for a WQL event query, over WinRM or DCOM. WMI keeps nothing for a client that is away, so
+its `Lost` says for how long there was no subscription. What both promise is in the
+[README of the Rust crate](../../ironwmi/crates/ironwmi-events/README.md).
 
 ## Use
 
@@ -276,7 +306,7 @@ Some tests need more, and are skipped without it:
   `IRONWMI_TEST_RUST_SERVER` set to the program, `target/debug/examples/wmi_test_server`; `cargo build -p ironwmi-cli`,
   and `IRONWMI_TEST_RUST_CLI` set to `target/debug/ironwmi`.
 - Live: `IRONWMI_TEST_SERVER` (the full name of a Windows host, for DCOM), `IRONWMI_WINRM_SERVER`,
-  `IRONWMI_WINRM_HTTPS_SERVER`, `IRONWMI_WINRM_CREDSSP` (a server that allows CredSSP), `IRONWMI_TEST_DFS=1` (when the first has DFS, which is only read), `IRONWMI_TEST_USER` (`DOMAIN\user`), `IRONWMI_TEST_PASSWORD`, `IRONWMI_TEST_KDC`
+  `IRONWMI_WINRM_HTTPS_SERVER`, `IRONWMI_WINRM_CREDSSP` (a server that allows CredSSP), `IRONWMI_TEST_DFS=1` (when the first has DFS, which is only read), `IRONWMI_TEST_EVENTS=1` (when the firewall of the first lets the event log service in; writes a few events of its own), `IRONWMI_TEST_USER` (`DOMAIN\user`), `IRONWMI_TEST_PASSWORD`, `IRONWMI_TEST_KDC`
   (`tcp://dc.example.com:88`, or the URL of a KDC proxy). `IRONWMI_SQLSERVER_TEST_HOST` is a server with SQL Server, which the tests of what dbatools uses also read if
   `IRONWMI_SQLSERVER_TEST_DCOM` says that its firewall lets DCOM in; with `IRONWMI_SQLSERVER_TEST_WRITE=1`, one creates an alias there
   and deletes it. On `IRONWMI_SERVICE_TEST_HOST`, one starts and stops the service `RpcLocator`, which does nothing. `IRONWMI_TEST_WINDOWS_CLIENT=1` also runs the CIM cmdlets of

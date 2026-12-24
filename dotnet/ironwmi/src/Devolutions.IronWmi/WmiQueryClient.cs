@@ -288,7 +288,7 @@ public sealed class WmiQueryClient : IAsyncDisposable
         return new Rows(this, ns);
     }
 
-    private sealed class Rows(WmiQueryClient client, string ns) : IWmiRowClient
+    private sealed class Rows(WmiQueryClient client, string ns) : IWmiRowClient, IWmiEventBatches
     {
         public IAsyncEnumerable<WmiRow> QueryRowsAsync(string wql, CancellationToken cancellationToken) =>
             client.QueryAsync(wql, ns, cancellationToken);
@@ -333,6 +333,17 @@ public sealed class WmiQueryClient : IAsyncDisposable
             await foreach (var row in rows.ConfigureAwait(false))
             {
                 yield return row;
+            }
+        }
+
+        public async IAsyncEnumerable<IReadOnlyList<WmiRow>> WatchBatchesAsync(
+            string wql, [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            var (winRm, dcom) = await client.ClientAsync(ns, cancellationToken).ConfigureAwait(false);
+            IWmiEventBatches batches = winRm is null ? dcom! : winRm;
+            await foreach (var batch in batches.WatchBatchesAsync(wql, cancellationToken).ConfigureAwait(false))
+            {
+                yield return batch;
             }
         }
 

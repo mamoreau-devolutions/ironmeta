@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>Subscriptions to the event logs and the WMI events of a Windows server that go on after a break.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\ironmsrpc\src\Devolutions.IronMsrpc.Interfaces\Devolutions.IronMsrpc.Interfaces.csproj" />
+    <ProjectReference Include="..\Devolutions.IronWmi\Devolutions.IronWmi.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronWmi.Tests" />
+  </ItemGroup>
+
+</Project>

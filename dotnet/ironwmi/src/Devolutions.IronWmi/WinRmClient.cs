@@ -19,7 +19,7 @@ namespace Devolutions.IronWmi;
 /// A SOAP fault is a <see cref="WsManFaultException"/>. The other failures are those of
 /// <see cref="WinRmTransport.SendAsync"/>.
 /// </remarks>
-public sealed partial class WinRmClient : IWmiRowClient, IAsyncDisposable, IDisposable
+public sealed partial class WinRmClient : IWmiRowClient, IWmiEventBatches, IAsyncDisposable, IDisposable
 {
     /// <summary>What a request waits for on top of the operation timeout that the server applies.</summary>
     private static readonly TimeSpan TimeoutMargin = TimeSpan.FromSeconds(30);
@@ -582,6 +582,10 @@ public sealed partial class WinRmClient : IWmiRowClient, IAsyncDisposable, IDisp
     public IAsyncEnumerable<WmiRow> WatchRowsAsync(string wql, CancellationToken cancellationToken = default) =>
         WatchRowsAsync(wql, null, cancellationToken);
 
+    IAsyncEnumerable<IReadOnlyList<WmiRow>> IWmiEventBatches.WatchBatchesAsync(
+        string wql, CancellationToken cancellationToken) =>
+        WatchBatchesAsync(wql, null, cancellationToken);
+
     /// <summary>
     /// The same with subscriptions that end after <paramref name="lifetime"/>. WinRM does not renew them: at half of its time,
     /// another one takes the place of each.
@@ -589,11 +593,24 @@ public sealed partial class WinRmClient : IWmiRowClient, IAsyncDisposable, IDisp
     internal async IAsyncEnumerable<WmiRow> WatchRowsAsync(
         string wql, TimeSpan? lifetime, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
+        await foreach (var batch in WatchBatchesAsync(wql, lifetime, cancellationToken).ConfigureAwait(false))
+        {
+            foreach (var row in batch)
+            {
+                yield return row;
+            }
+        }
+    }
+
+    private async IAsyncEnumerable<IReadOnlyList<WmiRow>> WatchBatchesAsync(
+        string wql, TimeSpan? lifetime, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
         // Also shorter than what most devices on the way allow without traffic.
         var wait = TimeSpan.FromSeconds(Math.Min(20, OperationTimeout.TotalSeconds / 2));
         var subscription = await SubscribeAsync(wql, lifetime, cancellationToken).ConfigureAwait(false);
         try
         {
+            yield return [];
             var start = Stopwatch.GetTimestamp();
             while (true)
             {
@@ -616,14 +633,17 @@ public sealed partial class WinRmClient : IWmiRowClient, IAsyncDisposable, IDisp
                     events = await subscription.NextAsync(slice, cancellationToken: cancellationToken).ConfigureAwait(false);
                 }
 
+                var rows = new List<WmiRow>(events.Count);
                 foreach (var instance in events)
                 {
                     var schema = instance.ClassName is { } name
                         ? await KnownClassAsync(name, cancellationToken).ConfigureAwait(false)
                         : null;
-                    yield return await RowOfAsync(schema ?? Untyped(instance), instance, null, null, cancellationToken)
-                        .ConfigureAwait(false);
+                    rows.Add(await RowOfAsync(schema ?? Untyped(instance), instance, null, null, cancellationToken)
+                        .ConfigureAwait(false));
                 }
+
+                yield return rows;
             }
         }
         finally

@@ -28,7 +28,7 @@ public enum PutMode
 /// <see cref="IOException"/> when the call does not go through or the connection is lost; and a
 /// <see cref="WireFormatException"/> when the server's answer is malformed.
 /// </remarks>
-public sealed partial class WmiClient : IWmiRowClient, IAsyncDisposable, IDisposable
+public sealed partial class WmiClient : IWmiRowClient, IWmiEventBatches, IAsyncDisposable, IDisposable
 {
     private readonly WmiConnection _connection;
     private readonly ComObject _services;
@@ -515,6 +515,19 @@ public sealed partial class WmiClient : IWmiRowClient, IAsyncDisposable, IDispos
         await foreach (var instance in subscription.ReadAllAsync(cancellationToken).ConfigureAwait(false))
         {
             yield return WmiRow.Portable(instance, Home);
+        }
+    }
+
+    async IAsyncEnumerable<IReadOnlyList<WmiRow>> IWmiEventBatches.WatchBatchesAsync(
+        string wql, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        await using var subscription = await SubscribeAsync(wql, cancellationToken).ConfigureAwait(false);
+        yield return [];
+        while (!subscription.IsEnded)
+        {
+            var instances = await subscription.NextAsync(TimeSpan.FromSeconds(20), cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+            yield return [.. instances.Select(instance => WmiRow.Portable(instance, Home))];
         }
     }
 

@@ -21,6 +21,7 @@
     <ProjectReference Include="..\Devolutions.IronWmi.WsMan\Devolutions.IronWmi.WsMan.csproj" />
     <ProjectReference Include="..\Devolutions.IronWmi.WsCim\Devolutions.IronWmi.WsCim.csproj" />
     <ProjectReference Include="..\Devolutions.IronWmi\Devolutions.IronWmi.csproj" />
+    <ProjectReference Include="..\Devolutions.IronWmi.Events\Devolutions.IronWmi.Events.csproj" />
     <ProjectReference Include="..\Devolutions.IronWmi.WinRm\Devolutions.IronWmi.WinRm.csproj" />
     <ProjectReference Include="..\Devolutions.IronWmi.WinRm.Server\Devolutions.IronWmi.WinRm.Server.csproj" />
     <ProjectReference Include="..\Devolutions.IronWmi.Server\Devolutions.IronWmi.Server.csproj" />
