@@ -9,6 +9,7 @@ use it.
 | `Devolutions.IronPosh.Psrp` | messages, CLIXML values, fragmentation, session keys and the out-of-process framing, without I/O |
 | `Devolutions.IronPosh` | the client: runspace pools, pipelines, host calls; PowerShell on this computer or behind any stream |
 | `Devolutions.IronPosh.WinRm` | its transport for WinRM, over the WinRM packages of [ironwmi](../ironwmi/README.md) |
+| `Devolutions.IronPosh.Ssh` | its transport for SSH, over the client of [ironssh](../ironssh/README.md) |
 | `Devolutions.IronPosh.Server` | the server side: WinRM shells in front of any session, and a session whose commands are written in .NET |
 | `Devolutions.IronPosh.Proxy` | for proxies: checks what a client runs before the server gets it |
 | `Devolutions.IronPosh.Automation` | runspaces of PowerShell itself over these transports; .NET 10 only |
@@ -51,6 +52,20 @@ var transport = new WinRmShellTransport(new()
 });
 await using var pool = await RunspacePool.OpenAsync(transport);
 ```
+
+Over SSH, PowerShell is a subsystem of the server, or a command (`SshShellOptions.Command`):
+
+```csharp
+var options = new SshClientOptions(
+    new ClientCredentials("user") { PrivateKeys = [key] }, new HostKeyPolicy.Ask(knownHosts, "server.example.com", 22))
+{
+    HostKeyCallback = (question, token) => AskTheUserAsync(question, token),
+};
+await using var pool = await RunspacePool.OpenAsync(new SshShellTransport("server.example.com", 22, options));
+```
+
+It also takes an `SshClient` that is connected already, which may have several sessions and goes on after them. A login or a
+host key that is refused is a `RunspacePoolException` with the `SshException` in it.
 
 - WinRM needs a request that waits for each stream of output. `MaxConnections` is 1 by default, for tunnels that allow a
   single connection: everything works, but sending may wait for up to a second. Otherwise allow two more than the number of
@@ -206,7 +221,8 @@ where there is none. The package for PowerShell itself has a test project of its
 | Variable | Value |
 | --- | --- |
 | `IRONPOSH_TEST_SERVER`, `IRONPOSH_TEST_HTTPS_SERVER` | full names of servers with WinRM over HTTP and HTTPS |
-| `IRONPOSH_TEST_SSH_SERVER` | a server with OpenSSH, passwords, and PowerShell 7 as its `powershell` subsystem; needs the `ssh` program here |
+| `IRONPOSH_TEST_SSH_SERVER` | a server with OpenSSH, passwords, and PowerShell 7 as its `powershell` subsystem; some tests need the `ssh` program here |
+| `IRONPOSH_TEST_SSH_KEY`, `IRONPOSH_TEST_SSH_COMMAND` | optional: the file of a private key that this server takes, and the command that starts PowerShell there |
 | `IRONPOSH_TEST_USER`, `IRONPOSH_TEST_PASSWORD` | an administrator, as `DOMAIN\user` |
 | `IRONPOSH_TEST_KDC` | the KDC, `tcp://dc.example.com:88`, or a KDC proxy |
 | `IRONPOSH_TEST_KDC_CA` | optional: the file of a certificate to trust for the KDC proxy |

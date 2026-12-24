@@ -26,6 +26,8 @@
     <ProjectReference Include="..\Devolutions.IronPosh.Cli\Devolutions.IronPosh.Cli.csproj" />
     <ProjectReference Include="..\Devolutions.IronPosh.Proxy\Devolutions.IronPosh.Proxy.csproj" />
     <ProjectReference Include="..\Devolutions.IronPosh.Server\Devolutions.IronPosh.Server.csproj" />
+    <ProjectReference Include="..\..\..\ironssh\src\Devolutions.IronSsh.Server\Devolutions.IronSsh.Server.csproj" />
+    <ProjectReference Include="..\Devolutions.IronPosh.Ssh\Devolutions.IronPosh.Ssh.csproj" />
     <ProjectReference Include="..\Devolutions.IronPosh.WinRm\Devolutions.IronPosh.WinRm.csproj" />
   </ItemGroup>
 

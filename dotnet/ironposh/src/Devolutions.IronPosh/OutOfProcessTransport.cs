@@ -18,9 +18,11 @@ namespace Devolutions.IronPosh;
 /// </remarks>
 public class OutOfProcessTransport : IPsrpTransport
 {
-    private readonly Stream _input;
-    private readonly Stream _output;
+    private Stream _input = Stream.Null;
+    private Stream _output = Stream.Null;
+    private readonly bool _isConnected;
     private readonly bool _leaveOpen;
+    private readonly object _stateLock = new();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly CancellationTokenSource _disposing = new();
     private readonly ConcurrentDictionary<(OutOfProcessPacketKind Kind, Guid Id), TaskCompletionSource> _acks = new();
@@ -34,10 +36,12 @@ public class OutOfProcessTransport : IPsrpTransport
     /// <summary>Bounded: PowerShell waits when nobody takes its output.</summary>
     private readonly Channel<PsrpBlock> _received = Channel.CreateBounded<PsrpBlock>(new BoundedChannelOptions(256) { SingleWriter = true });
 
+    /// <summary>Completes when <see cref="ConnectAsync"/> has ended, whatever came of it.</summary>
+    private Task _connecting = Task.CompletedTask;
     private Task _reading = Task.CompletedTask;
     private Exception? _failure;
     private bool _isClosing;
-    private int _isDisposed;
+    private bool _isDisposed;
 
     /// <param name="stream">Carries both directions.</param>
     /// <param name="leaveOpen">Whether the stream stays open when this is disposed of.</param>
@@ -55,7 +59,13 @@ public class OutOfProcessTransport : IPsrpTransport
         ArgumentNullException.ThrowIfNull(output);
         _input = input;
         _output = output;
+        _isConnected = true;
         _leaveOpen = leaveOpen;
+    }
+
+    /// <summary>For classes that connect when the session is opened: they override <see cref="ConnectAsync"/>.</summary>
+    protected OutOfProcessTransport()
+    {
     }
 
     public int MaxFragmentSize => OutOfProcessPacket.MaxFragmentSize;
@@ -63,11 +73,40 @@ public class OutOfProcessTransport : IPsrpTransport
     /// <summary>Not used: the server sends without being asked.</summary>
     public bool ExpectsSessionData { get; set; }
 
-    public Task OpenAsync(Guid poolId, ReadOnlyMemory<byte> block, CancellationToken cancellationToken)
+    public async Task OpenAsync(Guid poolId, ReadOnlyMemory<byte> block, CancellationToken cancellationToken)
     {
-        _reading = ReadAsync();
-        return SendAsync(Guid.Empty, PsrpStream.Default, block, cancellationToken);
+        var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_stateLock)
+        {
+            ObjectDisposedException.ThrowIf(_isDisposed, this);
+            _connecting = ended.Task;
+        }
+
+        try
+        {
+            if (!_isConnected)
+            {
+                using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposing.Token);
+                (_input, _output) = await ConnectAsync(limit.Token).ConfigureAwait(false);
+            }
+
+            _reading = ReadAsync();
+        }
+        finally
+        {
+            ended.SetResult();
+        }
+
+        await SendAsync(Guid.Empty, PsrpStream.Default, block, cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// Connects to PowerShell, and gives the streams to read from it and to write to it. <see cref="DisposeCoreAsync"/>, which is
+    /// called after it has ended, releases what it made, also when it failed.
+    /// </summary>
+    /// <param name="cancellationToken">Gives up, also when this is disposed of meanwhile: it must then end soon.</param>
+    protected virtual Task<(Stream Input, Stream Output)> ConnectAsync(CancellationToken cancellationToken) =>
+        throw new NotSupportedException("the transport has no streams");
 
     public async Task SendAsync(
         Guid pipelineId, PsrpStream stream, ReadOnlyMemory<byte> block, CancellationToken cancellationToken)
@@ -329,12 +368,20 @@ public class OutOfProcessTransport : IPsrpTransport
 
     public async ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _isDisposed, 1) != 0)
+        Task connecting;
+        lock (_stateLock)
         {
-            return;
+            if (_isDisposed)
+            {
+                return;
+            }
+
+            _isDisposed = true;
+            connecting = _connecting;
         }
 
         await _disposing.CancelAsync().ConfigureAwait(false);
+        await connecting.ConfigureAwait(false);
         await DisposeCoreAsync().ConfigureAwait(false);
         await _reading.ConfigureAwait(false);
         GC.SuppressFinalize(this);

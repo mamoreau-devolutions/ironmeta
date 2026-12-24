@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>PowerShell remoting over SSH: the transport of Devolutions.IronPosh for the client of Devolutions.IronSsh.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\ironssh\src\Devolutions.IronSsh\Devolutions.IronSsh.csproj" />
+    <ProjectReference Include="..\Devolutions.IronPosh\Devolutions.IronPosh.csproj" />
+  </ItemGroup>
+
+</Project>

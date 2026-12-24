@@ -5,6 +5,7 @@
   <Project Path="src/Devolutions.IronPosh.Cli/Devolutions.IronPosh.Cli.csproj" />
   <Project Path="src/Devolutions.IronPosh.Proxy/Devolutions.IronPosh.Proxy.csproj" />
   <Project Path="src/Devolutions.IronPosh.Server/Devolutions.IronPosh.Server.csproj" />
+  <Project Path="src/Devolutions.IronPosh.Ssh/Devolutions.IronPosh.Ssh.csproj" />
   <Project Path="src/Devolutions.IronPosh.WinRm/Devolutions.IronPosh.WinRm.csproj" />
   <Project Path="src/Devolutions.IronPosh.Automation.Tests/Devolutions.IronPosh.Automation.Tests.csproj" />
   <Project Path="src/Devolutions.IronPosh.Tests/Devolutions.IronPosh.Tests.csproj" />
