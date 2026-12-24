@@ -155,6 +155,7 @@ public class ViewerPolicyTests
         (FileResourceManager.Namespace, "MSFT_FSRMFileScreen", "Reset", "", false),
         (FileResourceManager.Namespace, "MSFT_FSRMStorageReport", "Start", "", false),
         (FileResourceManager.Namespace, "MSFT_FSRMStorageReport", "Stop", "", false),
+        (FileResourceManager.Namespace, "MSFT_FSRMSettings", "SendTestEmail", "", false),
         (Cimv2, "Win32_OperatingSystem", "Reboot", "", false),
         (Cimv2, "StdRegProv", "EnumKey", @"SYSTEM\CurrentControlSet\Services\W32Time", true),
         (Cimv2, "StdRegProv", "GetMultiStringValue", @"SYSTEM\CurrentControlSet\Control\Session Manager", true),

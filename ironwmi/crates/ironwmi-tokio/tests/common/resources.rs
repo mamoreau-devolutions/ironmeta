@@ -6,9 +6,10 @@ use ironwmi_server::Repository;
 use ironwmi_server::wsman::{Instance, Value};
 use ironwmi_tokio::wmio::CimValue;
 use ironwmi_tokio::{
-    CommandAccount, Derived, EventLevel, FileGroupSettings, FileScreenExceptionSettings, FileScreenSettings,
-    FileScreenTemplateSettings, Notification, NotificationAction, QuotaSettings, QuotaTemplateSettings, QuotaThreshold,
-    ReportFormat, ReportKind, ReportSchedule, ReportState, StorageReportSettings,
+    ClassificationPropertyKind, CommandAccount, Derived, EventLevel, FileGroupSettings, FileManagementAction,
+    FileResourceSettingsChange, FileScreenExceptionSettings, FileScreenSettings, FileScreenTemplateSettings,
+    Notification, NotificationAction, QuotaSettings, QuotaTemplateSettings, QuotaThreshold, ReportFormat, ReportKind,
+    ReportSchedule, ReportState, StorageReportSettings,
 };
 
 use super::classes::*;
@@ -17,7 +18,7 @@ use super::transports::*;
 const FSRM: &str = "root\\Microsoft\\Windows\\FSRM";
 const TIME: &str = "20261224120000.000000+000";
 
-const CLASSES: [(&str, &[&str]); 11] = [
+const CLASSES: [(&str, &[&str]); 16] = [
     (
         "MSFT_FSRMAction",
         &[
@@ -145,6 +146,69 @@ const CLASSES: [(&str, &[&str]); 11] = [
             "LastError:string",
         ],
     ),
+    (
+        "MSFT_FSRMSettings",
+        &[
+            "*Server:string",
+            "SmtpServer:string",
+            "FromEmailAddress:string",
+            "AdminEmailAddress:string",
+            "EmailNotificationLimit:sint32",
+            "EventNotificationLimit:sint32",
+            "CommandNotificationLimit:sint32",
+            "ReportNotificationLimit:sint32",
+            "ReportLimitMaxFile:sint32",
+            "ReportLocationIncident:string",
+            "ReportLocationScheduled:string",
+            "ReportLocationOnDemand:string",
+            "ReportFileScreenAuditEnable:boolean",
+        ],
+    ),
+    (
+        "MSFT_FSRMClassificationPropertyDefinition",
+        &[
+            "*Name:string",
+            "DisplayName:string",
+            "Description:string",
+            "Type:uint32",
+        ],
+    ),
+    (
+        "MSFT_FSRMClassificationRule",
+        &[
+            "*Name:string",
+            "Description:string",
+            "Disabled:boolean",
+            "Property:string",
+            "PropertyValue:string",
+            "Namespace:string[]",
+            "ClassificationMechanism:string",
+        ],
+    ),
+    (
+        "MSFT_FSRMFMJAction",
+        &[
+            "Type:uint32",
+            "ExpirationFolder:string",
+            "Command:string",
+            "CommandParameters:string",
+        ],
+    ),
+    (
+        "MSFT_FSRMFileManagementJob",
+        &[
+            "*Name:string",
+            "Description:string",
+            "Namespace:string[]",
+            "Disabled:boolean",
+            "Action:string<MSFT_FSRMFMJAction>",
+            "Schedule:string<MSFT_FSRMScheduledTask>",
+            "LastError:string",
+            "Status:uint32",
+            "LastRun:datetime",
+            "LastReportPath:string",
+        ],
+    ),
 ];
 
 fn list(items: &[&str]) -> Value {
@@ -185,11 +249,13 @@ fn server(calls: &Calls) -> Repository {
             "MSFT_FSRMQuota" => &[("Reset", &["Template:string"]), ("Update", &[])],
             "MSFT_FSRMFileScreen" => &[("Reset", &["Template:string"])],
             "MSFT_FSRMStorageReport" => &[("Start", &["Queue:boolean", "RunDuration:sint32"]), ("Stop", &[])],
+            "MSFT_FSRMSettings" => &[("SendTestEmail", &["ToEmailAddress:string"])],
             _ => &[],
         };
+        let is_static = class == "MSFT_FSRMSettings";
         let declared: Vec<_> = methods
             .iter()
-            .map(|(name, inputs)| method(name, false, inputs, &[]))
+            .map(|(name, inputs)| method(name, is_static, inputs, &[]))
             .collect();
         add_class(&mut repository, FSRM, class, properties, &declared);
         for (method, _) in methods {
@@ -199,9 +265,8 @@ fn server(calls: &Calls) -> Repository {
                 class,
                 method,
                 Box::new(move |target, input| {
-                    let object = target.expect("the object");
-                    let name = object.text("Path").or_else(|| object.text("Name"));
-                    record(&calls, name.expect("a key"), method, input);
+                    let name = target.map(|t| t.text("Path").or_else(|| t.text("Name")).expect("a key"));
+                    record(&calls, name.unwrap_or(class), method, input);
                     Ok(vec![("ReturnValue".to_owned(), text("0"))])
                 }),
             );
@@ -255,7 +320,50 @@ fn server(calls: &Calls) -> Repository {
         .with("Namespace", list(&["D:\\Home"]))
         .with("ReportType", list(&["1", "8", "99"]))
         .with("ReportFormat", list(&["1", "4"]))
-        .with("Schedule", Value::Instance(schedule)),
+        .with("Schedule", Value::Instance(schedule.clone())),
+        object(
+            "MSFT_FSRMSettings",
+            &[
+                ("Server", "SRV"),
+                ("SmtpServer", "mail.contoso.com"),
+                ("FromEmailAddress", "srv@contoso.com"),
+                ("AdminEmailAddress", "eve@contoso.com;bob@contoso.com"),
+                ("EmailNotificationLimit", "60"),
+                ("EventNotificationLimit", "30"),
+                ("CommandNotificationLimit", "20"),
+                ("ReportNotificationLimit", "10"),
+                ("ReportLimitMaxFile", "1000"),
+                ("ReportLocationIncident", "C:\\StorageReports\\Incident"),
+                ("ReportLocationScheduled", "C:\\StorageReports\\Scheduled"),
+                ("ReportLocationOnDemand", "C:\\StorageReports\\Interactive"),
+                ("ReportFileScreenAuditEnable", "false"),
+            ],
+        ),
+        object(
+            "MSFT_FSRMClassificationPropertyDefinition",
+            &[("Name", "Secrecy"), ("DisplayName", "How secret"), ("Type", "1")],
+        ),
+        object(
+            "MSFT_FSRMClassificationRule",
+            &[
+                ("Name", "Wages"),
+                ("Disabled", "true"),
+                ("Property", "Secrecy"),
+                ("PropertyValue", "High"),
+                ("ClassificationMechanism", "Content Classifier"),
+            ],
+        )
+        .with("Namespace", list(&["D:\\Home"])),
+        object("MSFT_FSRMFileManagementJob", &[("Name", "Old files"), ("Status", "1")])
+            .with("Namespace", list(&["D:\\Home"]))
+            .with(
+                "Action",
+                Value::Instance(object(
+                    "MSFT_FSRMFMJAction",
+                    &[("Type", "1"), ("ExpirationFolder", "E:\\Old")],
+                )),
+            )
+            .with("Schedule", Value::Instance(schedule)),
     ] {
         repository.add(FSRM, object);
     }
@@ -561,5 +669,84 @@ async fn report_changes() {
             *calls.lock().expect("lock"),
             ["Monthly Start Queue=false", "Monthly Stop"]
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_of_the_server() {
+    for transport in TRANSPORTS {
+        let calls = Calls::default();
+        let (_server, mut client) = Server::start(transport, server(&calls)).await;
+        let mut resources = client.file_resources();
+        let settings = resources.settings().await.expect("settings");
+        assert_eq!(settings.mail_server, "mail.contoso.com");
+        assert_eq!(settings.mail_from, "srv@contoso.com");
+        assert_eq!(settings.administrators, "eve@contoso.com;bob@contoso.com");
+        assert_eq!((settings.mail_interval, settings.event_interval), (60, 30));
+        assert_eq!((settings.command_interval, settings.report_interval), (20, 10));
+        assert_eq!(settings.incident_folder, "C:\\StorageReports\\Incident");
+        assert_eq!(settings.scheduled_folder, "C:\\StorageReports\\Scheduled");
+        assert_eq!(settings.on_demand_folder, "C:\\StorageReports\\Interactive");
+        assert!(!settings.records_screened_files);
+
+        let change = FileResourceSettingsChange {
+            mail_server: Some("smtp.contoso.com".to_owned()),
+            mail_interval: Some(5),
+            on_demand_folder: Some("E:\\Reports".to_owned()),
+            records_screened_files: Some(true),
+            others: vec![("ReportLimitMaxFile".to_owned(), CimValue::Sint32(50))],
+            ..FileResourceSettingsChange::default()
+        };
+        resources.change_settings(&settings, &change).await.expect("change");
+        let none = FileResourceSettingsChange::default();
+        resources.change_settings(&settings, &none).await.expect("no change");
+        let changed = resources.settings().await.expect("settings");
+        assert_eq!(
+            (changed.mail_server.as_str(), changed.mail_interval),
+            ("smtp.contoso.com", 5)
+        );
+        assert_eq!(
+            (changed.on_demand_folder.as_str(), changed.records_screened_files),
+            ("E:\\Reports", true)
+        );
+        assert_eq!(changed.row.get("ReportLimitMaxFile"), Some(&CimValue::Sint32(50)));
+        assert_eq!((changed.mail_from, changed.event_interval), (settings.mail_from, 30));
+        assert!(calls.lock().expect("lock").is_empty());
+
+        resources.send_test_mail("eve@contoso.com").await.expect("mail");
+        assert_eq!(
+            *calls.lock().expect("lock"),
+            ["MSFT_FSRMSettings SendTestEmail ToEmailAddress=eve@contoso.com"]
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn classification_and_management_jobs() {
+    for transport in TRANSPORTS {
+        let (_server, mut client) = Server::start(transport, server(&Calls::default())).await;
+        let mut resources = client.file_resources();
+        let property = resources
+            .classification_properties()
+            .await
+            .expect("properties")
+            .remove(0);
+        assert_eq!(
+            (property.name.as_str(), property.display_name.as_str()),
+            ("Secrecy", "How secret")
+        );
+        assert_eq!(property.kind, ClassificationPropertyKind::OrderedList);
+        let rule = resources.classification_rules().await.expect("rules").remove(0);
+        assert_eq!((rule.property.as_str(), rule.value.as_str()), ("Secrecy", "High"));
+        assert_eq!((rule.is_disabled, rule.folders.len()), (true, 1));
+        assert_eq!(rule.mechanism, "Content Classifier");
+        let job = resources.file_management_jobs().await.expect("jobs").remove(0);
+        assert_eq!(
+            (job.name.as_str(), job.state, job.folders.len()),
+            ("Old files", ReportState::Idle, 1)
+        );
+        let folder = "E:\\Old".to_owned();
+        assert_eq!(job.action, Some(FileManagementAction::Expire { folder }));
+        assert_eq!(job.schedule.expect("schedule").days_of_week, [0, 3]);
     }
 }

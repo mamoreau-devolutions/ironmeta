@@ -106,7 +106,7 @@ const CIMV2: &str = "root\\cimv2";
 const TASKS: &str = "MSFT_ServerManagerDeploymentTasks";
 
 /// The methods, the key of the registry that they are about, and whether they go through.
-const CALLS: [(&str, &str, &str, &str, bool); 62] = [
+const CALLS: [(&str, &str, &str, &str, bool); 63] = [
     (SERVER_MANAGER, TASKS, "GetServerComponentsAsync", "", true),
     (SERVER_MANAGER, TASKS, "GetEnumerationRequestState", "", true),
     (SERVER_MANAGER, TASKS, "GetAlterationRequestState", "", true),
@@ -216,6 +216,7 @@ const CALLS: [(&str, &str, &str, &str, bool); 62] = [
     (FSRM, "MSFT_FSRMFileScreen", "Reset", "", false),
     (FSRM, "MSFT_FSRMStorageReport", "Start", "", false),
     (FSRM, "MSFT_FSRMStorageReport", "Stop", "", false),
+    (FSRM, "MSFT_FSRMSettings", "SendTestEmail", "", false),
     (CIMV2, "Win32_OperatingSystem", "Reboot", "", false),
     (
         CIMV2,

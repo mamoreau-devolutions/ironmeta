@@ -32,11 +32,12 @@ pub use ironmsrpc_tokio::dcom::DcomClient;
 pub use ironmsrpc_tokio::pdu::AuthLevel;
 pub use ironwmi_connector::RowClient;
 pub use ironwmi_connector::{
-    AutoQuota, CommandAccount, Derived, EventLevel, FileGroup, FileGroupSettings, FileResources, FileScreen,
-    FileScreenException, FileScreenExceptionSettings, FileScreenSettings, FileScreenTemplate,
-    FileScreenTemplateSettings, Notification, NotificationAction, Quota, QuotaSettings, QuotaTemplate,
-    QuotaTemplateSettings, QuotaThreshold, ReportFormat, ReportKind, ReportSchedule, ReportState, StorageReport,
-    StorageReportSettings,
+    AutoQuota, ClassificationProperty, ClassificationPropertyKind, ClassificationRule, CommandAccount, Derived,
+    EventLevel, FileGroup, FileGroupSettings, FileManagementAction, FileManagementJob, FileResourceSettings,
+    FileResourceSettingsChange, FileResources, FileScreen, FileScreenException, FileScreenExceptionSettings,
+    FileScreenSettings, FileScreenTemplate, FileScreenTemplateSettings, Notification, NotificationAction, Quota,
+    QuotaSettings, QuotaTemplate, QuotaTemplateSettings, QuotaThreshold, ReportFormat, ReportKind, ReportSchedule,
+    ReportState, StorageReport, StorageReportSettings,
 };
 pub use ironwmi_connector::{
     BacklogFile, ReplicatedFolder, ReplicatedFolderState, Replication, ReplicationConnection,

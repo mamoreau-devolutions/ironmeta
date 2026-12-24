@@ -496,6 +496,17 @@ pub enum ReportState {
     Other(u32),
 }
 
+impl ReportState {
+    fn read(row: &Row) -> Self {
+        match row.number("Status") {
+            1 => Self::Idle,
+            2 => Self::Queued,
+            3 => Self::Running,
+            other => Self::Other(other),
+        }
+    }
+}
+
 /// When a report is made: `MSFT_FSRMScheduledTask`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportSchedule {
@@ -507,6 +518,18 @@ pub struct ReportSchedule {
     pub days_of_month: Vec<i32>,
     /// How many hours it may take, if there is a limit.
     pub time_limit: Option<u32>,
+}
+
+impl ReportSchedule {
+    fn read(row: &Row) -> Option<Self> {
+        let schedule = row.object("Schedule")?;
+        Some(Self {
+            time: schedule.date("Time"),
+            days_of_week: numbers(schedule, "Weekly"),
+            days_of_month: numbers(schedule, "Monthly"),
+            time_limit: Some(schedule.number("RunDuration")).filter(|hours| *hours > 0),
+        })
+    }
 }
 
 /// Storage reports that are made together: `MSFT_FSRMStorageReport`.
@@ -533,12 +556,7 @@ pub struct StorageReport {
 
 impl StorageReport {
     fn read(row: Row) -> Self {
-        let schedule = row.object("Schedule").map(|schedule| ReportSchedule {
-            time: schedule.date("Time"),
-            days_of_week: numbers(schedule, "Weekly"),
-            days_of_month: numbers(schedule, "Monthly"),
-            time_limit: Some(schedule.number("RunDuration")).filter(|hours| *hours > 0),
-        });
+        let schedule = ReportSchedule::read(&row);
         Self {
             name: row.text("Name").to_owned(),
             folders: row.texts("Namespace"),
@@ -550,12 +568,239 @@ impl StorageReport {
             is_interactive: row.flag("Interactive"),
             mail_to: row.text("MailTo").to_owned(),
             schedule,
-            state: match row.number("Status") {
-                1 => ReportState::Idle,
-                2 => ReportState::Queued,
-                3 => ReportState::Running,
-                other => ReportState::Other(other),
+            state: ReportState::read(&row),
+            last_run: row.date("LastRun"),
+            last_folder: row.text("LastReportPath").to_owned(),
+            last_error: row.text("LastError").to_owned(),
+            row,
+        }
+    }
+}
+
+/// The settings that the quotas, file screens and reports of a server share: `MSFT_FSRMSettings`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileResourceSettings {
+    /// The server that takes the mails.
+    pub mail_server: String,
+    /// The sender of the mails.
+    pub mail_from: String,
+    /// The addresses that `[Admin Email]` stands for, separated by semicolons.
+    pub administrators: String,
+    /// How many minutes pass at least before the same mail is sent again. The other intervals are alike, for events in the
+    /// log, programs and reports.
+    pub mail_interval: u32,
+    pub event_interval: u32,
+    pub command_interval: u32,
+    pub report_interval: u32,
+    /// The folders of the reports on the server: those of notifications, of schedules, and those asked for by a person.
+    pub incident_folder: String,
+    pub scheduled_folder: String,
+    pub on_demand_folder: String,
+    /// Whether the server keeps a record of the files that screens refuse, for the reports.
+    pub records_screened_files: bool,
+    /// All the properties, also the limits and the defaults of the reports, such as `ReportLimitMaxFile`.
+    pub row: Row,
+}
+
+impl FileResourceSettings {
+    fn read(row: Row) -> Self {
+        let text = |name: &str| row.text(name).to_owned();
+        Self {
+            mail_server: text("SmtpServer"),
+            mail_from: text("FromEmailAddress"),
+            administrators: text("AdminEmailAddress"),
+            mail_interval: row.number("EmailNotificationLimit"),
+            event_interval: row.number("EventNotificationLimit"),
+            command_interval: row.number("CommandNotificationLimit"),
+            report_interval: row.number("ReportNotificationLimit"),
+            incident_folder: text("ReportLocationIncident"),
+            scheduled_folder: text("ReportLocationScheduled"),
+            on_demand_folder: text("ReportLocationOnDemand"),
+            records_screened_files: row.flag("ReportFileScreenAuditEnable"),
+            row,
+        }
+    }
+}
+
+/// What to change in [`FileResourceSettings`], whose fields have the same names. The rest stays.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FileResourceSettingsChange {
+    pub mail_server: Option<String>,
+    pub mail_from: Option<String>,
+    pub administrators: Option<String>,
+    pub mail_interval: Option<u32>,
+    pub event_interval: Option<u32>,
+    pub command_interval: Option<u32>,
+    pub report_interval: Option<u32>,
+    pub incident_folder: Option<String>,
+    pub scheduled_folder: Option<String>,
+    pub on_demand_folder: Option<String>,
+    pub records_screened_files: Option<bool>,
+    /// Other properties of `MSFT_FSRMSettings`, such as `ReportLimitMaxFile`.
+    pub others: Vec<(String, CimValue)>,
+}
+
+impl FileResourceSettingsChange {
+    fn properties(&self) -> Vec<(&str, CimValue)> {
+        let text = |text: &Option<String>| text.as_deref().map(string);
+        let mut properties: Vec<(&str, CimValue)> = given([
+            ("SmtpServer", text(&self.mail_server)),
+            ("FromEmailAddress", text(&self.mail_from)),
+            ("AdminEmailAddress", text(&self.administrators)),
+            ("EmailNotificationLimit", self.mail_interval.map(CimValue::Uint32)),
+            ("EventNotificationLimit", self.event_interval.map(CimValue::Uint32)),
+            ("CommandNotificationLimit", self.command_interval.map(CimValue::Uint32)),
+            ("ReportNotificationLimit", self.report_interval.map(CimValue::Uint32)),
+            ("ReportLocationIncident", text(&self.incident_folder)),
+            ("ReportLocationScheduled", text(&self.scheduled_folder)),
+            ("ReportLocationOnDemand", text(&self.on_demand_folder)),
+            (
+                "ReportFileScreenAuditEnable",
+                self.records_screened_files.map(CimValue::Boolean),
+            ),
+        ]);
+        let others = self.others.iter();
+        properties.extend(others.map(|(name, value)| (name.as_str(), value.clone())));
+        properties
+    }
+}
+
+/// What files can be classified by: `MSFT_FSRMClassificationPropertyDefinition`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassificationProperty {
+    pub name: String,
+    pub display_name: String,
+    pub description: String,
+    pub kind: ClassificationPropertyKind,
+    /// All the properties, also the possible values.
+    pub row: Row,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ClassificationPropertyKind {
+    OrderedList,
+    MultipleChoice,
+    SingleChoice,
+    Text,
+    Texts,
+    Number,
+    YesNo,
+    DateTime,
+    Other(u32),
+}
+
+impl ClassificationProperty {
+    fn read(row: Row) -> Self {
+        Self {
+            name: row.text("Name").to_owned(),
+            display_name: row.text("DisplayName").to_owned(),
+            description: row.text("Description").to_owned(),
+            kind: match row.number("Type") {
+                1 => ClassificationPropertyKind::OrderedList,
+                2 => ClassificationPropertyKind::MultipleChoice,
+                3 => ClassificationPropertyKind::SingleChoice,
+                4 => ClassificationPropertyKind::Text,
+                5 => ClassificationPropertyKind::Texts,
+                6 => ClassificationPropertyKind::Number,
+                7 => ClassificationPropertyKind::YesNo,
+                8 => ClassificationPropertyKind::DateTime,
+                other => ClassificationPropertyKind::Other(other),
             },
+            row,
+        }
+    }
+}
+
+/// How files get a value of a [`ClassificationProperty`]: `MSFT_FSRMClassificationRule`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassificationRule {
+    pub name: String,
+    pub description: String,
+    pub is_disabled: bool,
+    /// The folders of the files.
+    pub folders: Vec<String>,
+    /// The name of the property, and the value that it gets.
+    pub property: String,
+    pub value: String,
+    /// What finds the files, such as `Content Classifier`.
+    pub mechanism: String,
+    /// All the properties.
+    pub row: Row,
+}
+
+impl ClassificationRule {
+    fn read(row: Row) -> Self {
+        Self {
+            name: row.text("Name").to_owned(),
+            description: row.text("Description").to_owned(),
+            is_disabled: row.flag("Disabled"),
+            folders: row.texts("Namespace"),
+            property: row.text("Property").to_owned(),
+            value: row.text("PropertyValue").to_owned(),
+            mechanism: row.text("ClassificationMechanism").to_owned(),
+            row,
+        }
+    }
+}
+
+/// What a [`FileManagementJob`] does with the files that it finds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FileManagementAction {
+    /// Moves them to a folder.
+    Expire {
+        folder: String,
+    },
+    /// Runs a program for each.
+    Command {
+        program: String,
+        arguments: String,
+    },
+    /// Encrypts them with rights management.
+    Protect,
+    Other(u32),
+}
+
+/// What is done with the files of folders that meet conditions, such as old ones: `MSFT_FSRMFileManagementJob`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileManagementJob {
+    pub name: String,
+    pub description: String,
+    pub is_disabled: bool,
+    pub folders: Vec<String>,
+    pub action: Option<FileManagementAction>,
+    pub schedule: Option<ReportSchedule>,
+    pub state: ReportState,
+    pub last_run: Option<Timestamp>,
+    /// The folder of its last report, on the server.
+    pub last_folder: String,
+    pub last_error: String,
+    /// All the properties, also the conditions.
+    pub row: Row,
+}
+
+impl FileManagementJob {
+    fn read(row: Row) -> Self {
+        let action = row.object("Action").map(|action| match action.number("Type") {
+            1 => FileManagementAction::Expire {
+                folder: action.text("ExpirationFolder").to_owned(),
+            },
+            2 => FileManagementAction::Command {
+                program: action.text("Command").to_owned(),
+                arguments: action.text("CommandParameters").to_owned(),
+            },
+            3 => FileManagementAction::Protect,
+            other => FileManagementAction::Other(other),
+        });
+        Self {
+            name: row.text("Name").to_owned(),
+            description: row.text("Description").to_owned(),
+            is_disabled: row.flag("Disabled"),
+            folders: row.texts("Namespace"),
+            action,
+            schedule: ReportSchedule::read(&row),
+            state: ReportState::read(&row),
             last_run: row.date("LastRun"),
             last_folder: row.text("LastReportPath").to_owned(),
             last_error: row.text("LastError").to_owned(),
@@ -747,6 +992,38 @@ impl<C: RowClient> FileResources<C> {
 
     pub async fn reports(&mut self) -> Result<Vec<StorageReport>, C::Error> {
         self.all(REPORT, StorageReport::read).await
+    }
+
+    pub async fn settings(&mut self) -> Result<FileResourceSettings, C::Error> {
+        let settings = self.all(SETTINGS, FileResourceSettings::read).await?.into_iter().next();
+        Ok(settings.ok_or_else(|| crate::access::protocol("the server gave no settings"))?)
+    }
+
+    pub async fn change_settings(
+        &mut self,
+        settings: &FileResourceSettings,
+        change: &FileResourceSettingsChange,
+    ) -> Result<(), C::Error> {
+        self.change(&settings.row, &change.properties()).await
+    }
+
+    /// Sends a mail to `to` with the mail server and the sender of the settings, as a test of them.
+    pub async fn send_test_mail(&mut self, to: &str) -> Result<(), C::Error> {
+        let arguments = [("ToEmailAddress", string(to))];
+        let output = self.client.call(SETTINGS, "SendTestEmail", &arguments).await?;
+        Ok(output.check("SendTestEmail")?)
+    }
+
+    pub async fn classification_properties(&mut self) -> Result<Vec<ClassificationProperty>, C::Error> {
+        self.all(CLASSIFICATION_PROPERTY, ClassificationProperty::read).await
+    }
+
+    pub async fn classification_rules(&mut self) -> Result<Vec<ClassificationRule>, C::Error> {
+        self.all(CLASSIFICATION_RULE, ClassificationRule::read).await
+    }
+
+    pub async fn file_management_jobs(&mut self) -> Result<Vec<FileManagementJob>, C::Error> {
+        self.all(FILE_MANAGEMENT_JOB, FileManagementJob::read).await
     }
 
     /// Limits a folder that has no quota yet.
@@ -1112,6 +1389,10 @@ const FILE_SCREEN: &str = "MSFT_FSRMFileScreen";
 const FILE_SCREEN_TEMPLATE: &str = "MSFT_FSRMFileScreenTemplate";
 const FILE_SCREEN_EXCEPTION: &str = "MSFT_FSRMFileScreenException";
 const REPORT: &str = "MSFT_FSRMStorageReport";
+const SETTINGS: &str = "MSFT_FSRMSettings";
+const CLASSIFICATION_PROPERTY: &str = "MSFT_FSRMClassificationPropertyDefinition";
+const CLASSIFICATION_RULE: &str = "MSFT_FSRMClassificationRule";
+const FILE_MANAGEMENT_JOB: &str = "MSFT_FSRMFileManagementJob";
 
 fn path_of(row: &Row) -> Result<&str, RowError> {
     row.path()

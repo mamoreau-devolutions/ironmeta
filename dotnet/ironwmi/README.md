@@ -219,7 +219,8 @@ foreach (var disk in await new StorageManager(client).GetDisksAsync())
 - `DfsReplicationManager`: the replication of a server, with its backlog; it can replicate now or pause. Its groups and folders
   are configured in the directory, and WMI only reads them. `DeleteConflictFilesAsync` destroys files.
 - `FileResourceManager`: quotas, file screens and storage reports, their templates and file groups; listed, created, changed and
-  deleted. It was written from the class definitions of Windows Server, and only ran against the test server.
+  deleted. The settings of the server too, with `SendTestMailAsync`; file classification and management jobs are only listed.
+  It was written from the class definitions of Windows Server, and only ran against the test server.
 
 They were read on a Windows Server, and a share made there; the other changes only ran against the test server. For namespaces,
 the RPC protocol (MS-DFSNM) has a few things that WMI does not: see the README of the Rust crates. The features of a

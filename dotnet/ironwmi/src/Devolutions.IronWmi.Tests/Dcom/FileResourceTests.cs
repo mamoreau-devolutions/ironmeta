@@ -214,6 +214,69 @@ public class FileResourceTests
         Assert.Equal(["Monthly Start Queue=false", "Monthly Stop"], server.Calls);
     }
 
+    [Theory]
+    [InlineData(WmiTransport.WinRm)]
+    [InlineData(WmiTransport.Dcom)]
+    public async Task ChangesTheSettingsOfTheServer(WmiTransport transport)
+    {
+        var server = CreateServer();
+        await using var host = await server.StartAsync(transport);
+        var resources = new FileResourceManager(host.Client);
+        var settings = await resources.GetSettingsAsync();
+        Assert.Equal(
+            ("mail.contoso.com", "srv@contoso.com", "eve@contoso.com;bob@contoso.com"),
+            (settings.MailServer, settings.MailFrom, settings.Administrators));
+        Assert.Equal([60, 30, 20, 10], new[]
+        {
+            settings.MailInterval, settings.EventInterval, settings.CommandInterval, settings.ReportInterval,
+        }.Select(i => i.TotalMinutes));
+        Assert.Equal(
+            (@"C:\StorageReports\Incident", @"C:\StorageReports\Scheduled", @"C:\StorageReports\Interactive"),
+            (settings.IncidentFolder, settings.ScheduledFolder, settings.OnDemandFolder));
+        Assert.False(settings.RecordsScreenedFiles);
+
+        await resources.ChangeSettingsAsync(settings, new()
+        {
+            MailServer = "smtp.contoso.com",
+            MailInterval = TimeSpan.FromMinutes(5),
+            OnDemandFolder = @"E:\Reports",
+            RecordsScreenedFiles = true,
+            Others = [("ReportLimitMaxFile", 50)],
+        });
+        await resources.ChangeSettingsAsync(settings, new());
+        var changed = await resources.GetSettingsAsync();
+        Assert.Equal(("smtp.contoso.com", TimeSpan.FromMinutes(5)), (changed.MailServer, changed.MailInterval));
+        Assert.Equal((@"E:\Reports", true), (changed.OnDemandFolder, changed.RecordsScreenedFiles));
+        Assert.Equal(50, changed.Row.GetValue<int>("ReportLimitMaxFile"));
+        Assert.Equal((settings.MailFrom, settings.EventInterval), (changed.MailFrom, changed.EventInterval));
+        Assert.Empty(server.Calls);
+
+        await resources.SendTestMailAsync("eve@contoso.com");
+        Assert.Equal(["MSFT_FSRMSettings SendTestEmail ToEmailAddress=eve@contoso.com"], server.Calls);
+    }
+
+    [Theory]
+    [InlineData(WmiTransport.WinRm)]
+    [InlineData(WmiTransport.Dcom)]
+    public async Task ListsClassificationAndManagementJobs(WmiTransport transport)
+    {
+        await using var host = await CreateServer().StartAsync(transport);
+        var resources = new FileResourceManager(host.Client);
+        var property = Assert.Single(await resources.GetClassificationPropertiesAsync());
+        Assert.Equal(
+            ("Secrecy", "How secret", ClassificationPropertyKind.OrderedList),
+            (property.Name, property.DisplayName, property.Kind));
+        var rule = Assert.Single(await resources.GetClassificationRulesAsync());
+        Assert.Equal(
+            ("Secrecy", "High", "Content Classifier", true),
+            (rule.Property, rule.Value, rule.Mechanism, rule.IsDisabled));
+        Assert.Equal([@"D:\Home"], rule.Folders);
+        var job = Assert.Single(await resources.GetFileManagementJobsAsync());
+        Assert.Equal(("Old files", StorageReportState.Idle, 1), (job.Name, job.State, job.Folders.Count));
+        Assert.Equal(new FileManagementAction(FileManagementActionKind.Expire, @"E:\Old", "", ""), job.Action);
+        Assert.Equal([DayOfWeek.Sunday, DayOfWeek.Wednesday], job.Schedule!.DaysOfWeek);
+    }
+
     private static Value.ArrayValue List(params string[] items) => new([.. items.Select(Value.Text)]);
 
     private static Value.ArrayValue Objects(params Instance[] items) => new([.. items.Select(i => new Value.InstanceValue(i))]);
@@ -292,6 +355,38 @@ public class FileResourceTests
             ],
             Method("Start", false, ["Queue:boolean", "RunDuration:sint32"], []),
             Method("Stop", false, [], []));
+        server.AddClass(
+            "MSFT_FSRMSettings",
+            [
+                "*Server:string", "SmtpServer:string", "FromEmailAddress:string", "AdminEmailAddress:string",
+                "EmailNotificationLimit:sint32", "EventNotificationLimit:sint32", "CommandNotificationLimit:sint32",
+                "ReportNotificationLimit:sint32", "ReportLimitMaxFile:sint32", "ReportLocationIncident:string",
+                "ReportLocationScheduled:string", "ReportLocationOnDemand:string", "ReportFileScreenAuditEnable:boolean",
+            ],
+            Method("SendTestEmail", true, ["ToEmailAddress:string"], []));
+        server.AddClass(
+            "MSFT_FSRMClassificationPropertyDefinition",
+            [
+                "*Name:string", "DisplayName:string", "Description:string", "Type:uint32",
+            ]);
+        server.AddClass(
+            "MSFT_FSRMClassificationRule",
+            [
+                "*Name:string", "Description:string", "Disabled:boolean", "Property:string", "PropertyValue:string",
+                "Namespace:string[]", "ClassificationMechanism:string",
+            ]);
+        server.AddClass(
+            "MSFT_FSRMFMJAction",
+            [
+                "Type:uint32", "ExpirationFolder:string", "Command:string", "CommandParameters:string",
+            ]);
+        server.AddClass(
+            "MSFT_FSRMFileManagementJob",
+            [
+                "*Name:string", "Description:string", "Namespace:string[]", "Disabled:boolean",
+                "Action:string<MSFT_FSRMFMJAction>", "Schedule:string<MSFT_FSRMScheduledTask>", "LastError:string",
+                "Status:uint32", "LastRun:datetime", "LastReportPath:string",
+            ]);
         foreach (var (className, method) in new[]
         {
             ("MSFT_FSRMQuota", "Reset"),
@@ -299,11 +394,12 @@ public class FileResourceTests
             ("MSFT_FSRMFileScreen", "Reset"),
             ("MSFT_FSRMStorageReport", "Start"),
             ("MSFT_FSRMStorageReport", "Stop"),
+            ("MSFT_FSRMSettings", "SendTestEmail"),
         })
         {
             server.Repository.OnMethod(FileResourceManager.Namespace, className, method, call =>
             {
-                server.Record((call.Target!.Text("Path") ?? call.Target.Text("Name"))!, method, call.Input);
+                server.Record(call.Target?.Text("Path") ?? call.Target?.Text("Name") ?? className, method, call.Input);
                 return [("ReturnValue", Value.Text("0"))];
             });
         }
@@ -349,6 +445,34 @@ public class FileResourceTests
             .With("ReportFormat", List("1", "4"))
             .With("Schedule", new Value.InstanceValue(
                 New("MSFT_FSRMScheduledTask", ("Time", Time), ("RunDuration", "2")).With("Weekly", List("0", "3")))));
+        server.Add(
+            "MSFT_FSRMSettings",
+            ("Server", "SRV"),
+            ("SmtpServer", "mail.contoso.com"),
+            ("FromEmailAddress", "srv@contoso.com"),
+            ("AdminEmailAddress", "eve@contoso.com;bob@contoso.com"),
+            ("EmailNotificationLimit", "60"),
+            ("EventNotificationLimit", "30"),
+            ("CommandNotificationLimit", "20"),
+            ("ReportNotificationLimit", "10"),
+            ("ReportLimitMaxFile", "1000"),
+            ("ReportLocationIncident", @"C:\StorageReports\Incident"),
+            ("ReportLocationScheduled", @"C:\StorageReports\Scheduled"),
+            ("ReportLocationOnDemand", @"C:\StorageReports\Interactive"),
+            ("ReportFileScreenAuditEnable", "false"));
+        server.Add(
+            "MSFT_FSRMClassificationPropertyDefinition", ("Name", "Secrecy"), ("DisplayName", "How secret"), ("Type", "1"));
+        Add(New(
+            "MSFT_FSRMClassificationRule",
+            ("Name", "Wages"),
+            ("Disabled", "true"),
+            ("Property", "Secrecy"),
+            ("PropertyValue", "High"),
+            ("ClassificationMechanism", "Content Classifier")).With("Namespace", List(@"D:\Home")));
+        Add(New("MSFT_FSRMFileManagementJob", ("Name", "Old files"), ("Status", "1"))
+            .With("Namespace", List(@"D:\Home"))
+            .With("Action", new Value.InstanceValue(New("MSFT_FSRMFMJAction", ("Type", "1"), ("ExpirationFolder", @"E:\Old"))))
+            .With("Schedule", new Value.InstanceValue(New("MSFT_FSRMScheduledTask", ("Time", Time)).With("Weekly", List("0", "3")))));
         return server;
 
         void Add(Instance instance) => server.Repository.Add(FileResourceManager.Namespace, instance);

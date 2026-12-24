@@ -120,7 +120,9 @@ firewall lets DCOM in; with `IRONWMI_SQLSERVER_TEST_WRITE=1`, it creates an alia
   its namespaces again at once
 - The resources of a file server, over DCOM and WinRM: quotas with their thresholds, their templates and those that new folders
   get; file groups, file screens, their templates and exceptions; storage reports with their schedule. Listed, created, changed
-  and deleted; written from the class definitions of Windows Server and tried with the test server only
+  and deleted; written from the class definitions of Windows Server and tried with the test server only. The settings of the server (mail, intervals
+  between notifications, folders of the reports) are read and changed, with a call that sends a test mail; the rules and
+  properties of file classification and the file management jobs are only listed
 - Windows: restart and shutdown, and reading the registry in its 64-bit or 32-bit view, over DCOM
 - Transports: DCOM ([MS-DCOM] over MS-RPC, with `ironmsrpc-dcom` of [ironmsrpc]) and WS-Management ([MS-WSMV], `ironwmi-wsman`, over HTTP
   with WinRM message encryption)

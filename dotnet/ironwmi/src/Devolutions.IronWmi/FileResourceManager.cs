@@ -1,4 +1,5 @@
 using System.Globalization;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronWmi.Wmio;
 
 namespace Devolutions.IronWmi;
@@ -552,6 +553,219 @@ public sealed record StorageReportSettings
     public IReadOnlyList<(string Name, object? Value)> Others { get; init; } = [];
 }
 
+/// <summary>
+/// The settings that the quotas, file screens and reports of a server share: <c>MSFT_FSRMSettings</c>.
+/// </summary>
+/// <param name="MailServer">The server that takes the mails.</param>
+/// <param name="MailFrom">The sender of the mails.</param>
+/// <param name="Administrators">The addresses that <c>[Admin Email]</c> stands for, separated by semicolons.</param>
+/// <param name="MailInterval">How long it takes at least until the same mail is sent again, in minutes.</param>
+/// <param name="EventInterval">The same for events in the log.</param>
+/// <param name="CommandInterval">The same for programs.</param>
+/// <param name="ReportInterval">The same for reports.</param>
+/// <param name="IncidentFolder">The folder of the reports of notifications, on the server.</param>
+/// <param name="ScheduledFolder">That of the reports of schedules.</param>
+/// <param name="OnDemandFolder">That of the reports that a person asks for.</param>
+/// <param name="RecordsScreenedFiles">
+/// Whether the server keeps a record of the files that screens refuse, for the reports.
+/// </param>
+/// <param name="Row">
+/// All the properties, also the limits and the defaults of the reports, such as <c>ReportLimitMaxFile</c>.
+/// </param>
+public sealed record FileResourceSettings(
+    string MailServer,
+    string MailFrom,
+    string Administrators,
+    TimeSpan MailInterval,
+    TimeSpan EventInterval,
+    TimeSpan CommandInterval,
+    TimeSpan ReportInterval,
+    string IncidentFolder,
+    string ScheduledFolder,
+    string OnDemandFolder,
+    bool RecordsScreenedFiles,
+    WmiRow Row)
+{
+    internal static FileResourceSettings From(WmiRow row)
+    {
+        return new(
+            Text("SmtpServer"),
+            Text("FromEmailAddress"),
+            Text("AdminEmailAddress"),
+            Minutes("EmailNotificationLimit"),
+            Minutes("EventNotificationLimit"),
+            Minutes("CommandNotificationLimit"),
+            Minutes("ReportNotificationLimit"),
+            Text("ReportLocationIncident"),
+            Text("ReportLocationScheduled"),
+            Text("ReportLocationOnDemand"),
+            row.GetValue<bool>("ReportFileScreenAuditEnable") ?? false,
+            row);
+
+        string Text(string name) => row.GetString(name) ?? "";
+
+        TimeSpan Minutes(string name) => TimeSpan.FromMinutes(Math.Max(0, row.GetValue<int>(name) ?? 0));
+    }
+}
+
+/// <summary>
+/// What to change in <see cref="FileResourceSettings"/>, whose properties have the same names. The rest stays.
+/// </summary>
+public sealed record FileResourceSettingsChange
+{
+    public string? MailServer { get; init; }
+
+    public string? MailFrom { get; init; }
+
+    public string? Administrators { get; init; }
+
+    public TimeSpan? MailInterval { get; init; }
+
+    public TimeSpan? EventInterval { get; init; }
+
+    public TimeSpan? CommandInterval { get; init; }
+
+    public TimeSpan? ReportInterval { get; init; }
+
+    public string? IncidentFolder { get; init; }
+
+    public string? ScheduledFolder { get; init; }
+
+    public string? OnDemandFolder { get; init; }
+
+    public bool? RecordsScreenedFiles { get; init; }
+
+    /// <summary>Other properties of <c>MSFT_FSRMSettings</c>, such as <c>ReportLimitMaxFile</c>.</summary>
+    public IReadOnlyList<(string Name, object? Value)> Others { get; init; } = [];
+}
+
+public enum ClassificationPropertyKind
+{
+    OrderedList = 1,
+    MultipleChoice = 2,
+    SingleChoice = 3,
+    Text = 4,
+    Texts = 5,
+    Number = 6,
+    YesNo = 7,
+    DateTime = 8,
+}
+
+/// <summary>What files can be classified by: <c>MSFT_FSRMClassificationPropertyDefinition</c>.</summary>
+/// <param name="Name">The name.</param>
+/// <param name="DisplayName">The name for people.</param>
+/// <param name="Description">The description.</param>
+/// <param name="Kind">What values it has.</param>
+/// <param name="Row">All the properties, also the possible values.</param>
+public sealed record ClassificationProperty(
+    string Name, string DisplayName, string Description, ClassificationPropertyKind Kind, WmiRow Row)
+{
+    internal static ClassificationProperty From(WmiRow row) => new(
+        row.GetString("Name") ?? "",
+        row.GetString("DisplayName") ?? "",
+        row.GetString("Description") ?? "",
+        (ClassificationPropertyKind)(row.GetValue<int>("Type") ?? 0),
+        row);
+}
+
+/// <summary>
+/// How files get a value of a <see cref="ClassificationProperty"/>: <c>MSFT_FSRMClassificationRule</c>.
+/// </summary>
+/// <param name="Name">The name.</param>
+/// <param name="Description">The description.</param>
+/// <param name="IsDisabled">Whether it is not used.</param>
+/// <param name="Folders">The folders of the files.</param>
+/// <param name="Property">The name of the property.</param>
+/// <param name="Value">The value that it gets.</param>
+/// <param name="Mechanism">What finds the files, such as <c>Content Classifier</c>.</param>
+/// <param name="Row">All the properties.</param>
+public sealed record ClassificationRule(
+    string Name,
+    string Description,
+    bool IsDisabled,
+    IReadOnlyList<string> Folders,
+    string Property,
+    string Value,
+    string Mechanism,
+    WmiRow Row)
+{
+    internal static ClassificationRule From(WmiRow row) => new(
+        row.GetString("Name") ?? "",
+        row.GetString("Description") ?? "",
+        row.GetValue<bool>("Disabled") ?? false,
+        row.GetArray<string>("Namespace"),
+        row.GetString("Property") ?? "",
+        row.GetString("PropertyValue") ?? "",
+        row.GetString("ClassificationMechanism") ?? "",
+        row);
+}
+
+public enum FileManagementActionKind
+{
+    /// <summary>Moves the files to a folder.</summary>
+    Expire = 1,
+
+    /// <summary>Runs a program for each file.</summary>
+    Command = 2,
+
+    /// <summary>Encrypts the files with rights management.</summary>
+    Protect = 3,
+}
+
+/// <summary>What a <see cref="FileManagementJob"/> does with the files that it finds.</summary>
+/// <param name="Kind">What it is.</param>
+/// <param name="Folder">Where <see cref="FileManagementActionKind.Expire"/> moves them.</param>
+/// <param name="Command">The program of <see cref="FileManagementActionKind.Command"/>.</param>
+/// <param name="Arguments">Its arguments.</param>
+public sealed record FileManagementAction(FileManagementActionKind Kind, string Folder, string Command, string Arguments);
+
+/// <summary>
+/// What is done with the files of folders that meet conditions, such as old ones: <c>MSFT_FSRMFileManagementJob</c>.
+/// </summary>
+/// <param name="Name">The name.</param>
+/// <param name="Description">The description.</param>
+/// <param name="IsDisabled">Whether it does not run.</param>
+/// <param name="Folders">The folders of the files.</param>
+/// <param name="Action">What it does with them.</param>
+/// <param name="Schedule">When it runs.</param>
+/// <param name="State">Whether it runs now.</param>
+/// <param name="LastRun">When it last ran.</param>
+/// <param name="LastFolder">The folder of its last report, on the server.</param>
+/// <param name="LastError">What went wrong the last time.</param>
+/// <param name="Row">All the properties, also the conditions.</param>
+public sealed record FileManagementJob(
+    string Name,
+    string Description,
+    bool IsDisabled,
+    IReadOnlyList<string> Folders,
+    FileManagementAction? Action,
+    StorageReportSchedule? Schedule,
+    StorageReportState State,
+    DateTimeOffset? LastRun,
+    string LastFolder,
+    string LastError,
+    WmiRow Row)
+{
+    internal static FileManagementJob From(WmiRow row) => new(
+        row.GetString("Name") ?? "",
+        row.GetString("Description") ?? "",
+        row.GetValue<bool>("Disabled") ?? false,
+        row.GetArray<string>("Namespace"),
+        row.GetObject("Action") is { } action
+            ? new FileManagementAction(
+                (FileManagementActionKind)(action.GetValue<int>("Type") ?? 0),
+                action.GetString("ExpirationFolder") ?? "",
+                action.GetString("Command") ?? "",
+                action.GetString("CommandParameters") ?? "")
+            : null,
+        row.GetObject("Schedule") is { } schedule ? StorageReportSchedule.From(schedule) : null,
+        (StorageReportState)(row.GetValue<int>("Status") ?? 0),
+        FileResourceManager.Date(row, "LastRun"),
+        row.GetString("LastReportPath") ?? "",
+        row.GetString("LastError") ?? "",
+        row);
+}
+
 /// <summary>The quotas, file screens and storage reports of a file server, over DCOM or WinRM.</summary>
 /// <remarks>The server has the role of the file server resource manager. Only its administrators may read them.</remarks>
 /// <param name="client">A client on the namespace <see cref="Namespace"/>.</param>
@@ -568,6 +782,7 @@ public sealed class FileResourceManager(IWmiRowClient client)
     private const string FileScreenTemplateClass = "MSFT_FSRMFileScreenTemplate";
     private const string FileScreenExceptionClass = "MSFT_FSRMFileScreenException";
     private const string ReportClass = "MSFT_FSRMStorageReport";
+    private const string SettingsClass = "MSFT_FSRMSettings";
 
     /// <param name="client">A client, whatever its namespace.</param>
     public FileResourceManager(WmiQueryClient client)
@@ -833,6 +1048,59 @@ public sealed class FileResourceManager(IWmiRowClient client)
         ArgumentNullException.ThrowIfNull(report);
         return CallAsync(report.Row, "Stop", [], cancellationToken);
     }
+
+    public async Task<FileResourceSettings> GetSettingsAsync(CancellationToken cancellationToken = default) =>
+        await AllAsync(SettingsClass, FileResourceSettings.From, cancellationToken).ConfigureAwait(false) is [var settings, ..]
+            ? settings
+            : throw new WireFormatException("the server gave no settings");
+
+    public Task ChangeSettingsAsync(
+        FileResourceSettings settings, FileResourceSettingsChange change, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        ArgumentNullException.ThrowIfNull(change);
+        return ChangeAsync(
+            settings.Row,
+            [
+                .. Given(
+                    ("SmtpServer", change.MailServer),
+                    ("FromEmailAddress", change.MailFrom),
+                    ("AdminEmailAddress", change.Administrators),
+                    ("EmailNotificationLimit", Minutes(change.MailInterval)),
+                    ("EventNotificationLimit", Minutes(change.EventInterval)),
+                    ("CommandNotificationLimit", Minutes(change.CommandInterval)),
+                    ("ReportNotificationLimit", Minutes(change.ReportInterval)),
+                    ("ReportLocationIncident", change.IncidentFolder),
+                    ("ReportLocationScheduled", change.ScheduledFolder),
+                    ("ReportLocationOnDemand", change.OnDemandFolder),
+                    ("ReportFileScreenAuditEnable", change.RecordsScreenedFiles)),
+                .. change.Others,
+            ],
+            cancellationToken);
+
+        static int? Minutes(TimeSpan? time) => (int?)time?.TotalMinutes;
+    }
+
+    /// <summary>
+    /// Sends a mail to <paramref name="to"/> with the mail server and the sender of the settings, as a test of them.
+    /// </summary>
+    public async Task SendTestMailAsync(string to, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(to);
+        const string Method = "SendTestEmail";
+        WmiMethodException.CheckRow(Method, await client.InvokeRowAsync(
+            SettingsClass, Method, [("ToEmailAddress", to)], cancellationToken).ConfigureAwait(false));
+    }
+
+    public Task<IReadOnlyList<ClassificationProperty>> GetClassificationPropertiesAsync(
+        CancellationToken cancellationToken = default) =>
+        AllAsync("MSFT_FSRMClassificationPropertyDefinition", ClassificationProperty.From, cancellationToken);
+
+    public Task<IReadOnlyList<ClassificationRule>> GetClassificationRulesAsync(CancellationToken cancellationToken = default) =>
+        AllAsync("MSFT_FSRMClassificationRule", ClassificationRule.From, cancellationToken);
+
+    public Task<IReadOnlyList<FileManagementJob>> GetFileManagementJobsAsync(CancellationToken cancellationToken = default) =>
+        AllAsync("MSFT_FSRMFileManagementJob", FileManagementJob.From, cancellationToken);
 
     internal static DateTimeOffset? Date(WmiRow row, string name) =>
         row.TryGetValue(name, out var value) ? value as DateTimeOffset? : null;
