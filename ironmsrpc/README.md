@@ -37,7 +37,7 @@ service for servers and proxies.
 ## Testing
 
 ```sh
-cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom -p ironmsrpc-tokio -p ironmsrpc-scmr -p ironmsrpc-samr -p ironmsrpc-lsa -p ironmsrpc-srvs -p ironmsrpc-wkst -p ironmsrpc-rrp -p ironmsrpc-nrpc -p ironmsrpc-even -p ironmsrpc-even6 -p ironmsrpc-tsch -p ironmsrpc-drsr -p ironmsrpc-dssp -p ironmsrpc-tsts -p ironmsrpc-rprn -p ironmsrpc-rsp -p ironmsrpc-dnsp -p ironmsrpc-gkdi
+cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom -p ironmsrpc-tokio -p ironmsrpc-scmr -p ironmsrpc-samr -p ironmsrpc-lsa -p ironmsrpc-srvs -p ironmsrpc-wkst -p ironmsrpc-rrp -p ironmsrpc-nrpc -p ironmsrpc-even -p ironmsrpc-even6 -p ironmsrpc-tsch -p ironmsrpc-drsr -p ironmsrpc-dssp -p ironmsrpc-tsts -p ironmsrpc-rprn -p ironmsrpc-rsp -p ironmsrpc-dnsp -p ironmsrpc-gkdi -p ironmsrpc-iisa
 ```
 
 The tests check round trips and known byte layouts: the examples of [MS-RPCE] section 4 (`RPC_UNICODE_STRING`,
@@ -97,6 +97,7 @@ anything unless configured:
 | `IRONMSRPC_TEST_USER`, `IRONMSRPC_TEST_PASSWORD` | domain credentials: `DOMAIN\user` for NTLM, `user@REALM` for Kerberos |
 | `IRONMSRPC_TEST_SESSION_CLIENT` | the client computer name of one RDP session that was opened for the tests: `ironmsrpc-tsts` shows messages in it, disconnects it and logs it off |
 | `IRONMSRPC_TEST_EVENT_LOG` | a log that the tests of `ironmsrpc-even` and `ironmsrpc-even6` clear, such as one made for them: its events are lost |
+| `IRONMSRPC_TEST_IIS_SERVER` | a server with IIS, whose configuration `ironmsrpc-iisa` reads; with `IRONMSRPC_TEST_IIS_CHANGES` at `1`, it also changes it in the memory of the server, without a commit |
 | `IRONMSRPC_TEST_DNS_CHANGES` | `1` lets the tests of `ironmsrpc-dnsp` make a zone `ironmsrpc-<random>.test` in a file on the server, and delete it |
 | `IRONMSRPC_TEST_GATEWAY` | `ws://127.0.0.1:7171`: a Devolutions Gateway with `disable_token_validation`, which the DCOM test of `ironmsrpc-async` goes through with JMUX, and those of `ironmsrpc-tsts`, `ironmsrpc-samr` and `ironmsrpc-lsa` with a WebSocket for each connection (the C# live tests all do) |
 | `IRONMSRPC_TEST_GATEWAY_INJECTION` | `1`: only the gateway gets the account, and the clients of those three crates one that is made up |
@@ -174,6 +175,7 @@ anything unless configured:
 | `ironmsrpc-rprn` | [MS-RPRN] `winspool`: enumerate printers, drivers and ports, open a printer, read its configuration, pause, resume and purge it, list, start, pause, resume, restart and delete jobs |
 | `ironmsrpc-rsp` | [MS-RSP] remote shutdown: shut a computer down, restart it, abort it, over TCP or a named pipe |
 | `ironmsrpc-dnsp` | [MS-DNSP] `DnsServer`: zones (list, create, delete, pause, reload), their records page by page, typed by record type, add, replace and delete records, settings of zones and the server, trust points and anchors |
+| `ironmsrpc-iisa` | [MC-IISA] over DCOM: the application pools, sites and virtual directories of IIS, the accounts that they use and their passwords, start, stop and recycle, any configuration section; a test server |
 | `ironmsrpc-gkdi` | [MS-GKDI] `ISDKey`: the messages of `GetKey`, for servers and proxies (the client is in [sspi-rs]) |
 | `ironmsrpc` | meta crate |
 
@@ -205,6 +207,7 @@ option.
 [MS-DSSP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dssp/
 [MS-TSTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tsts/
 [MS-DNSP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dnsp/
+[MC-IISA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-iisa/
 [MS-GKDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-gkdi/
 [MS-RPRN]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rprn/
 [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
