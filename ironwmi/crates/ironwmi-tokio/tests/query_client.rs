@@ -409,8 +409,9 @@ async fn a_user_who_cannot_log_in_is_not_a_missing_winrm() {
     let (stream, _server) = tokio::io::duplex(4096);
     let stream = ironwmi_tokio::UpstreamStream::plain(stream);
     let error = connector.connect_over(stream, "root\\cimv2").await.expect_err("nobody");
-    assert_eq!(error.hresult(), 0x8007_0005, "{error}");
-    assert!(!WmiQueryClient::is_unavailable(&error));
+    // Access denied, or no such package for this user: Windows does not say the same everywhere.
+    assert!(matches!(error.hresult(), 0x8007_0005 | 0x8009_0305), "{error}");
+    assert!(!WmiQueryClient::is_unavailable(&error), "{error}");
 }
 
 fn variable(name: &str) -> Option<String> {
