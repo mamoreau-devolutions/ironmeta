@@ -128,7 +128,7 @@ internal sealed class Tool
         {
             if (!Commands.Contains(args.Command))
             {
-                throw new ToolException($"unknown command {args.Command}");
+                throw new ToolException("unknown command");
             }
 
             if (args.Credential is null)

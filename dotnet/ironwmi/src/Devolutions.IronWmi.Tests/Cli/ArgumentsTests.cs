@@ -102,7 +102,6 @@ public class ArgumentsTests
     [InlineData("--context Big: 5000000000 does not fit in 32 bits", "query", "h", "--context", "Big=5000000000")]
     [InlineData("--context A: an array holds one or more values of one type", "query", "h", "--context", "A=@()")]
     [InlineData("--context A: an array holds one or more values of one type", "query", "h", "--context", "A=@(1,'x')")]
-    [InlineData("expected name=value, got novalue", "query", "h", "--context", "novalue")]
     [InlineData("no-such-file: ", "query", "h", "--ca", "no-such-file")]
     [InlineData("no-such-file: ", "query", "h", "--kdc-ca", "no-such-file")]
     public async Task WrongCommandLines(string error, params string[] args)
@@ -111,6 +110,27 @@ public class ArgumentsTests
         outcome.Failed($"ironwmi: {error}", 2);
         Assert.EndsWith($"\n\n{Arguments.Usage}", outcome.Error, StringComparison.Ordinal);
         Assert.Empty(outcome.Output);
+    }
+
+    /// <summary>What may be a password stays out of the errors, which a script may log.</summary>
+    [Theory]
+    [InlineData("unknown option --password...", "query", "h", "--password=secret")]
+    [InlineData("unknown option -p...", "query", "h", "-psecret")]
+    [InlineData("unknown option -p...", "query", "h", "-p=secret")]
+    [InlineData("expected name=value", "query", "h", "--context", "secret")]
+    [InlineData("unknown command", "-u", "u", "-p", "my", "secret", "query", "h")]
+    public async Task ErrorsDoNotShowWhatWasMistyped(string error, params string[] args)
+    {
+        var outcome = await RunAsync(args, password: null);
+        Assert.Equal($"ironwmi: {error}", outcome.Error.Split('\n')[0]);
+        Assert.DoesNotContain("secret", outcome.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ErrorsOfValuesAndPathsDoNotShowThem()
+    {
+        Assert.Equal("expected name=value", Assert.Throws<FormatException>(() => Syntax.ParseValue("secret")).Message);
+        Assert.Equal("not an object path", Assert.Throws<FormatException>(() => Syntax.ParsePath("X.Name=\"secret")).Message);
     }
 
     [Fact]
@@ -122,7 +142,6 @@ public class ArgumentsTests
 
     /// <summary>What fails before the tool connects.</summary>
     [Theory]
-    [InlineData("unknown command frobnicate", "frobnicate")]
     [InlineData("https needs --ca <file> or --insecure", "class", "-t", "https")]
     [InlineData("https needs --ca <file> or --insecure", "identify", "-t", "https")]
     [InlineData("the value of --kdc is not a URL", "class", "--kdc", "token-of-a-gateway")]

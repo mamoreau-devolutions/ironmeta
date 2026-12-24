@@ -15,7 +15,7 @@ internal static class Syntax
     /// <exception cref="FormatException">The keys are malformed.</exception>
     public static (string Class, List<(string Name, string Value)> Keys) ParsePath(string path)
     {
-        var parts = PathParts.Parse(path) ?? throw new FormatException($"{path} is not an object path");
+        var parts = PathParts.Parse(path) ?? throw new FormatException("not an object path");
         return (parts.Class, [.. parts.Keys]);
     }
 
@@ -29,7 +29,7 @@ internal static class Syntax
     {
         if (argument.Split('=', 2) is not [var name, var text])
         {
-            throw new FormatException($"expected name=value, got {argument}");
+            throw new FormatException("expected name=value");
         }
 
         return (name, text.StartsWith("@(", StringComparison.Ordinal) && text.EndsWith(')')

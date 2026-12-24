@@ -167,6 +167,16 @@ internal sealed class Arguments
             ? number
             : null;
 
+    /// <summary>
+    /// An unknown option as an error shows it: without a value that was put to it, as in <c>--password=secret</c> or
+    /// <c>-psecret</c>.
+    /// </summary>
+    private static string NameOf(string option)
+    {
+        var end = option.StartsWith("--", StringComparison.Ordinal) ? option.IndexOf('=', StringComparison.Ordinal) : 2;
+        return end >= 0 && end < option.Length ? $"{option[..end]}..." : option;
+    }
+
     private static byte[] ReadFile(string path)
     {
         try
@@ -275,7 +285,7 @@ internal sealed class Arguments
             case "-h" or "--help":
                 throw new UsageException();
             case ['-', _, ..]:
-                throw new UsageException($"unknown option {name}");
+                throw new UsageException($"unknown option {NameOf(name)}");
             default:
                 _positional.Add(name);
                 break;

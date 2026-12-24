@@ -191,7 +191,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 set("__RequiredArchitecture", ContextValue::Bool(true));
             }
             "-h" | "--help" => return Err(String::new()),
-            flag if flag.starts_with('-') && flag.len() > 1 => return Err(format!("unknown option {flag}")),
+            flag if flag.starts_with('-') && flag.len() > 1 => return Err(format!("unknown option {}", name_of(flag))),
             _ => positional.push(arg),
         }
     }
@@ -240,6 +240,19 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     })
 }
 
+/// An unknown option as an error shows it: without a value that was put to it, as in `--password=secret` or `-psecret`.
+fn name_of(option: &str) -> String {
+    let end = if option.starts_with("--") {
+        option.find('=')
+    } else {
+        option.char_indices().nth(2).map(|(end, _)| end)
+    };
+    end.map_or_else(
+        || option.to_owned(),
+        |end| format!("{}...", option.get(..end).unwrap_or_default()),
+    )
+}
+
 /// A `--context` value as a context property value: a 32-bit integer, a boolean, text or an array of one of them.
 fn context_value(name: &str, value: CimValue) -> Result<ContextValue, String> {
     Ok(match value {
@@ -266,16 +279,14 @@ fn context_value(name: &str, value: CimValue) -> Result<ContextValue, String> {
 
 /// `Class.Key="value",Other=5`, `Class=@` or `Class` → the class and the keys (as text).
 fn parse_path(path: &str) -> Result<(String, Vec<(String, String)>), String> {
-    let parts = PathParts::parse(path).ok_or_else(|| format!("{path} is not an object path"))?;
+    let parts = PathParts::parse(path).ok_or("not an object path")?;
     Ok((parts.class, parts.keys))
 }
 
 /// A method argument `name=value`: an integer, `true` / `false`, or text (`'quoted'` or `"quoted"` to force
 /// text), or an array of them, `@(1,2)`. Integers and text are converted to the parameter type by the client.
 fn parse_argument(argument: &str) -> Result<(String, CimValue), String> {
-    let (name, value) = argument
-        .split_once('=')
-        .ok_or_else(|| format!("expected name=value, got {argument}"))?;
+    let (name, value) = argument.split_once('=').ok_or("expected name=value")?;
     let items = value.strip_prefix("@(").and_then(|v| v.strip_suffix(')'));
     let value = match items {
         Some(items) => CimValue::Array(
@@ -667,7 +678,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             | "classes"
             | "class"
     ) {
-        return Err(format!("unknown command {}", args.command).into());
+        return Err("unknown command".into());
     }
     if args.anonymous {
         let identity = match args.transport {
@@ -1046,6 +1057,31 @@ mod tests {
             parse_args(["query", "h", "-u", "u", "-p", "p", "--timeout", "300"].map(String::from)).unwrap();
         assert_eq!(with_timeout.timeout, Some(300));
         assert!(parse_args(["query", "h", "-u", "u", "-p", "p", "--timeout", "0"].map(String::from)).is_err());
+    }
+
+    /// What may be a password stays out of the errors, which a script may log.
+    #[tokio::test]
+    async fn errors_do_not_show_what_was_mistyped() {
+        for (expected, args) in [
+            ("unknown option --password...", &["query", "h", "--password=secret"][..]),
+            ("unknown option -p...", &["query", "h", "-psecret"]),
+            ("unknown option -p...", &["query", "h", "-p=secret"]),
+            ("unknown option -é", &["query", "h", "-é"]),
+            ("unknown option --frobnicate", &["query", "h", "--frobnicate"]),
+            ("expected name=value", &["query", "h", "--context", "secret"]),
+            ("unknown command", &["-u", "u", "-p", "my", "secret", "query", "h"]),
+        ] {
+            let error = match parse_args(args.iter().copied().map(String::from)) {
+                Ok(args) => run(args).await.expect_err("a wrong command line").to_string(),
+                Err(error) => error,
+            };
+            assert_eq!(error, expected);
+        }
+        assert_eq!(parse_argument("secret").expect_err("no name"), "expected name=value");
+        assert_eq!(
+            parse_path("X.Name=\"secret").expect_err("no path"),
+            "not an object path"
+        );
     }
 
     #[test]
