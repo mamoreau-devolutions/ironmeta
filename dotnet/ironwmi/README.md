@@ -215,7 +215,8 @@ await server.ServeAsync(stream, tls, channelBinding, cancellationToken);
 machines, and some of them may start and stop them.
 
 `WmiDcomProxy` does the same for DCOM. Its clients open several connections, to port 135 and to the ports that the server
-announces, so `ServeAsync` takes the port that each was for.
+announces, so `ServeAsync` takes the port that each was for. Its policy, an `IDcomPolicy`, gets a `WmiCall`, which for a method
+has the path, the name and the arguments, null when they cannot be read. `HyperVPolicy` is a sample for it too.
 
 The clients are asynchronous only. For an application whose calls block, `SynchronousWmi` in
 [the tests](src/Devolutions.IronWmi.Tests/Adapter/SynchronousWmi.cs) is a sample to start from: queries, objects and methods

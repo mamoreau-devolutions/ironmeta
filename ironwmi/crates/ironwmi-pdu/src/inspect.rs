@@ -4,7 +4,7 @@
 //!
 //! The interface comes from the presentation context of the request, the operation number from its header;
 //! [`WmiCall::decode`] reads the parameters that matter for a decision: the namespace of a login, the WQL text
-//! of a query, the object path of a get, delete or method call, the class of an enumeration or of the object
+//! of a query, the object path of a get, delete or method call and the input parameters of the latter, the class of an enumeration or of the object
 //! put, and what a refresher adds (`IWbemRefreshingServices`): an object path, the class of a template, the
 //! class of an enumeration. `IWbemBackupRestore(Ex)` calls are read too: a backup writes a file on the server,
 //! a restore replaces the repository, a pause stops it, so none is read-only. `IWbemObjectSink::Indicate` gives
@@ -17,6 +17,7 @@
 use ironmsrpc_core::{DecodeResult, Uuid};
 use ironmsrpc_dcom::{MInterfacePointer, OrpcThis};
 use ironmsrpc_ndr::{NdrDecoder, NdrSyntax, WideString};
+use ironwmi_wmio::CimValue;
 
 use crate::bstr::Bstr;
 use crate::constants::{
@@ -27,8 +28,23 @@ use crate::constants::{
 use crate::context::WbemContext;
 use crate::refresher::{RECONNECT_TYPE_ENUM, ReconnectInfo, RefresherId};
 
+/// An input parameter of [`WmiCall::ExecMethod`]. Its debug text has no value, which may be a password.
+#[derive(Clone, PartialEq)]
+pub struct MethodArgument {
+    pub name: String,
+    pub value: CimValue,
+}
+
+impl core::fmt::Debug for MethodArgument {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MethodArgument")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A WMI call, as far as a filter needs it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum WmiCall {
     /// `IWbemLevel1Login::NTLMLogin`: the namespace logged in to (`//./root/cimv2`).
@@ -74,6 +90,9 @@ pub enum WmiCall {
     ExecMethod {
         path: String,
         method: String,
+        /// The input parameters that have a value, as the client gives them: the names in the case that it uses, and the
+        /// types that it says. `None` when they could not be read.
+        arguments: Option<Vec<MethodArgument>>,
     },
     /// `IWbemRefreshingServices::AddObjectToRefresher`: the instance at `path`.
     AddObjectToRefresher {
@@ -287,7 +306,12 @@ impl WmiCall {
             24 | 25 => {
                 let path = text()?;
                 let method = text()?;
-                Self::ExecMethod { path, method }
+                let arguments = method_arguments(&mut d);
+                Self::ExecMethod {
+                    path,
+                    method,
+                    arguments,
+                }
             }
             _ => other,
         })
@@ -407,6 +431,25 @@ impl WmiCall {
     }
 }
 
+/// The input parameters of an `ExecMethod`, which follow the flags and the context.
+fn method_arguments(d: &mut NdrDecoder<'_>) -> Option<Vec<MethodArgument>> {
+    let _flags = d.read_i32().ok()?;
+    let _context: Option<MInterfacePointer> = d.read_value().ok()?;
+    let input: Option<MInterfacePointer> = d.read_value().ok()?;
+    let Some(input) = input else {
+        return Some(Vec::new());
+    };
+    let unit = crate::calls::class_object_from_interface(&input).ok()?;
+    let properties = unit.object.as_instance()?.properties();
+    let arguments = properties.filter_map(|(name, value)| {
+        Some(MethodArgument {
+            name: name.to_owned(),
+            value: value?.clone(),
+        })
+    });
+    Some(arguments.collect())
+}
+
 /// The class of the object of a `PutClass` / `PutInstance` (an `MInterfacePointer` to an `IWbemClassObject`):
 /// the class name of an instance, the name of a class.
 fn object_class(d: &mut NdrDecoder<'_>) -> Option<String> {
@@ -473,7 +516,8 @@ mod tests {
             call,
             WmiCall::ExecMethod {
                 path: "Win32_Process".into(),
-                method: "Create".into()
+                method: "Create".into(),
+                arguments: Some(Vec::new()),
             }
         );
         assert!(!call.is_read_only());

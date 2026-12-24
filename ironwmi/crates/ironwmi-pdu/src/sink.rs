@@ -304,7 +304,7 @@ impl SetStatus {
 mod tests {
     use ironmsrpc_dcom::ObjRefKind;
     use ironwmi_wmio::{
-        CimBaseType, CimValue, ClassPart, InstancePart, InstanceProperty, InstanceType, ObjectBlock, Property,
+        CimBaseType, CimValue, ClassPart, InstancePart, InstanceProperty, InstanceType, NdFlags, ObjectBlock, Property,
     };
 
     use super::*;
@@ -334,7 +334,7 @@ mod tests {
     #[test]
     fn async_calls_are_inspected() {
         use crate::IID_IWBEM_SERVICES;
-        use crate::inspect::WmiCall;
+        use crate::inspect::{MethodArgument, WmiCall};
 
         let inspect = |call: AsyncCall<'_>| {
             let stub = call.request(&orpc_this(), 0, None, &sink()).unwrap();
@@ -354,14 +354,54 @@ mod tests {
             method: "Create",
             input: None,
         });
+        let expected = |arguments| WmiCall::ExecMethod {
+            path: "Win32_Process".into(),
+            method: "Create".into(),
+            arguments,
+        };
+        assert_eq!(method, expected(Some(Vec::new())));
+        assert!(!method.is_read_only());
+
+        // The parameters that have a value, a default one included.
+        let property = |name: &str, index, default: Option<CimValue>| Property {
+            nd: if default.is_some() {
+                NdFlags::empty()
+            } else {
+                NdFlags::NULL
+            },
+            default,
+            ..Property::new(name, CimBaseType::String.into(), index, 0)
+        };
+        let mut input = InstanceType::of_class(ClassPart {
+            properties: vec![
+                property("CommandLine", 0, None),
+                property("CurrentDirectory", 1, None),
+                property("Title", 2, Some(CimValue::String("t".into()))),
+            ],
+            name: Some("__PARAMETERS".into()),
+            ..ClassPart::default()
+        });
+        input.set("CommandLine", CimValue::String("secret".into())).unwrap();
+        let unit = EncodingUnit::new(ObjectBlock::instance(input));
+        let call = AsyncCall::ExecMethod {
+            path: "Win32_Process",
+            method: "Create",
+            input: Some(&unit),
+        };
+        let argument = |name: &str, value: &str| MethodArgument {
+            name: name.into(),
+            value: CimValue::String(value.into()),
+        };
+        let method = inspect(call);
         assert_eq!(
             method,
-            WmiCall::ExecMethod {
-                path: "Win32_Process".into(),
-                method: "Create".into()
-            }
+            expected(Some(vec![argument("CommandLine", "secret"), argument("Title", "t")]))
         );
-        assert!(!method.is_read_only());
+        assert!(!format!("{method:?}").contains("secret"));
+        let stub = call.request(&orpc_this(), 0, None, &sink()).unwrap();
+        // The object ends too early.
+        let cut = WmiCall::decode(IID_IWBEM_SERVICES, call.opnum(), &stub[..stub.len() / 2]).unwrap();
+        assert_eq!(cut, expected(None));
         let delete = inspect(AsyncCall::DeleteInstance {
             path: "Win32_Share.Name=\"x\"",
         });

@@ -11,6 +11,15 @@ namespace Devolutions.IronWmi.Pdu;
 /// <param name="Path">The class, or the path of the object.</param>
 public sealed record RefreshTarget(bool IsEnumeration, string Path);
 
+/// <summary>An input parameter of <see cref="WmiCall.ExecMethod"/>.</summary>
+/// <param name="Name">The name, in the case that the client uses.</param>
+/// <param name="Value">The value, of the type that the client says.</param>
+public sealed record MethodArgument(string Name, CimValue Value)
+{
+    /// <summary>Without the value, which may be a password.</summary>
+    public override string ToString() => $"{nameof(MethodArgument)} {{ Name = {Name} }}";
+}
+
 /// <summary>
 /// What a WMI call over DCOM asks, read from its request stub ([MS-WMI] 3.1.4), for a proxy or a gateway that sees the calls
 /// in the clear and decides which go through.
@@ -189,7 +198,7 @@ public abstract record WmiCall
                 return new ExecQuery(language, d.ReadText(), opnum >= ServicesOpnum.ExecNotificationQuery);
             case ServicesOpnum.ExecMethod or ServicesOpnum.ExecMethodAsync:
                 var path = d.ReadText();
-                return new ExecMethod(path, d.ReadText());
+                return new ExecMethod(path, d.ReadText(), MethodArguments(d));
             default:
                 return new Other(WmiId.IidWbemServices, opnum);
         }
@@ -219,6 +228,28 @@ public abstract record WmiCall
             RefreshingServicesOpnum.AddEnumToRefresher => new AddEnumToRefresher(d.ReadValue(WideString)),
             _ => new AddTemplateToRefresher(ObjectClass(d)),
         };
+    }
+
+    /// <summary>The input parameters of a method, which follow the flags and the context, or null when they cannot be read.</summary>
+    private static MethodArgument[]? MethodArguments(NdrDecoder decoder)
+    {
+        try
+        {
+            _ = decoder.ReadInt32();
+            _ = decoder.ReadContext();
+            if (decoder.ReadObject() is not { } unit)
+            {
+                return [];
+            }
+
+            return unit.Object.AsInstance() is { } instance
+                ? [.. instance.Properties().Where(p => p.Value is not null).Select(p => new MethodArgument(p.Name, p.Value!))]
+                : null;
+        }
+        catch (WireFormatException)
+        {
+            return null;
+        }
     }
 
     /// <summary>The class of the object of a request, or null when it cannot be read.</summary>
@@ -269,7 +300,10 @@ public abstract record WmiCall
     public sealed record ExecQuery(string Language, string Query, bool IsNotification) : WmiCall;
 
     /// <summary>A method of the object or class at a path.</summary>
-    public sealed record ExecMethod(string Path, string Method) : WmiCall;
+    /// <param name="Path">The path.</param>
+    /// <param name="Method">The method.</param>
+    /// <param name="Arguments">The input parameters that have a value; null when they could not be read.</param>
+    public sealed record ExecMethod(string Path, string Method, IReadOnlyList<MethodArgument>? Arguments) : WmiCall;
 
     public sealed record AddObjectToRefresher(string Path) : WmiCall;
 

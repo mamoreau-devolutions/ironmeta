@@ -23,7 +23,7 @@ public class WmiFilterTests
         Assert.True(IsDenied(policy, new WmiCall.AddTemplateToRefresher(null)));
         Assert.True(IsDenied(policy, new WmiCall.ExecQuery("WQL", "SELECT", false)));
         Assert.True(IsDenied(policy, new WmiCall.GetObject("=")));
-        Assert.True(IsDenied(policy, new WmiCall.ExecMethod("", "Create")));
+        Assert.True(IsDenied(policy, new WmiCall.ExecMethod("", "Create", [])));
         Assert.True(IsDenied(policy, new WmiCall.ReconnectRefresher([new(true, "Win32_Service"), new(true, "")])));
         Assert.False(IsDenied(policy, new WmiCall.ReconnectRefresher([new(true, "Win32_Service")])));
         Assert.False(IsDenied(policy, new WmiCall.GetObject("")));

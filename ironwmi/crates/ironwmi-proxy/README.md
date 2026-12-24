@@ -87,7 +87,7 @@ plain and TLS streams, TLS run by either side, a lost stream, and a dialer that 
 some of them may start and stop them.
 
 With the `dcom` feature, `dcom::WmiFilter` is an `ironmsrpc_proxy::Filter` for DCOM relays: it reads each WMI
-call (`ironwmi_pdu::inspect::WmiCall`: login namespace, WQL, object path and method, class) and asks a
+call (`ironwmi_pdu::inspect::WmiCall`: login namespace, WQL, object path, method and its arguments, class) and asks a
 `WmiPolicy` (a closure, or `ReadOnly`). It reads the calls of `IWbemLevel1Login`, `IWbemServices`,
 `IWbemRefreshingServices` (whose targets a class policy must see too), `IWbemBackupRestore(Ex)` (none
 read-only) and `IWbemObjectSink::Indicate` (the classes of the objects delivered: events raised through the
@@ -95,7 +95,9 @@ sink of `QueryObjectSink`, which is not read-only, or the results of an asynchro
 in the clear: in ironmsrpc-proxy's terminate-and-reoriginate mode, or below packet privacy. Sealed WMI calls
 are denied unless `allow_sealed()` is set. The filter also reads the call's `IWbemContext`
 (`ironwmi_pdu::inspect::call_context`) and asks `WmiPolicy::call_in_context`, which by default asks `call`:
-a policy that decides on `__ProviderArchitecture` or a provider's options implements it.
+a policy that decides on `__ProviderArchitecture` or a provider's options implements it. The arguments of a method are those
+that the client gives, with the types that it says, and `None` when they cannot be read: a policy lets through the ones it
+knows. [ironwmi-async/tests/hyperv.rs](../ironwmi-async/tests/hyperv.rs) has the sample policy for Hyper-V over DCOM.
 
 `ReadOnly` and `DeniedClasses` are policies for both transports (`Policy` and `WmiPolicy`), and a pair of
 policies is a policy (the first refusal wins): `(ReadOnly, DeniedClasses::new(["Win32_Process"]))` lets only

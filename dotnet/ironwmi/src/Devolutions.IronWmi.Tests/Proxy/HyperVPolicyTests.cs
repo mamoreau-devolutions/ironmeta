@@ -1,6 +1,11 @@
+using Devolutions.IronMeta.Security;
+using Devolutions.IronMsrpc.Connector;
+using Devolutions.IronWmi.Pdu;
 using Devolutions.IronWmi.Proxy;
 using Devolutions.IronWmi.Server;
+using Devolutions.IronWmi.Tests.Server;
 using Devolutions.IronWmi.WinRm.Server;
+using Devolutions.IronWmi.Wmio;
 using Devolutions.IronWmi.WsCim;
 using Devolutions.IronWmi.WsMan;
 using Xunit;
@@ -8,11 +13,11 @@ using Xunit;
 namespace Devolutions.IronWmi.Tests.Proxy;
 
 /// <summary>
-/// A sample policy for Hyper-V over WinRM, to start from: users see the virtual machines, and those who may, also start and stop
+/// A sample policy for Hyper-V over WinRM and DCOM, to start from: users see the virtual machines, and those who may, also start and stop
 /// them. Nothing else goes through, on Hyper-V or on the rest of the server.
 /// </summary>
 /// <param name="operators">Who may also start and stop machines, as the proxy knows them.</param>
-internal sealed class HyperVPolicy(params string[] operators) : IWinRmPolicy
+internal sealed class HyperVPolicy(params string[] operators) : IWinRmPolicy, IDcomPolicy
 {
     private const string Namespace = "root/virtualization/v2";
 
@@ -31,6 +36,42 @@ internal sealed class HyperVPolicy(params string[] operators) : IWinRmPolicy
         return isAllowed ? Decision.Allow : Decision.Deny($"{client.Name} may not do this with Hyper-V");
     }
 
+    public Decision Decide(Devolutions.IronMsrpc.Proxy.ClientIdentity? client, WmiCall call, WbemContext? context)
+    {
+        var isAllowed = call switch
+        {
+            WmiCall.Login c => IsLogin(c.Namespace),
+            WmiCall.GetObject c => c.Path.Length == 0 || IsHere(c.Path),
+            WmiCall.CreateInstanceEnum c => IsHere(c.ClassName),
+            WmiCall.ExecQuery { IsNotification: false } c => IsQuery(c.Query),
+            WmiCall.ExecMethod c => IsHere(c.Path)
+                && (IsReading(ObjectPath.PathClass(c.Path), c.Method) || (operators.Contains(client?.Name) && IsPower(c))),
+
+            // They continue a call already judged.
+            WmiCall.Other => true,
+            _ => false,
+        };
+        return isAllowed ? Decision.Allow : Decision.Deny($"{client?.Name} may not do this with Hyper-V");
+    }
+
+    /// <summary>The namespace of a login: <c>//./root/virtualization/v2</c>, with a server or without.</summary>
+    private static bool IsLogin(string name)
+    {
+        var parts = name.Replace('\\', '/').Split('/');
+        return Same(string.Join('/', parts is ["", "", _, .. var rest] ? rest : parts), Namespace);
+    }
+
+    /// <summary>Whether a path stays in the namespace of Hyper-V: a call may name an object of another one.</summary>
+    private static bool IsHere(string path) =>
+        PathParts.Parse(path) is { } parts && (parts.Namespace is null || Same(parts.Namespace.Replace('\\', '/'), Namespace));
+
+    /// <summary>The object of a query for its associations is a path too.</summary>
+    private static bool IsQuery(string query)
+    {
+        var (start, end) = (query.IndexOf('{', StringComparison.Ordinal), query.LastIndexOf('}'));
+        return start < 0 || (end > start && IsHere(query[(start + 1)..end]));
+    }
+
     /// <summary>Whether a method only reads, although WMI has it as a call.</summary>
     private static bool IsReading(string? className, string method) =>
         Same(className, "Msvm_VirtualSystemManagementService")
@@ -45,6 +86,15 @@ internal sealed class HyperVPolicy(params string[] operators) : IWinRmPolicy
             // a time limit.
             : Same(request.Class, "Msvm_ComputerSystem") && Same(method, "RequestStateChange")
                 && request.Arguments is [("RequestedState", "2" or "3")];
+
+    private static bool IsPower(WmiCall.ExecMethod call)
+    {
+        var name = ObjectPath.PathClass(call.Path);
+        return Same(name, "Msvm_ShutdownComponent")
+            ? Same(call.Method, "InitiateShutdown")
+            : Same(name, "Msvm_ComputerSystem") && Same(call.Method, "RequestStateChange")
+                && call.Arguments is [("RequestedState", CimValue.Uint16(2 or 3))];
+    }
 
     private static bool Same(string? one, string other) => string.Equals(one, other, StringComparison.OrdinalIgnoreCase);
 }
@@ -87,6 +137,45 @@ public class HyperVPolicyTests
         await using var other = new WinRmClient(host.Proxy.Client(), @"root\cimv2");
         await RefusedAsync(async () => await other.QueryAsync("SELECT * FROM Win32_Share").CountAsync());
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UsersSeeMachinesAndOperatorsStartThemOverDcom(bool isOperator)
+    {
+        await using var server = new DcomHost(CreateServer());
+        var policy = isOperator ? new HyperVPolicy("TEST\\bob") : new HyperVPolicy();
+        await using var proxy = new DcomProxyHost(DcomProxyHost.To(server), policy);
+        var options = proxy.Client(server.Port) with { Namespace = HyperVManager.Namespace };
+        await using var client = await WmiClient.ConnectAsync(options);
+        var hyperV = new HyperVManager(client);
+        var machine = Assert.Single(await hyperV.GetMachinesAsync());
+        await hyperV.GetSummariesAsync();
+        foreach (var (action, isPower) in new[]
+            { (VirtualMachineAction.Start, true), (VirtualMachineAction.TurnOff, true), (VirtualMachineAction.Reset, false) })
+        {
+            if (isOperator && isPower)
+            {
+                await hyperV.RequestAsync(machine, action);
+            }
+            else
+            {
+                await DeniedAsync(() => hyperV.RequestAsync(machine, action));
+            }
+        }
+
+        await DeniedAsync(() => client.InvokeAsync("Msvm_VirtualSystemManagementService.Name=\"vmms\"", "DestroySystem"));
+        await DeniedAsync(() => client.SubscribeAsync("SELECT * FROM Msvm_ComputerSystem"));
+        const string Elsewhere = @"\\.\root\cimv2:Win32_Share.Name=""a""";
+        await DeniedAsync(() => client.GetAsync(Elsewhere));
+        await DeniedAsync(async () => await client.QueryAsync($"ASSOCIATORS OF {{{Elsewhere}}}").CountAsync());
+        await Assert.ThrowsAsync<SecurityContextException>(
+            () => WmiClient.ConnectAsync(options with { Namespace = @"root\cimv2" }));
+        Assert.Equal(@"//./root/cimv2", Assert.IsType<WmiCall.Login>(proxy.Denials.Last().Call).Namespace, ignoreCase: true);
+    }
+
+    private static async Task DeniedAsync(Func<Task> action) =>
+        Assert.Equal(Devolutions.IronMsrpc.Pdu.RpcStatus.ErrorAccessDenied, (await Assert.ThrowsAsync<RpcException>(action)).Status);
 
     private static async Task RefusedAsync(Func<Task> call) => Assert.Equal(
         Refusal, (await Assert.ThrowsAsync<WsManFaultException>(call)).Fault.Reason);

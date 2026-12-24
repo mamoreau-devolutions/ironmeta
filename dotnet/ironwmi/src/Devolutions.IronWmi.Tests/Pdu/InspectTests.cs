@@ -1,5 +1,6 @@
 using Devolutions.IronMeta.Core;
 using Devolutions.IronWmi.Pdu;
+using Devolutions.IronWmi.Wmio;
 using Xunit;
 using static Devolutions.IronWmi.Tests.Pdu.Samples;
 
@@ -28,7 +29,10 @@ public class InspectTests
         Assert.ThrowsAny<WireFormatException>(() => Services(ServicesOpnum.ExecQuery, stub[..20]));
 
         call = Services(ServicesOpnum.ExecMethod, new ExecMethodRequest("Win32_Process", "Create").Encode(This));
-        Assert.Equal(new WmiCall.ExecMethod("Win32_Process", "Create"), call);
+        var invoke = Assert.IsType<WmiCall.ExecMethod>(call);
+        Assert.Equal(("Win32_Process", "Create"), (invoke.Path, invoke.Method));
+        Assert.NotNull(invoke.Arguments);
+        Assert.Empty(invoke.Arguments);
         Assert.False(call.IsReadOnly);
         const string path = "Win32_Service.Name=\"WinRM\"";
         call = Services(ServicesOpnum.GetObject, new GetObjectRequest(path).Encode(This));
@@ -110,14 +114,42 @@ public class InspectTests
         Assert.Equal(["Win32_Service"], query.Classes);
         Assert.True(query.IsReadOnly);
         Assert.False(Inspect(new AsyncCall.ExecNotificationQuery("SELECT * FROM E")).IsReadOnly);
-        Assert.Equal(
-            new WmiCall.ExecMethod("Win32_Process", "Create"),
-            Inspect(new AsyncCall.ExecMethod("Win32_Process", "Create")));
+        var method = Assert.IsType<WmiCall.ExecMethod>(Inspect(new AsyncCall.ExecMethod("Win32_Process", "Create")));
+        Assert.Equal(("Win32_Process", "Create"), (method.Path, method.Method));
+        Assert.Empty(method.Arguments!);
         var delete = Inspect(new AsyncCall.DeleteInstance("Win32_Share.Name=\"x\""));
         Assert.Equal(["Win32_Share"], delete.Classes);
         Assert.False(delete.IsReadOnly);
         Assert.True(Inspect(new AsyncCall.GetObject("Win32_Bios")).IsReadOnly);
         Assert.Equal(["Win32_Disk"], Inspect(new AsyncCall.CreateInstanceEnum("Win32_Disk")).Classes);
+    }
+
+    /// <summary>The parameters that have a value, a default one included.</summary>
+    [Fact]
+    public void MethodArguments()
+    {
+        static Property Text(string name, ushort index, string? value = null) => new(name, CimBaseType.String, index, 0)
+        {
+            Nd = value is null ? NdFlags.Null : NdFlags.None,
+            Default = value is null ? null : new CimValue.String(value),
+        };
+        var input = InstanceType.OfClass(new ClassPart
+        {
+            Name = "__PARAMETERS",
+            Properties = [Text("CommandLine", 0), Text("CurrentDirectory", 1), Text("Title", 2, "t")],
+        });
+        input.Set("CommandLine", new CimValue.String("secret"));
+        var unit = new EncodingUnit(ObjectBlock.Instance(input));
+        var stub = new ExecMethodRequest("Win32_Process", "Create", unit).Encode(This);
+        var call = Assert.IsType<WmiCall.ExecMethod>(Services(ServicesOpnum.ExecMethod, stub));
+        Assert.Equal(
+            [new("CommandLine", new CimValue.String("secret")), new("Title", new CimValue.String("t"))], call.Arguments!);
+        Assert.DoesNotContain("secret", $"{call}{call.Arguments![0]}", StringComparison.Ordinal);
+
+        // The object ends too early.
+        var cut = Assert.IsType<WmiCall.ExecMethod>(Services(ServicesOpnum.ExecMethod, stub[..(stub.Length / 2)]));
+        Assert.Equal("Create", cut.Method);
+        Assert.Null(cut.Arguments);
     }
 
     [Fact]

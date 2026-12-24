@@ -136,8 +136,8 @@ Next:
 | `ironwmi-server` | in-memory WMI server for tests, over WinRM (NTLM with message encryption, transfer, enumeration with WQL, methods, events) and, with `dcom`, over DCOM (implemented) |
 | `ironwmi-proxy` | WinRM proxy building blocks: terminate, inspect and filter each request (`Policy`), forward with injected credentials (implemented; the client logs in with NTLM, Kerberos, CredSSP, Digest or, if allowed, Basic) |
 | `ironwmi-winrm` | runtime-agnostic WinRM client over any `futures` stream (no spawning, timers or blocking), a WebSocket transport as Devolutions Gateway's `/jet/fwd` routes carry it (implemented; builds for wasm32) |
-| `ironwmi-async` | runtime-agnostic WMI client over DCOM on `ironmsrpc-async` (JMUX through the gateway, or any `Connect`); the same API as `ironwmi-tokio`'s `WmiClient`, without rows, jobs, shutdown, registry and Hyper-V (implemented; builds for wasm32) |
-| `ironwmi-web` | WMI from the browser (wasm-bindgen) through the gateway: WinRM over `/jet/fwd/tcp` or `/jet/fwd/tls`, DCOM over `/jet/jmux`; Kerberos through a KDC proxy with `fetch` (implemented) |
+| `ironwmi-async` | runtime-agnostic WMI client over DCOM on `ironmsrpc-async` (JMUX through the gateway, or any `Connect`); the same API as `ironwmi-tokio`'s `WmiClient`, with jobs and Hyper-V, without rows, shutdown and registry (implemented; builds for wasm32) |
+| `ironwmi-web` | WMI from the browser (wasm-bindgen) through the gateway: WinRM over `/jet/fwd/tcp` or `/jet/fwd/tls`, DCOM over `/jet/jmux`, with Hyper-V; Kerberos through a KDC proxy with `fetch` (implemented) |
 | `ironwmi-tokio` | Tokio client over DCOM (implemented) and over WinRM (feature `winrm`: NTLM, Kerberos, Negotiate or CredSSP with `winrm-credssp`; HTTP with message encryption or HTTPS with `winrm-tls`;
 queries, `Get` / `Put` / `Create` / `Delete`, methods) |
 | `ironwmi-sqlserver` | the configuration of SQL Server over WMI: services, network protocols, aliases and advanced properties, on either transport (implemented; see its [README](crates/ironwmi-sqlserver/README.md)) |
