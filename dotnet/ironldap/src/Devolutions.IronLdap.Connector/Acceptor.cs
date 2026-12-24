@@ -173,6 +173,22 @@ public sealed class Acceptor : IDisposable
     }
 
     /// <summary>
+    /// The security context of an exchange that is over, for a protocol with other messages than LDAP. The caller then owns
+    /// it.
+    /// </summary>
+    public ISecurityContext TakeContext()
+    {
+        if (_client is null || !_isDone || _context is null)
+        {
+            throw new InvalidOperationException("the exchange is not over");
+        }
+
+        var context = _context;
+        _context = null;
+        return context;
+    }
+
+    /// <summary>
     /// Which of <see cref="ServerSecurityOptions.Accounts"/> the client is, once it is authenticated; null for a
     /// Kerberos client that is none of them, though its ticket is valid: see <see cref="ClientAccounts"/>.
     /// </summary>

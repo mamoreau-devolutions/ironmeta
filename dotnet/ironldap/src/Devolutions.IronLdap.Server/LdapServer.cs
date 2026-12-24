@@ -125,4 +125,34 @@ public sealed class LdapServer
             await connection.DisposeAsync().ConfigureAwait(false);
         }
     }
+
+    /// <summary>
+    /// Serves the connections of Active Directory Web Services of a listener, as <see cref="ListenAsync"/>. The services have
+    /// Get, Enumerate, Pull and Release, for the users of the directory with NTLM or Kerberos.
+    /// </summary>
+    /// <param name="listener">The listener, already started, which the caller still owns.</param>
+    /// <param name="cancellationToken">Stops the server.</param>
+    public Task ListenAdwsAsync(TcpListener listener, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(listener);
+        return Listening.RunAsync(listener, ServeAdwsAsync, Options.OnConnectionFailed, cancellationToken);
+    }
+
+    /// <summary>
+    /// Serves a connection of Active Directory Web Services until the client ends it, then closes it. Throws when it ends
+    /// otherwise, as <see cref="ServeAsync"/>.
+    /// </summary>
+    public async Task ServeAdwsAsync(Stream stream, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        if (Options.SecurityContextFactory is null)
+        {
+            throw new InvalidOperationException("the web services need LdapServerOptions.SecurityContextFactory");
+        }
+
+        await using var owned = stream.ConfigureAwait(false);
+        var connection = new ServerConnection(this);
+        await using var disposed = connection.ConfigureAwait(false);
+        await new AdwsSession(this, connection).RunAsync(stream, cancellationToken).ConfigureAwait(false);
+    }
 }

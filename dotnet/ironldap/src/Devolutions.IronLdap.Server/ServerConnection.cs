@@ -279,7 +279,7 @@ internal sealed partial class ServerConnection : IAsyncDisposable
     }
 
     /// <summary>The responses to a request other than a bind.</summary>
-    private List<LdapMessage> Handle(LdapMessage message)
+    internal List<LdapMessage> Handle(LdapMessage message)
     {
         var clock = Stopwatch.StartNew();
         var usn = _server.Access(directory => directory.HighestUsn);

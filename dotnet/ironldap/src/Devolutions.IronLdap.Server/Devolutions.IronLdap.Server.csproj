@@ -7,6 +7,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\Devolutions.IronLdap.Adws\Devolutions.IronLdap.Adws.csproj" />
     <ProjectReference Include="..\Devolutions.IronLdap.Connector\Devolutions.IronLdap.Connector.csproj" />
   </ItemGroup>
 

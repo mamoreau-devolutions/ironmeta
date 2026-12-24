@@ -164,19 +164,7 @@ internal sealed partial class ServerConnection
                 return new BindResponse(new LdapResult(ResultCode.SaslBindInProgress), step.Token);
             }
 
-            // Its user of that name is someone else.
-            if (step.Client.PackageName == "Kerberos"
-                && !step.Client.Domain.Equals(Options.KerberosKey?.Realm, StringComparison.OrdinalIgnoreCase))
-            {
-                throw Failure(ResultCode.InvalidCredentials, "the client is of another realm");
-            }
-
-            var account = Utf8(step.Client.Account);
-            _user = _server.Access(directory => directory.Subtree("")
-                .Select(e => e.Value)
-                .FirstOrDefault(e => e.Values(LdapServer.AccountAttribute)
-                    .Contains(account, ValueComparer.Instance)))?.Dn
-                ?? throw Failure(ResultCode.InvalidCredentials, "the account has no entry");
+            _user = UserOf(step.Client);
             var layer = acceptor.TakeLayer();
 
             // The connection checks what the client sends: the layer's limit would apply to responses too.
@@ -193,7 +181,27 @@ internal sealed partial class ServerConnection
         }
     }
 
-    private Acceptor CreateAcceptor(string mechanism)
+    /// <summary>Who the client is from now on, without a bind.</summary>
+    internal void Authenticate(AcceptedClient client) => _user = UserOf(client);
+
+    private string UserOf(AcceptedClient client)
+    {
+        // Its user of that name is someone else.
+        if (client.PackageName == "Kerberos"
+            && !client.Domain.Equals(Options.KerberosKey?.Realm, StringComparison.OrdinalIgnoreCase))
+        {
+            throw Failure(ResultCode.InvalidCredentials, "the client is of another realm");
+        }
+
+        var account = Utf8(client.Account);
+        return _server.Access(directory => directory.Subtree("")
+            .Select(e => e.Value)
+            .FirstOrDefault(e => e.Values(LdapServer.AccountAttribute)
+                .Contains(account, ValueComparer.Instance)))?.Dn
+            ?? throw Failure(ResultCode.InvalidCredentials, "the account has no entry");
+    }
+
+    internal Acceptor CreateAcceptor(string mechanism)
     {
         var binding = _isTls ? _server.ChannelBinding : null;
         var options = new ServerSecurityOptions

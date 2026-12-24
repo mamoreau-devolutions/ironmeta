@@ -8,8 +8,9 @@ The C# implementation of [ironldap](../../ironldap/README.md): LDAP v3 (RFC 4511
 | --- | --- | --- |
 | `Devolutions.IronLdap.Pdu` | `ironldap-core`, `ironldap-pdu` | done: BER, messages, filters, URLs, controls, SDDL |
 | `Devolutions.IronLdap.Connector` | `ironldap-connector` | done: binds, their acceptor, the SASL layer, StartTLS, rootDSE, the relay and its policy |
-| `Devolutions.IronLdap` | `ironldap-tokio` | done: the client, over TCP or any `Stream`, and the referral follower |
-| `Devolutions.IronLdap.Server` | `ironldap-server` | done: an in-memory server for tests, and a KDC proxy |
+| `Devolutions.IronLdap.Adws` | `ironldap-adws` | sessions, binary XML, SOAP, Get and searches; nothing that writes yet |
+| `Devolutions.IronLdap` | `ironldap-tokio` | done: the clients of LDAP and of Active Directory Web Services, over TCP or any `Stream`, and the referral follower |
+| `Devolutions.IronLdap.Server` | `ironldap-server` | done: an in-memory server for tests, with Active Directory Web Services, and a KDC proxy |
 | `Devolutions.IronLdap.Proxy` | `ironldap-tokio` (`proxy`) | done: a proxy that relays binds, or ends them and binds with credentials of its own |
 | `Devolutions.IronLdap.Cli` | `ironldap-cli` | done: `ironldap`, the same commands and options but for those below |
 | `Devolutions.IronLdap.Tests` | the tests of every crate | done, with each implementation against the other |
@@ -19,7 +20,8 @@ dotnet test ironldap/Devolutions.IronLdap.slnx --artifacts-path ../target/dotnet
 ```
 
 The live tests run against a domain controller when `IRONLDAP_TEST_SERVER`, `IRONLDAP_TEST_USER` (`DOMAIN\user`) and
-`IRONLDAP_TEST_PASSWORD` are set, as those of the Rust client; the user must be allowed to create users.
+`IRONLDAP_TEST_PASSWORD` are set, as those of the Rust client; the user must be allowed to create users. Those of Active
+Directory Web Services (`--filter "FullyQualifiedName~Adws.LiveTests"`) only read.
 
 To test binds as the current Windows user where Windows does not let the tests act as another one, start them as the test
 user (`runas /netonly`) with `IRONLDAP_TEST_CURRENT_USER=1`. Those of `SecurityBackendTests`, on the test server, then run too.
@@ -190,6 +192,30 @@ await using var client = await account.LogOnAsync(
   password before, then reads again. A string made from a credential, as here, stays in memory until .NET collects it.
 - The password is random UTF-16, nearly never valid text: do not convert it to UTF-8 and back, which NTLM would notice.
 - Tested with invented passwords, not with an account of Active Directory.
+
+### Active Directory Web Services
+
+`AdwsClient` (`Devolutions.IronLdap.Adws`) reads the same directory over port 9389, for a network that lets only that port
+through. It takes the searches of LDAP and gives its entries.
+
+```csharp
+await using var client = new AdwsClient(new AdwsClientOptions
+{
+    ServerName = "dc.example.com",
+    Credentials = new LdapCredentials { Credential = credential },
+});
+var domain = await client.GetAsync("DC=example,DC=com", ["objectSid"], cancellationToken: cancellationToken);
+await foreach (var page in client.SearchPagesAsync(request, cancellationToken: cancellationToken))
+{
+    // page.Objects: the class, the GUID and the entry of each one.
+}
+```
+
+- Every session is signed and encrypted, with NTLM or Kerberos. The credentials are those of the LDAP client.
+- Unlike LDAP, the server refuses the name of an attribute that its schema does not have.
+- A refused operation throws `AdwsFaultException`, whose `Fault.DirectoryError` has the result of LDAP, and refused
+  credentials `AdwsLogonException`.
+- The binary XML is that of .NET (`XmlDictionaryReader`), with limits on the depth, the strings and the size.
 
 ## Test server
 
