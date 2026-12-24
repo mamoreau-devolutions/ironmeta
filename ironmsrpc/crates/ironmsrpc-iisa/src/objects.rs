@@ -99,9 +99,7 @@ impl AdminManager {
             write_bstr(e, path)
         })
         .await?;
-        Ok(Element {
-            object: required(object, operation)?,
-        })
+        Ok(Element::new(required(object, operation)?))
     }
 
     /// Metadata `name` of the manager, such as `availableSections`.
@@ -180,9 +178,15 @@ async fn set_metadata(object: &ComObject, opnum: u16, name: &str, value: &Value)
 #[derive(Debug)]
 pub struct Element {
     object: ComObject,
+    /// The address of the server's object resolver, for the reference that [`ElementCollection::add`] sends.
+    resolver: Option<DualStringArray>,
 }
 
 impl Element {
+    const fn new(object: ComObject) -> Self {
+        Self { object, resolver: None }
+    }
+
     pub const fn com_object(&self) -> &ComObject {
         &self.object
     }
@@ -219,9 +223,7 @@ impl Element {
         let operation = "GetElementByName";
         let write = |e: &mut NdrEncoder| write_bstr(e, name);
         let object = call_object(&self.object, operation, opnum::ELEMENT_GET_ELEMENT_BY_NAME, write).await?;
-        Ok(Self {
-            object: required(object, operation)?,
-        })
+        Ok(Self::new(required(object, operation)?))
     }
 
     /// The child elements. The items of the element's [`collection`](Self::collection) are not among them.
@@ -233,7 +235,7 @@ impl Element {
         let mut elements = Vec::new();
         for index in 0..count(&list, operation).await? {
             let object = item(&list, operation, &Value::U32(index)).await?;
-            elements.push(Self { object });
+            elements.push(Self::new(object));
         }
         Ok(elements)
     }
@@ -303,9 +305,7 @@ impl ElementCollection {
     }
 
     pub async fn item(&self, index: u32) -> Result<Element> {
-        Ok(Element {
-            object: item(&self.object, "Item", &Value::U32(index)).await?,
-        })
+        Ok(Element::new(item(&self.object, "Item", &Value::U32(index)).await?))
     }
 
     pub async fn items(&self) -> Result<Vec<Element>> {
@@ -321,9 +321,19 @@ impl ElementCollection {
     pub async fn create(&self, name: &str) -> Result<Element> {
         let operation = "CreateNewElement";
         let write = |e: &mut NdrEncoder| write_bstr(e, name);
-        let object = call_object(&self.object, operation, opnum::COLLECTION_CREATE_NEW_ELEMENT, write).await?;
+        let pointer: Option<MInterfacePointer> = call(
+            &self.object,
+            operation,
+            opnum::COLLECTION_CREATE_NEW_ELEMENT,
+            write,
+            |d| d.read_value(),
+        )
+        .await?;
+        let pointer = pointer.ok_or_else(|| Error::Protocol(format!("{operation} returned no object")))?;
+        let objref = pointer.objref()?;
         Ok(Element {
-            object: required(object, operation)?,
+            object: self.object.unmarshal(&objref).await?,
+            resolver: objref.resolver_address().cloned(),
         })
     }
 
@@ -334,13 +344,18 @@ impl ElementCollection {
                 .map_err(|_| Error::Protocol(String::from("the position in the collection is too large")))?,
             None => -1,
         };
+        let resolver_address = element
+            .resolver
+            .clone()
+            .ok_or_else(|| Error::Protocol(String::from("only an element that `create` returned can be added")))?;
         // The server takes the references that the pointer carries: they are not those of `element`.
         let lent = element.object.query_interface(IID_ELEMENT).await?;
         let pointer = MInterfacePointer::from_objref(&ObjRef {
             iid: IID_ELEMENT,
             kind: ObjRefKind::Standard {
                 std: *lent.std_objref(),
-                resolver_address: DualStringArray::default(),
+                // A server knows its own objects by it.
+                resolver_address,
             },
         });
         let write = |e: &mut NdrEncoder| {
@@ -431,15 +446,13 @@ impl Method {
         let instance = required(instance, operation)?;
         if !inputs.is_empty() {
             let object = call_object(&instance, "Input", opnum::INSTANCE_INPUT, nothing).await?;
-            let input = Element {
-                object: required(object, "Input")?,
-            };
+            let input = Element::new(required(object, "Input")?);
             for (name, value) in inputs {
                 input.property(name).await?.set_value(value).await?;
             }
         }
         call(&instance, "Execute", opnum::INSTANCE_EXECUTE, nothing, no_result).await?;
         let output = call_object(&instance, "Output", opnum::INSTANCE_OUTPUT, nothing).await?;
-        Ok(output.map(|object| Element { object }))
+        Ok(output.map(Element::new))
     }
 }

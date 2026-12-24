@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use ironmsrpc_core::Uuid;
-use ironmsrpc_dcom::MInterfacePointer;
+use ironmsrpc_dcom::{DualStringArray, MInterfacePointer, ObjRef, ObjRefKind, StringBinding, tower_id};
 use ironmsrpc_ndr::{NdrDecoder, NdrEncoder};
 use ironmsrpc_pdu::status::{NCA_S_OP_RNG_ERROR, RPC_X_BAD_STUB_DATA};
 use ironmsrpc_server::CallInfo;
@@ -449,6 +449,19 @@ fn bad<E>(_: E) -> Failure {
     Failure::Fault(RPC_X_BAD_STUB_DATA)
 }
 
+const RPC_S_SERVER_UNAVAILABLE: u32 = 0x0000_06BA;
+
+/// The object resolver of the server. As Windows does, it takes for its own only the objects that come with it.
+fn resolver_address() -> DualStringArray {
+    DualStringArray {
+        string_bindings: vec![StringBinding {
+            tower_id: tower_id::NCACN_IP_TCP,
+            network_address: String::from("testserver"),
+        }],
+        security_bindings: Vec::new(),
+    }
+}
+
 /// The place that an index of a collection means: a number, or a name.
 fn place(index: &Value, names: &[Option<String>]) -> Result<usize, u32> {
     let place = match index {
@@ -569,6 +582,9 @@ impl Object {
                 let position: i32 = d.read_value().map_err(bad)?;
                 self.check_writable()?;
                 let objref = pointer.ok_or(hresult::INVALID_PARAMETER)?.objref().map_err(bad)?;
+                if objref.resolver_address() != Some(&resolver_address()) {
+                    return Err(Failure::Fault(RPC_S_SERVER_UNAVAILABLE));
+                }
                 let oid = objref.std().ok_or(hresult::INVALID_PARAMETER)?.oid;
                 let element = lock(&self.manager.store.elements).get(&oid).and_then(Weak::upgrade);
                 let element = element.ok_or(hresult::INVALID_PARAMETER)?;
@@ -762,7 +778,14 @@ impl Object {
         if let (Some(element), Some(std)) = (element, objref.std()) {
             lock(&store.elements).insert(std.oid, element);
         }
-        Ok(MInterfacePointer::from_objref(&objref))
+        let kind = match objref.kind {
+            ObjRefKind::Standard { std, .. } => ObjRefKind::Standard {
+                std,
+                resolver_address: resolver_address(),
+            },
+            kind => kind,
+        };
+        Ok(MInterfacePointer::from_objref(&ObjRef { iid, kind }))
     }
 }
 
