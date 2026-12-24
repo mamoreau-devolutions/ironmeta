@@ -16,6 +16,9 @@ use ironmsrpc_proxy::reoriginate_to;
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
 use ironmsrpc_tokio::{Error, RpcClient, StreamTransport, Transport, sspi_binder};
 
+/// The one without a firewall.
+const INTERFACE: Uuid = Uuid::new(0x0403_0201, 0x0605, 0x0807, [9, 10, 11, 12, 13, 14, 15, 16]);
+
 /// What the server does wrong.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Fault {
@@ -55,6 +58,10 @@ impl State {
         }
         let log = SettingValue::Text(format!(r"C:\{}", r"long\".repeat(300)));
         settings.insert((Profiles::PUBLIC.0, ProfileSetting::LogFilePath.id()), log);
+        for (profile, ids) in [(Profiles::PUBLIC, vec![INTERFACE]), (Profiles::DOMAIN, Vec::new())] {
+            let key = (profile.0, ProfileSetting::DisabledInterfaces.id());
+            settings.insert(key, SettingValue::Interfaces(ids));
+        }
         Self {
             version,
             rules: Vec::new(),
@@ -66,7 +73,7 @@ impl State {
     }
 
     fn setting(&self, value: Option<&SettingValue>, size: u32, with_origin: bool) -> SettingResponse {
-        let bytes = value.map(SettingValue::encode).unwrap_or_default();
+        let mut bytes = value.map(SettingValue::encode).unwrap_or_default();
         let mut required = u32::try_from(bytes.len()).unwrap();
         if self.fault == Fault::MoreData {
             required = size + 1;
@@ -76,6 +83,10 @@ impl State {
             Some(_) if required > size => error::MORE_DATA,
             Some(_) => error::SUCCESS,
         };
+        // As Windows does.
+        if matches!(value, Some(SettingValue::Interfaces(_))) {
+            bytes.resize(usize::try_from(size).unwrap(), 0);
+        }
         SettingResponse {
             size,
             value: if status == error::SUCCESS { bytes } else { Vec::new() },
@@ -391,6 +402,9 @@ async fn exercise_settings(firewall: &FirewallClient<impl Transport>) {
     assert_eq!((settings.enabled, settings.default_inbound), (Some(true), None));
     // Longer than the first buffer.
     assert_eq!(settings.log_file_path.unwrap().len(), 1503);
+    assert_eq!(settings.disabled_interfaces, Some(vec![INTERFACE]));
+    let settings = firewall.profile_settings(&store, Profiles::DOMAIN).await.unwrap();
+    assert_eq!(settings.disabled_interfaces, Some(Vec::new()));
 
     let setting = ProfileSetting::DefaultInboundAction;
     let block = Some(SettingValue::Number(1));

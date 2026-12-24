@@ -26,16 +26,15 @@ public class FirewallLiveTests
         await using var rpc = await ConnectAsync(syntax);
         var firewall = await FirewallClient.CreateAsync(rpc);
         Assert.Equal(3, (await firewall.GetStateAsync()).Count);
-        foreach (var kind in (FirewallStoreKind[])
-        [
-            FirewallStoreKind.Local, FirewallStoreKind.GroupPolicyResult, FirewallStoreKind.Dynamic,
-        ])
+        Assert.True(await ReadStoreAsync(FirewallStoreKind.Local) > 0);
+        Assert.True(await ReadStoreAsync(FirewallStoreKind.Dynamic) > 0);
+        try
         {
-            await using var store = await firewall.OpenStoreAsync(kind);
-            await store.GetSettingsAsync(FirewallProfiles.Domain);
-            var rules = await store.GetRulesAsync();
-            Assert.All(rules, r => Assert.True(r.Id.Length > 0 && Enum.IsDefined(r.Direction)));
-            Assert.True(kind == FirewallStoreKind.GroupPolicyResult || rules.Count > 0);
+            await ReadStoreAsync(FirewallStoreKind.GroupPolicyResult);
+        }
+        catch (RpcException e) when (e is { Error: RpcError.Status, Status: FirewallError.FileNotFound })
+        {
+            // No group policy sets anything.
         }
 
         await using var enforced = await firewall.OpenStoreAsync(FirewallStoreKind.Dynamic);
@@ -49,6 +48,15 @@ public class FirewallLiveTests
         await enforced.GetNetworksAsync();
         await enforced.GetAdaptersAsync();
         await enforced.GetProductsAsync();
+
+        async Task<int> ReadStoreAsync(FirewallStoreKind kind)
+        {
+            await using var store = await firewall.OpenStoreAsync(kind);
+            await store.GetSettingsAsync(FirewallProfiles.Domain);
+            var rules = await store.GetRulesAsync();
+            Assert.All(rules, r => Assert.True(r.Id.Length > 0 && Enum.IsDefined(r.Direction)));
+            return rules.Count;
+        }
     }
 
     /// <summary>The same rules in the structure of each version.</summary>

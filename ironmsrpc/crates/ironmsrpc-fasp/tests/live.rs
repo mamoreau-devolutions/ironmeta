@@ -43,7 +43,16 @@ async fn bind(ndr64: bool) -> Option<RpcClient<TcpTransport>> {
 }
 
 async fn read_store(firewall: &FirewallClient<TcpTransport>, kind: StoreKind) -> Vec<Rule> {
-    let store = firewall.open(kind, Access::READ).await.expect("open");
+    let store = match firewall.open(kind, Access::READ).await {
+        Err(Error::Status {
+            status: error::FILE_NOT_FOUND,
+            ..
+        }) if kind == StoreKind::GROUP_POLICY_RESULT => {
+            println!("{kind}: no group policy");
+            return Vec::new();
+        }
+        result => result.expect("open"),
+    };
     for profile in Profiles::EACH {
         let settings = firewall.profile_settings(&store, profile).await.expect("settings");
         println!("{kind} {profile}: {settings:?}");

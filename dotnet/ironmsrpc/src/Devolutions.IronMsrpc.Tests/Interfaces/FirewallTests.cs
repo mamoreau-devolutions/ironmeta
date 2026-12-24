@@ -198,6 +198,8 @@ public class FirewallTests
 
         // Longer than the first buffer.
         Assert.Equal(1503, settings.LogFilePath!.Length);
+        Assert.Equal([FirewallServer.Interface], settings.DisabledInterfaces);
+        Assert.Empty((await store.GetSettingsAsync(FirewallProfiles.Domain)).DisabledInterfaces!);
 
         const FirewallProfileSetting Inbound = FirewallProfileSetting.DefaultInboundAction;
         await store.SetSettingAsync(FirewallProfiles.Public, Inbound, new FirewallSettingValue.Number(1));

@@ -10,7 +10,8 @@ interface is at a TCP port that the endpoint mapper gives, and only while the co
 *Windows Defender Firewall Remote Management* must be enabled there. Without them, the endpoint mapper answers
 `Error::EndpointNotFound`. The server wants packet privacy, the default of `BindConfig`, and an administrator.
 
-This crate has been tested against its own server in memory, and not yet against a Windows server.
+This crate has been tested against its own server in memory and against Windows Server 2025, without group policies for its
+firewall.
 
 ```rust,ignore
 let port = epm::map_tcp(host, FASP).await?;

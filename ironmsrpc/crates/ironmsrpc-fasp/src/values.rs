@@ -221,7 +221,8 @@ flags! {
 choices! {
     /// Where a policy is kept (`FW_STORE_TYPE`).
     StoreKind: u16 {
-        /// What group policies set, all together. It is read only.
+        /// What group policies set, all together. It is read only, and while they set nothing there is no such store:
+        /// opening it fails with `error::FILE_NOT_FOUND`.
         GROUP_POLICY_RESULT = 1,
         /// What is set on the computer.
         LOCAL = 2,

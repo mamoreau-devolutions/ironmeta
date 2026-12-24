@@ -31,7 +31,7 @@ the account logs in through the SSPI of Windows. Those of `Services` also need
 disconnects and logs off a session needs `IRONMSRPC_TEST_SESSION_CLIENT`: the name of the client computer of a Remote Desktop
 session that was opened for it. Those that clear an event log need `IRONMSRPC_TEST_EVENT_LOG`: the name of the log to clear.
 The one of `DnsServer` that makes a zone of its own, changes it and deletes it needs `IRONMSRPC_TEST_DNS_CHANGES=1`.
-Those of `Firewall` need a server that lets its firewall be managed over the network, and have not run against one yet; with
+Those of `Firewall` need a server that lets its firewall be managed over the network, and ran against Windows Server 2025; with
 `IRONMSRPC_TEST_FIREWALL_WRITE=1`, one also adds a disabled rule, changes it and deletes it.
 Those of `Iis` need `IRONMSRPC_TEST_IIS_SERVER`, a server with IIS, instead of `IRONMSRPC_TEST_SERVER`; with
 `IRONMSRPC_TEST_IIS_CHANGES=1`, one also changes its configuration in the memory of the server, without a commit; with

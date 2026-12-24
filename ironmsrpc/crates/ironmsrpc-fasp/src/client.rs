@@ -23,6 +23,9 @@ const BINARY_VERSION_SINCE: u16 = 0x0201;
 const LATEST_VERSION: u16 = RuleFormat::V2_33.version();
 /// The buffer that settings are first read with.
 const SETTING_SIZE: u32 = 1024;
+/// The buffer that the interfaces without a firewall are first read with: that of none, on a 32-bit server. Windows fills
+/// a larger buffer to its end, but says how much it needs when it is too small.
+const INTERFACES_SIZE: u32 = 8;
 
 /// A firewall client on a connection bound to [`FASP`].
 ///
@@ -185,19 +188,23 @@ fn if_set<R>(result: Result<R>) -> Result<Option<R>> {
 }
 
 /// Reads a setting, again with a larger buffer when the server asks for it.
-async fn read_setting<T, M>(rpc: &RpcClient<T>, mut request: M, resize: fn(&mut M, u32)) -> Result<SettingResponse>
+async fn read_setting<T, M>(
+    rpc: &RpcClient<T>,
+    mut request: M,
+    size: u32,
+    resize: fn(&mut M, u32),
+) -> Result<SettingResponse>
 where
     T: Transport,
     M: Method<Response = SettingResponse>,
 {
     let response = send(rpc, &request).await?;
-    let response =
-        if response.status == error::MORE_DATA && (SETTING_SIZE + 1..=MAX_SETTING).contains(&response.required) {
-            resize(&mut request, response.required);
-            send(rpc, &request).await?
-        } else {
-            response
-        };
+    let response = if response.status == error::MORE_DATA && (size + 1..=MAX_SETTING).contains(&response.required) {
+        resize(&mut request, response.required);
+        send(rpc, &request).await?
+    } else {
+        response
+    };
     match response.status {
         error::SUCCESS => Ok(response),
         status => Err(Error::Status {
@@ -222,7 +229,7 @@ async fn global_number<T: Transport>(
         flags,
         size: SETTING_SIZE,
     };
-    let response = read_setting(rpc, request, |request, size| request.size = size).await?;
+    let response = read_setting(rpc, request, SETTING_SIZE, |request, size| request.size = size).await?;
     response
         .value
         .as_slice()
@@ -383,15 +390,19 @@ impl<T: Transport> FirewallClient<T> {
         setting: ProfileSetting,
         flags: u32,
     ) -> Result<Option<(SettingValue, Option<Origin>)>> {
+        let size = match setting {
+            ProfileSetting::DisabledInterfaces => INTERFACES_SIZE,
+            _ => SETTING_SIZE,
+        };
         let request = GetProfileSetting {
             with_origin: self.version >= RuleFormat::V2_10.version(),
             handle: store.handle,
             setting: setting.id(),
             profile,
             flags,
-            size: SETTING_SIZE,
+            size,
         };
-        let response = read_setting(&self.rpc, request, |request, size| request.size = size).await;
+        let response = read_setting(&self.rpc, request, size, |request, size| request.size = size).await;
         let Some(response) = if_set(response)? else {
             return Ok(None);
         };

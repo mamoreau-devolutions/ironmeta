@@ -30,6 +30,9 @@ public enum FirewallFault
 /// </summary>
 internal sealed class FirewallServer
 {
+    /// <summary>The one without a firewall.</summary>
+    public static readonly Guid Interface = new("04030201-0605-0807-090a-0b0c0d0e0f10");
+
     private readonly ushort _version;
     private readonly Dictionary<(FirewallProfiles, FirewallProfileSetting), FirewallSettingValue> _settings = new()
     {
@@ -38,6 +41,9 @@ internal sealed class FirewallServer
         [(FirewallProfiles.Public, FirewallProfileSetting.EnableFirewall)] = new FirewallSettingValue.Number(1),
         [(FirewallProfiles.Public, FirewallProfileSetting.LogFilePath)] =
             new FirewallSettingValue.Text(@"C:\" + string.Concat(Enumerable.Repeat(@"long\", 300))),
+        [(FirewallProfiles.Public, FirewallProfileSetting.DisabledInterfaces)] =
+            new FirewallSettingValue.Interfaces([Interface]),
+        [(FirewallProfiles.Domain, FirewallProfileSetting.DisabledInterfaces)] = new FirewallSettingValue.Interfaces([]),
     };
 
     public FirewallServer(ushort version)
@@ -142,6 +148,12 @@ internal sealed class FirewallServer
         var status = value is null ? FirewallError.FileNotFound
             : required > request.Size ? FirewallError.MoreData
             : FirewallError.Success;
+        if (value is FirewallSettingValue.Interfaces)
+        {
+            // As Windows does.
+            Array.Resize(ref bytes, (int)request.Size);
+        }
+
         return new()
         {
             Size = request.Size,

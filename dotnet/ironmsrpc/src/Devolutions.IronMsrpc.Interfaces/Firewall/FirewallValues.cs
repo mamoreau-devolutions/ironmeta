@@ -160,7 +160,10 @@ public enum FirewallListFlags : ushort
 /// <summary>Where a policy is kept (<c>FW_STORE_TYPE</c>).</summary>
 public enum FirewallStoreKind : ushort
 {
-    /// <summary>What group policies set, all together. It is read only.</summary>
+    /// <summary>
+    /// What group policies set, all together. It is read only, and while they set nothing there is no such store: opening it
+    /// fails with <see cref="FirewallError.FileNotFound"/>.
+    /// </summary>
     GroupPolicyResult = 1,
 
     /// <summary>What is set on the computer.</summary>

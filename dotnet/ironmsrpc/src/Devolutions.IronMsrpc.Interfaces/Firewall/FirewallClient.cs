@@ -53,6 +53,12 @@ public sealed class FirewallClient
     /// <summary>The buffer that settings are first read with.</summary>
     private const uint SettingSize = 1024;
 
+    /// <summary>
+    /// The buffer that the interfaces without a firewall are first read with: that of none, on a 32-bit server. Windows fills
+    /// a larger buffer to its end, but says how much it needs when it is too small.
+    /// </summary>
+    private const uint InterfacesSize = 8;
+
     /// <summary>The largest buffer that a setting may take, in bytes.</summary>
     private const uint MaxSettingSize = 0x1_0000;
 
@@ -173,9 +179,15 @@ public sealed class FirewallClient
         CancellationToken cancellationToken)
         where TRequest : FirewallGetSettingRequest
     {
-        request.Size = SettingSize;
+        var isInterfaces = request is FirewallGetProfileSettingRequest
+        {
+            Setting: FirewallProfileSetting.DisabledInterfaces,
+        };
+        request.Size = isInterfaces ? InterfacesSize : SettingSize;
         var response = await rpc.CallAsync(operation, request, cancellationToken).ConfigureAwait(false);
-        if (response.Status == FirewallError.MoreData && response.Required is > SettingSize and <= MaxSettingSize)
+        if (response.Status == FirewallError.MoreData
+            && response.Required > request.Size
+            && response.Required <= MaxSettingSize)
         {
             request.Size = response.Required;
             response = await rpc.CallAsync(operation, request, cancellationToken).ConfigureAwait(false);
