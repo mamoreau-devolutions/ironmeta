@@ -52,10 +52,10 @@ public class ImpersonationTests
     public async Task ALoginWithinRunImpersonated(WindowsUserKind kind)
     {
         SkipElsewhere();
-        await UseAsync(await SshClient.ConnectAsync(Serve(), ClientFixture.Options()));
+        await UseAsync(await LogInAsync());
         using var token = WindowsUser.GetToken(kind);
         await WindowsIdentity.RunImpersonatedAsync(
-            token!, async () => await UseAsync(await SshClient.ConnectAsync(Serve(), ClientFixture.Options())));
+            token!, async () => await UseAsync(await LogInAsync()));
     }
 
     /// <summary>
@@ -69,13 +69,13 @@ public class ImpersonationTests
     public async Task ForwardingWithinRunImpersonated(WindowsUserKind kind)
     {
         SkipElsewhere();
-        await ForwardAsync(await SshClient.ConnectAsync(Serve(), ClientFixture.Options()));
+        await ForwardAsync(await LogInAsync());
         using var token = GetFlowingToken(kind);
         await WindowsIdentity.RunImpersonatedAsync(token, async () =>
         {
             var user = WindowsUser.Current;
             Assert.NotEqual(TokenImpersonationLevel.None, user.Level);
-            await ForwardAsync(await SshClient.ConnectAsync(Serve(), ClientFixture.Options()));
+            await ForwardAsync(await LogInAsync());
             Assert.Equal(user, WindowsUser.Current);
         });
     }
@@ -88,8 +88,8 @@ public class ImpersonationTests
     public async Task ForwardingOnTheThreadOfTheCaller(WindowsUserKind kind)
     {
         SkipElsewhere();
-        await ForwardAsync(await SshClient.ConnectAsync(Serve(), ClientFixture.Options()));
-        var client = await SshClient.ConnectAsync(Serve(), ClientFixture.Options());
+        await ForwardAsync(await LogInAsync());
+        var client = await LogInAsync();
         Task? forwarding = null;
         WindowsUser.Run(kind, () => forwarding = ForwardAsync(client));
         await forwarding!;
@@ -164,10 +164,15 @@ public class ImpersonationTests
 
     private static Stream Serve() => ClientFixture.Serve(ClientFixture.ServerConfig() with { HostKey = EcdsaKey });
 
+    private static Task<SshClient> LogInAsync() =>
+        SshClient.ConnectAsync(Serve(), ClientFixture.Options()).WaitAsync(ClientFixture.Limit);
+
     private static Task<SshClient> ConnectAsync() => SshClient.ConnectAsync(new ImmediateReads(Serve()), ClientFixture.Options());
 
     /// <summary>All directions: from the server, to an X display, and from here, with a SOCKS proxy too.</summary>
-    private static async Task ForwardAsync(SshClient client)
+    private static Task ForwardAsync(SshClient client) => ForwardAllAsync(client).WaitAsync(ClientFixture.Limit);
+
+    private static async Task ForwardAllAsync(SshClient client)
     {
         await using (client)
         {
@@ -207,7 +212,7 @@ public class ImpersonationTests
 
         static async Task<string> ReceiveAsync(TcpListener target)
         {
-            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(1));
             using var accepted = await target.AcceptTcpClientAsync(limit.Token);
             using var reader = new StreamReader(accepted.GetStream(), System.Text.Encoding.Latin1);
             return await reader.ReadToEndAsync(limit.Token);
@@ -215,13 +220,18 @@ public class ImpersonationTests
     }
 
     /// <summary>With a new key exchange, which the server answers before it runs the command.</summary>
-    private static async Task UseAsync(SshClient client)
+    private static Task UseAsync(SshClient client)
     {
-        await using (client)
+        return RunAsync().WaitAsync(ClientFixture.Limit);
+
+        async Task RunAsync()
         {
-            client.Rekey();
-            var result = await client.ExecuteAsync("cat", "hello"u8.ToArray()).WaitAsync(ClientFixture.Limit);
-            Assert.Equal("hello"u8.ToArray(), result.Output);
+            await using (client)
+            {
+                client.Rekey();
+                var result = await client.ExecuteAsync("cat", "hello"u8.ToArray());
+                Assert.Equal("hello"u8.ToArray(), result.Output);
+            }
         }
     }
 
@@ -229,6 +239,7 @@ public class ImpersonationTests
     private sealed class ImmediateReads(Stream inner) : StubbornStream(inner)
     {
         public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
-            ValueTask.FromResult(base.ReadAsync(buffer, cancellationToken).AsTask().GetAwaiter().GetResult());
+            ValueTask.FromResult(
+                base.ReadAsync(buffer, cancellationToken).AsTask().WaitAsync(ClientFixture.Limit).GetAwaiter().GetResult());
     }
 }

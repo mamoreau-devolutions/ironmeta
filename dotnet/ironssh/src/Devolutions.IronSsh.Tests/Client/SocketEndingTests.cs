@@ -151,7 +151,7 @@ public class SocketEndingTests
             listener.Start();
             var near = new TcpClient();
             await near.ConnectAsync((IPEndPoint)listener.LocalEndpoint);
-            var far = await listener.AcceptTcpClientAsync();
+            var far = await listener.AcceptTcpClientAsync().WaitAsync(ClientFixture.Limit);
             try
             {
                 var (tested, other) = await SecureAsync(below, near.GetStream(), far.GetStream(), isServer);
