@@ -101,8 +101,21 @@ internal sealed class WindowsLogin : IDisposable
                 status == NegotiateAuthenticationStatusCode.TargetUnknown
                     ? SecurityError.UnknownTarget
                     : SecurityError.LogonDenied,
-                $"the system could not authenticate the current user: {status}");
+                Describe(status));
     }
+
+    /// <summary>What went wrong for the current user of Linux or macOS.</summary>
+    private static string Describe(NegotiateAuthenticationStatusCode status) => status switch
+    {
+        NegotiateAuthenticationStatusCode.UnknownCredentials or NegotiateAuthenticationStatusCode.CredentialsExpired =>
+            $"the current user has no valid Kerberos ticket: get one with kinit ({status})",
+
+        // GSSAPI knows more, and .NET does not tell.
+        NegotiateAuthenticationStatusCode.GenericFailure =>
+            "the system could not authenticate the current user: there may be no Kerberos ticket, which kinit gets, or none "
+            + $"for this server ({status})",
+        _ => $"the system could not authenticate the current user: {status}",
+    };
 
     public void Dispose()
     {

@@ -123,6 +123,26 @@ public sealed class WindowsLoginTests
         }
     }
 
+    [SkippableTheory]
+    [InlineData("")]
+    [InlineData("Authentication=Kerberos")]
+    public async Task Says_how_to_get_a_ticket(string settings)
+    {
+        Skip.If(OperatingSystem.IsWindows(), "Linux and macOS only");
+        Skip.If(Environment.GetEnvironmentVariable("KRB5CCNAME") is not null, "there may be a ticket");
+        await using var server = Start();
+        await using var memory = new MemoryListener(server.ServeAsync);
+        var config = SqlConfig.FromConnectionString(
+            $"Server=localhost,{server.DataSource.Split(',')[1]};TrustServerCertificate=True;Integrated Security=SSPI;{settings}");
+        foreach (var async in new[] { true, false })
+        {
+            var error = await Assert.ThrowsAsync<SqlException>(
+                () => Client.Connect(async, config, new() { StreamConnector = memory }, default).AsTask());
+            Assert.StartsWith("Failed to generate SSPI context: ", error.Message, StringComparison.Ordinal);
+            Assert.Contains("kinit", error.Message, StringComparison.Ordinal);
+        }
+    }
+
     /// <summary>The status is in the message once, whoever wrote it there.</summary>
     [Theory]
     [InlineData("no")]
