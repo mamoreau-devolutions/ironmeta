@@ -47,6 +47,8 @@ struct Drs {
     synchronized: Mutex<Vec<(String, u32)>>,
     /// Answers every request for cursors with the first page and this context.
     stuck: Option<u32>,
+    /// Answers with the notified partners when asked for the partners, and the other way around.
+    is_swapped: bool,
 }
 
 impl Drs {
@@ -94,7 +96,7 @@ impl Drs {
                     reserved: 0,
                     items,
                 });
-                if request.info_type == repl_info::NEIGHBORS {
+                if (request.info_type == repl_info::NEIGHBORS) != self.is_swapped {
                     ReplInfoReply::Neighbors(neighbors)
                 } else {
                     ReplInfoReply::RepsTo(neighbors)
@@ -335,6 +337,23 @@ async fn state_of_the_replication() {
             .iter()
             .find(|r| r.info_type == repl_info::METADATA_2_FOR_OBJECT);
         assert_eq!(stamps.unwrap().flags, REPL_INFO_LINKED_ATTRIBUTES);
+    }
+}
+
+/// The two lists look the same, and mean the opposite.
+#[tokio::test(flavor = "multi_thread")]
+async fn partners_of_the_other_direction() {
+    let drs = Arc::new(Drs {
+        is_swapped: true,
+        ..Drs::default()
+    });
+    let client = connect(&drs, false).await;
+    let binding = client.bind().await.unwrap();
+    for partners in [
+        client.replication_partners(&binding, None).await,
+        client.notified_partners(&binding, None).await,
+    ] {
+        assert!(matches!(partners, Err(Error::Protocol(_))), "{partners:?}");
     }
 }
 

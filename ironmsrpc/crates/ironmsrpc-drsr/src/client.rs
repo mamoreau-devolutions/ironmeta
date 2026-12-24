@@ -146,12 +146,12 @@ impl<T: Transport> DrsClient<T> {
             object: naming_context.map(Into::into),
             ..ReplInfoRequestV2::default()
         };
-        match self.repl_info(binding, &request).await? {
-            ReplInfoReply::Neighbors(partners) | ReplInfoReply::RepsTo(partners) => {
-                Ok(partners.unwrap_or_default().items.into_iter().map(Into::into).collect())
-            }
-            _ => Err(another_answer()),
-        }
+        let partners = match (info_type, self.repl_info(binding, &request).await?) {
+            (repl_info::NEIGHBORS, ReplInfoReply::Neighbors(partners))
+            | (repl_info::REPS_TO, ReplInfoReply::RepsTo(partners)) => partners,
+            _ => return Err(another_answer()),
+        };
+        Ok(partners.unwrap_or_default().items.into_iter().map(Into::into).collect())
     }
 
     /// The partners that the server replicates from, with the result of the last attempt: one for each partner and
