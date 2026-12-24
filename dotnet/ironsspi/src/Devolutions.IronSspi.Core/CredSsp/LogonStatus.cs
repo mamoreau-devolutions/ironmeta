@@ -49,7 +49,7 @@ internal static class LogonStatuses
     /// <summary>The refusal of a server.</summary>
     internal static SecurityContextException ToException(uint code)
     {
-        // sspi-rs puts the end of an SSPI status into an NTSTATUS.
+        // The released versions of sspi-rs put the end of an SSPI status into an NTSTATUS.
         const uint sspi = 0x8009_0000;
         const uint sspiOfRust = 0xC007_0000;
         if ((code & 0xFFFF_0000) is sspi or sspiOfRust)

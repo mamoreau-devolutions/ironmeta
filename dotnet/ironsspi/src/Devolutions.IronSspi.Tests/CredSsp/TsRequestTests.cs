@@ -118,6 +118,7 @@ public sealed class TsRequestTests
     [Theory]
     [InlineData("300DA003020106A4060204C000006D", 0xC000006D)]
     [InlineData("300EA003020106A407020500C000006D", 0xC000006D)]
+    [InlineData("300DA003020105A4060204C000006D", 0xC000006D)]
     [InlineData("300AA003020106A403020100", 0U)]
     public void ReadsErrorCodes(string message, uint expected) =>
         Assert.Equal(expected, TsRequest.Decode(Convert.FromHexString(message)).ErrorCode);

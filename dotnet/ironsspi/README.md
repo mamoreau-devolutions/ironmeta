@@ -157,6 +157,7 @@ var authorization = await CredSspStream.ReadAuthorizationAsync(tls, cancellation
   Admin). An NT hash is refused there, as the server would take it for the password.
 - A server that refuses the client says why with an `NTSTATUS`, as Windows does; `SecurityContextException.Status` has it on the
   client's side. A wrong password and an unknown user look the same.
+- The server must have the key of its certificate, which the TLS handshake proves whatever the check of the certificate says.
 - The limit for the time is the caller's, with the `CancellationToken`.
 - `AuthenticateAsClientWithSmartCardAsync` gives the server a smart card instead (`SmartCardCredential`): its PIN, and the names
   under which the server's Windows finds the key. The authentication before that is one with the certificate of the card. A
@@ -260,11 +261,9 @@ Later logins, and sealing:
 - The DCE style implies encryption, in NTLM.
 - A Kerberos client checks the time in the server's answer against the one that it sent (RFC 4120 3.2.5), and derives keys with
   the iterations that the KDC tells, from the usual number up to a million.
-- A logon with a certificate always agrees on the key on an elliptic curve, and accepts what a KDC signs with RSA or ECDSA and
-  with SHA-1 or SHA-2. The certificate of the KDC must be trusted, and be that of a KDC of the realm. The request has a second
-  checksum, with SHA-256, for KDCs without SHA-1, and gives back the KDC's freshness token (RFC 8070).
-- CredSSP takes its messages apart strictly, except for fields of later versions. Its refusals have the codes of Windows, and it
-  works with servers whose certificate has a key on an elliptic curve too.
+- A logon with a certificate always agrees on the key on an elliptic curve. The request has a second checksum, with SHA-256, for
+  KDCs without SHA-1, and gives back the KDC's freshness token (RFC 8070). The answer has at most 16 certificates.
+- CredSSP takes its messages apart strictly, except for fields of later versions.
 - The messages of its peer must follow one another without a gap, from the number that the peer announced: sspi-rs leaves that
   to its caller.
 

@@ -86,6 +86,7 @@ public sealed class CredSspTests
     [InlineData("other version", SecurityError.MessageAltered)]
     [InlineData("old version", SecurityError.Other)]
     [InlineData("refusal", SecurityError.LogonDenied)]
+    [InlineData("refusal of version 5", SecurityError.LogonDenied)]
     [InlineData("refusal of an old version", SecurityError.LogonDenied)]
     public async Task GivesNothingToAnotherServer(string what, SecurityError expected)
     {
@@ -107,7 +108,7 @@ public sealed class CredSspTests
         var proof = new TlsBinding(security, s_publicKey).Prove(isClient: false, client.Nonce);
         var answer = new TsRequest
         {
-            Version = what switch { "other version" => 5, "refusal of an old version" => 3, _ => 6 },
+            Version = what switch { "other version" or "refusal of version 5" => 5, "refusal of an old version" => 3, _ => 6 },
             ErrorCode = what.StartsWith("refusal", StringComparison.Ordinal) ? 0xC0000234 : null,
             PublicKeyProof = what switch
             {
@@ -251,6 +252,26 @@ public sealed class CredSspTests
         Assert.Equal($"the server refused the logon: {text}", refusal.Message);
     }
 
+    /// <summary>The same codes as those of sspi-rs.</summary>
+    [Theory]
+    [InlineData(SecurityError.NoAuthority, 0x80090311, 0xC000005E)]
+    [InlineData(SecurityError.TimeSkew, 0x80090324, 0xC0000133)]
+    [InlineData(SecurityError.Other, 0x80090302, 0xC00000BB)]
+    [InlineData(SecurityError.LogonDenied, 0x8009030C, 0xC000006D)]
+    [InlineData(SecurityError.MessageAltered, 0x8009030F, 0xC000006D)]
+    [InlineData(SecurityError.Other, 0x80090304, 0xC000006D)]
+    public async Task TellsTheClientWhy(SecurityError error, uint status, uint expected)
+    {
+        var server = new CredSspServer(
+            new OpenContext { Failure = new SecurityContextException(error, "secret of the server", status) }, s_publicKey);
+
+        await Assert.ThrowsAsync<SecurityContextException>(
+            async () => await server.StepAsync(new TsRequest { Token = [1] }.Encode()));
+
+        Assert.Equal(expected, TsRequest.Decode(server.Refusal).ErrorCode);
+        Assert.Equal(new TsRequest { ErrorCode = expected }.Encode(), server.Refusal.ToArray());
+    }
+
     [Fact]
     public void ReportsMisuse()
     {
@@ -301,6 +322,9 @@ public sealed class CredSspTests
 
         internal byte[] Token { get; init; } = "token"u8.ToArray();
 
+        /// <summary>What the first step ends with; null for none.</summary>
+        internal SecurityContextException? Failure { get; init; }
+
         public bool IsComplete => Taken >= Steps;
 
         public string PackageName => "none";
@@ -314,7 +338,7 @@ public sealed class CredSspTests
         public ValueTask<SecurityStep> StepAsync(ReadOnlyMemory<byte> token, CancellationToken cancellationToken = default)
         {
             Taken++;
-            return new(new SecurityStep(Token, IsComplete));
+            return Failure is null ? new(new SecurityStep(Token, IsComplete)) : throw Failure;
         }
 
         public byte[] Wrap(ReadOnlySpan<byte> data) => data.ToArray();

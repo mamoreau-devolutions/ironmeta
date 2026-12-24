@@ -19,19 +19,22 @@ public sealed class CredSspInteropTests
     private static readonly NetworkCredential s_user = new("erin", Peers.Password, "EXAMPLE");
 
     /// <summary>
-    /// The CredSSP clients of sspi-rs, which only its library for Windows has and which knows RSA keys only, and of
-    /// Windows itself.
+    /// The CredSSP clients of sspi-rs, which only its library for Windows has, and of Windows itself, which does not have
+    /// TLS 1.3 with the structure of the credentials here.
     /// </summary>
     [SkippableTheory]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    [InlineData(true, false)]
-    public async Task ServesTheClientsOfOthers(bool isWindows, bool isRsa)
+    [InlineData(false, true, false)]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, true)]
+    [InlineData(false, false, true)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, false)]
+    public async Task ServesTheClientsOfOthers(bool isWindows, bool isRsa, bool isTls13)
     {
         using var peer = Client(isWindows, s_user, "TERMSRV/server.example.com");
         using var acceptor = Server();
 
-        var account = await ServeAsync(peer, acceptor, isRsa);
+        var account = await ServeAsync(peer, acceptor, isRsa, isTls13);
 
         Assert.Equal((s_user.UserName, s_user.Password, s_user.Domain), (account!.UserName, account.Password, account.Domain));
         Assert.Equal(("NTLM", "EXAMPLE\\erin"), (acceptor.PackageName, acceptor.ClientName));
@@ -48,7 +51,7 @@ public sealed class CredSspInteropTests
             new KerberosServerOptions { AcceptUserToUser = true },
             listener.Url);
 
-        var account = await ServeAsync(peer, acceptor, isRsa: true);
+        var account = await ServeAsync(peer, acceptor, isRsa: true, isTls13: true);
 
         Assert.Equal((user.UserName, user.Password), (account!.UserName, account.Password));
         Assert.Equal(("Kerberos", "alice@EXAMPLE.COM"), (acceptor.PackageName, acceptor.ClientName));
@@ -64,7 +67,7 @@ public sealed class CredSspInteropTests
             isWindows, new NetworkCredential(s_user.UserName, "wrong", s_user.Domain), "TERMSRV/server.example.com");
         using var acceptor = Server();
 
-        var error = await Record.ExceptionAsync(() => ServeAsync(peer, acceptor, isRsa: true));
+        var error = await Record.ExceptionAsync(() => ServeAsync(peer, acceptor, isRsa: true, isTls13: !isWindows));
 
         Assert.Equal(status, error!.Message);
     }
@@ -79,17 +82,16 @@ public sealed class CredSspInteropTests
     private static ISecurityContext Server() => IronSspiSecurityContextFactory.Instance.CreateServer(
         new ServerSecurityOptions { Accounts = [s_user] });
 
-    private static async Task<NetworkCredential?> ServeAsync(SspiPeer peer, ISecurityContext acceptor, bool isRsa)
+    private static async Task<NetworkCredential?> ServeAsync(
+        SspiPeer peer, ISecurityContext acceptor, bool isRsa, bool isTls13)
     {
         using var certificate = TlsPair.CreateCertificate(isRsa);
         var (link, records) = MemoryLink.Create();
         using var tls = new SslStream(link);
         var server = Task.Run(async () =>
         {
-            // With TLS 1.3, the client of sspi-rs waits for a message that no server owes it after the handshake, and
-            // Windows does not have it with the structure of the credentials here.
 #pragma warning disable CA5398 // The version is the point.
-            await TlsPair.AuthenticateAsServerAsync(tls, certificate, SslProtocols.Tls12);
+            await TlsPair.AuthenticateAsServerAsync(tls, certificate, isTls13 ? SslProtocols.Tls13 : SslProtocols.Tls12);
 #pragma warning restore CA5398
             return await CredSspStream.AuthenticateAsServerAsync(tls, acceptor);
         });
