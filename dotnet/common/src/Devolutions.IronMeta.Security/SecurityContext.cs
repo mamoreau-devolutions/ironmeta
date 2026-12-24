@@ -1,11 +1,12 @@
 namespace Devolutions.IronMeta.Security;
 
-/// <summary>Creates security contexts backed by sspi-rs, or by Windows itself: see <see cref="SecurityBackend"/>.</summary>
+/// <summary>Creates security contexts backed by sspi-rs, or by the system itself: see <see cref="SecurityBackend"/>.</summary>
 public static class SecurityContext
 {
     /// <summary>Creates the client side of an exchange. The first <see cref="ISecurityContext.StepAsync"/> takes an empty token.</summary>
     /// <exception cref="PlatformNotSupportedException">
-    /// <see cref="ClientSecurityOptions.UseCurrentUser"/> or <see cref="SecurityBackend.System"/> is set, but this is not Windows.
+    /// <see cref="SecurityBackend.System"/> is set with an account, but this is not Windows, or
+    /// <see cref="ClientSecurityOptions.UseCurrentUser"/>, but this is not Windows, Linux nor macOS.
     /// </exception>
     /// <exception cref="NotSupportedException">
     /// The security library cannot do what the options ask for: see <see cref="ClientSecurityOptions.ResolveBackend"/>.
@@ -27,7 +28,7 @@ public static class SecurityContext
             return new ClientSspiContext(options);
         }
 
-        return OperatingSystem.IsWindows() ? new WindowsClientContext(options) : throw new PlatformNotSupportedException();
+        return OperatingSystem.IsWindows() ? new WindowsClientContext(options) : new GssapiClientContext(options);
     }
 
     /// <summary>

@@ -52,14 +52,20 @@ Clients that use Windows authentication (NTLM, Kerberos, SPNEGO) choose the libr
 
 | `SecurityBackend` | Library | For |
 | --- | --- | --- |
-| `Auto` (default) | Windows for `UseCurrentUser`, otherwise portable | |
+| `Auto` (default) | `System` for `UseCurrentUser`, otherwise `Portable` | |
 | `Portable` | that of the factory: sspi-rs, or IronSspi in C# | an account with its password, on every platform; a KDC URL or a KDC proxy |
-| `System` | `secur32.dll`, on Windows only | the current user, or an account with its password; delegation; a KDC proxy |
+| `System` | `secur32.dll` on Windows | the current user, or an account with its password; delegation; a KDC proxy |
+| | GSSAPI on Linux and macOS | the current user, with the Kerberos ticket of `kinit`; delegation |
 
 Windows finds the KDC itself, or takes the `https://` URL of a KDC proxy whose certificate the machine trusts, and follows the
 policies of the machine. What the chosen library cannot do is an error, never a silent change to the other. A credential or a
 KDC URL that a connector gives for a connection, as for Devolutions Gateway, always uses the portable one, except a KDC proxy
 for the current user. Servers always use the portable one too.
+
+On Linux and macOS, the current user is the one whose ticket is in the default cache. The Kerberos library of the system
+(`libgssapi_krb5.so.2` of MIT Kerberos, `GSS.framework`) is loaded when it is first needed, and its own settings (`krb5.conf`)
+tell where the KDC or its proxy is: a KDC URL is an error there. NTLM is one too, as there is only a ticket. It is tested
+against Active Directory from Linux, not yet from macOS.
 
 ## Certificates of TLS servers on Windows
 

@@ -1,6 +1,6 @@
 namespace Devolutions.IronMeta.Security;
 
-/// <summary>The security contexts of <see cref="SecurityContext"/>, backed by sspi-rs or Windows.</summary>
+/// <summary>The security contexts of <see cref="SecurityContext"/>, backed by sspi-rs or the system.</summary>
 public sealed class SspiSecurityContextFactory : ISecurityContextFactory
 {
     private SspiSecurityContextFactory()

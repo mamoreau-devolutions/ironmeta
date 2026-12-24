@@ -74,6 +74,9 @@ internal sealed class LiveLdap(Stream stream) : IDisposable
 {
     private int _messageId;
 
+    /// <summary>The last protected message of the server.</summary>
+    internal byte[] LastReply { get; private set; } = [];
+
     internal static async Task<LiveLdap> ConnectAsync(string host)
     {
         var client = new TcpClient();
@@ -157,6 +160,7 @@ internal sealed class LiveLdap(Stream stream) : IDisposable
         await stream.ReadExactlyAsync(header);
         var reply = new byte[BinaryPrimitives.ReadInt32BigEndian(header)];
         await stream.ReadExactlyAsync(reply);
+        LastReply = reply;
         var clear = context.Unwrap(reply, out var encrypted);
         Assert.True(encrypted);
 

@@ -29,7 +29,8 @@ public enum SecurityBackend
 
     /// <summary>
     /// SSPI of Windows itself (<c>secur32.dll</c>), for the current user or for an account with its password. It finds the KDC,
-    /// or takes a KDC proxy, and follows the policies of the machine. Other systems do not have it.
+    /// or takes a KDC proxy, and follows the policies of the machine. On Linux and macOS, the GSSAPI of the system, for the
+    /// current user only: see <see cref="ClientSecurityOptions.UseCurrentUser"/>.
     /// </summary>
     System,
 }
@@ -52,13 +53,13 @@ public sealed class ClientSecurityOptions
     public required NetworkCredential? Credential { get; init; }
 
     /// <summary>
-    /// Authenticates as the Windows user of the thread that creates the context, impersonated or not, instead of
-    /// <see cref="Credential"/>, which must be null. Nothing else means the current user: a missing credential or
-    /// an empty user name is an error, so that a blank form never signs in as the service's own account.
+    /// Authenticates as the current user, instead of <see cref="Credential"/>, which must be null: on Windows the user of the
+    /// thread that creates the context, impersonated or not, on Linux and macOS the one whose Kerberos ticket the process has.
+    /// Nothing else means the current user: a missing credential or an empty user name is an error, so that a blank form never
+    /// signs in as the service's own account.
     /// </summary>
     /// <remarks>
     /// Windows does it with its own security packages. It finds the KDC itself, or asks the KDC proxy of <see cref="KdcUrl"/>.
-    /// Elsewhere, creating the context throws <see cref="PlatformNotSupportedException"/>.
     /// <para>
     /// A context keeps its user: its steps may run on any thread. Another context takes the user of its own thread, and an
     /// impersonation does not reach a timer, a callback or a loop that started before it. A client that authenticates again
@@ -67,6 +68,12 @@ public sealed class ClientSecurityOptions
     /// <para>
     /// A user whom the thread may only identify is refused, which is what impersonating gives in a process without the
     /// privilege to, and the anonymous one. An account with its password works whoever the thread impersonates.
+    /// </para>
+    /// <para>
+    /// On Linux and macOS, the ticket is the one that <c>kinit</c>, or the login to a machine of the domain, put in the default
+    /// cache, and the system's settings (<c>krb5.conf</c>) tell where the KDC or its proxy is, so <see cref="KdcUrl"/> must be
+    /// null. It takes Kerberos, so not <see cref="SecurityPackage.Ntlm"/>. Other systems, and those without a GSSAPI library,
+    /// throw <see cref="PlatformNotSupportedException"/>.
     /// </para>
     /// </remarks>
     public bool UseCurrentUser { get; init; }
@@ -139,9 +146,10 @@ public sealed class ClientSecurityOptions
     /// <exception cref="ArgumentException">
     /// There is a credential besides <see cref="UseCurrentUser"/>, or none for the account of <see cref="SecurityBackend.System"/>.
     /// </exception>
-    /// <exception cref="PlatformNotSupportedException">This takes Windows, which this is not.</exception>
+    /// <exception cref="PlatformNotSupportedException">This takes another system.</exception>
     /// <exception cref="NotSupportedException">
-    /// The library cannot do what the options ask for: the current user or <see cref="Delegate"/> for the portable one, a
+    /// The library cannot do what the options ask for: NTLM or a <see cref="KdcUrl"/> for the current user
+    /// of Linux and macOS, the current user or <see cref="Delegate"/> for the portable one, a
     /// <see cref="KdcUrl"/> that is not of a KDC proxy, or <see cref="KdcCertificateAuthorities"/> for one, for that of Windows.
     /// </exception>
     public SecurityBackend ResolveBackend()
@@ -161,7 +169,7 @@ public sealed class ClientSecurityOptions
             if (Backend == SecurityBackend.Portable)
             {
                 throw new NotSupportedException(
-                    "only the SSPI of Windows can authenticate as its current user, not the portable one");
+                    "only the SSPI of Windows, or the system's GSSAPI, can authenticate as the current user, not the portable one");
             }
         }
         else if (Backend != SecurityBackend.System)
@@ -182,8 +190,7 @@ public sealed class ClientSecurityOptions
 
         if (!OperatingSystem.IsWindows())
         {
-            throw new PlatformNotSupportedException(
-                UseCurrentUser ? "only Windows can authenticate as its current user" : "only Windows has its SSPI");
+            return UseCurrentUser ? ResolveGssapi() : throw new PlatformNotSupportedException("only Windows has its SSPI");
         }
 
         if (KdcUrl is null)
@@ -201,6 +208,21 @@ public sealed class ClientSecurityOptions
             ? SecurityBackend.System
             : throw new NotSupportedException(
                 "the SSPI of Windows only takes a KDC proxy whose certificate the machine trusts, and no other authorities");
+    }
+
+    private SecurityBackend ResolveGssapi()
+    {
+        if (!(OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD()))
+        {
+            throw new PlatformNotSupportedException("this system cannot authenticate as its current user");
+        }
+
+        return Package == SecurityPackage.Ntlm
+            ? throw new NotSupportedException("the current user has Kerberos tickets here, and nothing for NTLM")
+            : KdcUrl is not null
+            ? throw new NotSupportedException(
+                "the system finds the KDC itself, or its proxy, with its own settings (krb5.conf): do not give a URL")
+            : SecurityBackend.System;
     }
 
     /// <summary>

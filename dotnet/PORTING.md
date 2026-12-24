@@ -58,10 +58,11 @@ file and class after its Rust module (`login7.rs` becomes `Login7.cs`).
   someone else.
 - **Portable or Windows SSPI** is a choice at run time, as in Rust: `ClientSecurityOptions.Backend`, a `SecurityBackend`.
   `Portable` (`sspi-rs` as text) is the library of the factory, `System` (`system`) is that of Windows, also for an account
-  with its password, and `Auto` (`auto`, the default) is Windows for the current user and portable for an account. Each
+  with its password, or the GSSAPI of Linux and macOS, for the current user only, and `Auto` (`auto`, the default) is the
+  system for the current user and portable for an account. Each
   client has this option next to its credential, and hands it on wherever it copies the security options. An
   `ISecurityContextFactory` asks `ResolveBackend()` first: what a library cannot do (the URL of a KDC for Windows,
-  which takes only that of a KDC proxy, the current user for the portable one, Windows elsewhere) is an error, and never makes
+  which takes only that of a KDC proxy, the current user for the portable one, an account with that of the system elsewhere) is an error, and never makes
   the other one take over. What a connector gives is for the portable one, except a KDC proxy for the current user:
   `For(connection)` sees to it.
 - **.NET idioms at the edge.** Offer the shape callers expect (`DbConnection`, `Stream`, `IAsyncEnumerable`), and keep the

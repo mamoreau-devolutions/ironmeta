@@ -470,7 +470,7 @@ public sealed class SystemBackendTests
     }
 
     [Fact]
-    public void TheDefaultIsPortableForAnAccountAndWindowsForTheCurrentUser()
+    public void TheDefaultIsPortableForAnAccountAndTheSystemForTheCurrentUser()
     {
         Assert.Equal(SecurityBackend.Auto, new ClientSecurityOptions { Credential = s_alice, TargetName = Target }.Backend);
         Assert.Equal(SecurityBackend.Portable, Options(s_alice, backend: SecurityBackend.Auto).ResolveBackend());
@@ -482,7 +482,7 @@ public sealed class SystemBackendTests
             Options(s_alice),
         })
         {
-            if (OperatingSystem.IsWindows())
+            if (OperatingSystem.IsWindows() || options.UseCurrentUser)
             {
                 Assert.Equal(SecurityBackend.System, options.ResolveBackend());
                 SecurityContext.CreateClient(options).Dispose();
@@ -567,8 +567,7 @@ public sealed class SystemBackendTests
             Assert.Equal((SecurityBackend.System, s_kdcProxy), (proxy.ResolveBackend(), proxy.KdcUrl));
         }
 
-        var error = Record.Exception(() => current.For(kdc).ResolveBackend());
-        Assert.IsType(OperatingSystem.IsWindows() ? typeof(NotSupportedException) : typeof(PlatformNotSupportedException), error);
+        Assert.Throws<NotSupportedException>(() => current.For(kdc).ResolveBackend());
     }
 
     [Theory]

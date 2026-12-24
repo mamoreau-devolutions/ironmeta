@@ -44,8 +44,8 @@ public sealed record HttpProxyOptions
     public NetworkCredential? Credential { get; init; }
 
     /// <summary>
-    /// Authenticates as the current Windows user, instead of <see cref="Credential"/>, which must be null: see
-    /// <see cref="ClientSecurityOptions.UseCurrentUser"/>. Other systems throw <see cref="PlatformNotSupportedException"/>.
+    /// Authenticates as the current user, instead of <see cref="Credential"/>, which must be null: that of Windows, or on Linux and
+    /// macOS the one of the Kerberos ticket. See <see cref="ClientSecurityOptions.UseCurrentUser"/>.
     /// </summary>
     public bool UseCurrentUser { get; init; }
 

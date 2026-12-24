@@ -56,14 +56,14 @@ One connection serves any number of calls at once. `RpcConnectionOptions.Connect
 tunnel or Devolutions Gateway, which may give the credential and the KDC of each connection. It is asked for one to the endpoint
 mapper first, on port 135, then for one to the port of the interface, which is only known then. The endpoint mapper is asked
 without an account, unless the connection has one. `TargetName` is the SPN when the
-host connected to is not the name of the server. `UseCurrentUser` authenticates as the current Windows user, without a password.
-That is the user of the thread that starts to connect, or that makes a DCOM client, also for the connections opened later;
+host connected to is not the name of the server. `UseCurrentUser` authenticates as the current user, without a password: on Linux
+and macOS the one of the Kerberos ticket that `kinit` got. On Windows it is the user of the thread that starts to connect, or that makes a DCOM client, also for the connections opened later;
 `WithCapturedUser` keeps the user of a thread for connections made on another one.
 
 `RpcConnectionOptions.Backend`, and `HttpProxyOptions.Backend` for an RPC proxy, choose the security library at run time: the
-portable one or that of Windows, which also takes an account with its password. It holds for TCP, RPC over HTTP, DCOM and the
-SMB session of named pipes. By default Windows does the current user and the portable library does the accounts. What the
-library cannot do, such as a KDC URL with that of Windows, is an error.
+portable one or that of the system: Windows' also takes an account with its password. It holds for TCP, RPC over HTTP, DCOM and the
+SMB session of named pipes. By default the system does the current user and the portable library does the accounts. What the
+library cannot do, such as the URL of a KDC, not of a KDC proxy, with that of Windows, is an error.
 
 Two things to know about Devolutions Gateway:
 

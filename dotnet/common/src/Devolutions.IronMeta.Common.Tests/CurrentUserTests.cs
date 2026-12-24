@@ -105,7 +105,9 @@ public sealed class CurrentUserTests
         }
         else
         {
-            Assert.Throws<PlatformNotSupportedException>(() => Create(null, useCurrentUser: true));
+            // With a ticket: GssapiTests.
+            Create(null, useCurrentUser: true).Dispose();
+            Assert.Throws<NotSupportedException>(() => Create(null, true, new Uri("tcp://kdc.example.com:88")));
         }
 
         static ISecurityContext Create(NetworkCredential? credential, bool useCurrentUser, Uri? kdcUrl = null) =>
