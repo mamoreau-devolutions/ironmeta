@@ -1,0 +1,26 @@
+[package]
+name = "ironrdweb-cli"
+version = "0.1.0"
+readme = "README.md"
+description = "Command-line client of RemoteApp and desktop feeds"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["remoteapp", "rdweb", "rdp", "feed", "windows"]
+categories = ["network-programming"]
+publish = false
+
+[[bin]]
+name = "ironrdweb"
+path = "src/main.rs"
+
+[dependencies]
+ironrdweb = { workspace = true, features = ["tokio"] }
+ironrdweb-server = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

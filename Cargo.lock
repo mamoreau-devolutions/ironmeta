@@ -1838,6 +1838,62 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdweb"
+version = "0.1.0"
+dependencies = [
+ "ironrdweb-core",
+ "ironrdweb-tokio",
+]
+
+[[package]]
+name = "ironrdweb-cli"
+version = "0.1.0"
+dependencies = [
+ "ironrdweb",
+ "ironrdweb-server",
+ "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "ironrdweb-core"
+version = "0.1.0"
+dependencies = [
+ "quick-xml",
+ "url",
+ "zeroize",
+]
+
+[[package]]
+name = "ironrdweb-server"
+version = "0.1.0"
+dependencies = [
+ "ironmsrpc-pdu",
+ "ironmsrpc-server",
+ "ironrdweb-core",
+ "ironrdweb-tokio",
+ "ironwmi-winrm",
+ "picky",
+ "rustls",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
+name = "ironrdweb-tokio"
+version = "0.1.0"
+dependencies = [
+ "ironrdweb-core",
+ "ironwmi-tokio",
+ "ironwmi-winrm",
+ "rustls",
+ "rustls-native-certs",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+]
+
+[[package]]
 name = "ironsmb"
 version = "0.1.0"
 dependencies = [

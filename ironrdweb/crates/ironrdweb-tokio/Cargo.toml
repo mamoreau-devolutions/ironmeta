@@ -1,0 +1,33 @@
+[package]
+name = "ironrdweb-tokio"
+version = "0.1.0"
+readme = "README.md"
+description = "Tokio driver for IronRDWeb: HTTP and HTTPS with Windows authentication"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["remoteapp", "rdweb", "rdp", "feed", "windows"]
+categories = ["network-programming"]
+# As the crates of ironwmi that it takes its HTTP and its Windows authentication from.
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+ironrdweb-core = { workspace = true } # public
+# HTTP/1.1 responses, and the Windows authentication of HTTP connections.
+ironwmi-winrm = { workspace = true } # public
+# Kerberos through the KDC and through a KDC proxy.
+ironwmi-tokio = { workspace = true, features = ["winrm-tls"] } # public
+tokio = { workspace = true, features = ["net", "io-util", "rt", "time"] }
+# aws-lc-rs is the crypto provider; ring is never used.
+rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "tls12", "logging"] } # public
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
+rustls-native-certs = "0.8"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

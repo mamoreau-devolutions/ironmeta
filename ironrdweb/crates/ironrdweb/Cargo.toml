@@ -1,0 +1,27 @@
+[package]
+name = "ironrdweb"
+version = "0.1.0"
+readme = "README.md"
+description = "A Rust implementation of RemoteApp and desktop feeds (MS-TSWP)"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["remoteapp", "rdweb", "rdp", "feed", "windows"]
+categories = ["network-programming"]
+publish = false
+
+[lib]
+doctest = false
+
+[features]
+default = ["tokio"]
+tokio = ["dep:ironrdweb-tokio"]
+
+[dependencies]
+ironrdweb-core = { workspace = true } # public
+ironrdweb-tokio = { workspace = true, optional = true } # public
+
+[lints]
+workspace = true

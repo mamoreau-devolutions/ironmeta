@@ -1,0 +1,23 @@
+[package]
+name = "ironrdweb-core"
+version = "0.1.0"
+readme = "README.md"
+description = "RemoteApp and desktop feeds (MS-TSWP) and .rdp files: reading, writing, requests and rewriting, without I/O"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["remoteapp", "rdweb", "rdp", "feed", "windows"]
+categories = ["network-programming"]
+
+[lib]
+doctest = false
+
+[dependencies]
+quick-xml = "0.42"
+url = "2.5" # public
+zeroize = { version = "1", features = ["alloc"] }
+
+[lints]
+workspace = true
