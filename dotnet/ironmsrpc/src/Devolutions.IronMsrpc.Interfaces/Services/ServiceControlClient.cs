@@ -141,10 +141,11 @@ public abstract class ServiceObject : IAsyncDisposable
             return null;
         }
 
-        if (Rpc.AuthLevel != AuthLevel.PacketPrivacy)
+        if (Rpc.AuthLevel != AuthLevel.PacketPrivacy && !Rpc.IsTransportEncrypted)
         {
             throw new InvalidOperationException(
-                $"the password of a service is only sent with {AuthLevel.PacketPrivacy}, not {Rpc.AuthLevel}");
+                $"the password of a service is only sent with {AuthLevel.PacketPrivacy}, not {Rpc.AuthLevel}, "
+                + "or in an encrypted SMB session");
         }
 
         if (password.Contains('\0'))
@@ -502,13 +503,15 @@ public sealed class RemoteService : ServiceObject
     /// restarts, but for its display name.
     /// </summary>
     /// <remarks>
-    /// Over TCP the password travels in clear text inside the call, so only the protection of the connection hides it. Over
-    /// a named pipe it is encrypted with the session key of SMB too, but with DES. Windows does not check the password,
+    /// Over TCP the password travels in clear text inside the call, so only the protection of the connection hides it: it
+    /// takes <see cref="AuthLevel.PacketPrivacy"/>. Over a named pipe it is encrypted with the session key of SMB, but with
+    /// DES, and Windows refuses the authentication of RPC there: the SMB session has to be encrypted, which its
+    /// client asks for (<c>EncryptionMode.Required</c>). Windows does not check the password,
     /// and does not give the account the right to log on as a service: <c>SecurityPolicy</c> can.
     /// </remarks>
     /// <exception cref="InvalidOperationException">
-    /// There is a password, and the connection does not have <see cref="AuthLevel.PacketPrivacy"/>, or is a named pipe
-    /// without a session key. Nothing is sent.
+    /// There is a password, and the connection has neither <see cref="AuthLevel.PacketPrivacy"/> nor an encrypted SMB
+    /// session, or is a named pipe without a session key. Nothing is sent.
     /// </exception>
     public async Task ChangeConfigurationAsync(
         ServiceConfigurationChange change, CancellationToken cancellationToken = default)

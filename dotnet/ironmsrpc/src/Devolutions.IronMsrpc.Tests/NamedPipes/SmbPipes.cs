@@ -43,9 +43,10 @@ internal sealed class SmbPipes : IDisposable
     public int Listen() => TestServer.Listen(listener => _server.ListenAsync(listener, _stop.Token));
 
     /// <summary>Opens a session and connects to the share of the pipes.</summary>
-    public async Task<SmbTree> ConnectAsync(NetworkCredential account)
+    public async Task<SmbTree> ConnectAsync(NetworkCredential account, EncryptionMode encryption = EncryptionMode.Auto)
     {
-        var client = await SmbClient.ConnectAsync("server.example.com", ClientOptions).WaitAsync(EchoService.Limit);
+        var client = await SmbClient
+            .ConnectAsync("server.example.com", ClientOptions with { Encryption = encryption }).WaitAsync(EchoService.Limit);
         var session = await client
             .AuthenticateAsync(new SmbCredential(account) { Package = SecurityPackage.Ntlm }).WaitAsync(EchoService.Limit);
         return await session.ConnectTreeAsync("IPC$").WaitAsync(EchoService.Limit);

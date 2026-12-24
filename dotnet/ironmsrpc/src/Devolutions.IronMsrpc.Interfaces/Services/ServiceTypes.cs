@@ -150,6 +150,9 @@ public static class ServiceError
 
     /// <summary>Services that depend on it run: see <see cref="ServiceManager.StopServiceAsync"/>.</summary>
     public const uint DependentServicesRunning = 1051;
+
+    /// <summary>A program that started did not become the service, for example as it ended.</summary>
+    public const uint ServiceRequestTimeout = 1053;
     public const uint ServiceAlreadyRunning = 1056;
     public const uint InvalidServiceAccount = 1057;
     public const uint ServiceDoesNotExist = 1060;
@@ -157,6 +160,9 @@ public static class ServiceError
     /// <summary>The service starts, or stops already.</summary>
     public const uint CannotAcceptControl = 1061;
     public const uint ServiceNotActive = 1062;
+
+    /// <summary>The password is wrong, or the account may not log on as a service.</summary>
+    public const uint ServiceLogonFailed = 1069;
     public const uint ServiceMarkedForDelete = 1072;
     public const uint ServiceExists = 1073;
 }
@@ -369,8 +375,8 @@ public sealed class ServiceConfigurationChange
     public string? AccountName { get; init; }
 
     /// <summary>
-    /// The password of the account, of 256 characters at most, or 251 over a named pipe. It takes a connection with
-    /// <see cref="Pdu.AuthLevel.PacketPrivacy"/>: see <see cref="RemoteService.ChangeConfigurationAsync"/>.
+    /// The password of the account, of 256 characters at most, or 251 over a named pipe. It takes a connection that
+    /// encrypts it: see <see cref="RemoteService.ChangeConfigurationAsync"/>.
     /// </summary>
     public string? Password { get; init; }
 }

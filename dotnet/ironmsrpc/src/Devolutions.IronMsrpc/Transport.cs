@@ -51,6 +51,9 @@ public interface IRpcTransport : IAsyncDisposable
     /// with it. The caller clears it.
     /// </summary>
     byte[]? GetSessionKey() => null;
+
+    /// <summary>Whether the transport itself encrypts what it carries, as an encrypted SMB session or share does.</summary>
+    bool IsEncrypted => false;
 }
 
 /// <summary>

@@ -90,6 +90,9 @@ public sealed class PipeTransport : IRpcTransport
     /// <inheritdoc/>
     public byte[]? GetSessionKey() => _pipe.Tree.Session.GetApplicationKey();
 
+    /// <inheritdoc/>
+    public bool IsEncrypted => _pipe.Tree.IsEncrypted;
+
     public async ValueTask DisposeAsync()
     {
         try

@@ -386,13 +386,21 @@ public class ServicesTests
         await using var server = await ProtectedServer.StartAsync(level, "135");
         await RefusesAsync<InvalidOperationException>(new RemoteService(server.Client, Handle), Password);
         Assert.False(server.HasReceived);
+
+        // A pipe whose SMB session signs only. DES is not enough.
+        await using var pipe = await ProtectedServer.StartAsync(level, @"\PIPE\svcctl", SessionKey);
+        await RefusesAsync<InvalidOperationException>(new RemoteService(pipe.Client, Handle), Password);
+        Assert.False(pipe.HasReceived);
     }
 
     /// <summary>A pipe in an anonymous SMB session, or a guest's.</summary>
-    [Fact]
-    public async Task APasswordIsNotSentOverAPipeWithoutAKey()
+    [Theory]
+    [InlineData(AuthLevel.PacketPrivacy, false)]
+    [InlineData(AuthLevel.PacketIntegrity, true)]
+    public async Task APasswordIsNotSentOverAPipeWithoutAKey(AuthLevel level, bool isEncrypted)
     {
-        await using var server = await ProtectedServer.StartAsync(AuthLevel.PacketPrivacy, @"\PIPE\svcctl");
+        await using var server = await ProtectedServer.StartAsync(
+            level, @"\PIPE\svcctl", isEncrypted: isEncrypted);
         await RefusesAsync<InvalidOperationException>(new RemoteService(server.Client, Handle), Password);
         Assert.False(server.HasReceived);
     }
@@ -429,11 +437,14 @@ public class ServicesTests
         Assert.False(server.HasReceived);
     }
 
-    [Fact]
-    public async Task APasswordIsEncryptedOverAPipe()
+    /// <summary>Packet privacy protects it, or the encryption of SMB: Windows takes only that one over
+    /// the pipe.</summary>
+    [Theory]
+    [InlineData(AuthLevel.PacketPrivacy, false)]
+    [InlineData(AuthLevel.PacketIntegrity, true)]
+    public async Task APasswordIsEncryptedOverAPipe(AuthLevel level, bool isEncrypted)
     {
-        await using var server = await ProtectedServer.StartAsync(
-            AuthLevel.PacketPrivacy, @"\PIPE\svcctl", SessionKey);
+        await using var server = await ProtectedServer.StartAsync(level, @"\PIPE\svcctl", SessionKey, isEncrypted);
         var service = new RemoteService(server.Client, Handle);
         var change = service.ChangeConfigurationAsync(new ServiceConfigurationChange { Password = Password });
         var (_, request) = await server.AnswerAsync(ServiceControl.ChangeServiceConfig, (null, 0));
@@ -602,13 +613,13 @@ public class ServicesTests
         public bool HasReceived => (_next ??= transport.ReceiveAsync().AsTask()).IsCompleted;
 
         public static async Task<ProtectedServer> StartAsync(
-            AuthLevel level, string secondaryAddress, byte[]? sessionKey = null)
+            AuthLevel level, string secondaryAddress, byte[]? sessionKey = null, bool isEncrypted = false)
         {
             var (clientStream, serverStream) = DuplexStream.Create();
             var transport = new StreamTransport(serverStream);
             var config = new BindConfig(ServiceControl.Interface) { AuthLevel = level };
             var binding = RpcClient.BindAsync(
-                new KeyedTransport(clientStream, sessionKey),
+                new KeyedTransport(clientStream, sessionKey, isEncrypted),
                 new Binder(config, MockSecurityContext.ThreeLeg(), AuthType.WinNt));
             var bind = RpcPdu.Decode((await transport.ReceiveAsync())!);
             await transport.SendAsync(new RpcPdu(bind.CallId, new BindAck(PacketType.BindAck)

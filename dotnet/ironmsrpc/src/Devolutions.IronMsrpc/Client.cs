@@ -72,6 +72,12 @@ public sealed class RpcClient : IAsyncDisposable
     /// </summary>
     public byte[]? GetSessionKey() => _transport.GetSessionKey();
 
+    /// <summary>
+    /// Whether the transport itself encrypts the calls, whatever <see cref="AuthLevel"/> is: a named pipe of an encrypted
+    /// SMB session or share does.
+    /// </summary>
+    public bool IsTransportEncrypted => _transport.IsEncrypted;
+
     /// <summary>Calls sent and not answered yet.</summary>
     public int OutstandingCalls
     {

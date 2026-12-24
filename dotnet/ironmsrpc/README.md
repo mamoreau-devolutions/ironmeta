@@ -262,8 +262,9 @@ Derive from `RpcFilter` for other decisions, such as rewriting a request.
 - The server and the proxies take Kerberos, alone or in SPNEGO, given a `KerberosKey`. The client must also be one of the
   `Accounts`, realm included, as in Rust. An account without a domain is of the service's own realm only, and
   `NetBiosDomainName` is the short name that accounts may have instead.
-- `Services` sends the password of a service's account over a connection with `PacketPrivacy` only, as Rust does. Over a named
-  pipe the protocol also encrypts it, with DES.
+- `Services` sends the password of a service's account over a connection with `PacketPrivacy`, or over a named pipe that SMB
+  encrypts, only, as Rust does. Over a named pipe the protocol itself has DES, and Windows refuses RPC authentication: use
+  `EncryptionMode.Required`.
 - `Firewall` has the calls on an open store in a `FirewallStore`, which disposing closes. What the server says about a rule is a
   `FirewallRuleException`; a refused setting is an `RpcException`, as elsewhere.
 - `TaskScheduler` has a model of the XML of tasks, which keeps what it does not know. The last run of a task is in the local time

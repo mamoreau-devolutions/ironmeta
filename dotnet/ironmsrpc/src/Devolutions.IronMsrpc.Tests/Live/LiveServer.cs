@@ -3,6 +3,7 @@ using Devolutions.IronMeta.Security;
 using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.NamedPipes;
 using Devolutions.IronMsrpc.Pdu;
+using Devolutions.IronSmb.Connector;
 
 namespace Devolutions.IronMsrpc.Tests.Live;
 
@@ -60,6 +61,14 @@ internal static class LiveServer
         return PipeConnection.ConnectAsync(
             Host, pipe, syntax, OptionsFor(package) with { Bind = new BindConfig(others) { AuthLevel = level } });
     }
+
+    /// <summary>Connects to a named pipe in an SMB session that is encrypted, without RPC authentication.</summary>
+    public static Task<RpcClient> ConnectEncryptedPipeAsync(string pipe, SyntaxId syntax) => PipeConnection.ConnectAsync(
+        Host,
+        pipe,
+        syntax,
+        Options with { Bind = new BindConfig { AuthLevel = AuthLevel.None } },
+        new SmbClientOptions { Encryption = EncryptionMode.Required });
 
     /// <summary>The value of an environment variable; skips the test without it.</summary>
     public static string Require(string name)

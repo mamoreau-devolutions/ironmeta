@@ -1,6 +1,7 @@
 using Devolutions.IronMeta.Security;
 using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.Interfaces.Services;
+using Devolutions.IronMsrpc.Pdu;
 
 namespace Devolutions.IronMsrpc.Tests.Live;
 
@@ -190,6 +191,54 @@ public class ServicesLiveTests
         {
             await service.DeleteAsync();
         }
+    }
+
+    /// <summary>
+    /// Has the service <c>IRONMSRPC_TEST_SERVICE</c>, which is there for nothing else, run as the local account
+    /// <c>IRONMSRPC_TEST_ACCOUNT</c>, whose password is <c>IRONMSRPC_TEST_ACCOUNT_PASSWORD</c> and which may log on as a service.
+    /// Its program is no service, so it never runs: the error of the start tells whether the account logged on, which makes a
+    /// profile of it on the server. Then the service is that of the system again.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunsAsAnAccount(bool overTcp)
+    {
+        var name = LiveServer.Require("IRONMSRPC_TEST_SERVICE");
+        var account = $@".\{LiveServer.Require("IRONMSRPC_TEST_ACCOUNT")}";
+        var password = LiveServer.Require("IRONMSRPC_TEST_ACCOUNT_PASSWORD");
+        await using var rpc = overTcp
+            ? await ConnectAsync(SecurityPackage.Ntlm)
+            : await LiveServer.ConnectEncryptedPipeAsync(ServiceControl.Pipe, ServiceControl.Interface);
+        await using var manager = await new ServiceControlClient(rpc).OpenManagerAsync(ServiceManagerAccess.Connect);
+        await using var service = await manager.OpenServiceAsync(
+            name,
+            ServiceAccess.QueryConfiguration | ServiceAccess.ChangeConfiguration | ServiceAccess.QueryStatus
+                | ServiceAccess.Start);
+        var before = await service.GetConfigurationAsync();
+        Assert.Equal("LocalSystem", before.AccountName);
+        try
+        {
+            await ChangeAsync(account, password);
+            Assert.Equal(account, (await service.GetConfigurationAsync()).AccountName, ignoreCase: true);
+            await FailsAsync(ServiceError.ServiceRequestTimeout, () => service.StartAsync());
+
+            // With one character more: Windows takes it, and the account cannot log on.
+            await ChangeAsync(account, password + "x");
+            await FailsAsync(ServiceError.ServiceLogonFailed, () => service.StartAsync());
+        }
+        finally
+        {
+            await ChangeAsync("LocalSystem", "");
+        }
+
+        var after = await service.GetConfigurationAsync();
+        Assert.Equal(
+            (before.AccountName, before.BinaryPath, before.StartType, before.DisplayName),
+            (after.AccountName, after.BinaryPath, after.StartType, after.DisplayName));
+
+        Task ChangeAsync(string account, string password) => service.ChangeConfigurationAsync(
+            new ServiceConfigurationChange { AccountName = account, Password = password });
     }
 
     private static async Task<RpcClient> ConnectAsync(SecurityPackage package)

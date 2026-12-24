@@ -49,6 +49,20 @@ public class PipeTransportTests
         Assert.NotEmpty(await new ServerServiceClient(client).GetSharesAsync());
     }
 
+    /// <summary>The connection knows whether SMB encrypts the calls.</summary>
+    [Theory]
+    [InlineData(EncryptionMode.Auto, false)]
+    [InlineData(EncryptionMode.Required, true)]
+    public async Task EncryptedSessions(EncryptionMode encryption, bool isEncrypted)
+    {
+        using var smb = new SmbPipes((pipe, token) => _rpc.ServeAsync(pipe, token), SmbPipes.Account);
+        var ipc = await smb.ConnectAsync(SmbPipes.Account, encryption);
+        await using var smbClient = ipc.Session.Client;
+        await using var client = await PipeConnection.BindAsync(ipc, SmbPipes.Name, EchoService.First);
+        Assert.Equal(isEncrypted, client.IsTransportEncrypted);
+        await CheckAsync(client);
+    }
+
     /// <summary>The SMB session alone authenticates, then RPC does too, on another open of the pipe.</summary>
     [Fact]
     public async Task CallsOverASession()

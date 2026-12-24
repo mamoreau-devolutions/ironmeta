@@ -1,12 +1,14 @@
+using System.Net;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.Interfaces.Accounts;
 using Devolutions.IronMsrpc.Interfaces.SecurityPolicy;
+using Devolutions.IronMsrpc.NamedPipes;
 using Devolutions.IronMsrpc.Pdu;
 
 namespace Devolutions.IronMsrpc.Tests.Live;
 
-/// <summary>Reads the accounts of the domain controller. Nothing here creates or changes an account.</summary>
+/// <summary>Reads the accounts of the domain controller. Nothing here creates an account.</summary>
 public class AccountsLiveTests
 {
     [SkippableTheory]
@@ -103,6 +105,50 @@ public class AccountsLiveTests
         // Disposing a handle does not say whether the server closed it.
         var (closed, status) = await rpc.CallAsync(SecurityAccountManager.CloseHandle, alias.Value);
         Assert.Equal((true, 0u), (closed.IsNull, status));
+    }
+
+    /// <summary>
+    /// Sets the password of the local account <c>IRONMSRPC_TEST_ACCOUNT</c>, which is there for nothing else, to
+    /// <c>IRONMSRPC_TEST_ACCOUNT_PASSWORD</c>, which is not the one it has. The account logs in with it then, and not before.
+    /// </summary>
+    [SkippableFact]
+    public async Task SetsAPassword()
+    {
+        var name = LiveServer.Require("IRONMSRPC_TEST_ACCOUNT");
+        var password = LiveServer.Require("IRONMSRPC_TEST_ACCOUNT_PASSWORD");
+        await using var rpc = await LiveServer.ConnectPipeAsync(
+            SecurityAccountManager.Pipe, SecurityAccountManager.Interface);
+        var sam = new SamClient(rpc);
+        await using var server = await sam.OpenServerAsync();
+        var machine = (await sam.GetDomainsAsync(server)).First(d => d != "Builtin");
+        var sid = await sam.LookupDomainAsync(server, machine);
+        await using var domain = await sam.OpenDomainAsync(server, sid, DomainAccess.Lookup);
+        var rid = (await sam.LookupNamesAsync(domain, [name]))[0].Rid;
+        await using var user = await sam.OpenUserAsync(
+            domain, rid, UserAccess.ForcePasswordChange | UserAccess.ReadAccount | UserAccess.ReadLogon);
+
+        Assert.False(await LogsInAsync());
+        await sam.SetUserPasswordAsync(user, password);
+        Assert.True(await LogsInAsync());
+
+        async Task<bool> LogsInAsync()
+        {
+            var options = LiveServer.Options with { Credential = new NetworkCredential(name, password, machine) };
+            try
+            {
+                await using var session = await PipeConnection.ConnectAsync(
+                    LiveServer.Host,
+                    LocalSecurityAuthority.Pipe,
+                    LocalSecurityAuthority.Interface,
+                    options with { Bind = new BindConfig { AuthLevel = AuthLevel.None } });
+                Assert.Equal(name, (await new LsaClient(session).GetUserNameAsync()).UserName, ignoreCase: true);
+                return true;
+            }
+            catch (Exception e) when (e is not Xunit.Sdk.XunitException)
+            {
+                return false;
+            }
+        }
     }
 
     [SkippableTheory]
