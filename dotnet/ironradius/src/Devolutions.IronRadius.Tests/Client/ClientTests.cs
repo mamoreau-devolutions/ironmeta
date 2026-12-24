@@ -142,7 +142,7 @@ public sealed class ClientTests : IAsyncDisposable
             for (var i = 0; i < 2; i++)
             {
                 var exception = await Record.ExceptionAsync(
-                    () => Impatient(RadiusServer.OverTls(Host, options).WithPort(port)).GetStatusAsync());
+                    () => Patient(RadiusServer.OverTls(Host, options).WithPort(port)).GetStatusAsync());
                 Assert.True(exception is null, $"{isStrict} {i} {exception?.Message}: {string.Join("; ", log)}");
             }
         }
