@@ -1,0 +1,26 @@
+[package]
+name = "ironradius"
+version = "0.1.0"
+readme = "README.md"
+description = "A Rust implementation of RADIUS: client, listener and proxy"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["radius", "radsec", "authentication", "mfa", "protocol"]
+categories = ["network-programming", "authentication"]
+
+[lib]
+doctest = false
+
+[features]
+default = ["tokio"]
+tokio = ["dep:ironradius-tokio"]
+
+[dependencies]
+ironradius-core = { workspace = true } # public
+ironradius-tokio = { workspace = true, optional = true } # public
+
+[lints]
+workspace = true

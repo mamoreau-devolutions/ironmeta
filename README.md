@@ -12,6 +12,7 @@ is updated once for all of them, and the same patterns apply everywhere.
 | [ironmsrpc](ironmsrpc) | MS-RPC: DCE/RPC ([C706]) with the Microsoft extensions ([MS-RPCE]) and DCOM: client, interface crates, test server, proxy, web client |
 | [ironwmi](ironwmi) | WMI remoting: [MS-WMI] over DCOM and CIM over WinRM: client, test server, proxy, web client |
 | [ironssh](ironssh) | SSH-2 ([RFC 4251] to RFC 4254): client, SFTP, test server, proxy, web client |
+| [ironradius](ironradius) | RADIUS ([RFC 2865], accounting, RadSec): client, test server, proxy |
 | [ironposh](ironposh) | PowerShell remoting ([MS-PSRP] over WinRM) (git submodule, see below) |
 | [sspi-rs](sspi-rs) | Windows authentication: NTLM, Kerberos, Negotiate, smart cards, LAPS (git submodule, see below) |
 | [ironrdp](ironrdp) | [IronRDP], the Remote Desktop Protocol: client, server, codecs, web client (git submodule, see below) |
@@ -114,6 +115,7 @@ option.
 [C706]: https://pubs.opengroup.org/onlinepubs/9629399/
 [MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/
 [MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/
+[RFC 2865]: https://www.rfc-editor.org/rfc/rfc2865
 [RFC 4251]: https://www.rfc-editor.org/rfc/rfc4251
 [MS-PSRP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-psrp/
 [Devolutions Gateway]: https://github.com/Devolutions/devolutions-gateway

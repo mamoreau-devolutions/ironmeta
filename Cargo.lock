@@ -1751,6 +1751,60 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironradius"
+version = "0.1.0"
+dependencies = [
+ "ironradius-core",
+ "ironradius-tokio",
+]
+
+[[package]]
+name = "ironradius-cli"
+version = "0.1.0"
+dependencies = [
+ "ironradius",
+ "ironradius-server",
+ "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "ironradius-core"
+version = "0.1.0"
+dependencies = [
+ "des",
+ "getrandom 0.4.4",
+ "hmac",
+ "md-5",
+ "md4",
+ "sha1",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "ironradius-server"
+version = "0.1.0"
+dependencies = [
+ "ironradius-core",
+ "ironradius-tokio",
+ "picky",
+ "tokio",
+]
+
+[[package]]
+name = "ironradius-tokio"
+version = "0.1.0"
+dependencies = [
+ "ironradius-core",
+ "rustls",
+ "rustls-native-certs",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+]
+
+[[package]]
 name = "ironsmb"
 version = "0.1.0"
 dependencies = [

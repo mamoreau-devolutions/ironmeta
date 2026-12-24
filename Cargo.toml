@@ -9,6 +9,7 @@ members = [
     "ironmsrpc/crates/*",
     "ironwmi/crates/*",
     "ironssh/crates/*",
+    "ironradius/crates/*",
     "common/*",
 ]
 # ironposh, sspi-rs, ironrdp and picky-rs are git submodules with their own workspaces and CI (see the README).
@@ -98,6 +99,12 @@ ironwmi-winrm = { path = "ironwmi/crates/ironwmi-winrm", version = "0.1.0" }
 ironwmi-async = { path = "ironwmi/crates/ironwmi-async", version = "0.1.0" }
 ironwmi-proxy = { path = "ironwmi/crates/ironwmi-proxy", version = "0.1.0" }
 ironwmi = { path = "ironwmi/crates/ironwmi", version = "0.1.0" }
+
+# == ironradius == #
+ironradius-core = { path = "ironradius/crates/ironradius-core", version = "0.1.0" }
+ironradius-tokio = { path = "ironradius/crates/ironradius-tokio", version = "0.1.0" }
+ironradius-server = { path = "ironradius/crates/ironradius-server", version = "0.1.0" }
+ironradius = { path = "ironradius/crates/ironradius", version = "0.1.0", default-features = false }
 
 # == ironldap, ironmsrpc, ironwmi, ironssh == #
 # Skeletons: their crates are added here once one of them depends on another.

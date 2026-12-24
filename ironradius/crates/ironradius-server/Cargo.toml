@@ -1,0 +1,27 @@
+[package]
+name = "ironradius-server"
+version = "0.1.0"
+readme = "README.md"
+description = "Minimal in-memory RADIUS server, for end-to-end testing of RADIUS clients"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["radius", "radsec", "authentication", "mfa", "protocol"]
+categories = ["network-programming", "authentication"]
+
+[lib]
+doctest = false
+
+[dependencies]
+ironradius-core = { workspace = true } # public
+ironradius-tokio = { workspace = true } # public
+tokio = { workspace = true, features = ["net", "rt", "sync", "time", "macros"] }
+
+[dev-dependencies]
+picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
+tokio = { workspace = true, features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "time", "macros"] }
+
+[lints]
+workspace = true

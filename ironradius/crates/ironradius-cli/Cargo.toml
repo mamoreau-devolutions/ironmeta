@@ -1,0 +1,26 @@
+[package]
+name = "ironradius-cli"
+version = "0.1.0"
+readme = "README.md"
+description = "Command-line RADIUS client, proxy and test server"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["radius", "radsec", "authentication", "mfa", "protocol"]
+categories = ["network-programming", "authentication"]
+publish = false
+
+[[bin]]
+name = "ironradius"
+path = "src/main.rs"
+
+[dependencies]
+ironradius = { workspace = true, features = ["tokio"] }
+ironradius-server = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

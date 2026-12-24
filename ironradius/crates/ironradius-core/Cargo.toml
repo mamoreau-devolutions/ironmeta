@@ -1,0 +1,29 @@
+[package]
+name = "ironradius-core"
+version = "0.1.0"
+readme = "README.md"
+description = "RADIUS packets, authenticators, password methods and the checks of both ends, without I/O"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["radius", "radsec", "authentication", "mfa", "protocol"]
+categories = ["network-programming", "authentication"]
+
+[lib]
+doctest = false
+
+[dependencies]
+# The hashes and the cipher that RADIUS and MS-CHAPv2 are made of.
+des = { version = "0.9", default-features = false }
+getrandom = "0.4"
+hmac = { version = "0.13", default-features = false }
+md-5 = { version = "0.11", default-features = false }
+md4 = { version = "0.11", default-features = false }
+sha1 = { version = "0.11", default-features = false }
+subtle = { version = "2.6", default-features = false }
+zeroize = { version = "1", features = ["alloc"] }
+
+[lints]
+workspace = true
