@@ -14,8 +14,12 @@ namespace Devolutions.IronMsrpc.Interfaces.TerminalServices;
 public sealed record SessionKeyHash(HashAlgorithmName Algorithm, ReadOnlyMemory<byte> Digest)
 {
     /// <summary>Whether this is the hash of that key. If it is not, the client must disconnect.</summary>
-    public bool Matches(ReadOnlySpan<byte> publicKeyBlob) =>
-        CryptographicOperations.HashData(Algorithm, publicKeyBlob).AsSpan().SequenceEqual(Digest.Span);
+    public bool Matches(ReadOnlySpan<byte> publicKeyBlob)
+    {
+        using var hash = IncrementalHash.CreateHash(Algorithm);
+        hash.AppendData(publicKeyBlob);
+        return hash.GetHashAndReset().AsSpan().SequenceEqual(Digest.Span);
+    }
 }
 
 /// <summary>Where the session waits for its client: RDP over TCP, or over a WebSocket.</summary>
