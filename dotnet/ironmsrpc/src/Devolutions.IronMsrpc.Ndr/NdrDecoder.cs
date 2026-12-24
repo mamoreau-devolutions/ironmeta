@@ -85,6 +85,12 @@ public sealed class NdrDecoder
     /// <summary>Takes what the matching inline phase gave to <see cref="Defer"/>.</summary>
     public ulong TakeDeferred() => _deferred.Dequeue();
 
+    /// <summary>
+    /// How much of the value being read waits for its deferred phase: for a type whose two phases do not visit its parts in
+    /// the same order, and which has to reorder what they kept.
+    /// </summary>
+    public int DeferredCount => _deferred.Count;
+
     /// <summary>Skips the padding up to the next multiple of <paramref name="alignment"/> (a power of two).</summary>
     public void Align(int alignment) => Take(-Position & (alignment - 1));
 
