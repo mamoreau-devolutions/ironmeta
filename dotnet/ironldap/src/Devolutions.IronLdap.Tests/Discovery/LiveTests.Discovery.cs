@@ -350,4 +350,22 @@ public partial class LiveTests
             "objectSid"));
         return Assert.Single(search.Entries).Attribute("objectSid")!.FirstValue!;
     }
+
+    /// <summary>The sites of the forest, only read.</summary>
+    [SkippableFact]
+    public async Task Sites()
+    {
+        await using var client = await LdapClient.ConnectAsync(Options with { Authentication = Ntlm() });
+        var topology = await client.GetSiteTopologyAsync();
+        var site = topology.FindSite((await client.PingAsync())!.SiteName)!;
+        Assert.NotNull(site.Settings);
+        Assert.Contains(
+            site.Servers, server => string.Equals(server.DnsHostName, Host, StringComparison.OrdinalIgnoreCase));
+        Assert.All(topology.Links, link =>
+        {
+            Assert.True(link.Cost > 0 && link.IntervalMinutes >= 15);
+            Assert.All(link.Sites, dn => Assert.NotNull(topology.FindSite(dn)));
+        });
+        Assert.All(topology.Subnets, subnet => Assert.NotNull(subnet.Subnet));
+    }
 }

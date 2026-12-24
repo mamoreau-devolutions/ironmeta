@@ -154,6 +154,10 @@ certificates trusted by thumbprint. `AdapterTests` has a test for each need of t
   of a domain, inside the forest and outside. `ForestDomain.OfEntry` tells the domain of an account found on a global
   catalog, whose own port does not list the domains: ask the LDAP port. They were tried on a forest of one domain without a trust: several domains
   and trusts are tested with the test server only.
+- `LdapClient.GetSiteTopologyAsync` reads the sites of the forest, their controllers, subnets and links, and
+  `SiteTopology.FindSite` tells the site of an address. `CreateSiteAsync` and `RemoveSiteAsync` change several entries; the
+  types themselves make the requests for subnets and links, and for what a changed copy has different (`ChangesTo`).
+  Changes were tried on the test server only.
 - `LdapClient.FindPrincipalsAsync` finds the users, computers and groups that a typed name may mean, for a window to select
   one, in a domain or, on a global catalog, in the forest. The accounts local to a computer are not in the directory: for
   them, use MS-SAMR.

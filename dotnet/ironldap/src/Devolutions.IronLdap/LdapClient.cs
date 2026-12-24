@@ -404,6 +404,109 @@ public sealed class LdapClient : IAsyncDisposable
             .ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// The sites of the forest, with their controllers, their subnets and the links between them. What it gives makes the
+    /// requests that change them:
+    /// <code>
+    /// var topology = await client.GetSiteTopologyAsync();
+    /// var subnet = SiteSubnet.Create(
+    ///     topology.ConfigurationNamingContext, Subnet.Parse("10.1.0.0/16"), topology.FindSite("Paris"));
+    /// await client.AddAsync(subnet.ToAddRequest());
+    /// var link = topology.Links[0];
+    /// if (link.ChangesTo(link with { IntervalMinutes = 15 }) is { } request)
+    /// {
+    ///     await client.ModifyAsync(request);
+    /// }
+    /// </code>
+    /// </summary>
+    /// <remarks>
+    /// A subnet and a link are removed with <see cref="DeleteAsync"/>; a site is created and removed with
+    /// <see cref="CreateSiteAsync"/> and <see cref="RemoveSiteAsync"/>.
+    /// </remarks>
+    public async Task<SiteTopology> GetSiteTopologyAsync(CancellationToken cancellationToken = default)
+    {
+        var rootDse = await ReadRootDseAsync(cancellationToken).ConfigureAwait(false);
+        var configuration = rootDse.ConfigurationNamingContext
+            ?? throw new LdapProtocolException("the server has no configuration of a forest");
+        var results = await SearchPaged(SiteTopology.Request(configuration), 500).ToResultsAsync(cancellationToken)
+            .ConfigureAwait(false);
+        const string Attribute = SiteTopology.RangedAttribute;
+        var entries = results.Entries.ToArray();
+        for (var i = 0; i < entries.Length; i++)
+        {
+            if (entries[i].RangedAttribute(Attribute) is not { Range.High: not null })
+            {
+                continue;
+            }
+
+            var values = await ReadAllValuesAsync(entries[i].ObjectName, Attribute, null, cancellationToken)
+                .ConfigureAwait(false);
+            var others = entries[i].Attributes.Where(
+                other => !other.AttributeType.StartsWith(Attribute, StringComparison.OrdinalIgnoreCase));
+            entries[i] = entries[i] with { Attributes = [.. others, new(Attribute, values)] };
+        }
+
+        return SiteTopology.FromEntries(configuration, entries);
+    }
+
+    /// <summary>
+    /// Creates a site with its settings and the container of its servers, and adds it to a link, without which its controllers
+    /// do not replicate with others. When a step fails, removes what the others created.
+    /// </summary>
+    public async Task CreateSiteAsync(Site site, SiteLink? link = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(site);
+        var created = new Stack<string>();
+        try
+        {
+            foreach (var request in site.ToAddRequests())
+            {
+                await AddAsync(request, null, cancellationToken).ConfigureAwait(false);
+                created.Push(request.Entry);
+            }
+
+            if (link?.ChangesTo(link with { Sites = [.. link.Sites, site.DistinguishedName] }) is { } change)
+            {
+                await ModifyAsync(change, null, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            foreach (var dn in created)
+            {
+                try
+                {
+                    await DeleteAsync(dn, null, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception e) when (e is LdapResultException or IOException or TimeoutException or ObjectDisposedException)
+                {
+                    // What matters is why the site was not created.
+                }
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Removes a site that has no controller; an error, with nothing removed, for one that has. Its subnets stay, without a
+    /// site, and its links, without it.
+    /// </summary>
+    public async Task RemoveSiteAsync(string dn, CancellationToken cancellationToken = default)
+    {
+        var request = new SearchRequest(dn, SearchScope.SingleLevel, Filter.MatchAll, "objectClass");
+        var children = await SearchAsync(request, null, cancellationToken).ConfigureAwait(false);
+
+        // First the containers of servers: a server refuses to delete one that has any, and then nothing is lost.
+        foreach (var child in children.Entries.OrderBy(entry => entry.Attribute("objectClass")?.StringValues
+            .Contains("serversContainer", StringComparer.OrdinalIgnoreCase) != true))
+        {
+            await DeleteAsync(child.ObjectName, null, cancellationToken).ConfigureAwait(false);
+        }
+
+        await DeleteAsync(dn, null, cancellationToken).ConfigureAwait(false);
+    }
+
     private async Task<IReadOnlyList<T>> ReadAllAsync<T>(
         SearchRequest request,
         Func<SearchResultEntry, T?> read,
