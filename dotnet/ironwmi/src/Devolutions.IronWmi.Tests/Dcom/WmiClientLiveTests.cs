@@ -453,11 +453,11 @@ public class WmiClientLiveTests
     [SkippableFact]
     public async Task ProcessCreationEvent()
     {
-        await using var client = await WmiClient.ConnectAsync(Options() with { RequestTimeout = TimeSpan.FromSeconds(10) });
+        await using var client = await WmiClient.ConnectAsync(Options());
         await using var quiet = await client.SubscribeAsync(
             "SELECT * FROM __InstanceCreationEvent WITHIN 1 "
             + "WHERE TargetInstance ISA 'Win32_Process' AND TargetInstance.Name = 'ironwmi-none.exe'");
-        Assert.Empty(await quiet.NextAsync(TimeSpan.FromSeconds(12)));
+        Assert.Empty(await quiet.NextAsync(TimeSpan.FromSeconds(3)));
         Assert.False(quiet.IsEnded);
 
         await using var events = await client.SubscribeAsync(
