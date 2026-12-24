@@ -55,6 +55,11 @@ a firewall must let it in, as it lets `winmgmt` in. Semisynchronous calls return
   transport (see WinRM below).
 - `ironwmi-sqlserver`: the classes of `root\Microsoft\SQLServer\ComputerManagementNN`, on top of `ironwmi-tokio` and its two
   transports. It has no protocol of its own.
+- `ironwmi-events`: subscriptions that connect again after a break, over `ironmsrpc-even6` for the event logs and over the two
+  transports of `ironwmi-tokio` for WMI. It is a crate of its own so that `ironwmi-tokio` does not bring the event log. The
+  position in a log is that of the last event that the caller got, with its time. The server is asked to go on after it
+  without the strict flag, which starts at the oldest event when that one is gone; the subscription then reads the record of
+  the position again, and the oldest one, to say what is missing.
 
 ## ironwmi-wmio
 

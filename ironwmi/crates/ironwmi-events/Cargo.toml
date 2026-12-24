@@ -1,0 +1,35 @@
+[package]
+name = "ironwmi-events"
+version = "0.1.0"
+readme = "README.md"
+description = "Subscriptions to the event logs and the WMI events of a server that go on after a break"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["wmi", "eventlog", "subscription", "windows", "protocol"]
+categories = ["network-programming"]
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+ironwmi-tokio = { workspace = true, features = ["winrm"] } # public
+ironmsrpc-tokio = { workspace = true } # public
+ironmsrpc-even6 = { path = "../../../ironmsrpc/crates/ironmsrpc-even6", version = "0.1.0" } # public
+tokio = { workspace = true, features = ["time"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+ironmsrpc-connector = { workspace = true }
+ironmsrpc-core = { workspace = true }
+ironmsrpc-ndr = { workspace = true }
+ironmsrpc-pdu = { workspace = true }
+ironmsrpc-server = { workspace = true, features = ["tokio"] }
+ironwmi-server = { workspace = true, features = ["dcom"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "test-util"] }
+
+[lints]
+workspace = true

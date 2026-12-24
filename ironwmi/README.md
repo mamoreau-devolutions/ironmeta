@@ -94,7 +94,8 @@ Live tests run against a Windows server when `IRONWMI_TEST_SERVER`, `IRONWMI_TES
 `IRONWMI_TEST_PASSWORD` are set: `cargo test -p ironwmi-tokio --test live --test query_client`. The latter reads and calls what
 dbatools does, also on the SQL Server host of `IRONWMI_SQLSERVER_TEST_HOST` if `IRONWMI_SQLSERVER_TEST_DCOM` says that its
 firewall lets DCOM in; with `IRONWMI_SQLSERVER_TEST_WRITE=1`, it creates an alias there and deletes it. On
-`IRONWMI_SERVICE_TEST_HOST`, it starts and stops the service `RpcLocator`, which does nothing.
+`IRONWMI_SERVICE_TEST_HOST`, it starts and stops the service `RpcLocator`, which does nothing. The live tests of
+`ironwmi-events` need `IRONWMI_TEST_EVENTS=1` too: they start processes and write events of their own to the Application log.
 
 ## Scope
 
@@ -155,6 +156,7 @@ Next:
 | `ironwmi-tokio` | Tokio client over DCOM (implemented) and over WinRM (feature `winrm`: NTLM, Kerberos, Negotiate or CredSSP with `winrm-credssp`; HTTP with message encryption or HTTPS with `winrm-tls`;
 queries, `Get` / `Put` / `Create` / `Delete`, methods) |
 | `ironwmi-sqlserver` | the configuration of SQL Server over WMI: services, network protocols, aliases and advanced properties, on either transport (implemented; see its [README](crates/ironwmi-sqlserver/README.md)) |
+| `ironwmi-events` | subscriptions to event logs and WMI events that go on after a break, without a silent loss (implemented; see its [README](crates/ironwmi-events/README.md)) |
 | `ironwmi` | meta crate: re-exports `ironwmi-tokio` |
 
 ## License

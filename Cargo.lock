@@ -2523,6 +2523,23 @@ name = "ironwmi-core"
 version = "0.1.0"
 
 [[package]]
+name = "ironwmi-events"
+version = "0.1.0"
+dependencies = [
+ "ironmsrpc-connector",
+ "ironmsrpc-core",
+ "ironmsrpc-even6",
+ "ironmsrpc-ndr",
+ "ironmsrpc-pdu",
+ "ironmsrpc-server",
+ "ironmsrpc-tokio",
+ "ironwmi-server",
+ "ironwmi-tokio",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ironwmi-fuzzing"
 version = "0.1.0"
 dependencies = [
