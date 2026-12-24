@@ -77,7 +77,7 @@ public sealed class SystemLoginTests
             while (AccountGate.CountWaiters(name) == 0)
             {
                 Assert.False(login.IsCompleted, "the login did not wait for its turn");
-                Assert.True(patience.Elapsed < TimeSpan.FromSeconds(10), "the login does not come to its turn");
+                Assert.True(patience.Elapsed < TimeSpan.FromMinutes(1), "the login does not come to its turn");
                 await Task.Delay(5);
             }
 

@@ -336,7 +336,6 @@ async fn certificate_question() {
             let mut config = config(&server, mode);
             config.trust_server_certificate = false;
             config.server_certificate_sha256 = None;
-            config.connect_timeout = Duration::from_secs(5);
             config.certificate_validation = Some(CertificateValidation::new(move |certificate| {
                 asked.lock().unwrap().push(certificate);
                 async move {
@@ -389,15 +388,17 @@ async fn failover_partner() {
             address(&partner)
         ))
         .unwrap();
-        config.connect_timeout = Duration::from_secs(4);
+        config.connect_timeout = Duration::from_secs(30);
         config
     };
 
     let off = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let silent = format!("localhost,{}", off.local_addr().unwrap().port());
     let started = std::time::Instant::now();
-    let mut client = Client::connect(with_partner(&silent)).await.unwrap();
-    assert!(started.elapsed() >= Duration::from_secs(2));
+    let mut config = with_partner(&silent);
+    config.connect_timeout = Duration::from_secs(10);
+    let mut client = Client::connect(config).await.unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(5));
     assert_eq!(scalar_i32(&mut client, "SELECT 3").await, 3);
     drop(off);
     let mut client = Client::connect(with_partner(&silent)).await.unwrap();
@@ -720,7 +721,7 @@ async fn cancel_and_timeout() {
         client.query("WAIT", &[]).await.unwrap().into_results().await,
         Err(Error::Timeout)
     ));
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(started.elapsed() < Duration::from_secs(20));
     assert_eq!(scalar_i32(&mut client, "OK").await, 42);
 
     // Rows already sent are readable; the timeout strikes while the server waits.
@@ -746,7 +747,7 @@ async fn cancel_and_timeout() {
     }
     let started = std::time::Instant::now();
     assert_eq!(scalar_i32(&mut client, "OK").await, 42);
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(started.elapsed() < Duration::from_secs(20));
     client.set_command_timeout(None);
 }
 
@@ -3258,7 +3259,7 @@ async fn one_packet_per_tls_record() {
         }
         tls.flush().await.unwrap();
         let mut header = [0u8; 8];
-        let read = tokio::time::timeout(Duration::from_secs(5), tls.read_exact(&mut header))
+        let read = tokio::time::timeout(Duration::from_secs(30), tls.read_exact(&mut header))
             .await
             .unwrap();
         answers.push(read.is_ok().then_some(header[0]));

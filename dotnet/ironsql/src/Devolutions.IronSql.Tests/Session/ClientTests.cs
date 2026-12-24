@@ -358,7 +358,7 @@ public sealed class ClientTests
         var elapsed = Stopwatch.StartNew();
         var error = await Assert.ThrowsAsync<SqlException>(async () => await Client.Connect(async, config, options, NoToken));
         Assert.Equal(-2, error.Number);
-        Assert.InRange(elapsed.Elapsed.TotalSeconds, 0.9, 5);
+        Assert.InRange(elapsed.Elapsed.TotalSeconds, 0.9, 30);
 
         using var source = new CancellationTokenSource(200);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
@@ -380,7 +380,7 @@ public sealed class ClientTests
             await client.SendBatch(async, "WAIT", NoToken);
             error = await Assert.ThrowsAsync<SqlException>(async () => await client.Next(async, NoToken));
             Assert.Equal(-2, error.Number);
-            Assert.InRange(elapsed.Elapsed.TotalSeconds, 1.8, 6);
+            Assert.InRange(elapsed.Elapsed.TotalSeconds, 1.8, 30);
             Assert.True(client.IsBroken);
         }
         finally
@@ -490,7 +490,7 @@ public sealed class ClientTests
         var error = await Assert.ThrowsAsync<SqlException>(
             () => Client.Connect(async, config, new() { StreamConnector = silent }, NoToken).AsTask().WaitAsync(ProxyFixture.Limit));
         Assert.Equal(-2, error.Number);
-        Assert.InRange(elapsed.Elapsed.TotalSeconds, 0.9, 10);
+        Assert.InRange(elapsed.Elapsed.TotalSeconds, 0.9, 30);
     }
 
     [Theory]

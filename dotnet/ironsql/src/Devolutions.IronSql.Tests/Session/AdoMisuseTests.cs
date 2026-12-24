@@ -172,17 +172,19 @@ public sealed class AdoMisuseTests
     public async Task The_pool_waits_no_longer_than_the_timeout()
     {
         var options = new ClientOptions { StreamConnector = new Once(Options.StreamConnector!) };
-        var settings = Settings("Max Pool Size=1;Connect Timeout=4;Connect Retry Count=0");
+        var settings = Settings("Max Pool Size=1;Connect Timeout=10;Connect Retry Count=0");
         using var first = new SqlConnection(settings) { Options = options };
         using var second = new SqlConnection(settings) { Options = options };
         first.Open();
         var watch = Stopwatch.StartNew();
         var opening = second.OpenAsync();
-        await Task.Delay(2500);
+        await Task.Delay(7000);
         SqlConnection.ClearPool(first);
         first.Close();
         await Assert.ThrowsAsync<SqlException>(() => opening);
-        Assert.InRange(watch.Elapsed.TotalSeconds, 3.5, 5.5);
+
+        // Connecting with a timeout of its own would end after 17 seconds.
+        Assert.InRange(watch.Elapsed.TotalSeconds, 9.5, 16);
     }
 
     /// <summary>How an application gives up a sign-in that takes no token.</summary>

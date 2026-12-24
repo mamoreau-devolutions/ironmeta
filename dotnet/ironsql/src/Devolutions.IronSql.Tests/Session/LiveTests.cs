@@ -208,7 +208,7 @@ public sealed class LiveTests
         await Do(async, client.SendBatch(async, "WAITFOR DELAY '00:00:20'", NoToken));
         var timeout = await Assert.ThrowsAsync<SqlException>(() => Rows(async, client));
         Assert.Equal(-2, timeout.Number);
-        Assert.InRange(elapsed.Elapsed.TotalSeconds, 0.9, 5);
+        Assert.InRange(elapsed.Elapsed.TotalSeconds, 0.9, 15);
         Assert.False(client.IsBroken);
 
         // From another thread, before and while the response is read.

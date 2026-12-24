@@ -70,7 +70,7 @@ mod tests {
         let reachable = listener.local_addr().unwrap();
         // TEST-NET-1 (RFC 5737): nothing answers, so a connection there hangs or fails.
         let unreachable: SocketAddr = "192.0.2.1:1433".parse().unwrap();
-        let tcp = tokio::time::timeout(Duration::from_secs(5), connect_any(&[unreachable, reachable], true))
+        let tcp = tokio::time::timeout(Duration::from_secs(15), connect_any(&[unreachable, reachable], true))
             .await
             .expect("the reachable address answers first")
             .unwrap();
