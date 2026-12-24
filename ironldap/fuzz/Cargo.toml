@@ -60,3 +60,10 @@ path = "fuzz_targets/client.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "adws"
+path = "fuzz_targets/adws.rs"
+test = false
+doc = false
+bench = false

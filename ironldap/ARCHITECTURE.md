@@ -19,6 +19,8 @@ ironldap (meta) ──► ironldap-tokio ──► ironldap-connector ──► 
   SASL security layer once bound, StartTLS, and the rootDSE.
 - `ironldap-tokio`: transports (TCP, TLS, StartTLS upgrade), message ID multiplexing, search result
   streaming and paged searches.
+- `ironldap-adws`: the lower layers of Active Directory Web Services, which speak SOAP on port 9389: \[MC-NMF\] records,
+  \[MS-NNS\] frames, and binary XML with the string tables of a session. No I/O and no SOAP operations yet.
 - `ironldap-server`: an in-memory server to test clients end to end.
 
 ## BER in `ironldap-core`

@@ -901,3 +901,31 @@ fn client() {
     let seeds = vec![in_order, interleaved, overflow, disconnected];
     run("client", &seeds, iterations() / 10, ironldap_fuzzing::client);
 }
+
+#[test]
+fn adws() {
+    use ironldap_adws::binary::{SentStrings, encode_message};
+    use ironldap_adws::framing::preamble;
+    use ironldap_adws::negotiate::{Handshake, write_data};
+    use ironldap_adws::xml::{DateTime, DateTimeKind, Element, Text};
+
+    let document = Element::new("s", "http://www.w3.org/2003/05/soap-envelope", "Envelope")
+        .with_child(Element::new("a", "http://www.w3.org/2005/08/addressing", "Action").with_text("urn:action"))
+        .with_child(
+            Element::new("", "urn:example", "Values")
+                .with_attribute("x", "urn:x", "type", "x:string")
+                .with_text(Text::List(vec![Text::Int(300), Text::Bool(true)]))
+                .with_text(vec![1; 40])
+                .with_text(Text::DateTime(DateTime::from_ticks(1, DateTimeKind::Utc).unwrap())),
+        );
+    let mut strings = SentStrings::default();
+    let [first, second] = [(); 2].map(|()| encode_message(&document, &mut strings).unwrap());
+    // The first byte is where the second message starts.
+    let session = [&[u8::try_from(first.len() + 1).unwrap()], first.as_slice(), &second].concat();
+    let mut frames = Vec::new();
+    Handshake::InProgress(&[1; 20]).write(&mut frames).unwrap();
+    let mut data = Vec::new();
+    write_data(&mut data, &[1; 20]).unwrap();
+    let seeds = vec![session, preamble("net.tcp://server/").unwrap(), frames, data];
+    run("adws", &seeds, iterations(), ironldap_fuzzing::adws);
+}

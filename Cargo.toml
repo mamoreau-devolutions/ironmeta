@@ -89,6 +89,7 @@ ironldap-tokio = { path = "ironldap/crates/ironldap-tokio", version = "0.1.0" }
 ironldap-async = { path = "ironldap/crates/ironldap-async", version = "0.1.0" }
 ironldap = { path = "ironldap/crates/ironldap", version = "0.1.0", default-features = false }
 ironldap-server = { path = "ironldap/crates/ironldap-server", version = "0.1.0" }
+ironldap-adws = { path = "ironldap/crates/ironldap-adws", version = "0.1.0" }
 
 # == ironwmi == #
 ironwmi-core = { path = "ironwmi/crates/ironwmi-core", version = "0.1.0" }

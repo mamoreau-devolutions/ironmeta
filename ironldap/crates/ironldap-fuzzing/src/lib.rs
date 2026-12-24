@@ -46,6 +46,32 @@ pub fn message(data: &[u8]) {
     }
 }
 
+/// Decodes what Active Directory Web Services send: the frames, and two messages of one session. A document that is read
+/// must be written, and read again as the same document.
+pub fn adws(data: &[u8]) {
+    use ironldap_adws::binary::{Limits, ReceivedStrings, SentStrings, decode_message, encode_message};
+    use ironldap_adws::{framing, negotiate};
+
+    let _ = framing::Record::read(data, 1 << 20);
+    let _ = negotiate::Handshake::read(data);
+    let _ = negotiate::read_data(data);
+    let mut received = ReceivedStrings::default();
+    let mut sent = SentStrings::default();
+    let mut again = ReceivedStrings::default();
+    // The first byte is where the second message starts.
+    let (first, second) = data.split_at(data.first().map_or(0, |at| usize::from(*at).min(data.len())));
+    for message in [first.get(1..).unwrap_or_default(), second] {
+        let Ok(document) = decode_message(message, &mut received, &Limits::default()) else {
+            continue;
+        };
+        let bytes = encode_message(&document, &mut sent)
+            .unwrap_or_else(|error| panic!("a document that was read cannot be written: {error}"));
+        let copy = decode_message(&bytes, &mut again, &Limits::default())
+            .unwrap_or_else(|error| panic!("a document that was written cannot be read: {error}"));
+        assert_eq!(copy.to_xml(), document.to_xml(), "the document changed in a round trip");
+    }
+}
+
 fn round_trip(message: &LdapMessage) {
     let bytes = match encode_vec(message) {
         Ok(bytes) => bytes,
