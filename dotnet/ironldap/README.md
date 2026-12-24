@@ -227,6 +227,8 @@ one.
 - Messages are records, but values are arrays: `==` compares them by reference. Compare encoded messages, or filters as
   strings.
 - `LdapUrl.Filter` is the parsed filter, not its text.
+- The servers and the proxy resume no TLS sessions: Windows would mix up those of two servers in one process, of which only
+  one asks for client certificates.
 - To reach *any* controller of a domain by the domain's name without TLS, set `LdapCredentials.ServicePrincipalName`, or use
   `DomainControllerLocator`.
 - The test server has no list of accounts of its own: NTLM accepts the entries with a `sAMAccountName` and a

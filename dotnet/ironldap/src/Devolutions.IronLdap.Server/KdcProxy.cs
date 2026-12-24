@@ -121,7 +121,13 @@ public sealed class KdcProxy(string kdcHost, int kdcPort = 88, SslStreamCertific
         {
             var tls = new TlsStream(stream);
             stream = tls;
-            var options = new SslServerAuthenticationOptions { ServerCertificateContext = certificate };
+            var options = new SslServerAuthenticationOptions
+            {
+                ServerCertificateContext = certificate,
+
+                // Windows would also resume its sessions with another server of this process, which asks for certificates.
+                AllowTlsResume = false,
+            };
 
             // Windows may refuse TLS to a user whom the caller impersonates.
             await ProcessUser.RunAsync(() => tls.AuthenticateAsServerAsync(options, timeout.Token))

@@ -122,6 +122,65 @@ public sealed class TlsTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// Servers of one process with the same certificate, which ask for certificates of a client, for others, or for none. What one
+    /// learned of a client is not what another knows, although Windows would resume the TLS session of one with the other.
+    /// </summary>
+    [Theory]
+    [InlineData("client", "none")]
+    [InlineData("none", "client")]
+    [InlineData("client", "other")]
+    [InlineData("other", "client")]
+    [InlineData("none", "other")]
+    [InlineData("other", "none")]
+    public async Task ServersOfOneProcess(string first, string second)
+    {
+        using var others = new Certificates();
+        var certificate = _certificates.IssueServer();
+        List<string> outcomes = [];
+        List<string> expected = [];
+        foreach (var asked in (string[])[first, second, first])
+        {
+            await using var server = StartTls(
+                ChannelBindingCheck.WhenSupported,
+                certificate,
+                asked switch
+                {
+                    "client" => [_certificates.Authority],
+                    "other" => [others.Authority],
+                    _ => null,
+                });
+            var ldaps = server.Listen(isLdaps: true);
+            foreach (var hasCertificate in (bool[])[false, true, false, true])
+            {
+                foreach (var authentication in (LdapAuthentication[])[Simple, LdapAuthentication.External(null)])
+                {
+                    var options = Options(LdapTlsMode.Ldaps, ldaps, authentication);
+                    if (hasCertificate)
+                    {
+                        options = options with
+                        {
+                            TlsOptions = options.TlsOptions with { ClientCertificate = _client },
+                        };
+                    }
+
+                    var isRefused = hasCertificate && asked == "other";
+                    var passes = !isRefused && (authentication == Simple || (hasCertificate && asked == "client"));
+                    var name = $"{asked} {hasCertificate} {authentication == Simple}: ";
+                    expected.Add(name + passes);
+                    var exception = await Record.ExceptionAsync(async () =>
+                    {
+                        await using var client = await LdapClient.ConnectAsync(options);
+                        Assert.Equal($"dn:{Admin}", await client.WhoAmIAsync());
+                    });
+                    outcomes.Add(name + (exception is null) + (passes ? exception?.Message : ""));
+                }
+            }
+        }
+
+        Assert.Equal(string.Join('\n', expected), string.Join('\n', outcomes));
+    }
+
     /// <summary>StartTLS twice, without a certificate, or with a security layer in effect is an error.</summary>
     [Fact]
     public async Task StartTlsRefusals()
@@ -217,11 +276,17 @@ public sealed class TlsTests : IDisposable
             () => follower.ConnectAsync(LdapUrl.Parse($"ldaps://other.example.com/{Base}")));
     }
 
-    private TestServer StartTls(ChannelBindingCheck check) => Start(
+    private TestServer StartTls(ChannelBindingCheck check) =>
+        StartTls(check, _certificates.IssueServer(), [_certificates.Authority]);
+
+    private TestServer StartTls(
+        ChannelBindingCheck check,
+        SslStreamCertificateContext certificate,
+        X509Certificate2Collection? clientAuthorities) => Start(
         new LdapServerOptions
         {
-            Certificate = _certificates.IssueServer(),
-            ClientCertificateAuthorities = [_certificates.Authority],
+            Certificate = certificate,
+            ClientCertificateAuthorities = clientAuthorities,
             ChannelBinding = check,
         },
         Directory().Put(

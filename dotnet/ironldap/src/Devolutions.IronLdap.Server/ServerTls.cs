@@ -35,6 +35,9 @@ internal static class ServerTls
             {
                 ServerCertificateContext = certificate,
                 ClientCertificateRequired = asksCertificate,
+
+                // Windows would also resume a session of another server of this process, which asks for other certificates.
+                AllowTlsResume = false,
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                 RemoteCertificateValidationCallback = asksCertificate
                     ? (_, client, sent, _) => client is null || IsValid(client, sent, clientAuthorities!)
