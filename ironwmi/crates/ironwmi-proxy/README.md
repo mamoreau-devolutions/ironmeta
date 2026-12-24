@@ -83,6 +83,9 @@ credentials the proxy authenticates with (NTLM or Kerberos with a KDC proxy URL,
 dialed. `WinRmConnector::connect_over` and `with_dialer` do the same for a client. The `streams` test covers
 plain and TLS streams, TLS run by either side, a lost stream, and a dialer that replaces one.
 
+[tests/hyperv_policy.rs](tests/hyperv_policy.rs) is a sample policy for Hyper-V over WinRM: users see the virtual machines, and
+some of them may start and stop them.
+
 With the `dcom` feature, `dcom::WmiFilter` is an `ironmsrpc_proxy::Filter` for DCOM relays: it reads each WMI
 call (`ironwmi_pdu::inspect::WmiCall`: login namespace, WQL, object path and method, class) and asks a
 `WmiPolicy` (a closure, or `ReadOnly`). It reads the calls of `IWbemLevel1Login`, `IWbemServices`,
