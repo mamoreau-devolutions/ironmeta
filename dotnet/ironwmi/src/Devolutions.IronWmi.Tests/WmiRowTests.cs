@@ -45,6 +45,7 @@ public class WmiRowTests
     [InlineData("A.I=1,J=TRUE,K=\"a=b,c\\\"=d\\\\\",L=-2", "A.I=\"1\",J=\"TRUE\",K=\"a=b,c\\\"=d\\\\\",L=\"-2\"")]
     [InlineData("A.K=\"open\\", "A.K=\"open\\")]
     [InlineData("A.K=", "A.K=")]
+    [InlineData("A.K=,L=2", "A.K=\"\",L=\"2\"")]
     public void Paths(string path, string expected) => Assert.Equal(expected, WmiRow.RelativePath(path, "root\\cimv2"));
 
     [Fact]

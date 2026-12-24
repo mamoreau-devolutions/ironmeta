@@ -60,6 +60,8 @@ public sealed class WmiRow : IReadOnlyDictionary<string, object?>
             CimValue.Reference v => RelativePath(v.Value, home.Namespace),
             CimValue.Object v when v.Value.AsInstance() is { } embedded => Portable(embedded, home),
             CimValue.Array { Items.Count: 0 } => null,
+            CimValue.Array { ElementType: CimBaseType.String or CimBaseType.Reference } v =>
+                Typed<string>([.. v.Items.Select(ToPortable)]),
             CimValue.Array v => TypedArray([.. v.Items.Select(ToPortable)]),
             _ => ToObject(value),
         };
@@ -134,7 +136,7 @@ public sealed class WmiRow : IReadOnlyDictionary<string, object?>
                 var end = relative.IndexOf(',', i);
                 end = end < 0 ? relative.Length : end;
                 result.Append('"').Append(relative, i, end - i).Append('"');
-                i = end - 1;
+                (start, i) = (-1, end - 1);
                 continue;
             }
 

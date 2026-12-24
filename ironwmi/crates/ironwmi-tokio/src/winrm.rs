@@ -17,9 +17,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use ironwmi_wmio::CimValue;
+use ironwmi_wmio::{CimBaseType, CimType, CimValue};
 use ironwmi_wsman::response::Identity;
-use ironwmi_wsman::schema::{self, ClassSchema, TypedInstance};
+use ironwmi_wsman::schema::{self, ClassSchema, PropertySchema, TypedInstance};
 
 use crate::error::{Error, Result};
 use crate::http_proxy::HttpProxy;
@@ -27,7 +27,7 @@ use crate::kdc::{KdcNetwork, KdcProxyConfig};
 use crate::row::{self, Home, Row, RowValue};
 use crate::scope::WithContext;
 use ironmsrpc_tokio::connector::sspi::network_client::NetworkClient;
-use ironwmi_pdu::{WbemContext, hresult};
+use ironwmi_pdu::{CimStatus, WbemContext, hresult};
 pub use ironwmi_winrm::context_options;
 use ironwmi_winrm::digest::DigestClient;
 use ironwmi_winrm::http::{Reply, ReplyReader, base64_encode};
@@ -359,6 +359,39 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(100);
 
 /// The longest a TCP connection may take to open.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What the values themselves tell of their class: anything but dates and references is text.
+fn untyped(instance: &Instance) -> ClassSchema {
+    fn type_of(value: &Value) -> CimType {
+        match value {
+            Value::Array(items) => CimType {
+                array: true,
+                ..items
+                    .iter()
+                    .find(|item| !matches!(item, Value::Null))
+                    .map_or(CimType::scalar(CimBaseType::String), type_of)
+            },
+            Value::DateTime(_) | Value::Interval(_) => CimBaseType::DateTime.into(),
+            _ => CimBaseType::String.into(),
+        }
+    }
+
+    let property = |(name, value): &(String, Value)| PropertySchema {
+        name: name.clone(),
+        ty: type_of(value),
+        class: None,
+        embedded: false,
+        key: false,
+        input: false,
+        output: false,
+    };
+    ClassSchema {
+        name: instance.class_name.clone().unwrap_or_default(),
+        superclass: None,
+        properties: instance.properties.iter().map(property).collect(),
+        methods: Vec::new(),
+    }
+}
 
 /// What a request waits for on top of the operation timeout the server applies.
 const TIMEOUT_MARGIN: Duration = Duration::from_secs(30);
@@ -1273,6 +1306,24 @@ impl WinRmClient {
         self.row_of(&schema, instance, selected).await
     }
 
+    /// As [`WinRmClient::row`], but the namespace may not have the class, or not for this user.
+    async fn embedded_row(&mut self, instance: &Instance) -> Result<Row> {
+        let schema = match &instance.class_name {
+            Some(class) => match self.class_schema(class).await {
+                Ok(schema) => schema,
+                Err(error @ Error::WsMan(ironwmi_wsman::Error::Fault(_)))
+                    if [CimStatus::INVALID_CLASS, CimStatus::NOT_FOUND, CimStatus::ACCESS_DENIED]
+                        .contains(&error.cim_status()) =>
+                {
+                    untyped(instance)
+                }
+                Err(error) => return Err(error),
+            },
+            None => untyped(instance),
+        };
+        self.row_of(&schema, instance, None).await
+    }
+
     /// The values of `instance` with the types of `schema`.
     pub(crate) async fn row_of(
         &mut self,
@@ -1301,7 +1352,7 @@ impl WinRmClient {
                 let mut rows = Vec::with_capacity(items.len());
                 for item in items {
                     if let Value::Instance(embedded) = item {
-                        rows.push(Box::pin(self.row(embedded.class_name.as_deref(), embedded, None)).await?);
+                        rows.push(Box::pin(self.embedded_row(embedded)).await?);
                     }
                 }
                 if property.ty.array || rows.len() != 1 {

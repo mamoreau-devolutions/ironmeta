@@ -299,12 +299,13 @@ public sealed partial class WinRmClient : IAsyncDisposable, IDisposable
 
         return new WmiRow(schema.Name, properties, Home, path);
 
-        Task<WmiRow> EmbeddedAsync(Instance embedded) => RowAsync(
-            embedded.ClassName ?? throw new WsManException(WsManErrorKind.Protocol, "no class to type an embedded instance with"),
-            embedded,
-            null,
-            null,
-            cancellationToken);
+        async Task<WmiRow> EmbeddedAsync(Instance embedded)
+        {
+            var schema = embedded.ClassName is { } name
+                ? await KnownClassAsync(name, cancellationToken).ConfigureAwait(false)
+                : null;
+            return await RowOfAsync(schema ?? Untyped(embedded), embedded, null, null, cancellationToken).ConfigureAwait(false);
+        }
 
         async Task<WmiRow?[]> ArrayAsync(IReadOnlyList<Value> items)
         {
@@ -316,6 +317,38 @@ public sealed partial class WinRmClient : IAsyncDisposable, IDisposable
 
             return rows;
         }
+    }
+
+    /// <summary>The definition of a class, or null when the namespace does not have it for this user.</summary>
+    private async Task<ClassSchema?> KnownClassAsync(string className, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await GetClassAsync(className, cancellationToken).ConfigureAwait(false);
+        }
+        catch (WsManFaultException e)
+            when (WmiError.StatusOf(e) is CimStatus.InvalidClass or CimStatus.NotFound or CimStatus.AccessDenied)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>What the values themselves tell of their class: anything but dates and references is text.</summary>
+    private static ClassSchema Untyped(Instance instance)
+    {
+        return new ClassSchema
+        {
+            Name = instance.ClassName ?? "",
+            Properties = [.. instance.Properties.Select(p => new PropertySchema { Name = p.Name, Type = TypeOf(p.Value) })],
+        };
+
+        static CimType TypeOf(Value value) => value switch
+        {
+            Value.ArrayValue array => new CimType(
+                (array.Items.Find(i => i is not Value.NullValue) is { } item ? TypeOf(item) : CimType.Scalar(CimBaseType.String)).Base, true),
+            Value.DateTimeValue or Value.IntervalValue => CimType.Scalar(CimBaseType.DateTime),
+            _ => CimType.Scalar(CimBaseType.String),
+        };
     }
 
     /// <summary>The path that a reference stands for, without the server, nor the namespace when it is this one.</summary>

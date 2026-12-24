@@ -992,3 +992,36 @@ async fn clusters_and_reporting_services() {
         client.close().await.expect("close");
     }
 }
+
+/// The definition of the class of an embedded object is not always there for the client.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_embedded_object_of_an_unknown_class_loses_no_row() {
+    let repository = || {
+        let mut repository = repository();
+        let elsewhere = Instance::new("Test_Elsewhere", "")
+            .with("Name", Value::Text("x".into()))
+            .with("Since", Value::DateTime("2026-12-20T08:45:29.5-05:00".into()))
+            .with("Names", Value::Array(vec![Value::Null, Value::Text("y".into())]));
+        repository.add(
+            NAMESPACE,
+            Instance::new("Test_Link", "")
+                .with("Id", Value::Text("other".into()))
+                .with("Snapshot", Value::Instance(elsewhere)),
+        );
+        repository
+    };
+    let config = || ServerConfig::with_user("alice", "s3cret!");
+    let winrm = WinRmServer::start(config(), repository()).await.expect("WinRM server");
+    let dcom = WmiDcomServer::start(config(), repository()).await.expect("DCOM server");
+    for port in [winrm.address().port(), closed_port()] {
+        let winrm = WinRmConnector::http(&format!("127.0.0.1:{port}"), credentials("s3cret!"));
+        let dcom = DcomClient::new("127.0.0.1", credentials("s3cret!")).with_connector(dcom.connector());
+        let mut client = WmiQueryClient::connect(winrm, dcom, NAMESPACE).await.expect("connect");
+        let rows = client.query("SELECT * FROM Test_Link").await.expect("query");
+        assert_eq!(rows.len(), 4);
+        let embedded = rows[3].object("Snapshot").expect("an embedded object");
+        assert_eq!(embedded.class_name(), "Test_Elsewhere");
+        assert_eq!(embedded.get("Name"), Some(&CimValue::String("x".into())));
+        client.close().await.expect("close");
+    }
+}
