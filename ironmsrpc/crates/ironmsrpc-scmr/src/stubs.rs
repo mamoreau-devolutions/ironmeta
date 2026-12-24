@@ -153,6 +153,8 @@ pub mod error {
     pub const MORE_DATA: u32 = 234;
     /// A service cannot stop before those that depend on it.
     pub const DEPENDENT_SERVICES_RUNNING: u32 = 1051;
+    /// A program that started did not become the service, for example as it ended.
+    pub const SERVICE_REQUEST_TIMEOUT: u32 = 1053;
     /// Also for a service that is stopping.
     pub const SERVICE_ALREADY_RUNNING: u32 = 1056;
     pub const SERVICE_DOES_NOT_EXIST: u32 = 1060;
@@ -162,6 +164,8 @@ pub mod error {
     /// The exit code of a service whose own code is in `service_specific_exit_code`.
     pub const SERVICE_SPECIFIC_ERROR: u32 = 1066;
     pub const SERVICE_DEPENDENCY_FAIL: u32 = 1068;
+    /// The password is wrong, or the account may not log on as a service.
+    pub const SERVICE_LOGON_FAILED: u32 = 1069;
     pub const SERVICE_MARKED_FOR_DELETE: u32 = 1072;
     pub const SERVICE_EXISTS: u32 = 1073;
 }

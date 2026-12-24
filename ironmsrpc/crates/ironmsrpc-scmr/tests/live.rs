@@ -1,6 +1,7 @@
 //! Live tests against a Windows server; one of them creates and deletes a demand-start service named
 //! `ironmsrpc-test-<pid>` that never runs, another one a service `ironmsrpc-restart-<pid>` that runs the program of the
-//! RPC locator, which Windows has and which does nothing. They do nothing unless `IRONMSRPC_TEST_SERVER`,
+//! RPC locator, which Windows has and which does nothing. A third changes the account of the service that
+//! `IRONMSRPC_TEST_SERVICE` names. They do nothing unless `IRONMSRPC_TEST_SERVER`,
 //! `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set. The TCP test also needs
 //! `IRONMSRPC_TEST_SCMR_TCP=1`: Windows Firewall blocks svcctl's dynamic port unless the "Remote Service
 //! Management (RPC)" rule is enabled.
@@ -10,10 +11,11 @@
 use std::time::Duration;
 
 use ironmsrpc_scmr::{
-    ConfigInfo, NewService, SVCCTL, ScmClient, ServiceConfigChange, access, control, current_state, error,
-    error_control, security_information, service_state, service_type, start_type,
+    ConfigInfo, NewService, SVCCTL, ScmClient, ServiceConfigChange, ServicePassword, access, control, current_state,
+    error, error_control, security_information, service_state, service_type, start_type,
 };
 use ironmsrpc_tokio::connector::{BindConfig, Credentials};
+use ironmsrpc_tokio::ndr::ContextHandle;
 use ironmsrpc_tokio::{Error, RpcClient, Transport, epm, smb, sspi_binder};
 
 fn env(name: &str) -> Option<String> {
@@ -339,4 +341,128 @@ async fn restart_over_named_pipe() {
     assert_ne!(first.process_id, second.process_id);
     scm.close(&manager).await.expect("close the manager");
     scm.into_rpc().close().await.unwrap();
+}
+
+/// Has the service `IRONMSRPC_TEST_SERVICE`, which is there for nothing else, run as the local account
+/// `IRONMSRPC_TEST_ACCOUNT`, whose password is `IRONMSRPC_TEST_ACCOUNT_PASSWORD` and which may log on as a service. Its
+/// program is no service, so it never runs: the error of the start tells whether the account logged on, which makes a
+/// profile of it on the server. Then the service is that of the system again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_runs_as_an_account() {
+    let (Some((server, user, password)), Some(service), Some(account), Some(account_password)) = (
+        settings(),
+        env("IRONMSRPC_TEST_SERVICE"),
+        env("IRONMSRPC_TEST_ACCOUNT"),
+        env("IRONMSRPC_TEST_ACCOUNT_PASSWORD"),
+    ) else {
+        return;
+    };
+    let account = format!(".\\{account}");
+    let binder = || {
+        sspi_binder(
+            BindConfig::new(vec![SVCCTL]),
+            &Credentials::new(user.clone(), password.clone()),
+            &format!("host/{server}"),
+        )
+        .unwrap()
+    };
+
+    // Windows takes no RPC authentication over the pipe: SMB encrypts.
+    let config = smb::ClientConfig {
+        encryption: smb::connector::EncryptionMode::Required,
+        ..smb::ClientConfig::default()
+    };
+    let client = smb::Client::connect((server.as_str(), 445), &server, config)
+        .await
+        .expect("SMB connect");
+    let session = client
+        .authenticate(&smb::Credentials::new(user.clone(), password.clone()))
+        .await
+        .expect("SMB session");
+    let ipc = session.tree_connect("IPC$").await.expect("IPC$");
+    let plain = ironmsrpc_tokio::connector::Binder::new(BindConfig::new(vec![SVCCTL])).unwrap();
+    let rpc = RpcClient::connect_pipe(&ipc, ironmsrpc_scmr::PIPE, plain)
+        .await
+        .expect("bind svcctl");
+    run_as(&ScmClient::new(rpc), &service, &account, &account_password).await;
+
+    if env("IRONMSRPC_TEST_SCMR_TCP").is_some() {
+        let rpc = epm::connect_tcp_mapped(&server, SVCCTL, binder())
+            .await
+            .expect("bind svcctl");
+        run_as(&ScmClient::new(rpc), &service, &account, &account_password).await;
+    }
+}
+
+async fn run_as<T: Transport>(scm: &ScmClient<T>, service: &str, account: &str, password: &str) {
+    let manager = scm
+        .open_sc_manager(access::SC_MANAGER_CONNECT)
+        .await
+        .expect("ROpenSCManagerW");
+    let service = scm
+        .open_service(
+            &manager,
+            service,
+            access::SERVICE_QUERY_CONFIG | access::SERVICE_CHANGE_CONFIG | access::SERVICE_START,
+        )
+        .await
+        .expect("ROpenServiceW");
+    let before = scm.query_config(&service).await.expect("RQueryServiceConfigW");
+    assert_eq!(before.service_start_name, "LocalSystem");
+
+    let changed = change_account(scm, &service, account, password).await;
+    let config = scm.query_config(&service).await;
+    let started = scm.start_service(&service, &[]).await;
+    // With one character more: Windows takes it, and the account cannot log on.
+    let changed_again = change_account(scm, &service, account, &format!("{password}x")).await;
+    let refused = scm.start_service(&service, &[]).await;
+    // Before the checks, so that a failed one leaves nothing behind.
+    change_account(scm, &service, "LocalSystem", "")
+        .await
+        .expect("RChangeServiceConfigW back");
+
+    changed.expect("RChangeServiceConfigW");
+    let name = config.expect("RQueryServiceConfigW").service_start_name;
+    assert!(name.eq_ignore_ascii_case(account), "{name}");
+    assert!(
+        matches!(
+            started,
+            Err(Error::Status {
+                status: error::SERVICE_REQUEST_TIMEOUT,
+                ..
+            })
+        ),
+        "{started:?}"
+    );
+    changed_again.expect("RChangeServiceConfigW with another password");
+    assert!(
+        matches!(
+            refused,
+            Err(Error::Status {
+                status: error::SERVICE_LOGON_FAILED,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    let after = scm.query_config(&service).await.expect("RQueryServiceConfigW after");
+    assert_eq!(after.service_start_name, before.service_start_name);
+    assert_eq!(after.binary_path_name, before.binary_path_name);
+    assert_eq!(after.start_type, before.start_type);
+    scm.close(&service).await.expect("close the service");
+    scm.close(&manager).await.expect("close the manager");
+}
+
+async fn change_account<T: Transport>(
+    scm: &ScmClient<T>,
+    service: &ContextHandle,
+    account: &str,
+    password: &str,
+) -> Result<(), Error> {
+    let change = ServiceConfigChange {
+        service_start_name: Some(account),
+        password: Some(ServicePassword(password)),
+        ..ServiceConfigChange::default()
+    };
+    scm.change_config(service, &change).await
 }

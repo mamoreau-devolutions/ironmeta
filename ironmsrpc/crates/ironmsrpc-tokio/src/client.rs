@@ -67,6 +67,7 @@ pub fn default_network_client() -> Arc<dyn NetworkClient + Send + Sync> {
 pub struct RpcClient<T: Transport> {
     shared: Arc<Shared>,
     session_key: Option<SessionKey>,
+    transport_encrypts: bool,
     /// The writer task's queue, one entry per call (its fragments), in the order the PDUs were protected.
     outgoing: StdMutex<Option<mpsc::UnboundedSender<Outgoing>>>,
     writer: Option<tokio::task::JoinHandle<T::Writer>>,
@@ -347,6 +348,7 @@ impl<T: Transport> RpcClient<T> {
     /// Binds on `transport`, authenticating if the binder has a security provider, then starts reading.
     pub async fn bind(transport: T, binder: Binder) -> Result<Self> {
         let session_key = transport.session_key();
+        let transport_encrypts = transport.is_encrypted();
         let (mut reader, mut writer) = transport.split();
         let (mut binder, bind) = run_step(binder, Binder::start).await?;
         writer.send(&bind).await?;
@@ -380,6 +382,7 @@ impl<T: Transport> RpcClient<T> {
         Ok(Self {
             shared,
             session_key,
+            transport_encrypts,
             outgoing: StdMutex::new(Some(queue)),
             writer: Some(writer),
             altering: Arc::new(Mutex::new(())),
@@ -397,6 +400,12 @@ impl<T: Transport> RpcClient<T> {
     /// passwords.
     pub fn session_key(&self) -> Option<&SessionKey> {
         self.session_key.as_ref()
+    }
+
+    /// Whether the transport itself encrypts the calls, whatever the authentication level of RPC: a named pipe of an
+    /// encrypted SMB session or share does.
+    pub fn is_transport_encrypted(&self) -> bool {
+        self.transport_encrypts
     }
 
     /// The presentation context of `interface`.

@@ -23,6 +23,11 @@ pub trait Transport: Send + 'static {
     fn session_key(&self) -> Option<SessionKey> {
         None
     }
+
+    /// Whether the transport itself encrypts what it carries, as an encrypted SMB session or share does.
+    fn is_encrypted(&self) -> bool {
+        false
+    }
 }
 
 /// The session key of a transport. Its `Debug` does not show it.
@@ -179,6 +184,7 @@ impl<S: AsyncWrite + Send + 'static> TransportWriter for StreamWriter<S> {
 pub struct PipeTransport {
     pipe: ironsmb_tokio::File,
     session_key: Option<SessionKey>,
+    encrypted: bool,
 }
 
 #[cfg(feature = "smb")]
@@ -192,6 +198,7 @@ impl PipeTransport {
         Self {
             pipe,
             session_key: None,
+            encrypted: false,
         }
     }
 
@@ -199,6 +206,13 @@ impl PipeTransport {
     #[must_use]
     pub fn with_session_key(mut self, key: Option<SessionKey>) -> Self {
         self.session_key = key;
+        self
+    }
+
+    /// Tells whether SMB encrypts the pipe (`ironsmb_tokio::Tree::is_encrypted`); [`open`](Self::open) does.
+    #[must_use]
+    pub fn with_encrypted(mut self, encrypted: bool) -> Self {
+        self.encrypted = encrypted;
         self
     }
 
@@ -218,7 +232,9 @@ impl PipeTransport {
                 Ok(file) => {
                     // None in an anonymous or guest session.
                     let key = ipc.session().application_key().and_then(|key| key.try_into().ok());
-                    return Ok(Self::new(file).with_session_key(key.map(SessionKey::new)));
+                    return Ok(Self::new(file)
+                        .with_session_key(key.map(SessionKey::new))
+                        .with_encrypted(ipc.is_encrypted()));
                 }
                 Err(e)
                     if e.status().map(|s| s.0) == Some(STATUS_PIPE_NOT_AVAILABLE)
@@ -259,6 +275,10 @@ impl Transport for PipeTransport {
 
     fn session_key(&self) -> Option<SessionKey> {
         self.session_key.clone()
+    }
+
+    fn is_encrypted(&self) -> bool {
+        self.encrypted
     }
 
     fn split(self) -> (Self::Reader, Self::Writer) {

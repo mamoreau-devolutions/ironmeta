@@ -110,9 +110,9 @@ impl<T: Transport> ScmClient<T> {
             let is_pipe = address.get(..6).is_some_and(|a| a.eq_ignore_ascii_case(r"\PIPE\"));
             (association.auth_level(), is_pipe)
         };
-        if level != AuthLevel::PKT_PRIVACY {
+        if level != AuthLevel::PKT_PRIVACY && !self.rpc.is_transport_encrypted() {
             return Err(Error::Protocol(
-                "the password of a service is only sent with packet privacy".into(),
+                "the password of a service is only sent with packet privacy or in an encrypted SMB session".into(),
             ));
         }
         let key = self.rpc.session_key().map(SessionKey::as_bytes);
@@ -125,7 +125,7 @@ impl<T: Transport> ScmClient<T> {
     }
 
     /// `RCreateServiceW` (with `SC_MANAGER_CREATE_SERVICE` on the manager): the new service's handle. A password is
-    /// only sent with packet privacy, as in [`change_config`](Self::change_config).
+    /// only sent encrypted, as in [`change_config`](Self::change_config).
     pub async fn create_service(
         &self,
         sc_manager: &ContextHandle,
@@ -146,7 +146,9 @@ impl<T: Transport> ScmClient<T> {
     /// `RChangeServiceConfigW` (with `SERVICE_CHANGE_CONFIG` access). A service that runs keeps its old configuration
     /// until it restarts, but for its display name. Windows does not check the password: a wrong one fails the start.
     ///
-    /// A password is only sent with packet privacy; the call fails without sending anything otherwise.
+    /// A password is only sent with packet privacy, or over a named pipe that SMB encrypts; the call fails without sending
+    /// anything otherwise. Windows refuses the authentication of RPC over the pipe, so the client has to ask for the
+    /// encryption of SMB there (`EncryptionMode::Required`).
     pub async fn change_config(&self, service: &ContextHandle, change: &ServiceConfigChange<'_>) -> Result<()> {
         let password = self.encode_password(change.password)?;
         let (syntax, stub) = self

@@ -35,8 +35,8 @@ const SESSION_KEY: [u8; 16] = [
     0x4E, 0x98, 0xC9, 0x10, 0xB2, 0xA9, 0x88, 0xD7, 0x92, 0xFB, 0x5A, 0xA3, 0x3E, 0x8E, 0xF7, 0x86,
 ];
 
-/// A connection over TCP that has a session key, as a named pipe does.
-struct Keyed(StreamTransport<DuplexStream>);
+/// A connection over TCP that has a session key, as a named pipe does, and whether SMB encrypts it.
+struct Keyed(StreamTransport<DuplexStream>, bool);
 
 impl Transport for Keyed {
     type Reader = <StreamTransport<DuplexStream> as Transport>::Reader;
@@ -48,6 +48,10 @@ impl Transport for Keyed {
 
     fn session_key(&self) -> Option<SessionKey> {
         Some(SessionKey::new(SESSION_KEY))
+    }
+
+    fn is_encrypted(&self) -> bool {
+        self.1
     }
 }
 
@@ -1014,11 +1018,13 @@ async fn the_password_of_a_service() {
         "TESTSERVER",
         vec![User::new("alice", "EXAMPLE", "Passw0rd!")],
     ));
-    for (level, keyed) in [
-        (AuthLevel::PKT_INTEGRITY, false),
-        (AuthLevel::PKT_INTEGRITY, true),
-        (AuthLevel::PKT_PRIVACY, false),
-        (AuthLevel::PKT_PRIVACY, true),
+    // With a session key, and whether SMB encrypts: one that only signs leaves the password to DES.
+    for (level, keyed, encrypted) in [
+        (AuthLevel::PKT_INTEGRITY, false, false),
+        (AuthLevel::PKT_INTEGRITY, true, false),
+        (AuthLevel::PKT_INTEGRITY, true, true),
+        (AuthLevel::PKT_PRIVACY, false, false),
+        (AuthLevel::PKT_PRIVACY, true, false),
     ] {
         let svcctl = Arc::new(Svcctl::new());
         let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::clone(&authenticator) as _);
@@ -1026,11 +1032,11 @@ async fn the_password_of_a_service() {
         let server = Server::new(services, config);
         let stream = server.connect_in_memory();
         let (result, password) = if keyed {
-            change_account(&svcctl, Keyed(stream), level).await
+            change_account(&svcctl, Keyed(stream, encrypted), level).await
         } else {
             change_account(&svcctl, stream, level).await
         };
-        if level == AuthLevel::PKT_INTEGRITY {
+        if level == AuthLevel::PKT_INTEGRITY && !encrypted {
             // Nothing is sent.
             assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
             assert_eq!(password, None);

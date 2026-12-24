@@ -1,7 +1,7 @@
 //! Live tests against a Windows server over the `samr` named pipe. They do nothing unless
 //! `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set. One
 //! creates a disabled account `irt<pid>` in the server's account domain (the domain, on a domain controller) and
-//! deletes it. The others only read. The `lab` module has the variables of a gateway.
+//! deletes it. Another one sets the password of the account that `IRONMSRPC_TEST_ACCOUNT` names. The others only read. The `lab` module has the variables of a gateway.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -214,6 +214,58 @@ async fn read_domains_and_users(sam: SamClient<PipeTransport>) {
     sam.close(&builtin_domain).await.expect("close Builtin");
     sam.close(&domain).await.expect("close the domain");
     sam.close(&server).await.expect("close the server");
+    sam.into_rpc().close().await.unwrap();
+}
+
+/// Sets the password of the local account `IRONMSRPC_TEST_ACCOUNT`, which is there for nothing else, to
+/// `IRONMSRPC_TEST_ACCOUNT_PASSWORD`, which is not the one it has. The account logs in with it then, and not before.
+#[tokio::test(flavor = "multi_thread")]
+async fn set_a_password() {
+    let (Some(lab), Some(name), Some(password)) = (
+        Lab::from_env(),
+        lab::env("IRONMSRPC_TEST_ACCOUNT"),
+        lab::env("IRONMSRPC_TEST_ACCOUNT_PASSWORD"),
+    ) else {
+        return;
+    };
+    let pipes = lab.pipes(AuthPackage::Ntlm).await.expect("IPC$");
+    let sam = connect_samr(&pipes, AuthLevel::NONE).await;
+    let server = sam
+        .connect(access::SAM_SERVER_CONNECT | access::SAM_SERVER_ENUMERATE_DOMAINS | access::SAM_SERVER_LOOKUP_DOMAIN)
+        .await
+        .expect("SamrConnect");
+    let domains = sam.enumerate_domains(&server).await.expect("domains");
+    let machine = domains.iter().find(|d| *d != "Builtin").expect("the account domain");
+    let sid = sam.lookup_domain(&server, machine).await.expect("lookup");
+    let domain = sam
+        .open_domain(&server, &sid, access::DOMAIN_LOOKUP)
+        .await
+        .expect("SamrOpenDomain");
+    let found = sam.lookup_names(&domain, &[&name]).await.expect("the account");
+    let rid = found[0].rid;
+    let user = sam
+        .open_user(&domain, rid, access::USER_FORCE_PASSWORD_CHANGE)
+        .await
+        .expect("SamrOpenUser");
+
+    let account = Lab {
+        server: lab.server.clone(),
+        user: format!("{machine}\\{name}"),
+        password: password.clone(),
+        gateway: None,
+        injects: false,
+    };
+    assert!(
+        account.pipes(AuthPackage::Ntlm).await.is_err(),
+        "the account has the password already"
+    );
+    sam.set_password(&user, &password, false)
+        .await
+        .expect("SamrSetInformationUser2");
+    assert!(
+        account.pipes(AuthPackage::Ntlm).await.is_ok(),
+        "the account logs in with its new password"
+    );
     sam.into_rpc().close().await.unwrap();
 }
 

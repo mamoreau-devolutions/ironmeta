@@ -164,25 +164,35 @@ async fn member_server_over_a_named_pipe() {
         .spawn();
 
     // In memory: nobody connects to the listener of the server.
-    let (stream, served) = tokio::io::duplex(64 * 1024);
-    server.serve_stream(served, None);
-    let client = smb::Client::connect_stream(stream, "localhost", smb::ClientConfig::default())
-        .await
-        .unwrap();
-    let mut credentials = smb::Credentials::new("alice", "Passw0rd!").with_package(smb::connector::SspiPackage::Ntlm);
-    credentials.backend = smb::connector::SspiBackend::Portable;
-    let session = client.authenticate(&credentials).await.expect("SMB session");
-    let ipc = session.tree_connect("IPC$").await.expect("IPC$");
-    let binder = Binder::new(BindConfig::new(vec![DSSETUP]).with_ndr64(false)).unwrap();
-    let rpc = RpcClient::connect_pipe(&ipc, PIPE, binder)
-        .await
-        .expect("DSSETUP over \\pipe\\lsarpc");
-    let client = DsRoleClient::new(rpc);
-    let role = client.domain_role().await.unwrap();
-    assert_eq!(role.machine_role, MachineRole::MemberServer);
-    assert!(!role.machine_role.is_domain_controller());
-    assert_eq!(role.domain_guid, None);
-    check_levels(&client).await;
-    client.into_rpc().close().await.unwrap();
+    for (encryption, encrypted) in [
+        (smb::connector::EncryptionMode::Auto, false),
+        (smb::connector::EncryptionMode::Required, true),
+    ] {
+        let (stream, served) = tokio::io::duplex(64 * 1024);
+        server.serve_stream(served, None);
+        let config = smb::ClientConfig {
+            encryption,
+            ..smb::ClientConfig::default()
+        };
+        let client = smb::Client::connect_stream(stream, "localhost", config).await.unwrap();
+        let mut credentials =
+            smb::Credentials::new("alice", "Passw0rd!").with_package(smb::connector::SspiPackage::Ntlm);
+        credentials.backend = smb::connector::SspiBackend::Portable;
+        let session = client.authenticate(&credentials).await.expect("SMB session");
+        let ipc = session.tree_connect("IPC$").await.expect("IPC$");
+        let binder = Binder::new(BindConfig::new(vec![DSSETUP]).with_ndr64(false)).unwrap();
+        let rpc = RpcClient::connect_pipe(&ipc, PIPE, binder)
+            .await
+            .expect("DSSETUP over \\pipe\\lsarpc");
+        // The connection knows whether SMB encrypts the calls.
+        assert_eq!(rpc.is_transport_encrypted(), encrypted);
+        let client = DsRoleClient::new(rpc);
+        let role = client.domain_role().await.unwrap();
+        assert_eq!(role.machine_role, MachineRole::MemberServer);
+        assert!(!role.machine_role.is_domain_controller());
+        assert_eq!(role.domain_guid, None);
+        check_levels(&client).await;
+        client.into_rpc().close().await.unwrap();
+    }
     server.shutdown().await;
 }
