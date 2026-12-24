@@ -51,7 +51,7 @@ public class CommandTests
 
     [Theory]
     [InlineData("missing the LDAP URL", "whoami")]
-    [InlineData("unknown command frobnicate", "frobnicate", "ldap://localhost")]
+    [InlineData("unknown command", "frobnicate", "ldap://localhost")]
     [InlineData("the URL names no server", "whoami", "ldap:///")]
     [InlineData("unknown option --frobnicate", "whoami", "ldap://localhost", "--frobnicate")]
     [InlineData("--user needs a value", "whoami", "ldap://localhost", "--user")]
@@ -67,6 +67,22 @@ public class CommandTests
     [InlineData("critical extension, x", "search", "ldap://localhost/????!x")]
     public async Task WrongCommandLines(string error, params string[] args) =>
         (await RunAsync(args)).Failed(error, 2);
+
+    /// <summary>What may be a password stays out of the error, which a script may log.</summary>
+    [Theory]
+    [InlineData("unknown option --password...", "whoami", "ldap://h", "--password=secret")]
+    [InlineData("unknown option -p...", "whoami", "ldap://h", "-psecret")]
+    [InlineData("unknown option -p...", "whoami", "ldap://h", "-p=secret")]
+    [InlineData("one argument too many", "values", "ldap://h", "member", "-p", "my", "secret")]
+    [InlineData("invalid LDAP URL", "whoami", "-p", "my", "secret", "ldap://h")]
+    [InlineData("unknown command", "-p", "my", "secret", "ldap://h")]
+    [InlineData("invalid LDAP URL", "whoami", "ldap://me:secret@h")]
+    public async Task ErrorsDoNotShowWhatMayBeAPassword(string error, params string[] args)
+    {
+        var outcome = await RunAsync(args);
+        outcome.Failed(error, 2);
+        Assert.DoesNotContain("secret", outcome.Error.Split('\n')[0], StringComparison.Ordinal);
+    }
 
     [Fact]
     public async Task Modify()

@@ -185,7 +185,8 @@ fn parse_authority(authority: &str) -> Result<(Option<String>, Option<u16>), Url
     };
     let port = port
         .filter(|p| !p.is_empty())
-        .map(|p| parse_decimal::<u16>(p).ok_or_else(|| error(format!("port {p:?}"))))
+        // Not shown: in `user:password@host`, it is the password.
+        .map(|p| parse_decimal::<u16>(p).ok_or_else(|| error("the port is not a number up to 65535")))
         .transpose()?;
     Ok(((!host.is_empty()).then_some(host), port))
 }

@@ -213,6 +213,16 @@ internal sealed class Arguments
         return parsed;
     }
 
+    /// <summary>
+    /// An unknown option as an error shows it: without a value that was put to it, as in <c>--password=secret</c> or
+    /// <c>-psecret</c>.
+    /// </summary>
+    private static string NameOf(string option)
+    {
+        var end = option.StartsWith("--", StringComparison.Ordinal) ? option.IndexOf('=', StringComparison.Ordinal) : 2;
+        return end >= 0 && end < option.Length ? $"{option[..end]}..." : option;
+    }
+
     private static int Number(string text, string what) =>
         int.TryParse(text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var number)
             ? number
@@ -435,7 +445,7 @@ internal sealed class Arguments
             case "-h" or "--help":
                 throw new UsageException();
             case ['-', _, ..]:
-                throw new UsageException($"unknown option {name}");
+                throw new UsageException($"unknown option {NameOf(name)}");
             default:
                 _positional.Add(name);
                 break;
@@ -450,8 +460,9 @@ internal sealed class Arguments
                 throw new UsageException();
             case [_]:
                 throw new UsageException("missing the LDAP URL");
-            case [_, _, _, var extra, ..]:
-                throw new UsageException($"unexpected argument {extra}");
+            case [_, _, _, _, ..]:
+                // An argument out of place may be a part of a password: neither this error nor the next ones show it.
+                throw new UsageException("one argument too many");
         }
 
         Command = _positional[0];
@@ -462,7 +473,7 @@ internal sealed class Arguments
         }
         catch (LdapUrlException e)
         {
-            throw new UsageException($"{_positional[1]}: {e.Message}");
+            throw new UsageException(e.Message);
         }
 
         if (Url.CriticalExtension is { } extension)

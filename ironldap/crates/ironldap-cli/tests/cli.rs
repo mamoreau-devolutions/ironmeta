@@ -418,6 +418,35 @@ async fn follow_referrals() {
     );
 }
 
+/// What may be a password stays out of the error, which a script may log.
+#[tokio::test]
+async fn errors_do_not_show_what_may_be_a_password() {
+    let server = format!("ldap://127.0.0.1:{}", start().await);
+    for (command, message) in [
+        (
+            &["whoami", "ldap://h", "--password=secret"][..],
+            "unknown option --password...",
+        ),
+        (&["whoami", "ldap://h", "-psecret"], "unknown option -p..."),
+        (&["whoami", "ldap://h", "-p=secret"], "unknown option -p..."),
+        (&["whoami", "ldap://h", "--verbos"], "unknown option --verbos"),
+        // A password with a space, without quotes.
+        (
+            &["values", "ldap://h", "member", "-p", "my", "secret"],
+            "one argument too many",
+        ),
+        (&["whoami", "-p", "my", "secret", "ldap://h"], "invalid LDAP URL"),
+        (&["-p", "my", "secret", &server], "unknown command"),
+        (&["whoami", "ldap://me:secret@h"], "invalid LDAP URL"),
+    ] {
+        let output = run(args(command)).await;
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{error}");
+        let shown = error.lines().next().unwrap();
+        assert!(shown.contains(message) && !shown.contains("secret"), "{shown}");
+    }
+}
+
 async fn start_with(directory: Directory) -> u16 {
     let server = Server::new(directory, ServerConfig::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

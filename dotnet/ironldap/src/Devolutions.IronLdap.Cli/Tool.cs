@@ -103,7 +103,7 @@ internal sealed partial class Tool
             "passwd" => ChangePasswordAsync,
             "refresh" => RefreshAsync,
             "check" => CheckAsync,
-            _ => throw new UsageException($"unknown command {args.Command}"),
+            _ => throw new UsageException("unknown command"),
         };
         await using var client = await LdapClient.ConnectAsync(args.Client, cancellationToken);
         await command(client, args, cancellationToken);

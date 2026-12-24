@@ -27,7 +27,7 @@ async fn main() -> Result<(), Error> {
             "--password" => password = Some(value),
             "--cert" => certificate = Some(std::fs::read(value)?),
             "--key" => key = Some(std::fs::read(value)?),
-            _ => return Err(format!("unknown option `{option}`\n{USAGE}").into()),
+            _ => return Err(format!("unknown option\n{USAGE}").into()),
         }
     }
 

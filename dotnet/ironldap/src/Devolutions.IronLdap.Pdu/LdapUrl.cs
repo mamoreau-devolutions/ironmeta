@@ -170,9 +170,10 @@ public sealed record LdapUrl
         int? number = null;
         if (!string.IsNullOrEmpty(port))
         {
+            // An error does not show it: in `user:password@host`, it is the password.
             number = Digits.TryParse(port, ushort.MaxValue, out var value)
                 ? (int)value
-                : throw new LdapUrlException($"port \"{port}\"");
+                : throw new LdapUrlException("the port is not a number up to 65535");
         }
 
         return (host.Length > 0 ? host : null, number);

@@ -183,6 +183,19 @@ fn read_file(path: &str) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("{path}: {e}"))
 }
 
+/// An unknown option as an error shows it: without a value that was put to it, as in `--password=secret` or `-psecret`.
+fn name_of(option: &str) -> String {
+    let end = if option.starts_with("--") {
+        option.find('=')
+    } else {
+        option.char_indices().nth(2).map(|(end, _)| end)
+    };
+    end.map_or_else(
+        || option.to_owned(),
+        |end| format!("{}...", option.get(..end).unwrap_or_default()),
+    )
+}
+
 fn parse_args() -> Result<Args, String> {
     let mut positional = Vec::new();
     let mut user = None;
@@ -290,7 +303,7 @@ fn parse_args() -> Result<Args, String> {
             "--stats" => stats = true,
             "-v" | "--verbose" => verbose = true,
             "-h" | "--help" => return Err(String::new()),
-            _ if arg.starts_with('-') && arg.len() > 1 => return Err(format!("unknown option {arg}")),
+            _ if arg.starts_with('-') && arg.len() > 1 => return Err(format!("unknown option {}", name_of(&arg))),
             _ => positional.push(arg),
         }
     }
@@ -298,10 +311,11 @@ fn parse_args() -> Result<Args, String> {
     let command = positional.next().ok_or_else(String::new)?;
     let url = positional.next().ok_or("missing the LDAP URL")?;
     let attribute = positional.next();
-    if let Some(extra) = positional.next() {
-        return Err(format!("unexpected argument {extra}"));
+    // An argument out of place may be a part of a password: these errors do not show it.
+    if positional.next().is_some() {
+        return Err(String::from("one argument too many"));
     }
-    let url = LdapUrl::parse(&url).map_err(|e| format!("{url}: {e}"))?;
+    let url = LdapUrl::parse(&url).map_err(|e| e.to_string())?;
     if let Some(extension) = url.critical_extension() {
         return Err(format!("the URL has an unknown critical extension, {}", extension.name));
     }
@@ -942,9 +956,9 @@ async fn command(client: &Client, args: &Args) -> Result<(), Failure> {
                 report!("{done} {dn}");
             }
         }
-        other => {
+        _ => {
             return Err(Failure {
-                message: format!("unknown command {other}"),
+                message: String::from("unknown command"),
                 is_usage: true,
             });
         }
