@@ -27,7 +27,11 @@ await using var client = await SshClient.ConnectAsync("host", 22, options);
 var result = await client.ExecuteAsync("uname -a");
 using var channel = await client.StartAsync("tar x"); // StandardInput, StandardOutput, StandardError
 await using var sftp = await client.OpenSftpAsync();
+await client.UploadWithScpAsync("folder", "/srv", new ScpOptions { Recursive = true, Preserve = true });
 ```
+
+SCP is for servers without SFTP. It uses the server's `scp`, and copies files and directory trees both ways, or one by one from
+and to any stream (`ScpSender`, `ScpReceiver`). .NET cannot tell a pipe from a file: a tree to upload must not have any.
 
 Names of files are strings, also those that are not UTF-8, as Unix allows: such a byte is kept as a lone surrogate, so a name
 from a listing opens, renames or deletes that very file. `SftpName.DisplayName` and `SftpPath.ToDisplay` give the text to show

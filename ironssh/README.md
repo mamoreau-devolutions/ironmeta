@@ -25,6 +25,8 @@ follows it layer by layer. [ARCHITECTURE.md](ARCHITECTURE.md) describes both.
   X11 and agents; jump hosts; `ssh_config` files.
 - SFTP version 3 with OpenSSH's extensions: a client, and a server over any file system. File names keep their bytes
   (`SftpPath`), UTF-8 or not, so everything listed can be used.
+- The server's `scp`, for servers without SFTP: files and directory trees both ways, with their times and permissions
+  (`Client::scp_upload`, `Client::scp_download`), or one by one from and to any stream (`ScpSender`, `ScpReceiver`).
 - Proxy (`ironssh_tokio::proxy`): it ends both connections, logs in to the server with credentials of its own, and asks a filter
   about logins, channels, requests, data and SFTP operations; a declarative policy (`ProxyPolicy`), and asciicast recordings.
 
@@ -39,7 +41,7 @@ Keys and signatures come from [picky], and nothing uses `ring`.
 | `ironssh-crypto` | key exchange, host keys, ciphers, MACs |
 | `ironssh-connector` | sans-I/O key exchange, authentication and channels |
 | `ironssh-sftp` | SFTP version 3 messages and framing, and a sans-I/O SFTP server over a `FileSystem` trait (in memory, or a local directory as the root) |
-| `ironssh-tokio` | Tokio client, SFTP client |
+| `ironssh-tokio` | Tokio client, SFTP and SCP clients |
 | `ironssh-async` | runtime-agnostic client over `futures` I/O (sessions, exec, shells, SFTP): any runtime, and the browser |
 | `ironssh-web` | WebAssembly bindings (wasm-bindgen) over a WebSocket to Devolutions Gateway's `/jet/fwd/tcp`, Kerberos through a KDC proxy with `fetch` |
 | `ironssh` | meta crate |
@@ -159,7 +161,7 @@ IRONSSH_TEST_OPENSSH=/usr/bin/ssh cargo test -p ironssh-tokio --test openssh_cli
 
 `tests/openssh_server.rs` is the other way round: the client and the proxy with OpenSSH's `sshd`, which each test starts
 as the current user on a port of 127.0.0.1, with its configuration and keys in a temporary folder. It covers each
-algorithm, user and host certificates, the agent, key exchanges in the middle of transfers, forwardings, SFTP, sessions, and
+algorithm, user and host certificates, the agent, key exchanges in the middle of transfers, forwardings, SFTP, `scp`, sessions, and
 transfers given up half-way. Unix only, with the paths of both programs (`ssh`, `sftp`, `ssh-add` and `ssh-agent` are taken
 from the folder of `ssh-keygen`):
 

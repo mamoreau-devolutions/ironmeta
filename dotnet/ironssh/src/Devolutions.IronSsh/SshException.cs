@@ -52,6 +52,9 @@ public enum SshError
 
     /// <summary>The SSH agent cannot be reached, refused, or answered badly.</summary>
     Agent,
+
+    /// <summary>The server's <c>scp</c> could not do something, or a file cannot be copied. The connection goes on.</summary>
+    Scp,
 }
 
 /// <summary>

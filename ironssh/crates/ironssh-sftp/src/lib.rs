@@ -8,6 +8,7 @@ pub mod extensions;
 pub mod local;
 pub mod memory;
 mod path;
+pub mod scp;
 pub mod server;
 
 /// The protocol version this crate speaks.

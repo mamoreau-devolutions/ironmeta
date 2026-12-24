@@ -9,6 +9,7 @@ use ironssh_crypto::HostKey;
 use ironssh_pdu::{Framing, Message, decode_packet, encode_vec};
 use ironssh_sftp::extensions::{ExtendedRequest, Limits, StatVfs};
 use ironssh_sftp::memory::MemoryFs;
+use ironssh_sftp::scp::ScpMessage;
 use ironssh_sftp::server::SftpServer;
 use ironssh_sftp::{Hello, PacketReader, Request, Response, packet_type};
 
@@ -134,6 +135,12 @@ pub fn sftp(data: &[u8]) {
     }
     let _ = StatVfs::decode(data);
     let _ = Limits::decode(data);
+    if let Some(message) = ScpMessage::decode(data) {
+        let line = message
+            .encode()
+            .unwrap_or_else(|| panic!("{message:?} does not encode"));
+        assert_eq!(ScpMessage::decode(&line[..line.len() - 1]), Some(message));
+    }
     let mut reader = PacketReader::new();
     let mut rest = data;
     while let Some((&size, tail)) = rest.split_first() {

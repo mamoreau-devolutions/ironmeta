@@ -283,6 +283,39 @@ public sealed class SshClient : IDisposable, IAsyncDisposable
         return await SftpClient.ConnectAsync(channel.AsStream(), cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Copies a file, or a directory with <see cref="ScpOptions.Recursive"/>, to the server with its <c>scp</c>, for servers
+    /// without SFTP. Links are followed. To send from a stream, use <see cref="ScpSender"/>.
+    /// </summary>
+    /// <param name="localPath">The file or directory.</param>
+    /// <param name="remotePath">
+    /// Like that program, this puts it into <paramref name="remotePath"/> when that is a directory, under its own name, and
+    /// otherwise gives it that name.
+    /// </param>
+    /// <param name="options">Null for the defaults.</param>
+    /// <param name="cancellationToken">Ends the transfer.</param>
+    /// <exception cref="SshException">
+    /// <see cref="SshError.Scp"/>: files could not be copied. They did not keep the others from it, and the message tells which.
+    /// </exception>
+    public Task UploadWithScpAsync(
+        string localPath, string remotePath, ScpOptions? options = null, CancellationToken cancellationToken = default) =>
+        ScpTree.UploadAsync(this, localPath, remotePath, options ?? new(), cancellationToken);
+
+    /// <summary>
+    /// Copies a file, or a directory with <see cref="ScpOptions.Recursive"/>, from the server with its <c>scp</c>. To receive into
+    /// a stream, use <see cref="ScpReceiver"/>.
+    /// </summary>
+    /// <param name="remotePath">The file or directory.</param>
+    /// <param name="localPath">
+    /// Its new name: a file there is replaced, and a directory gets the files besides those it has.
+    /// </param>
+    /// <param name="options">Null for the defaults.</param>
+    /// <param name="cancellationToken">Ends the transfer.</param>
+    /// <exception cref="SshException">As with <see cref="UploadWithScpAsync"/>.</exception>
+    public Task DownloadWithScpAsync(
+        string remotePath, string localPath, ScpOptions? options = null, CancellationToken cancellationToken = default) =>
+        ScpTree.DownloadAsync(this, remotePath, localPath, options ?? new(), cancellationToken);
+
     private async Task<SshChannel> StartAsync(Func<SshChannel, Task> start, CancellationToken cancellationToken)
     {
         var channel = await OpenSessionAsync(cancellationToken).ConfigureAwait(false);

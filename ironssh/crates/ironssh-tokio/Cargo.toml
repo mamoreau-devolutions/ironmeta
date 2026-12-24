@@ -20,7 +20,7 @@ doctest = false
 ironssh-connector = { workspace = true } # public
 ironssh-pdu = { workspace = true } # public
 ironssh-sftp = { workspace = true } # public
-tokio = { workspace = true, features = ["net", "io-util", "process", "rt", "sync", "macros", "time"] }
+tokio = { workspace = true, features = ["fs", "net", "io-util", "process", "rt", "sync", "macros", "time"] }
 # The login to an HTTP proxy.
 base64 = "0.23"
 # KDC proxy (MS-KKDCP) over HTTPS: rustls with the aws-lc-rs provider (never ring), the system's roots plus an

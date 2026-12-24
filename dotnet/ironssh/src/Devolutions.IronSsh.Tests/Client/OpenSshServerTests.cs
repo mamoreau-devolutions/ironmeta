@@ -547,6 +547,140 @@ public class OpenSshServerTests
         Assert.False(File.Exists(At("a")));
     }
 
+    // ---- SCP ----
+
+    /// <summary>Files and directories both ways, with OpenSSH's <c>scp</c> on the server.</summary>
+    [SkippableFact]
+    public async Task Scp()
+    {
+        using var server = await OpenSshServer.StartAsync();
+        if (OperatingSystem.IsWindows())
+        {
+            return; // Its sshd needs an administrator, and has other file modes.
+        }
+
+        await using var client = await server.ConnectAsync();
+        var all = new ScpOptions { Recursive = true, Preserve = true };
+        Task Up(string from, string to, ScpOptions? options = null) =>
+            client.UploadWithScpAsync(server.GetPath(from), server.GetPath(to), options).WaitAsync(Limit);
+        Task Down(string from, string to, ScpOptions? options = null) =>
+            client.DownloadWithScpAsync(server.GetPath(from), server.GetPath(to), options).WaitAsync(Limit);
+        static async Task<string> FailsAsync(Task task)
+        {
+            var error = await Assert.ThrowsAsync<SshException>(() => task);
+            Assert.Equal(SshError.Scp, error.Error);
+            return error.Message;
+        }
+
+        // One file: its new name, a directory to put it in, a size of zero.
+        var data = RandomNumberGenerator.GetBytes(1_000_003);
+        await File.WriteAllBytesAsync(server.GetPath("a"), data);
+        await File.WriteAllTextAsync(server.GetPath("empty"), "");
+        Directory.CreateDirectory(server.GetPath("into"));
+        foreach (var (from, to, result) in new[]
+        {
+            ("a", "it's a \"$HOME\" *;b é", "it's a \"$HOME\" *;b é"), ("a", "into", "into/a"), ("empty", "into", "into/empty"),
+        })
+        {
+            await Up(from, to);
+            await Down(result, "back");
+            var contents = await File.ReadAllBytesAsync(server.GetPath(from));
+            Assert.Equal(contents, await File.ReadAllBytesAsync(server.GetPath(result)));
+            Assert.Equal(contents, await File.ReadAllBytesAsync(server.GetPath("back")));
+        }
+
+        // A tree, with names that the shell or the protocol could trip over.
+        const string Odd = "sub dir/caf\u00E9 \\ -r";
+        var old = DateTimeOffset.FromUnixTimeSeconds(1_000_000_000).UtcDateTime;
+        Directory.CreateDirectory(server.GetPath("tree/empty"));
+        Directory.CreateDirectory(server.GetPath("tree/sub dir"));
+        await File.WriteAllBytesAsync(server.GetPath("tree/" + Odd), data);
+        await File.WriteAllTextAsync(server.GetPath("tree/run"), "#!/bin/sh");
+        const UnixFileMode Mode = (UnixFileMode)0x1E9; // 0751
+        File.SetUnixFileMode(server.GetPath("tree/run"), Mode);
+        File.CreateSymbolicLink(server.GetPath("tree/link"), "run");
+        File.SetLastWriteTimeUtc(server.GetPath("tree/run"), old);
+        File.SetLastWriteTimeUtc(server.GetPath("tree/" + Odd), old);
+        Directory.SetLastWriteTimeUtc(server.GetPath("tree/sub dir"), old);
+        await Up("tree", "sent", all);
+        await Down("tree", "received", all);
+        foreach (var copy in new[] { "sent/", "received/" }.Select(server.GetPath))
+        {
+            Assert.Equal(data, await File.ReadAllBytesAsync(copy + Odd));
+            Assert.True(Directory.Exists(copy + "empty"));
+            Assert.Equal(Mode, File.GetUnixFileMode(copy + "run"));
+            Assert.Equal("#!/bin/sh", await File.ReadAllTextAsync(copy + "link"));
+            Assert.Equal(old, File.GetLastWriteTimeUtc(copy + "run"));
+            Assert.Equal(old, File.GetLastWriteTimeUtc(copy + Odd));
+            Assert.Equal(old, Directory.GetLastWriteTimeUtc(copy + "sub dir"));
+        }
+
+        // A link to nothing and one in a circle: the others are copied.
+        File.CreateSymbolicLink(server.GetPath("tree/sub dir/circle"), "..");
+        File.CreateSymbolicLink(server.GetPath("tree/broken"), "nothing");
+        var message = await FailsAsync(Up("tree", "partly", all));
+        Assert.Contains("circle", message);
+        Assert.Contains("broken", message);
+        File.Delete(server.GetPath("tree/sub dir/circle"));
+        message = await FailsAsync(Down("tree", "partly back", all));
+        Assert.Contains("broken", message);
+        Assert.DoesNotContain("run", message);
+        foreach (var copy in new[] { "partly/", "partly back/" }.Select(server.GetPath))
+        {
+            Assert.Equal("#!/bin/sh", await File.ReadAllTextAsync(copy + "run"));
+            Assert.Equal(data, await File.ReadAllBytesAsync(copy + Odd));
+        }
+
+        // What the server refuses, and what it should not send.
+        Assert.Contains("No such file", await FailsAsync(Down("missing", "x")));
+        Assert.Contains("No such file", await FailsAsync(Up("a", "missing/x")));
+        Assert.Contains("No space left", await FailsAsync(client.UploadWithScpAsync(server.GetPath("a"), "/dev/full")));
+        Assert.Contains("not a regular file", await FailsAsync(Down("tree", "x")));
+        Assert.Contains("a directory", await FailsAsync(Up("tree", "x")));
+        await Assert.ThrowsAsync<FileNotFoundException>(() => Up("nothing", "x"));
+        Assert.Contains("no-such-scp", await FailsAsync(Down("a", "x", all with { Program = "no-such-scp" })));
+        foreach (var (says, expected) in new[]
+        {
+            (@"D0755 0 d\nC0644 1 ../../escaped\n", "something else"), (@"D0755 0 d\nC0644 9 cut\nabc", "ended"),
+            (@"Welcome!\n", "Welcome!"), ("", "ended"),
+        })
+        {
+            Assert.Contains(expected, await FailsAsync(Down("a", "hostile", all with { Program = $"printf '{says}'; exit 3 #" })));
+        }
+
+        Assert.False(File.Exists(server.GetPath("escaped")));
+        await CheckAsync(client);
+
+        // One by one, without the disk.
+        using (var sender = await ScpSender.StartAsync(client, server.GetPath("into")))
+        {
+            await FailsAsync(sender.SendFileAsync(new string('n', 300), 0x1A4, 1, new MemoryStream([1])));
+            Assert.True(sender.IsUsable);
+            await sender.SendFileAsync("one", 0x180, 3, new MemoryStream([1, 2, 3]));
+            await FailsAsync(sender.FinishAsync());
+        }
+
+        using var receiver = await ScpReceiver.StartAsync(client, server.GetPath("into"), all);
+        var names = new List<string>();
+        while (await receiver.ReadEntryAsync().WaitAsync(Limit) is { } entry)
+        {
+            if (entry is ScpEntry.File file)
+            {
+                names.Add(file.Name);
+
+                // The contents of the others are skipped.
+                if (file.Size == 3)
+                {
+                    using var contents = new MemoryStream();
+                    await receiver.CopyToAsync(contents);
+                    Assert.Equal([1, 2, 3], contents.ToArray());
+                }
+            }
+        }
+
+        Assert.Equal(["a", "empty", "one"], names.Order());
+    }
+
     private static async Task FailsAsync(SftpStatus status, Func<Task> action) =>
         Assert.Equal(status, (await Assert.ThrowsAsync<SshException>(action)).SftpStatus);
 

@@ -20,8 +20,8 @@ use std::time::Duration;
 use ironssh_tokio::proxy::Upstream;
 use ironssh_tokio::{
     Agent, AuthMethodKind, ChannelEvent, Client, Config, ConnectOptions, ConnectorError, Credentials, FileAttributes,
-    HostKeyPolicy, KnownHostStatus, KnownHosts, OpenFlags, SftpPath, StatusCode, TokioError, TokioResult,
-    UserCertificateOptions, UserKey,
+    HostKeyPolicy, KnownHostStatus, KnownHosts, OpenFlags, ScpEntry, ScpOptions, ScpReceiver, ScpSender, SftpPath,
+    StatusCode, TokioError, TokioResult, UserCertificateOptions, UserKey,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
@@ -941,6 +941,148 @@ async fn files() {
 }
 
 // ---- Sessions ----
+
+/// Files and directories both ways, with OpenSSH's `scp` on the server.
+#[tokio::test]
+async fn scp() {
+    let Some(server) = Sshd::start("", async |_| {}).await else {
+        return;
+    };
+    let client = server.login().await;
+    let plain = ScpOptions::default();
+    let all = ScpOptions {
+        recursive: true,
+        preserve: true,
+        ..plain.clone()
+    };
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    let time = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+    let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+
+    // One file: its new name, a directory to put it in, a size of zero.
+    let data = bytes(1_000_003);
+    std::fs::write(server.path("a"), &data).unwrap();
+    std::fs::write(server.path("empty"), "").unwrap();
+    std::fs::create_dir(server.path("into")).unwrap();
+    for (from, to, result) in [
+        ("a", "it's a \"$HOME\" *;b", "it's a \"$HOME\" *;b"),
+        ("a", "into", "into/a"),
+        ("empty", "into", "into/empty"),
+    ] {
+        limited(client.scp_upload(server.path(from), server.at(to), &plain))
+            .await
+            .unwrap();
+        assert!(std::fs::read(server.path(result)).unwrap() == std::fs::read(server.path(from)).unwrap());
+        limited(client.scp_download(server.at(result), server.path("back"), &plain))
+            .await
+            .unwrap();
+        assert!(std::fs::read(server.path("back")).unwrap() == std::fs::read(server.path(from)).unwrap());
+    }
+
+    // A tree, with names that the shell, the protocol or UTF-8 could trip over.
+    let odd = OsStr::from_bytes(b"caf\xe9 \\ -r");
+    let tree = server.path("tree");
+    std::fs::create_dir_all(tree.join("empty")).unwrap();
+    std::fs::create_dir(tree.join("sub dir")).unwrap();
+    std::fs::write(tree.join("sub dir").join(odd), &data).unwrap();
+    std::fs::write(tree.join("run"), "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(tree.join("run"), std::fs::Permissions::from_mode(0o751)).unwrap();
+    std::os::unix::fs::symlink("run", tree.join("link")).unwrap();
+    for path in [tree.join("run"), tree.join("sub dir").join(odd), tree.join("sub dir")] {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old).set_accessed(old))
+            .unwrap();
+    }
+    limited(client.scp_upload(&tree, server.at("sent"), &all))
+        .await
+        .unwrap();
+    limited(client.scp_download(server.at("tree"), server.path("received"), &all))
+        .await
+        .unwrap();
+    for copy in ["sent", "received"].map(|name| server.path(name)) {
+        assert!(std::fs::read(copy.join("sub dir").join(odd)).unwrap() == data);
+        assert!(copy.join("empty").is_dir());
+        assert_eq!(mode(&copy.join("run")), 0o751);
+        assert_eq!(std::fs::read(copy.join("link")).unwrap(), b"#!/bin/sh\n");
+        for path in [copy.join("run"), copy.join("sub dir").join(odd), copy.join("sub dir")] {
+            assert_eq!(time(&path), old, "{}", path.display());
+        }
+    }
+
+    // One that cannot be read, a pipe and a link in a circle: the others are copied.
+    std::os::unix::fs::symlink("..", tree.join("sub dir/circle")).unwrap();
+    std::os::unix::fs::symlink("nothing", tree.join("broken")).unwrap();
+    let error = limited(client.scp_upload(&tree, server.at("partly"), &all))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("circle") && error.contains("broken"), "{error}");
+    std::fs::remove_file(tree.join("sub dir/circle")).unwrap();
+    let error = limited(client.scp_download(server.at("tree"), server.path("partly back"), &all))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("broken") && !error.contains("run"), "{error}");
+    for copy in ["partly", "partly back"].map(|name| server.path(name)) {
+        assert_eq!(std::fs::read(copy.join("run")).unwrap(), b"#!/bin/sh\n");
+        assert!(std::fs::read(copy.join("sub dir").join(odd)).unwrap() == data);
+    }
+
+    // What the server refuses, and what it should not send.
+    let error = |result: TokioResult<()>| result.unwrap_err().to_string();
+    let missing = limited(client.scp_download(server.at("missing"), server.path("x"), &plain)).await;
+    assert!(error(missing).contains("No such file"));
+    let missing = limited(client.scp_upload(server.path("a"), server.at("missing/x"), &plain)).await;
+    assert!(error(missing).contains("No such file"));
+    let full = limited(client.scp_upload(server.path("a"), "/dev/full", &plain)).await;
+    assert!(error(full).contains("No space left"));
+    let directory = limited(client.scp_download(server.at("tree"), server.path("x"), &plain)).await;
+    assert!(error(directory).contains("not a regular file"));
+    assert!(error(limited(client.scp_upload(&tree, server.at("x"), &plain)).await).contains("a directory"));
+    let program = |program: &str| ScpOptions {
+        program: program.to_owned(),
+        ..all.clone()
+    };
+    let none = limited(client.scp_download("a", server.path("x"), &program("no-such-scp"))).await;
+    assert!(error(none).contains("no-such-scp"));
+    for (says, expected) in [
+        (r"D0755 0 d\nC0644 1 ../../escaped\n", "something else"),
+        (r"D0755 0 d\nC0644 9 cut\nabc", "ended"),
+        (r"Welcome!\n", "Welcome!"),
+        ("", "ended"),
+    ] {
+        let program = program(&format!("printf '{says}'; exit 3 #"));
+        let result = limited(client.scp_download("a", server.path("hostile"), &program)).await;
+        let error = error(result);
+        assert!(error.contains(expected), "{says}: {error}");
+    }
+    assert!(!server.path("escaped").exists());
+    check(&client).await;
+
+    // One by one, without the disk.
+    let mut sender = ScpSender::start(&client, server.at("into"), &plain).await.unwrap();
+    let too_long = "n".repeat(300);
+    assert!(sender.file(&too_long, 0o644, 1, None, &mut &b"1"[..]).await.is_err());
+    assert!(sender.is_usable());
+    sender.file("one", 0o600, 3, None, &mut &b"123"[..]).await.unwrap();
+    assert!(sender.finish().await.is_err());
+    let mut receiver = ScpReceiver::start(&client, server.at("into"), &all).await.unwrap();
+    let mut names = Vec::new();
+    while let Some(entry) = limited(receiver.next_entry()).await.unwrap() {
+        if let ScpEntry::File { name, size, .. } = entry {
+            // The contents of the others are skipped.
+            if size == 3 {
+                let mut contents = Vec::new();
+                receiver.copy_to(&mut contents).await.unwrap();
+                assert_eq!(contents, b"123");
+            }
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    assert_eq!(names, ["a", "empty", "one"]);
+}
 
 #[tokio::test]
 async fn sessions() {

@@ -29,6 +29,10 @@ pub enum TokioError {
         code: ironssh_sftp::StatusCode,
         message: String,
     },
+    /// The server's `scp` could not do something, or a file cannot be copied.
+    Scp {
+        message: String,
+    },
     /// The SSH agent could not be reached, refused, or answered badly.
     Agent {
         reason: String,
@@ -60,6 +64,7 @@ impl fmt::Display for TokioError {
             }
             Self::Sftp { code, message } if message.is_empty() => write!(f, "SFTP: {code}"),
             Self::Sftp { code, message } => write!(f, "SFTP: {code}: {message}"),
+            Self::Scp { message } => write!(f, "scp: {message}"),
             Self::Agent { reason } => write!(f, "SSH agent: {reason}"),
             Self::Proxy { reason } => f.write_str(reason),
         }
