@@ -26,8 +26,8 @@ fn date(days: i64) -> (i64, i64, i64) {
     (year_of_era + era * 400 + i64::from(month <= 2), month, day)
 }
 
-/// A time without a zone is taken for UTC. `None` when it is not a time, or one that the system cannot have: servers write
-/// the year 1 for "unknown".
+/// A time without a zone is taken for UTC. `None` when it is not a time, or one that the system cannot have, and for the year
+/// 1, with which servers say that they do not know.
 pub(crate) fn parse(text: &str) -> Option<SystemTime> {
     fn number(text: &str, digits: usize) -> Option<i64> {
         (text.len() == digits && text.bytes().all(|b| b.is_ascii_digit())).then(|| text.parse().ok())?
@@ -45,7 +45,11 @@ pub(crate) fn parse(text: &str) -> Option<SystemTime> {
         number(parts.next()?, 2)?,
         number(parts.next()?, 2)?,
     );
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || date(days(year, month, day)) != (year, month, day) {
+    if year <= 1
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || date(days(year, month, day)) != (year, month, day)
+    {
         return None;
     }
     let (time, offset) = if let Some(time) = time.strip_suffix('Z') {
@@ -134,10 +138,9 @@ mod tests {
             "20110-01-01T00:00:00Z",
             "2011-01-01T00:00:00+9",
             "2011-01-01T-1:00:00Z",
+            "0001-01-01T00:00:00",
         ] {
             assert_eq!(parse(text), None, "{text}");
         }
-        // The year 1, on systems that have it and on Windows, that does not.
-        let _ = parse("0001-01-01T00:00:00");
     }
 }
