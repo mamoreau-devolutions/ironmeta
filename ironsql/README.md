@@ -58,7 +58,7 @@ sans-I/O, and the I/O layer is a thin driver on top.
   the values of encrypted columns by themselves
 - **Data types**: all fixed and variable types, `(n)varchar(max)`/`varbinary(max)` (PLP), `decimal`/`numeric`,
   `money`, `uniqueidentifier`, `date`, `time`, `datetime2`, `datetimeoffset`, legacy `datetime`, `xml`,
-  `sql_variant`, UDT bytes, `json` and `vector` (SQL Server 2025), collations and code pages
+  `sql_variant`, UDTs (as bytes, and `geometry`, `geography` and `hierarchyid` as the text of their `ToString()`), `json` and `vector` (SQL Server 2025), collations and code pages
 - **Transactions** (transaction manager requests, savepoints, T-SQL transaction tracking), **bulk insert**
   (column selection, identity values, `TABLOCK`, `KEEP_NULLS`, `CHECK_CONSTRAINTS`, `FIRE_TRIGGERS`, `ORDER`),
   **cancellation** (attention) and command timeouts, connection reset

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::token::ColumnMetadata;
 use crate::types::{
-    Date, DateTime, DateTime2, DateTimeOffset, Decimal, Guid, Money, SmallDateTime, SqlValue, Time, Vector,
+    Date, DateTime, DateTime2, DateTimeOffset, Decimal, Guid, Money, SmallDateTime, SqlValue, Time, Vector, clr_text,
 };
 
 /// Why a column could not be read as the requested type.
@@ -66,6 +66,24 @@ impl Row {
         index.index(&self.columns).and_then(|i| self.values.get(i))
     }
 
+    /// The text of a `geometry`, `geography` or `hierarchyid` column, as `ToString()` gives it on the server, such as
+    /// `POINT (1 2)` (see [`clr_text`]); `None` for NULL. [`Row::get`] gives its bytes.
+    pub fn get_clr_text(&self, index: impl ColumnIndex) -> Result<Option<String>> {
+        let conversion = |reason: String| ValueError::Conversion(format!("column {}: {reason}", index.describe()));
+        let Some(value) = self.get::<Option<&[u8]>>(&index)? else {
+            return Ok(None);
+        };
+        let udt = index
+            .index(&self.columns)
+            .and_then(|i| self.columns[i].type_info.udt.as_ref());
+        let text = match udt {
+            Some(udt) => clr_text(&udt.type_name, value).map_err(|error| conversion(error.to_string()))?,
+            None => None,
+        };
+        text.map(Some)
+            .ok_or_else(|| conversion(String::from("not a geometry, geography or hierarchyid")))
+    }
+
     /// Converts a column, by position or name. Use `Option<T>` for nullable columns.
     pub fn get<'a, T: FromSql<'a>>(&'a self, index: impl ColumnIndex) -> Result<T> {
         let i = index
@@ -86,6 +104,16 @@ impl Row {
 pub trait ColumnIndex {
     fn index(&self, columns: &[ColumnMetadata]) -> Option<usize>;
     fn describe(&self) -> String;
+}
+
+impl<T: ColumnIndex> ColumnIndex for &T {
+    fn index(&self, columns: &[ColumnMetadata]) -> Option<usize> {
+        T::index(self, columns)
+    }
+
+    fn describe(&self) -> String {
+        T::describe(self)
+    }
 }
 
 impl ColumnIndex for usize {

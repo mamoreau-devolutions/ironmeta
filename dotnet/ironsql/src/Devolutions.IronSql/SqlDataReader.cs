@@ -141,7 +141,11 @@ public sealed class SqlDataReader : DbDataReader, IDbColumnSchemaGenerator
 
     public override Guid GetGuid(int ordinal) => NotNull(ordinal).AsGuid();
 
-    public override string GetString(int ordinal) => NotNull(ordinal).AsString();
+    /// <summary>
+    /// The text of a column; that of a <c>geometry</c>, <c>geography</c> or <c>hierarchyid</c> is what its <c>ToString()</c>
+    /// gives on the server.
+    /// </summary>
+    public override string GetString(int ordinal) => Text(ordinal, NotNull(ordinal));
 
     public override DateTime GetDateTime(int ordinal) => Get<DateTime>(ordinal);
 
@@ -166,7 +170,7 @@ public sealed class SqlDataReader : DbDataReader, IDbColumnSchemaGenerator
 
     /// <summary>The text of a value; none for NULL.</summary>
     public override TextReader GetTextReader(int ordinal) =>
-        new StringReader(Value(ordinal) is { IsNull: false } value ? value.Unwrapped.AsString() : "");
+        new StringReader(Value(ordinal) is { IsNull: false } value ? Text(ordinal, value.Unwrapped) : "");
 
     public XmlReader GetXmlReader(int ordinal) => XmlReader.Create(
         GetTextReader(ordinal),
@@ -201,6 +205,11 @@ public sealed class SqlDataReader : DbDataReader, IDbColumnSchemaGenerator
         }
 
         var value = NotNull(ordinal);
+        if (typeof(T) == typeof(string) && value.Kind == SqlValueKind.Udt)
+        {
+            return (T)(object)Text(ordinal, value);
+        }
+
         if (ClrTypes.ToObject(value) is T result)
         {
             return result;
@@ -695,6 +704,11 @@ public sealed class SqlDataReader : DbDataReader, IDbColumnSchemaGenerator
         var value = Value(ordinal).Unwrapped;
         return value.IsNull ? throw new SqlNullValueException() : value;
     }
+
+    private string Text(int ordinal, SqlValue value) =>
+        value.Kind == SqlValueKind.Udt && Column(ordinal).Type.Udt is { } udt && ClrText.Read(udt.TypeName, value.AsBinary()) is { } text
+            ? text
+            : value.AsString();
 
     private T Get<T>(int ordinal) => ClrTypes.ToObject(NotNull(ordinal)) is T value ? value : throw InvalidCast<T>(ordinal);
 

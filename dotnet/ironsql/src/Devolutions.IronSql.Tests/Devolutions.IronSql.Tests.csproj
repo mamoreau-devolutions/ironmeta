@@ -35,6 +35,7 @@
   <ItemGroup>
     <!-- Recorded from SQL Server by the Rust test suite. -->
     <None Include="..\..\..\..\ironsql\fuzz\corpus\**\*" LinkBase="Corpus" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\..\..\ironsql\crates\ironsql-pdu\test_data\clr_text.txt" LinkBase="Data" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

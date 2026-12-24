@@ -1,10 +1,12 @@
 //! TDS data types ([MS-TDS] 2.2.5.4 to 2.2.5.6).
 
+mod clr;
 mod codec;
 mod collation;
 mod temporal;
 mod value;
 
+pub use clr::clr_text;
 pub use codec::{
     decode_raw_value, decode_value, decode_value_no_textptr, encode_raw_value, encode_type_info_and_value,
     encode_value, param_type_info, read_plp,

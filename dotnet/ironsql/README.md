@@ -207,7 +207,8 @@ which is only verified for a user that was given with a domain.
 - `Min Pool Size` keeps connections, but does not open them ahead. The first login is not retried.
 - `CommandBehavior.SequentialAccess` changes nothing: a row is in memory as a whole.
 - `GetSchema` has `MetaDataCollections`, `Databases`, `Tables` and `Columns`.
-- CLR types (`geometry`, `hierarchyid`...) are read as `byte[]`, and XML as the text the server sent.
+- CLR types are read as `byte[]`, and XML as the text the server sent. `GetString`, `GetTextReader` and
+  `GetFieldValue<string>` give `geometry`, `geography` and `hierarchyid` as the text of their `ToString()`.
 - Parameters take a few more types (`sbyte`, `ushort`, `uint`, `ulong`), and an output parameter needs no `Size`.
 - Conversion errors of `SqlBulkCopy` do not show the value.
 - Disposing a transaction that was not committed stops the commands whose readers are still open, and closes them.

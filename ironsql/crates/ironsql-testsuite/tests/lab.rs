@@ -917,3 +917,54 @@ fn as_the_current_user() {
         );
     }
 }
+
+/// Values of the CLR types with their `ToString()`: those of the samples, numbers from millionths to 1E+14, and long paths.
+const CLR_VALUES: &str = "
+    SELECT geometry::Parse(s) v, geometry::Parse(s).ToString() t FROM (SELECT value s FROM STRING_SPLIT(@geometry, '|')) x;
+    SELECT geography::Parse(s) v, geography::Parse(s).ToString() t FROM (SELECT value s FROM STRING_SPLIT(@geography, '|')) x;
+    SELECT hierarchyid::Parse(s) v, hierarchyid::Parse(s).ToString() t FROM (SELECT value s FROM STRING_SPLIT(@hierarchyid, '|')) x;
+    WITH n AS (SELECT TOP 3000 CHECKSUM(NEWID()) a, CHECKSUM(NEWID()) b, ABS(CHECKSUM(NEWID())) % 12 - 6 e, NEWID() i
+               FROM sys.all_columns x CROSS JOIN sys.all_columns y),
+         p AS (SELECT geometry::Point(a * POWER(10e0, e), b / 3e0, 0) v FROM n)
+    SELECT v, v.ToString() t FROM p;
+    WITH n AS (SELECT TOP 3000 ABS(CAST(CHECKSUM(NEWID()) AS bigint)) a, CHECKSUM(NEWID()) b, ABS(CHECKSUM(NEWID())) % 17 d
+               FROM sys.all_columns x CROSS JOIN sys.all_columns y),
+         p AS (SELECT hierarchyid::Parse(CONCAT('/', CAST(a * POWER(2e0, d) / 65536 AS bigint), '.', b / POWER(2, d), '/', b % 100, '/')) v FROM n)
+    SELECT v, v.ToString() t FROM p";
+
+#[tokio::test]
+async fn text_of_clr_types_is_that_of_the_server() {
+    let Some(lab) = Lab::get("text_of_clr_types_is_that_of_the_server") else {
+        return;
+    };
+    let samples = include_str!("../../ironsql-pdu/test_data/clr_text.txt");
+    let texts = |name: &str| {
+        let texts = samples.lines().filter_map(|line| {
+            let mut parts = line.splitn(3, '|');
+            (parts.next() == Some(name)).then(|| parts.nth(1)).flatten()
+        });
+        SqlValue::String(texts.collect::<Vec<_>>().join("|"))
+    };
+    let mut client = Client::connect(lab.config(lab.sspi(SspiPackage::Ntlm))).await.unwrap();
+    let query = CLR_VALUES
+        .replace("@geometry", "@P1")
+        .replace("@geography", "@P2")
+        .replace("@hierarchyid", "@P3");
+    let sets = client
+        .query(
+            &query,
+            &[&texts("geometry"), &texts("geography"), &texts("hierarchyid")],
+        )
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    let mut count = 0;
+    for row in sets.iter().flatten() {
+        assert_eq!(row.get_clr_text("v").unwrap(), row.get::<Option<String>>("t").unwrap());
+        count += 1;
+    }
+    assert_eq!(count, 6063);
+    client.close().await.unwrap();
+}

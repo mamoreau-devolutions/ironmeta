@@ -180,6 +180,48 @@ public sealed class RdmLiveTests
         Assert.True(reader.IsDBNull(3));
     }
 
+    /// <summary>The samples, numbers from millionths to 1E+14, and long paths, with their <c>ToString()</c>.</summary>
+    [SkippableFact]
+    public void Text_of_clr_types_is_that_of_the_server()
+    {
+        const string Values = """
+            SELECT geometry::Parse(s) v, geometry::Parse(s).ToString() t FROM (SELECT value s FROM STRING_SPLIT(@geometry, '|')) x;
+            SELECT geography::Parse(s) v, geography::Parse(s).ToString() t FROM (SELECT value s FROM STRING_SPLIT(@geography, '|')) x;
+            SELECT hierarchyid::Parse(s) v, hierarchyid::Parse(s).ToString() t FROM (SELECT value s FROM STRING_SPLIT(@hierarchyid, '|')) x;
+            WITH n AS (SELECT TOP 3000 CHECKSUM(NEWID()) a, CHECKSUM(NEWID()) b, ABS(CHECKSUM(NEWID())) % 12 - 6 e, NEWID() i
+                       FROM sys.all_columns x CROSS JOIN sys.all_columns y),
+                 p AS (SELECT geometry::Point(a * POWER(10e0, e), b / 3e0, 0) v FROM n)
+            SELECT v, v.ToString() t FROM p;
+            WITH n AS (SELECT TOP 3000 ABS(CAST(CHECKSUM(NEWID()) AS bigint)) a, CHECKSUM(NEWID()) b, ABS(CHECKSUM(NEWID())) % 17 d
+                       FROM sys.all_columns x CROSS JOIN sys.all_columns y),
+                 p AS (SELECT hierarchyid::Parse(CONCAT('/', CAST(a * POWER(2e0, d) / 65536 AS bigint), '.', b / POWER(2, d), '/', b % 100, '/')) v FROM n)
+            SELECT v, v.ToString() t FROM p
+            """;
+        using var connection = Open();
+        using var command = Command(connection, Values);
+        foreach (var type in Pdu.ClrTextTests.Samples.GroupBy(sample => sample.TypeName))
+        {
+            command.Parameters.AddWithValue(type.Key, string.Join('|', type.Select(sample => sample.Text)));
+        }
+
+        var count = 0;
+        using var reader = command.ExecuteReader();
+        do
+        {
+            while (reader.Read())
+            {
+                var text = reader.GetString(1);
+                Assert.Equal(text, reader.GetString(0));
+                Assert.Equal(text, reader.GetFieldValue<string>(0));
+                Assert.Equal(text, reader.GetTextReader(0).ReadToEnd());
+                count++;
+            }
+        }
+        while (reader.NextResult());
+
+        Assert.Equal(6063, count);
+    }
+
     [SkippableFact]
     public void Clears_a_pool()
     {
