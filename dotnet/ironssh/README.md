@@ -102,6 +102,18 @@ Private key files, without and with a passphrase (`UserKey.Parse`):
 | PEM: PKCS#1, SEC1, and their old encrypted form (`Proc-Type: 4,ENCRYPTED`) | yes | does not exist |
 | PuTTY, versions 2 and 3 | `Native` | `Native` |
 
+`UserKey.Export` writes them:
+
+| Form | Passphrase | Rounds | Needs |
+| --- | --- | --- | --- |
+| OpenSSH | bcrypt, AES-256-CTR | always 16 | with a passphrase, `Native` |
+| PEM: PKCS#8 | PBKDF2 with SHA-256, AES-256-CBC | 600,000, or as given | |
+| PEM: PKCS#1, SEC1 (not Ed25519) | MD5, AES-256-CBC | 1 | |
+| PuTTY, version 2 | SHA-1, AES-256-CBC | 1 | |
+| PuTTY, version 3 (only with a passphrase) | Argon2, AES-256-CBC | Picky's default | `Native` |
+
+`UserKey.GenerateRsa` takes the size of a new RSA key.
+
 Other ciphers than `aes256-ctr` and `aes256-cbc` in OpenSSH files, which `ssh-keygen` only uses when asked to, are refused by
 name.
 
@@ -218,8 +230,8 @@ ironssh proxy user@host --listen 0.0.0.0:2222 --record sessions --read-only
 
 ## Differences from Rust
 
-- Private keys are also read from PKCS#8, PKCS#1 and SEC1 files, encrypted or not, and can be written in OpenSSH's
-  format.
+- Private key files: version 3 of PuTTY's with a passphrase, and PEM files encrypted with 3DES, are only read here. The rounds
+  of bcrypt in OpenSSH files that are written can only be set in Rust.
 - `diffie-hellman-group14-sha256`, `-group16-sha512` and `-group18-sha512` are off by default (see [Algorithms](#algorithms)).
 - The rest of `WithLegacy()` has no counterpart: Rust has no CBC, no SHA-1 and no Diffie-Hellman group exchange.
 - `sntrup761x25519-sha512` and `chacha20-poly1305@openssh.com` are left out: neither .NET nor the libraries above have them.

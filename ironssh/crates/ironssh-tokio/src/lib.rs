@@ -23,8 +23,8 @@ pub use config_file::{expand_home, load_ssh_config, local_user};
 pub use error::{TokioError, TokioResult};
 pub use ironssh_connector::{
     AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, CurrentUser, HostConfig, HostKey, HostKeyPolicy,
-    KerberosSettings, KnownHostStatus, KnownHosts, MatchContext, NegotiatedAlgorithms, Prompt, SshConfig,
-    SshConfigWarning, SspiBackend, UserCertificateOptions, UserKey, Zeroizing, host_name,
+    KerberosSettings, KeyFileFormat, KnownHostStatus, KnownHosts, MatchContext, NegotiatedAlgorithms, Prompt,
+    SshConfig, SshConfigWarning, SspiBackend, UserCertificateOptions, UserKey, UserKeyKind, Zeroizing, host_name,
 };
 pub use login::{ConnectOptions, HostKeyQuestion, PromptQuestion};
 use std::net::SocketAddr;

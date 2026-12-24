@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use base64::Engine as _;
-use ironssh_crypto::{HostKey, UserKey};
+use ironssh_crypto::{HostKey, KeyFileFormat, UserKey, UserKeyKind};
 
 const KEY_TYPES: [(&str, &str); 6] = [
     ("ed25519", ""),
@@ -377,4 +377,69 @@ fn putty_files() {
         }
     }
     assert!(count > 0);
+}
+
+/// `ssh-keygen`, and `openssl` for the forms it knows, read the files that we write, and find the same public key.
+#[test]
+fn written_files() {
+    let Some(keygen) = Keygen::new("written") else {
+        return;
+    };
+    let openssl = std::env::var("IRONSSH_TEST_OPENSSL")
+        .ok()
+        .filter(|path| !path.is_empty());
+    let save = |name: &str, text: &str| {
+        let path = keygen.dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    };
+    let output = |program: &str, args: &[&str]| {
+        let output = Command::new(program)
+            .args(args)
+            .current_dir(&keygen.dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for kind in [
+        UserKeyKind::Ed25519,
+        UserKeyKind::EcdsaNistP256,
+        UserKeyKind::EcdsaNistP384,
+        UserKeyKind::EcdsaNistP521,
+        UserKeyKind::Rsa { bits: 2048 },
+        UserKeyKind::Rsa { bits: 4096 },
+    ] {
+        let key = UserKey::generate(kind).unwrap().with_comment("user@host");
+        for format in [KeyFileFormat::OpenSsh, KeyFileFormat::Pkcs8, KeyFileFormat::Pem] {
+            if (kind, format) == (UserKeyKind::Ed25519, KeyFileFormat::Pem) {
+                continue;
+            }
+            for (passphrase, rounds) in [("", None), ("a secret", None), ("a secret", Some(40))] {
+                let name =
+                    format!("{kind:?}-{format:?}-{}", rounds.unwrap_or_default()).replace([' ', ':', '{', '}'], "");
+                save(&name, &key.to_file(format, Some(passphrase), rounds).unwrap());
+                // OpenSSH's portable builds only read Ed25519 in PKCS#8 with OpenSSL's help.
+                if (kind, format) != (UserKeyKind::Ed25519, KeyFileFormat::Pkcs8) {
+                    let public = output(&keygen.program, &["-y", "-P", passphrase, "-f", &name]);
+                    assert_eq!(blob(&public), key.public_key_blob(), "{name}");
+                }
+                if let (Some(openssl), true) = (&openssl, format != KeyFileFormat::OpenSsh) {
+                    let pass = format!("pass:{passphrase}");
+                    output(
+                        openssl,
+                        &["pkey", "-in", &name, "-passin", &pass, "-check", "-out", "plain"],
+                    );
+                    let read = UserKey::parse(&keygen.read("plain"), None).unwrap();
+                    assert_eq!(read.public_key_blob(), key.public_key_blob(), "{name}");
+                }
+            }
+        }
+    }
 }

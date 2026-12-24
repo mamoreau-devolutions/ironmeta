@@ -140,6 +140,10 @@ impl UserKey {
         Self::from_picky(key)
     }
 
+    pub(crate) fn picky_key(&self) -> &SshPrivateKey {
+        &self.key
+    }
+
     /// Wraps a key picky already holds (generated or parsed elsewhere).
     pub fn from_picky(key: SshPrivateKey) -> CryptoResult<Self> {
         let mut public_key = Vec::new();

@@ -97,6 +97,12 @@ public sealed class UserKey : IDisposable
     public static UserKey Generate(KeyType? type = null, string comment = "") =>
         new((type ?? KeyType.EcdsaNistP256).Generate(), comment);
 
+    /// <summary>Generates an RSA key of 2048 to 16384 bits. More than 4096 take long.</summary>
+    public static UserKey GenerateRsa(int bits, string comment = "") =>
+        bits is >= 2048 and <= RsaKeyType.MaxBits && bits % 64 == 0
+        ? new(((RsaKeyType)KeyType.Rsa).Generate(bits), comment)
+        : throw SshCryptoException.Unsupported($"a new RSA key of {bits} bits");
+
     /// <summary>
     /// Reads a private key file: OpenSSH's format, or PKCS#8, PKCS#1 and SEC1 in PEM, encrypted or not, and what
     /// <see cref="SshAlgorithms.PrivateKeyConverter"/> adds. Throws
@@ -308,6 +314,59 @@ public sealed class UserKey : IDisposable
         secret.Clear();
         file.Clear();
         return text;
+    }
+
+    /// <summary>
+    /// The private key as a file, a secret to protect. A certificate is not part of it, and only OpenSSH's and PuTTY's formats
+    /// hold the comment.
+    /// </summary>
+    /// <param name="format">The form of the file.</param>
+    /// <param name="passphrase">Encrypts the file. Null or empty: it is not encrypted.</param>
+    /// <param name="rounds">
+    /// How often the passphrase goes through the derivation, for <see cref="KeyFileFormat.OpenSsh"/> and
+    /// <see cref="KeyFileFormat.Pkcs8"/>; null for the default.
+    /// </param>
+    /// <param name="algorithms">Their <see cref="SshAlgorithms.PrivateKeyEncrypter"/> does what .NET cannot.</param>
+    /// <exception cref="SshCryptoException">The key, the encryption or the rounds are not possible in this format.</exception>
+    public string Export(KeyFileFormat format, string? passphrase = null, int? rounds = null, SshAlgorithms? algorithms = null)
+    {
+        passphrase = string.IsNullOrEmpty(passphrase) ? null : passphrase;
+        if (rounds is < 1 or > EncryptedPem.MaxIterations)
+        {
+            throw SshCryptoException.Unsupported($"a passphrase with {rounds} rounds");
+        }
+
+        if (format is KeyFileFormat.OpenSsh or KeyFileFormat.Putty3)
+        {
+            if (passphrase is null)
+            {
+                return format is KeyFileFormat.OpenSsh
+                    ? ExportOpenSsh()
+                    : throw SshCryptoException.Unsupported("this format without a passphrase: use version 2");
+            }
+
+            var encrypt = (algorithms ?? SshAlgorithms.Default).PrivateKeyEncrypter
+                ?? throw SshCryptoException.Unsupported("writing a key with a passphrase in this format");
+            return encrypt(ExportOpenSsh(), format, passphrase, rounds);
+        }
+
+        var fields = new WireWriter(4096);
+        try
+        {
+            _key.WritePrivateKey(fields);
+            return format switch
+            {
+                KeyFileFormat.Pkcs8 => PrivateKeyFileWriter.WritePkcs8(KeyType.Name, fields.WrittenSpan, passphrase, rounds),
+                KeyFileFormat.Pem => PrivateKeyFileWriter.WritePem(KeyType.Name, fields.WrittenSpan, passphrase),
+                KeyFileFormat.Putty => PrivateKeyFileWriter.WritePutty(
+                    KeyType.Name, fields.WrittenSpan, PublicKeyBlob, Comment, passphrase),
+                _ => throw new ArgumentOutOfRangeException(nameof(format)),
+            };
+        }
+        finally
+        {
+            fields.Clear();
+        }
     }
 
     public override string ToString() => $"{KeyType} {Fingerprint}";

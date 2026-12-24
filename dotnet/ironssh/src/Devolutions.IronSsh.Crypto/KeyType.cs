@@ -316,7 +316,9 @@ internal sealed class RsaKeyType(IReadOnlyList<string> signatureAlgorithms) : Ke
         }
     }
 
-    public override SigningKey Generate() => new Signer(this, RSA.Create(3072));
+    public override SigningKey Generate() => Generate(3072);
+
+    public SigningKey Generate(int bits) => new Signer(this, RSA.Create(bits));
 
     public SigningKey Wrap(RSA key) => new Signer(this, key);
 

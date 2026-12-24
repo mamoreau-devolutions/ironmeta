@@ -4,7 +4,7 @@ using Devolutions.Picky;
 
 namespace Devolutions.IronSsh.Native;
 
-/// <summary>Reads private key files with <c>Devolutions.Picky</c>.</summary>
+/// <summary>Reads and encrypts private key files with <c>Devolutions.Picky</c>.</summary>
 internal static class PickyKeys
 {
     public static ConvertedPrivateKey Convert(string text, string? passphrase)
@@ -32,6 +32,38 @@ internal static class PickyKeys
         catch (PickyException e)
         {
             throw Unreadable(e);
+        }
+    }
+
+    public static string Encrypt(string openSshText, KeyFileFormat format, string passphrase, int? rounds)
+    {
+        // Picky does not let the caller choose.
+        const int BcryptRounds = 16;
+        if (rounds is not (null or BcryptRounds) || format is not (KeyFileFormat.OpenSsh or KeyFileFormat.Putty3))
+        {
+            throw new SshCryptoException(SshCryptoError.Unsupported, format is KeyFileFormat.OpenSsh
+                ? $"unsupported: {rounds} rounds of bcrypt, they are always {BcryptRounds}"
+                : "unsupported: a number of rounds in this format");
+        }
+
+        try
+        {
+            using var pem = Pem.Parse(openSshText);
+            using var plain = SshPrivateKey.FromPem(pem, "");
+            using var putty = PuttyPpk.FromOpenssh(plain);
+            if (format is KeyFileFormat.OpenSsh)
+            {
+                using var openSsh = putty.ToOpenssh(passphrase);
+                return openSsh.ToRepr();
+            }
+
+            using var version3 = putty.ToVersion(PuttyPpkVersion.V3);
+            using var encrypted = version3.Encrypt(passphrase, PuttyPpkEncryptionConfig.Default());
+            return encrypted.ToRepr();
+        }
+        catch (PickyException e)
+        {
+            throw new SshCryptoException(SshCryptoError.InvalidUserKey, "the private key cannot be encrypted", e);
         }
     }
 

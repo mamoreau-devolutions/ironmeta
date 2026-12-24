@@ -80,6 +80,11 @@ public sealed record SshAlgorithms
     /// </summary>
     public PrivateKeyConverter? PrivateKeyConverter { get; init; }
 
+    /// <summary>
+    /// Encrypts the private key files that .NET cannot, OpenSSH's and version 3 of PuTTY's: null to refuse them.
+    /// </summary>
+    public PrivateKeyEncrypter? PrivateKeyEncrypter { get; init; }
+
     /// <summary>The signature algorithms of <see cref="KeyTypes"/>.</summary>
     public NameList SignatureAlgorithms => NameList.Create(KeyTypes.SelectMany(type => type.SignatureAlgorithms));
 
@@ -121,6 +126,13 @@ public sealed record SshAlgorithms
 /// cannot be read, or when the passphrase is missing or wrong.
 /// </summary>
 public delegate ConvertedPrivateKey PrivateKeyConverter(string text, string? passphrase);
+
+/// <summary>
+/// Encrypts a private key, given in OpenSSH's format without a passphrase, for <see cref="KeyFileFormat.OpenSsh"/> or
+/// <see cref="KeyFileFormat.Putty3"/>. Null rounds are the default; throws <see cref="SshCryptoException"/> when it cannot use
+/// others.
+/// </summary>
+public delegate string PrivateKeyEncrypter(string openSshText, KeyFileFormat format, string passphrase, int? rounds);
 
 /// <summary>A private key in OpenSSH's format without a passphrase, and its comment.</summary>
 public readonly record struct ConvertedPrivateKey(string OpenSshText, string Comment)

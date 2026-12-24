@@ -23,6 +23,7 @@ public static class NativeAlgorithms
             KeyTypes = [Ed25519, .. SshAlgorithms.Default.KeyTypes],
 #if NET10_0_OR_GREATER
             PrivateKeyConverter = PickyKeys.Convert,
+            PrivateKeyEncrypter = PickyKeys.Encrypt,
 #endif
         }
         : SshAlgorithms.Default;

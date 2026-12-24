@@ -1,8 +1,10 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronSsh.Crypto;
 using Devolutions.IronSsh.Native;
 using Devolutions.IronSsh.Pdu;
+using Devolutions.IronSsh.Tests.Client;
 using Devolutions.Picky;
 using Xunit;
 using static Devolutions.IronSsh.Tests.Crypto.KeyTests;
@@ -259,6 +261,100 @@ public class NativeTests
             Fails(SshCryptoError.Unsupported, () => UserKey.Parse(text, passphrase));
         }
     }
+
+    /// <summary>Every type of key in every format, with and without a passphrase, and what cannot be written.</summary>
+    [Fact]
+    public void WrittenFiles()
+    {
+        foreach (var key in GenerateKeys())
+        {
+            using (key)
+            {
+                foreach (var format in Enum.GetValues<KeyFileFormat>())
+                {
+                    foreach (var passphrase in new[] { "", "pass phrase é" })
+                    {
+                        if ((format, key.KeyType.Name) == (KeyFileFormat.Pem, "ssh-ed25519")
+                            || (format, passphrase) == (KeyFileFormat.Putty3, ""))
+                        {
+                            Fails(SshCryptoError.Unsupported, () => key.Export(format, passphrase, null, Algorithms));
+                            continue;
+                        }
+
+                        int? rounds = format is KeyFileFormat.Pkcs8 ? 200 : null;
+                        var text = key.Export(format, passphrase, rounds, Algorithms);
+                        using var read = UserKey.Parse(text, passphrase.Length == 0 ? null : passphrase, Algorithms);
+                        Assert.Equal(key.PublicKeyBlob, read.PublicKeyBlob);
+                        Assert.Equal(format is KeyFileFormat.Pkcs8 or KeyFileFormat.Pem ? "" : key.Comment, read.Comment);
+                        if (passphrase.Length > 0)
+                        {
+                            Fails(SshCryptoError.InvalidUserKey, () => UserKey.Parse(text, null, Algorithms));
+                            Fails(SshCryptoError.InvalidUserKey, () => UserKey.Parse(text, "wrong", Algorithms));
+                        }
+                    }
+                }
+
+                Fails(SshCryptoError.Unsupported, () => key.Export(KeyFileFormat.OpenSsh, "secret"));
+                Fails(SshCryptoError.Unsupported, () => key.Export(KeyFileFormat.OpenSsh, "secret", 24, Algorithms));
+                Fails(SshCryptoError.Unsupported, () => key.Export(KeyFileFormat.Pkcs8, "secret", 0));
+            }
+        }
+
+        Fails(SshCryptoError.Unsupported, () => UserKey.GenerateRsa(1024));
+    }
+
+    /// <summary>What <c>ssh-keygen</c> and <c>openssl</c> find in the files that we write.</summary>
+    [SkippableFact]
+    public async Task WrittenFilesWithOpenSsh()
+    {
+        Skip.If(OperatingSystem.IsWindows(), "ssh-keygen wants access rights that only its own files get here");
+        using var keygen = new Keygen();
+        var openssl = Environment.GetEnvironmentVariable("IRONSSH_TEST_OPENSSL");
+        foreach (var key in GenerateKeys().Append(UserKey.GenerateRsa(4096)))
+        {
+            using (key)
+            {
+                foreach (var format in new[] { KeyFileFormat.OpenSsh, KeyFileFormat.Pkcs8, KeyFileFormat.Pem })
+                {
+                    var isEd25519 = key.KeyType.Name == "ssh-ed25519";
+                    if (isEd25519 && format is KeyFileFormat.Pem)
+                    {
+                        continue;
+                    }
+
+                    foreach (var passphrase in new[] { "", "pass phrase" })
+                    {
+                        var name = $"{key.KeyType}-{key.PublicKeyBlob.Length}-{format}-{passphrase.Length}";
+                        OpenSshServer.Save(keygen.GetPath(name), key.Export(format, passphrase, null, Algorithms));
+
+                        // ssh-keygen only reads Ed25519 keys in PKCS#8 when it was built for that.
+                        if (!isEd25519 || format is KeyFileFormat.OpenSsh)
+                        {
+                            Assert.Equal(
+                                key.PublicKeyBlob,
+                                Convert.FromBase64String(keygen.Run("-y", "-P", passphrase, "-f", name).Split(' ')[1].Trim()));
+                        }
+
+                        if (!string.IsNullOrEmpty(openssl) && format is not KeyFileFormat.OpenSsh)
+                        {
+                            using var process = Process.Start(
+                                openssl,
+                                ["pkey", "-check", "-in", keygen.GetPath(name), "-passin", $"pass:{passphrase}", "-out", keygen.GetPath("plain")]);
+                            await process.WaitForExitAsync();
+                            Assert.Equal(0, process.ExitCode);
+                            using var read = UserKey.Parse(keygen.Read("plain"), null, Algorithms);
+                            Assert.Equal(key.PublicKeyBlob, read.PublicKeyBlob);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static IEnumerable<UserKey> GenerateKeys() =>
+        Algorithms.KeyTypes.Select(type => type.Name == "ssh-rsa"
+            ? UserKey.GenerateRsa(2048, "a comment: with a colon")
+            : UserKey.Generate(type, "a comment: with a colon"));
 
     /// <summary>
     /// Damaged files go to native code, where a panic would end the process: this checks that none gets that far.

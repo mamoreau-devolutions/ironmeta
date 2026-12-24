@@ -16,7 +16,7 @@ internal static class EncryptedPem
     private const string Dashes = "-----";
 
     /// <summary>More than any tool uses: a damaged number would take hours.</summary>
-    private const int MaxIterations = 10_000_000;
+    public const int MaxIterations = 10_000_000;
 
     /// <summary>
     /// Finds a file of this form. The label is that of the key; <paramref name="cipher"/> and <paramref name="iv"/> come from
@@ -86,6 +86,19 @@ internal static class EncryptedPem
                 CryptographicOperations.ZeroMemory(key);
             }
         }
+    }
+
+    /// <summary>Encrypts the DER of a key with AES-256-CBC, the best that this form has.</summary>
+    public static byte[] Encrypt(byte[] der, string passphrase, out byte[] iv)
+    {
+        iv = RandomNumberGenerator.GetBytes(16);
+        var secret = Encoding.UTF8.GetBytes(passphrase);
+        var key = DeriveKey(secret, iv.AsSpan(0, 8), 32);
+        using var aes = Aes.Create();
+        aes.Key = key;
+        CryptographicOperations.ZeroMemory(secret);
+        CryptographicOperations.ZeroMemory(key);
+        return aes.EncryptCbc(der, iv);
     }
 
     /// <summary>

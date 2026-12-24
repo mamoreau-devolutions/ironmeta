@@ -2,16 +2,17 @@
 //! encryption of PEM, and PuTTY's PPK. picky reads the keys inside. What comes from the file is checked first.
 
 use aes::cipher::consts::U16;
-use aes::cipher::{BlockCipherDecrypt, BlockSizeUser};
+use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt as _, BlockSizeUser};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use hmac::digest::KeyInit;
 use hmac::{Hmac, Mac};
 use ironssh_core::{Mpint, ReadCursor, WriteBuf};
 use picky::hash::HashAlgorithm;
-use picky::key::PrivateKey;
+use picky::key::{EcCurve, PrivateKey};
 use picky::ssh::SshPrivateKey;
-use zeroize::Zeroizing;
+use picky::ssh::private_key::{Kdf, KdfOption};
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::host_key::{MIN_RSA_BITS, SSH_ED25519, SSH_RSA};
 use crate::user_key::{ECDSA_SHA2_NISTP256, ECDSA_SHA2_NISTP384, ECDSA_SHA2_NISTP521, UserKey};
@@ -28,6 +29,8 @@ const SEQUENCE: u8 = 0x30;
 const INTEGER: u8 = 0x02;
 const OCTET_STRING: u8 = 0x04;
 const OBJECT_IDENTIFIER: u8 = 0x06;
+const BIT_STRING: u8 = 0x03;
+const NULL: u8 = 0x05;
 
 const RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
 const EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
@@ -36,6 +39,8 @@ const PBES2: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0d];
 const PBKDF2: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0c];
 /// `hmacWithSHA1`; the others differ in the last byte.
 const HMAC_SHA1: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02, 0x07];
+const HMAC_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02, 0x09];
+const PUTTY_MAC_KEY: &[u8] = b"putty-private-key-file-mac-key";
 /// The object identifiers of AES without the last byte.
 const AES: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01];
 
@@ -396,6 +401,12 @@ fn decrypt_pem(encryption: &str, data: &[u8], passphrase: &str) -> CryptoResult<
     };
     let iv = decode_hex(iv.trim())?;
     let salt = iv.get(..8).ok_or_else(damaged)?;
+    let key = derive_pem_key(passphrase, salt, key_len);
+    unpad(decrypt_aes_cbc(&key, &iv, data)?)
+}
+
+/// OpenSSL's `EVP_BytesToKey` with one round of MD5.
+fn derive_pem_key(passphrase: &str, salt: &[u8], key_len: usize) -> Secret {
     let mut key = Zeroizing::new(Vec::new());
     let mut digest = Zeroizing::new(Vec::new());
     while key.len() < key_len {
@@ -404,7 +415,8 @@ fn decrypt_pem(encryption: &str, data: &[u8], passphrase: &str) -> CryptoResult<
         digest = Zeroizing::new(HashAlgorithm::MD5.digest(&digest));
         key.extend_from_slice(&digest);
     }
-    unpad(decrypt_aes_cbc(&key[..key_len], &iv, data)?)
+    key.truncate(key_len);
+    key
 }
 
 fn decode_hex(text: &str) -> CryptoResult<Vec<u8>> {
@@ -559,27 +571,14 @@ fn parse_putty(text: &str, passphrase: Option<&str>) -> CryptoResult<UserKey> {
     let mac = decode_hex(mac.trim())?;
 
     let passphrase = if is_encrypted { needed(passphrase)? } else { "" };
-    let sha1 = |prefix: &[u8]| {
-        let mut data = Zeroizing::new(prefix.to_vec());
-        data.extend_from_slice(passphrase.as_bytes());
-        Zeroizing::new(HashAlgorithm::SHA1.digest(&data))
-    };
     if is_encrypted {
-        let mut key = sha1(&[0, 0, 0, 0]);
-        key.extend_from_slice(&sha1(&[0, 0, 0, 1]));
-        private_key = decrypt_aes_cbc(&key[..32], &[0; AES_BLOCK], &private_key)?;
+        private_key = decrypt_aes_cbc(&putty_key(passphrase), &[0; AES_BLOCK], &private_key)?;
     }
 
     // It covers everything, so a wrong passphrase ends here.
-    let mut covered = WriteBuf::new();
-    covered.write_utf8(key_type)?;
-    covered.write_utf8(encryption)?;
-    covered.write_utf8(comment)?;
-    covered.write_string(&public_key)?;
-    covered.write_string(&private_key)?;
-    let covered = Zeroizing::new(covered.into_inner());
+    let covered = putty_mac_data(key_type, encryption, comment, &public_key, &private_key)?;
     let is_genuine = if version == 2 {
-        verify_mac::<Hmac<sha1::Sha1>>(&sha1(b"putty-private-key-file-mac-key"), &covered, &mac)
+        verify_mac::<Hmac<sha1::Sha1>>(&putty_hash(PUTTY_MAC_KEY, passphrase), &covered, &mac)
     } else {
         verify_mac::<Hmac<sha2::Sha256>>(&[], &covered, &mac)
     };
@@ -663,6 +662,404 @@ fn from_openssh_fields(public_key: &[u8], key_type: &str, numbers: &[&[u8]]) -> 
     UserKey::from_openssh(&text, None)
 }
 
+// ---- Writing ----
+
+/// A kind of private key to generate ([`UserKey::generate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserKeyKind {
+    Ed25519,
+    EcdsaNistP256,
+    EcdsaNistP384,
+    EcdsaNistP521,
+    Rsa {
+        /// 2048 to 16384. More than 4096 take long.
+        bits: usize,
+    },
+}
+
+/// A form of private key file ([`UserKey::to_file`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyFileFormat {
+    /// OpenSSH's own, the only one with a comment besides [`Self::Putty`]. A passphrase goes through bcrypt, 24 rounds by
+    /// default, and AES-256-CTR.
+    OpenSsh,
+    /// PKCS#8. A passphrase goes through PBKDF2 with HMAC-SHA-256, 600,000 rounds by default, and AES-256-CBC (PBES2).
+    Pkcs8,
+    /// PKCS#1 for RSA and SEC1 for ECDSA, not for Ed25519. The encryption is the old one of PEM (AES-256-CBC, one round of
+    /// MD5): a passphrase that can be guessed does not protect the file.
+    Pem,
+    /// PuTTY's PPK, version 2, which every PuTTY reads. The passphrase goes through one round of SHA-1, with the same
+    /// weakness.
+    Putty,
+}
+
+fn random<const N: usize>() -> CryptoResult<[u8; N]> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).map_err(|e| CryptoError::Random { reason: e.to_string() })?;
+    Ok(bytes)
+}
+
+impl UserKey {
+    /// A new random key.
+    pub fn generate(kind: UserKeyKind) -> CryptoResult<Self> {
+        let key = match kind {
+            UserKeyKind::Ed25519 => return Self::generate_ed25519(),
+            UserKeyKind::EcdsaNistP256 => PrivateKey::generate_ec(EcCurve::NistP256),
+            UserKeyKind::EcdsaNistP384 => PrivateKey::generate_ec(EcCurve::NistP384),
+            UserKeyKind::EcdsaNistP521 => PrivateKey::generate_ec(EcCurve::NistP521),
+            UserKeyKind::Rsa { bits } if (2048..=MAX_RSA_BITS).contains(&bits) && bits.is_multiple_of(8) => {
+                PrivateKey::generate_rsa(bits)
+            }
+            UserKeyKind::Rsa { bits } => return Err(CryptoError::unsupported(format!("a new {bits}-bit RSA key"))),
+        };
+        from_picky(key.map_err(|e| invalid(e.to_string()))?)
+    }
+
+    /// The private key as a file, encrypted when there is a `passphrase`, which an empty one is not. `rounds` is how often the
+    /// passphrase goes through the derivation, for [`KeyFileFormat::OpenSsh`] and [`KeyFileFormat::Pkcs8`]; `None` for the
+    /// default. A certificate is not part of it.
+    pub fn to_file(
+        &self,
+        format: KeyFileFormat,
+        passphrase: Option<&str>,
+        rounds: Option<u32>,
+    ) -> CryptoResult<Zeroizing<String>> {
+        let passphrase = passphrase.filter(|passphrase| !passphrase.is_empty());
+        match format {
+            KeyFileFormat::OpenSsh => self.to_openssh(passphrase, rounds.unwrap_or(24)),
+            KeyFileFormat::Pkcs8 => {
+                let key = self.to_pkcs8()?;
+                match passphrase {
+                    Some(passphrase) => {
+                        let file = encrypt_pkcs8(&key, passphrase, rounds.unwrap_or(600_000))?;
+                        Ok(to_pem("ENCRYPTED PRIVATE KEY", "", &file))
+                    }
+                    None => Ok(to_pem("PRIVATE KEY", "", &key)),
+                }
+            }
+            KeyFileFormat::Pem => {
+                let (label, key) = match self.key_type() {
+                    SSH_RSA => ("RSA PRIVATE KEY", self.to_pkcs1()?),
+                    SSH_ED25519 => return Err(CryptoError::unsupported("an Ed25519 key in this format")),
+                    _ => ("EC PRIVATE KEY", self.to_sec1(true)?),
+                };
+                let Some(passphrase) = passphrase else {
+                    return Ok(to_pem(label, "", &key));
+                };
+                let iv = random::<AES_BLOCK>()?;
+                let derived = derive_pem_key(passphrase, &iv[..8], 32);
+                let file = encrypt_aes256_cbc(&derived, iv, pad(key))?;
+                let headers = format!(
+                    "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,{}\n\n",
+                    encode_hex(&iv, true)
+                );
+                Ok(to_pem(label, &headers, &file))
+            }
+            KeyFileFormat::Putty => self.to_putty(passphrase),
+        }
+    }
+
+    fn private_key(&self) -> CryptoResult<&PrivateKey> {
+        self.picky_key()
+            .inner_key()
+            .ok_or_else(|| CryptoError::unsupported("a key without its private half"))
+    }
+
+    fn to_openssh(&self, passphrase: Option<&str>, rounds: u32) -> CryptoResult<Zeroizing<String>> {
+        let mut key = self.picky_key().clone();
+        key.check = u32::from_be_bytes(random()?);
+        key.passphrase = passphrase.map(str::to_owned);
+        (key.cipher_name, key.kdf) = if passphrase.is_some() {
+            if !(1..=10_000).contains(&rounds) {
+                return Err(CryptoError::unsupported(format!("{rounds} rounds of bcrypt")));
+            }
+            let option = KdfOption {
+                salt: random::<16>()?.to_vec(),
+                rounds,
+            };
+            (
+                "aes256-ctr".to_owned(),
+                Kdf {
+                    name: "bcrypt".to_owned(),
+                    option,
+                },
+            )
+        } else {
+            ("none".to_owned(), Kdf::default())
+        };
+        let text = key.to_string().map(Zeroizing::new);
+        key.passphrase.zeroize();
+        text.map_err(|e| invalid(e.to_string()))
+    }
+
+    fn to_pkcs1(&self) -> CryptoResult<Secret> {
+        self.private_key()?
+            .to_pkcs1()
+            .map(Zeroizing::new)
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    /// The private number of a key on a curve, or the seed of an Ed25519 key.
+    fn private_number(&self) -> CryptoResult<Secret> {
+        let file = self
+            .private_key()?
+            .to_pkcs8()
+            .map(Zeroizing::new)
+            .map_err(|e| invalid(e.to_string()))?;
+        let mut info = der(&mut file.as_slice(), SEQUENCE)?;
+        der_u32(&mut info)?;
+        der(&mut info, SEQUENCE)?;
+        let mut key = der(&mut info, OCTET_STRING)?;
+        if self.key_type() != SSH_ED25519 {
+            key = der(&mut key, SEQUENCE)?;
+            der_u32(&mut key)?;
+        }
+        Ok(Zeroizing::new(der(&mut key, OCTET_STRING)?.to_vec()))
+    }
+
+    fn to_sec1(&self, with_curve: bool) -> CryptoResult<Secret> {
+        let &(curve, _, len) = self.curve()?;
+        let number = self.private_number()?;
+        let mut fields = Zeroizing::new(vec![INTEGER, 1, 1]);
+        let mut padded = Zeroizing::new(vec![0; len.saturating_sub(number.len())]);
+        padded.extend_from_slice(&number);
+        write_der(&mut fields, OCTET_STRING, &padded);
+        if with_curve {
+            let mut identifier = Zeroizing::new(Vec::new());
+            write_der(&mut identifier, OBJECT_IDENTIFIER, curve);
+            write_der(&mut fields, 0xa0, &identifier);
+        }
+        // The point, after the type and the name of the curve.
+        let mut public = ReadCursor::new(self.public_key_blob());
+        public.read_string()?;
+        public.read_string()?;
+        let mut bits = Zeroizing::new(vec![0]);
+        bits.extend_from_slice(public.read_string()?);
+        let mut point = Zeroizing::new(Vec::new());
+        write_der(&mut point, BIT_STRING, &bits);
+        write_der(&mut fields, 0xa1, &point);
+        Ok(sequence(&fields))
+    }
+
+    fn curve(&self) -> CryptoResult<&'static (&'static [u8], &'static str, usize)> {
+        CURVES
+            .iter()
+            .find(|(_, name, _)| *name == self.key_type())
+            .ok_or_else(damaged)
+    }
+
+    fn to_pkcs8(&self) -> CryptoResult<Secret> {
+        let mut algorithm = Zeroizing::new(Vec::new());
+        let key = match self.key_type() {
+            SSH_RSA => {
+                write_der(&mut algorithm, OBJECT_IDENTIFIER, RSA_ENCRYPTION);
+                write_der(&mut algorithm, NULL, &[]);
+                self.to_pkcs1()?
+            }
+            SSH_ED25519 => {
+                write_der(&mut algorithm, OBJECT_IDENTIFIER, ED25519);
+                let mut seed = Zeroizing::new(Vec::new());
+                write_der(&mut seed, OCTET_STRING, &self.private_number()?);
+                seed
+            }
+            _ => {
+                write_der(&mut algorithm, OBJECT_IDENTIFIER, EC_PUBLIC_KEY);
+                write_der(&mut algorithm, OBJECT_IDENTIFIER, self.curve()?.0);
+                self.to_sec1(false)?
+            }
+        };
+        let mut fields = Zeroizing::new(vec![INTEGER, 1, 0]);
+        write_der(&mut fields, SEQUENCE, &algorithm);
+        write_der(&mut fields, OCTET_STRING, &key);
+        Ok(sequence(&fields))
+    }
+
+    fn to_putty(&self, passphrase: Option<&str>) -> CryptoResult<Zeroizing<String>> {
+        let mut private = WriteBuf::new();
+        match self.key_type() {
+            SSH_RSA => {
+                let file = self.to_pkcs1()?;
+                let mut fields = der(&mut file.as_slice(), SEQUENCE)?;
+                let mut numbers = Vec::new();
+                while !fields.is_empty() {
+                    numbers.push(der(&mut fields, INTEGER)?);
+                }
+                // The version, n, e, d, p, q, two more exponents, and the inverse of q.
+                let [_, _, _, d, p, q, _, _, inverse] = numbers.as_slice() else {
+                    return Err(damaged());
+                };
+                for number in [d, p, q, inverse] {
+                    private.write_mpint(&Mpint::from_twos_complement_be(number))?;
+                }
+            }
+            SSH_ED25519 => private.write_string(&self.private_number()?)?,
+            _ => {
+                let mut number = Zeroizing::new(vec![0]);
+                number.extend_from_slice(&self.private_number()?);
+                private.write_mpint(&Mpint::from_twos_complement_be(&number))?;
+            }
+        }
+        let mut private = Zeroizing::new(private.into_inner());
+        let encryption = if passphrase.is_some() {
+            // Filled up with its own hash.
+            let filler = HashAlgorithm::SHA1.digest(&private);
+            let len = private.len().next_multiple_of(AES_BLOCK) - private.len();
+            private.extend_from_slice(&filler[..len]);
+            "aes256-cbc"
+        } else {
+            "none"
+        };
+        // It is one line of the file.
+        let comment = self.comment().replace(char::is_control, " ");
+        let covered = putty_mac_data(self.key_type(), encryption, &comment, self.public_key_blob(), &private)?;
+        let mac =
+            <Hmac<sha1::Sha1> as KeyInit>::new_from_slice(&putty_hash(PUTTY_MAC_KEY, passphrase.unwrap_or_default()))
+                .map_err(|_| damaged())?
+                .chain_update(covered.as_slice())
+                .finalize()
+                .into_bytes();
+        if let Some(passphrase) = passphrase {
+            private = encrypt_aes256_cbc(&putty_key(passphrase), [0; AES_BLOCK], private)?;
+        }
+        let public = in_lines(self.public_key_blob());
+        let private = in_lines(&private);
+        Ok(Zeroizing::new(format!(
+            "PuTTY-User-Key-File-2: {}\nEncryption: {encryption}\nComment: {comment}\nPublic-Lines: {}\n{}\
+             Private-Lines: {}\n{}Private-MAC: {}\n",
+            self.key_type(),
+            public.lines().count(),
+            public.as_str(),
+            private.lines().count(),
+            private.as_str(),
+            encode_hex(&mac, false),
+        )))
+    }
+}
+
+fn sequence(fields: &[u8]) -> Secret {
+    let mut file = Zeroizing::new(Vec::new());
+    write_der(&mut file, SEQUENCE, fields);
+    file
+}
+
+/// Base64 in lines of 64.
+fn in_lines(data: &[u8]) -> Zeroizing<String> {
+    let encoded = Zeroizing::new(BASE64.encode(data));
+    let mut lines = Zeroizing::new(String::with_capacity(encoded.len() + encoded.len() / 64 + 1));
+    for (index, digit) in encoded.chars().enumerate() {
+        if index > 0 && index.is_multiple_of(64) {
+            lines.push('\n');
+        }
+        lines.push(digit);
+    }
+    lines.push('\n');
+    lines
+}
+
+fn to_pem(label: &str, headers: &str, data: &[u8]) -> Zeroizing<String> {
+    let body = in_lines(data);
+    Zeroizing::new(format!(
+        "-----BEGIN {label}-----\n{headers}{}-----END {label}-----\n",
+        body.as_str()
+    ))
+}
+
+fn encode_hex(data: &[u8], uppercase: bool) -> String {
+    data.iter()
+        .map(|byte| {
+            if uppercase {
+                format!("{byte:02X}")
+            } else {
+                format!("{byte:02x}")
+            }
+        })
+        .collect()
+}
+
+fn pad(mut data: Secret) -> Secret {
+    let len = AES_BLOCK - data.len() % AES_BLOCK;
+    data.extend(core::iter::repeat_n(len.to_le_bytes()[0], len));
+    data
+}
+
+fn encrypt_aes256_cbc(key: &[u8], iv: [u8; AES_BLOCK], mut data: Secret) -> CryptoResult<Secret> {
+    let cipher = <aes::Aes256 as KeyInit>::new_from_slice(key).map_err(|_| damaged())?;
+    let mut previous = iv;
+    for block in data.as_chunks_mut::<AES_BLOCK>().0 {
+        block.iter_mut().zip(previous).for_each(|(byte, mask)| *byte ^= mask);
+        cipher.encrypt_block(block.into());
+        previous = *block;
+    }
+    Ok(data)
+}
+
+fn encrypt_pkcs8(key: &Secret, passphrase: &str, rounds: u32) -> CryptoResult<Secret> {
+    if !(1..=MAX_ITERATIONS).contains(&rounds) {
+        return Err(CryptoError::unsupported(format!("{rounds} rounds of PBKDF2")));
+    }
+    let (salt, iv) = (random::<16>()?, random::<AES_BLOCK>()?);
+    let mut derived = Zeroizing::new([0; 32]);
+    pbkdf2::<Hmac<sha2::Sha256>>(passphrase.as_bytes(), &salt, rounds, derived.as_mut_slice())?;
+    let data = encrypt_aes256_cbc(derived.as_slice(), iv, pad(key.clone()))?;
+
+    let new = || Zeroizing::new(Vec::new());
+    let (mut hash, mut derivation, mut kdf, mut cipher, mut parameters, mut scheme, mut info) =
+        (new(), new(), new(), new(), new(), new(), new());
+    write_der(&mut hash, OBJECT_IDENTIFIER, HMAC_SHA256);
+    write_der(&mut hash, NULL, &[]);
+    write_der(&mut derivation, OCTET_STRING, &salt);
+    // One more digit in front, so that it is positive.
+    let rounds = [&[0][..], &rounds.to_be_bytes()].concat();
+    let zeros = rounds
+        .windows(2)
+        .take_while(|pair| pair[0] == 0 && pair[1] < 0x80)
+        .count();
+    write_der(&mut derivation, INTEGER, &rounds[zeros..]);
+    write_der(&mut derivation, SEQUENCE, &hash);
+    write_der(&mut kdf, OBJECT_IDENTIFIER, PBKDF2);
+    write_der(&mut kdf, SEQUENCE, &derivation);
+    write_der(&mut cipher, OBJECT_IDENTIFIER, &[AES, &[42]].concat());
+    write_der(&mut cipher, OCTET_STRING, &iv);
+    write_der(&mut parameters, SEQUENCE, &kdf);
+    write_der(&mut parameters, SEQUENCE, &cipher);
+    write_der(&mut scheme, OBJECT_IDENTIFIER, PBES2);
+    write_der(&mut scheme, SEQUENCE, &parameters);
+    write_der(&mut info, SEQUENCE, &scheme);
+    write_der(&mut info, OCTET_STRING, &data);
+    Ok(sequence(&info))
+}
+
+/// SHA-1 of the prefix and the passphrase.
+fn putty_hash(prefix: &[u8], passphrase: &str) -> Secret {
+    let mut data = Zeroizing::new(prefix.to_vec());
+    data.extend_from_slice(passphrase.as_bytes());
+    Zeroizing::new(HashAlgorithm::SHA1.digest(&data))
+}
+
+/// The key of AES in version 2.
+fn putty_key(passphrase: &str) -> Secret {
+    let mut key = putty_hash(&[0, 0, 0, 0], passphrase);
+    key.extend_from_slice(&putty_hash(&[0, 0, 0, 1], passphrase));
+    key.truncate(32);
+    key
+}
+
+fn putty_mac_data(
+    key_type: &str,
+    encryption: &str,
+    comment: &str,
+    public_key: &[u8],
+    private_key: &[u8],
+) -> CryptoResult<Secret> {
+    let mut covered = WriteBuf::new();
+    covered.write_utf8(key_type)?;
+    covered.write_utf8(encryption)?;
+    covered.write_utf8(comment)?;
+    covered.write_string(public_key)?;
+    covered.write_string(private_key)?;
+    Ok(Zeroizing::new(covered.into_inner()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -676,7 +1073,7 @@ mod tests {
 
     /// The keys of each type, in each form of file that picky writes.
     fn files() -> Vec<(UserKey, &'static str, Vec<u8>)> {
-        use picky::key::{EcCurve, EdAlgorithm};
+        use picky::key::EdAlgorithm;
 
         let mut files = Vec::new();
         for key in [
@@ -772,5 +1169,44 @@ mod tests {
         let old = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: DES-EDE3-CBC,00\n\nAAAA\n-----END RSA PRIVATE KEY-----\n";
         let error = UserKey::parse(old, Some("x")).unwrap_err().to_string();
         assert!(error.contains("DES-EDE3-CBC"), "{error}");
+    }
+
+    #[test]
+    fn written_files_are_read_back() {
+        for kind in [
+            UserKeyKind::Ed25519,
+            UserKeyKind::EcdsaNistP256,
+            UserKeyKind::EcdsaNistP384,
+            UserKeyKind::EcdsaNistP521,
+            UserKeyKind::Rsa { bits: 2048 },
+        ] {
+            let key = UserKey::generate(kind).unwrap().with_comment("a comment: with a colon");
+            for (format, rounds) in [
+                (KeyFileFormat::OpenSsh, Some(1)),
+                (KeyFileFormat::Pkcs8, Some(130)),
+                (KeyFileFormat::Pem, None),
+                (KeyFileFormat::Putty, None),
+            ] {
+                if (kind, format) == (UserKeyKind::Ed25519, KeyFileFormat::Pem) {
+                    assert!(key.to_file(format, None, None).is_err());
+                    continue;
+                }
+                for passphrase in [None, Some("a secret")] {
+                    let text = key.to_file(format, passphrase, rounds).unwrap();
+                    let read = UserKey::parse(&text, passphrase).unwrap_or_else(|e| panic!("{kind:?} {format:?}: {e}"));
+                    assert_eq!(read.public_key_blob(), key.public_key_blob());
+                    if matches!(format, KeyFileFormat::OpenSsh | KeyFileFormat::Putty) {
+                        assert_eq!(read.comment(), key.comment());
+                    }
+                    if passphrase.is_some() {
+                        for wrong in [None, Some("wrong")] {
+                            let error = UserKey::parse(&text, wrong).unwrap_err().to_string();
+                            assert!(error.contains("passphrase"), "{error}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(UserKey::generate(UserKeyKind::Rsa { bits: 1024 }).is_err());
     }
 }
