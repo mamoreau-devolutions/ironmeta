@@ -8,16 +8,16 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use crate::{TokioError, TokioResult};
 
-const SSH_AGENT_FAILURE: u8 = 5;
-const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11;
-const SSH_AGENT_IDENTITIES_ANSWER: u8 = 12;
-const SSH_AGENTC_SIGN_REQUEST: u8 = 13;
-const SSH_AGENT_SIGN_RESPONSE: u8 = 14;
-const SSH_AGENT_RSA_SHA2_256: u32 = 2;
-const SSH_AGENT_RSA_SHA2_512: u32 = 4;
+pub(crate) const SSH_AGENT_FAILURE: u8 = 5;
+pub(crate) const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11;
+pub(crate) const SSH_AGENT_IDENTITIES_ANSWER: u8 = 12;
+pub(crate) const SSH_AGENTC_SIGN_REQUEST: u8 = 13;
+pub(crate) const SSH_AGENT_SIGN_RESPONSE: u8 = 14;
+pub(crate) const SSH_AGENT_RSA_SHA2_256: u32 = 2;
+pub(crate) const SSH_AGENT_RSA_SHA2_512: u32 = 4;
 
 /// The largest agent message accepted: a list of many keys fits easily.
-const MAX_MESSAGE_LEN: usize = 256 * 1024;
+pub(crate) const MAX_MESSAGE_LEN: usize = 256 * 1024;
 
 /// The named pipe of the Windows OpenSSH agent service.
 #[cfg(windows)]
@@ -118,6 +118,13 @@ impl Agent {
             crate::pageant::PageantStream::Pipe(pipe) => Ok(Self::new(pipe)),
             crate::pageant::PageantStream::Window(stream) => Ok(Self::new(stream)),
         }
+    }
+
+    /// Keys that sign in this process, such as [`Pkcs11Keys`](crate::Pkcs11Keys). Needs the runtime of Tokio.
+    pub fn from_signer(signer: impl crate::Signer) -> Self {
+        let (stream, other) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(crate::signer::serve(other, std::sync::Arc::new(signer)));
+        Self::new(stream)
     }
 
     /// The connection itself, for relaying a forwarded agent channel.

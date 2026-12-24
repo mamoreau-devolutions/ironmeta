@@ -3,6 +3,8 @@
   <PropertyGroup>
     <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
     <IsPackable>true</IsPackable>
+    <!-- PKCS#11. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Description>An asynchronous SSH client over any stream: commands, shells, SFTP and forwarding.</Description>
   </PropertyGroup>
 

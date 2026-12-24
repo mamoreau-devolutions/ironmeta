@@ -23,19 +23,23 @@ ironssh-sftp = { workspace = true } # public
 tokio = { workspace = true, features = ["fs", "net", "io-util", "process", "rt", "sync", "macros", "time"] }
 # The login to an HTTP proxy.
 base64 = "0.23"
+# Hashes that a smart card signs.
+sha2 = "0.11"
 # KDC proxy (MS-KKDCP) over HTTPS: rustls with the aws-lc-rs provider (never ring), the system's roots plus an
 # optional CA. Same versions and features as the rest of the workspace.
 rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum", "tls12", "logging"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 rustls-native-certs = "0.8"
 
-# Pageant.
+# Pageant; the certificates of the user; PKCS#11 libraries.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
     "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",

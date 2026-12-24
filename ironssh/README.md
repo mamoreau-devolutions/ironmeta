@@ -169,6 +169,9 @@ from the folder of `ssh-keygen`):
 IRONSSH_TEST_SSHD=/usr/sbin/sshd IRONSSH_TEST_SSH_KEYGEN=/usr/bin/ssh-keygen cargo test -p ironssh-tokio --test openssh_server
 ```
 
+`IRONSSH_TEST_SOFTOKN`, the absolute path of NSS's `libsoftokn3.so`, has the unit tests of `ironssh-tokio` sign with the keys of a
+PKCS#11 token, made in a temporary folder (Unix only).
+
 `ironssh-connector`'s `tests/ssh_config_openssh.rs` reads random `ssh_config` files (sections, `Match`, `Include`,
 quoting, algorithm lists) and compares every option with what `ssh -G` prints, with the same variable;
 `IRONSSH_SSH_CONFIGS` sets how many files. `ironssh-sftp`'s

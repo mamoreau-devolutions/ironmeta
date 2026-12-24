@@ -31,6 +31,9 @@ await client.UploadWithScpAsync("folder", "/srv", new ScpOptions { Recursive = t
 ```
 
 `SshAgent.ConnectAsync` finds OpenSSH's agent, and `SshAgent.ConnectPageantAsync` PuTTY's on Windows, by its pipe or its window.
+`X509KeyAgent` logs in with the RSA and ECDSA keys of certificates, such as those of the user's store, where Windows puts those of a
+smart card, and `Pkcs11Agent` with those of a token, through the PKCS#11 library of its maker. The server gets the plain public key,
+not the certificate. Unlike in Rust, these two cannot be forwarded.
 
 SCP is for servers without SFTP. It uses the server's `scp`, and copies files and directory trees both ways, or one by one from
 and to any stream (`ScpSender`, `ScpReceiver`). .NET cannot tell a pipe from a file: a tree to upload must not have any.
@@ -67,6 +70,7 @@ Some tests need a program or a server, named by an environment variable, and are
 | `IRONSSH_TEST_SSH_KEYGEN` | keys and certificates against `ssh-keygen` |
 | `IRONSSH_TEST_OPENSSH` | OpenSSH's programs (`ssh`, with `sftp`, `scp` and `ssh-agent` next to it) with this server and proxy, with each algorithm; random `ssh_config` files against `ssh -G` (`IRONSSH_SSH_CONFIGS` of them, from `IRONSSH_SSH_CONFIG_SEED`) |
 | `IRONSSH_TEST_SSHD` | the absolute path of OpenSSH's `sshd` on Linux, with `IRONSSH_TEST_SSH_KEYGEN` in the folder of `ssh`, `sftp`, `ssh-agent` and `ssh-add`: the client and the proxy with that server, which the tests start as the current user on a port of 127.0.0.1, with a temporary configuration and keys |
+| `IRONSSH_TEST_SOFTOKN` | the absolute path of NSS's `libsoftokn3.so` on Linux: logins with the keys of a PKCS#11 token, made in a temporary folder |
 | `IRONSSH_TEST_RUST_EXAMPLES` | the Rust client and proxy with this server, proxy and client: the directory of `cargo build -p ironssh-tokio --examples` |
 | `IRONSSH_TEST_SERVER` | a real server, `host` or `host:port`, with the account of `RDP_USERNAME` and `RDP_PASSWORD`; the server is Windows |
 | `IRONSSH_TEST_USER_CA` | with it: a private key of a certificate authority that the server trusts |

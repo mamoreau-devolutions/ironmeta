@@ -2194,6 +2194,7 @@ dependencies = [
  "picky-krb",
  "rustls",
  "rustls-native-certs",
+ "sha2",
  "tokio",
  "tokio-rustls",
  "windows-sys 0.61.2",

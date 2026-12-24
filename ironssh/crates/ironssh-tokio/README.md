@@ -19,7 +19,10 @@ connector; `Client` and `Channel` are handles that talk to it.
   key: `KnownHosts::remember`.
 - `Agent`, a client of an SSH agent (`Agent::connect_default`: `SSH_AUTH_SOCK`, or on Windows the OpenSSH
   agent's `\\.\pipe\openssh-ssh-agent`; `Agent::connect_pageant` on Windows: PuTTY's agent, by its pipe or its window;
-  any stream with `Agent::new`). `Client::connect_with_agent` tries
+  any stream with `Agent::new`). `Agent::from_signer` does the same for keys that sign in this process: `Pkcs11Keys`, a
+  smart card or another token through the PKCS#11 library of its maker (RSA and ECDSA), `WindowsKeys`, the certificates of the
+  user's store, where Windows puts those of a smart card, or an own `Signer`. The server gets the plain public key, not the
+  certificate. `Client::connect_with_agent` tries
   the keys it holds for `publickey`, after the configured ones; a key the agent refuses to use is skipped,
   and a signature with another algorithm than asked (SHA-1 `ssh-rsa` from an agent ignoring the RSA flags)
   counts as a refusal.

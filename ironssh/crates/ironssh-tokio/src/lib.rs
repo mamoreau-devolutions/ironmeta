@@ -10,11 +10,16 @@ mod login;
 mod outbound_proxy;
 #[cfg(windows)]
 mod pageant;
+#[cfg(any(windows, unix))]
+mod pkcs11;
 pub mod proxy;
 mod scp;
 mod sftp;
+mod signer;
 mod socks;
 mod stream;
+#[cfg(windows)]
+mod windows_keys;
 mod x11;
 
 use std::collections::VecDeque;
@@ -37,11 +42,16 @@ use ironssh_pdu::{ChannelRequestKind, ChannelType, PtyRequest, TerminalModes};
 pub use ironssh_sftp::extensions::{Limits, StatVfs};
 pub use ironssh_sftp::{FileAttributes, NameEntry, OpenFlags, SftpPath, StatusCode};
 pub use outbound_proxy::{CommandStream, OutboundProxy, OutboundProxyKind, ProxiedStream, ProxyCommand};
+#[cfg(any(windows, unix))]
+pub use pkcs11::Pkcs11Keys;
 pub use scp::{ScpEntry, ScpOptions, ScpReceiver, ScpSender, ScpTimes};
 pub use sftp::{SftpClient, SftpFile};
+pub use signer::Signer;
 pub use stream::ChannelStream;
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::sync::{mpsc, oneshot, watch};
+#[cfg(windows)]
+pub use windows_keys::WindowsKeys;
 pub use x11::X11Display;
 
 use crate::driver::Command;
