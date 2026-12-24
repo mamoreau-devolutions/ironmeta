@@ -199,9 +199,13 @@ impl HttpChannels {
         // Its end is the virtual connection's ([MS-RPCH] 3.2.5.5.13), which the reader of the IN channel learns so.
         let (open, out_ended) = watch::channel(());
         let acknowledged = Arc::clone(&out_window);
+        let writer_open = out_ended.clone();
         tokio::spawn(async move {
-            read_acks(out_reader, acknowledged).await;
-            drop(open);
+            tokio::select! {
+                () = read_acks(out_reader, acknowledged) => {}
+                // Both halves are gone: the connection closes with this one.
+                () = open.closed() => {}
+            }
         });
         tracing::debug!(%connection, "ncacn_http virtual connection established");
         Ok(Some(HttpServerTransport {
@@ -214,6 +218,7 @@ impl HttpChannels {
             writer: HttpServerWriter {
                 out_channel: out_writer,
                 window: out_window,
+                _open: writer_open,
             },
         }))
     }
@@ -305,6 +310,8 @@ pub struct HttpServerWriter {
     out_channel: BoxWrite,
     /// The client's receive window for the OUT channel.
     window: Arc<SendWindow>,
+    /// Keeps the other direction of the OUT connection open.
+    _open: watch::Receiver<()>,
 }
 
 impl core::fmt::Debug for HttpServerWriter {
@@ -333,8 +340,8 @@ mod tests {
     use super::*;
     use crate::http::{HttpTransport, open_v1};
 
-    #[tokio::test]
-    async fn direct_virtual_connection() {
+    /// The two ends of a virtual connection, on connections in memory.
+    async fn connected() -> (HttpTransport, HttpServerTransport) {
         let channels = HttpChannels::new();
         let (found, mut transports) = tokio::sync::mpsc::channel(1);
         let connect = || {
@@ -348,7 +355,12 @@ mod tests {
             client
         };
         let client = HttpTransport::direct_on(connect(), connect()).await.unwrap();
-        let server = transports.recv().await.unwrap();
+        (client, transports.recv().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn direct_virtual_connection() {
+        let (client, server) = connected().await;
         let (mut client_reader, mut client_writer) = client.split();
         let (mut server_reader, mut server_writer) = server.split();
         // A request, then 200 responses of 1 KiB: the client acknowledges the OUT channel on the way.
@@ -373,6 +385,40 @@ mod tests {
                 .expect("the virtual connection ends with its OUT channel")
                 .is_err()
         );
+    }
+
+    /// A server that drops the connection, as one that stops does: the OUT channel stayed open, and the client waited on it
+    /// for ever.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_connection_closes_both_channels() {
+        let (client, server) = connected().await;
+        let (mut client_reader, _client_writer) = client.split();
+        drop(server);
+        let ended = tokio::time::timeout(Duration::from_secs(60), client_reader.receive()).await;
+        assert!(ended.expect("the client learns it").is_err());
+    }
+
+    /// The server closes the connection after its last answers. The client could no longer acknowledge them, and lost
+    /// those that it had not read yet.
+    #[tokio::test]
+    async fn the_last_answers_before_the_end() {
+        let (client, server) = connected().await;
+        let (server_reader, mut server_writer) = server.split();
+        let mut response = vec![5, 0, 2, 3, 0x10, 0, 0, 0, 0, 4, 0, 0, 1, 0, 0, 0];
+        response.resize(1024, 0x77);
+        for _ in 0..50 {
+            server_writer.send(&response).await.unwrap();
+        }
+        server_writer.close().await.unwrap();
+        drop(server_reader);
+        // Its connections close.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let (mut client_reader, _client_writer) = client.split();
+        for number in 0..50 {
+            let received = client_reader.receive().await;
+            assert_eq!(received.unwrap(), response, "response {number}");
+        }
+        assert!(client_reader.receive().await.is_err());
     }
 
     #[tokio::test]

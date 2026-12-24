@@ -127,6 +127,51 @@ public class HttpTransportTests
         }
     }
 
+    /// <summary>
+    /// The proxy closes both channels after the last answers. The client could no longer acknowledge them, and lost those that
+    /// it had not read yet.
+    /// </summary>
+    [Fact]
+    public async Task TheLastAnswersBeforeTheEnd()
+    {
+        var connector = new ProxyConnector();
+        var connecting = HttpTransport.ConnectProxyAsync(connector.Options);
+        var (inProxy, outProxy, _) = await connector.AcceptAsync();
+        await using var transport = await connecting.WaitAsync(Limit);
+        for (var i = 0; i < 50; i++)
+        {
+            await outProxy.WriteAsync(DataPdu(1000));
+        }
+
+        await inProxy.DisposeAsync();
+        await outProxy.DisposeAsync();
+        for (var i = 0; i < 50; i++)
+        {
+            Assert.Equal(DataPdu(1000), await transport.ReceiveAsync().AsTask().WaitAsync(Limit));
+        }
+
+        Assert.Null(await transport.ReceiveAsync().AsTask().WaitAsync(Limit));
+    }
+
+    /// <summary>Without acknowledgments, a proxy that still has more to send stops: the client does not wait for it for ever.</summary>
+    [Fact]
+    public async Task AnswersThatCannotBeAcknowledged()
+    {
+        var connector = new ProxyConnector();
+        var connecting = HttpTransport.ConnectProxyAsync(
+            connector.Options with { RecycleTimeout = TimeSpan.FromMilliseconds(200) });
+        var (inProxy, outProxy, _) = await connector.AcceptAsync();
+        await using var transport = await connecting.WaitAsync(Limit);
+        await inProxy.DisposeAsync();
+        for (var i = 0; i < 40; i++)
+        {
+            await outProxy.WriteAsync(DataPdu(1000));
+            Assert.Equal(DataPdu(1000), await transport.ReceiveAsync().AsTask().WaitAsync(Limit));
+        }
+
+        await Assert.ThrowsAnyAsync<IOException>(() => transport.ReceiveAsync().AsTask().WaitAsync(Limit));
+    }
+
     /// <summary>The proxy gives up the OUT channel: the reader ends, and a sender does not wait for acknowledgments.</summary>
     [Fact]
     public async Task TheEndOfTheOutChannelFailsSenders()

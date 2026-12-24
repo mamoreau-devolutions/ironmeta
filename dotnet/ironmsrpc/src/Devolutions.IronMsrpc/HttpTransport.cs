@@ -29,6 +29,9 @@ public sealed class HttpTransport : IRpcTransport
     private const uint ConnectionTimeout = 120_000;
     private const uint Keepalive = 300_000;
 
+    /// <summary>How long a server may take that got no acknowledgment.</summary>
+    private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(30);
+
     /// <summary>What an IN channel keeps for the PDU that ends it, and the acknowledgments sent meanwhile.</summary>
     private const long InReserve = 4096;
 
@@ -78,6 +81,12 @@ public sealed class HttpTransport : IRpcTransport
     private Stream _out;
     private ReceiveWindow _outWindow;
     private OutSuccessor? _successor;
+
+    /// <summary>
+    /// Why the acknowledgments can no longer go: the server may have closed the connection after its last answers, which are
+    /// still received.
+    /// </summary>
+    private IOException? _acknowledgmentFailure;
     private int _recycledIn;
     private int _recycledOut;
 
@@ -453,7 +462,9 @@ public sealed class HttpTransport : IRpcTransport
         while (true)
         {
             // While the OUT channel recycles, the proxy owes the next step.
-            var pdu = _successor is null
+            var pdu = _acknowledgmentFailure is not null
+                ? await ReceiveUnacknowledgedAsync(cancellationToken).ConfigureAwait(false)
+                : _successor is null
                 ? await StreamTransport.ReadPduAsync(_out, cancellationToken).ConfigureAwait(false)
                 : await WithTimeoutAsync(
                     token => StreamTransport.ReadPduAsync(_out, token).AsTask(),
@@ -467,9 +478,16 @@ public sealed class HttpTransport : IRpcTransport
 
             if (!RtsPdu.IsRts(pdu))
             {
-                if (_outWindow.Consume(pdu.Length) is { } ack)
+                if (_outWindow.Consume(pdu.Length) is { } ack && _acknowledgmentFailure is null)
                 {
-                    await AcknowledgeAsync(ack, cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        await AcknowledgeAsync(ack, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (IOException e)
+                    {
+                        _acknowledgmentFailure = e;
+                    }
                 }
 
                 return pdu;
@@ -480,6 +498,23 @@ public sealed class HttpTransport : IRpcTransport
             {
                 await RecycleAsync(rts, cancellationToken).ConfigureAwait(false);
             }
+        }
+    }
+
+    /// <summary>Receives without the acknowledgments: a server that is still there would wait for them.</summary>
+    private async Task<byte[]?> ReceiveUnacknowledgedAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await WithTimeoutAsync(
+                token => StreamTransport.ReadPduAsync(_out, token).AsTask(),
+                _proxy?.RecycleTimeout ?? DefaultTimeout,
+                "the server went silent",
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            throw new IOException("the OUT channel can no longer be acknowledged", _acknowledgmentFailure);
         }
     }
 

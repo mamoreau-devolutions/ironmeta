@@ -375,6 +375,8 @@ pub struct HttpStream<O, I> {
     pdu_left: usize,
     /// What the IN channel request's content length has left (through a proxy).
     in_remaining: u64,
+    /// Why the acknowledgments can no longer go, or come. What the server sent before is still read.
+    side_failure: Option<io::Error>,
 }
 
 impl<O, I> HttpStream<O, I>
@@ -405,6 +407,7 @@ where
             head: Vec::new(),
             pdu_left: 0,
             in_remaining: u64::MAX,
+            side_failure: None,
         }
     }
 
@@ -744,7 +747,9 @@ where
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         loop {
-            this.poll_side_work(cx)?;
+            if this.side_failure.is_none() {
+                this.side_failure = this.poll_side_work(cx).err();
+            }
             if this.position < this.ready.len() {
                 let n = buf.len().min(this.ready.len() - this.position);
                 buf[..n].copy_from_slice(&this.ready[this.position..this.position + n]);
@@ -765,7 +770,16 @@ where
                     this.process()?;
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
+                // A server that is still there would wait for the acknowledgments.
+                Poll::Pending => {
+                    return match this.side_failure.take() {
+                        Some(error) => {
+                            this.out_closed = true;
+                            Poll::Ready(Err(error))
+                        }
+                        None => Poll::Pending,
+                    };
+                }
             }
         }
     }
@@ -948,6 +962,71 @@ mod tests {
 
         fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A connection whose other end is closed: what it sent is still there to read, but nothing can be written to it.
+    struct Closed(futures_util::io::Cursor<Vec<u8>>, bool);
+
+    impl AsyncRead for Closed {
+        fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            match Pin::new(&mut this.0).poll_read(cx, buf) {
+                Poll::Ready(Ok(0)) if this.1 => Poll::Pending,
+                read => read,
+            }
+        }
+    }
+
+    impl AsyncWrite for Closed {
+        fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The server closes the connection after its last answers. The client could no longer acknowledge them, and lost
+    /// those that it had not read yet. A server that stays without its acknowledgments is not waited for.
+    #[test]
+    fn the_last_answers_before_the_end() {
+        for (via_proxy, stays) in [(false, false), (true, false), (false, true), (true, true)] {
+            let sent = pdu(1000).repeat(50);
+            let connection = |data| Closed(futures_util::io::Cursor::new(data), stays);
+            let mut stream = HttpStream::new(
+                connection(sent.clone()),
+                connection(Vec::new()),
+                via_proxy,
+                (OUT_COOKIE, IN_COOKIE),
+                1000,
+            );
+            let waker = futures_util::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            let mut received = Vec::new();
+            let mut chunk = [0; 700];
+            let end = loop {
+                match Pin::new(&mut stream).poll_read(&mut cx, &mut chunk) {
+                    Poll::Ready(Ok(n)) if n > 0 => received.extend_from_slice(&chunk[..n]),
+                    end => break end,
+                }
+            };
+            assert_eq!(
+                received.len(),
+                sent.len(),
+                "through a proxy: {via_proxy}, stays: {stays}"
+            );
+            assert_eq!(received, sent);
+            match end {
+                Poll::Ready(Ok(0)) => assert!(!stays),
+                Poll::Ready(Err(_)) => assert!(stays),
+                other => panic!("{other:?}"),
+            }
         }
     }
 

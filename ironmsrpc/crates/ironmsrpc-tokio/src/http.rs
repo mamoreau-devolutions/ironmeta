@@ -606,6 +606,7 @@ impl HttpTransport {
                 recycler,
                 in_recycling: in_recycling.clone(),
                 successor: None,
+                ack_failure: None,
             },
             writer: HttpWriter {
                 in_channel,
@@ -691,6 +692,7 @@ impl HttpTransport {
                 recycler: None,
                 in_recycling: None,
                 successor: None,
+                ack_failure: None,
             },
             writer: HttpWriter {
                 in_channel: Arc::new(Mutex::new(InChannel {
@@ -720,6 +722,9 @@ pub struct HttpReader {
     in_recycling: Option<Arc<InRecycling>>,
     /// The successor OUT channel, during its recycling.
     successor: Option<OutSuccessor>,
+    /// Why the acknowledgments can no longer go: the server may have closed the connection after its last answers, which
+    /// are still read.
+    ack_failure: Option<io::Error>,
 }
 
 impl core::fmt::Debug for HttpReader {
@@ -995,7 +1000,12 @@ impl HttpReader {
     async fn receive_pdu(&mut self) -> Result<Vec<u8>> {
         loop {
             // While the OUT channel recycles, the proxy owes the next step: bounded, as the IN channel's is.
-            let pdu = if self.successor.is_some() {
+            let pdu = if let Some(failure) = &self.ack_failure {
+                // A server that is still there would wait for the acknowledgments.
+                tokio::time::timeout(self.recycle_timeout(), read_pdu(&mut self.out))
+                    .await
+                    .map_err(|_| Error::Io(io::Error::new(failure.kind(), failure.to_string())))??
+            } else if self.successor.is_some() {
                 tokio::time::timeout(self.recycle_timeout(), read_pdu(&mut self.out))
                     .await
                     .map_err(|_| Error::protocol("the proxy did not go on with the OUT channel recycling"))??
@@ -1003,7 +1013,15 @@ impl HttpReader {
                 read_pdu(&mut self.out).await?
             };
             if !RtsPdu::is_rts(&pdu) {
-                self.acknowledge(u32::try_from(pdu.len()).unwrap_or(u32::MAX)).await?;
+                if self.ack_failure.is_none() {
+                    match self.acknowledge(u32::try_from(pdu.len()).unwrap_or(u32::MAX)).await {
+                        Err(Error::Io(error)) => {
+                            tracing::debug!(%error, "the OUT channel can no longer be acknowledged");
+                            self.ack_failure = Some(error);
+                        }
+                        result => result?,
+                    }
+                }
                 return Ok(pdu);
             }
             let rts = RtsPdu::decode(&pdu)?;
