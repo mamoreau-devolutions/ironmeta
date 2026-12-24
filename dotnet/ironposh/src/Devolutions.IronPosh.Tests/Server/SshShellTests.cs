@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronPosh.Server;
 using Devolutions.IronPosh.Ssh;
@@ -31,6 +32,16 @@ public class SshShellTests
         public int Ended => Volatile.Read(ref _ended);
 
         private int _ended;
+
+        /// <summary>The client may have its answer before the server is done.</summary>
+        public async Task WaitForEndsAsync(int count)
+        {
+            for (var watch = Stopwatch.StartNew(); Ended < count && watch.Elapsed < Limit; await Task.Delay(10))
+            {
+            }
+
+            Assert.Equal(count, Ended);
+        }
 
         public async ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken)
         {
@@ -123,7 +134,7 @@ public class SshShellTests
         await Exercise.CheckAsync(pool, host).WaitAsync(Limit);
         await pool.CloseAsync().WaitAsync(Limit);
         Assert.Single(connector.Ends);
-        Assert.Equal(1, connector.Ended);
+        await connector.WaitForEndsAsync(1);
     }
 
     /// <summary>As a gateway wants it.</summary>
