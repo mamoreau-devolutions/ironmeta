@@ -38,6 +38,24 @@ be in Windows Server 2008 mode (`namespace_version` is 2). What a level does not
 
 `generation` is another GUID after each change of a domain-based namespace, to see whether reading it again is worth it.
 
+## Changing
+
+Each change is a call of its own; the server makes it in the namespace at once, and there is no way back. The shared folders
+themselves always stay.
+
+- Folders: `create_folder` with a first target, `add_target`, `remove_target` (a folder goes with its last one),
+  `remove_folder`, and `move_folder`, for one folder or all those below a path.
+- `change` a root or a folder, with a `Change`: comment, state, time to live, properties, security descriptor, or all of them
+  together. `change_target` with a `TargetChange`: whether clients get it, and its priority.
+- Stand-alone namespaces: `create_standalone_namespace` and `remove_standalone_namespace`, on the server that hosts it, with a
+  share that is there.
+- Domain-based namespaces, since Windows Server 2008: `create_domain_namespace`, `add_root_target` and `remove_root_target`, on
+  the server of the target. The object of the namespace in the directory, and who may write to it, is for the caller, over LDAP.
+  For older servers there are the messages `AddFtRoot` and `RemoveFtRoot`, which `call` sends: they return the other targets
+  of the root that have to know.
+
+The reading calls were tried with Windows. The changes only have been with the test server of this crate.
+
 ## Windows and the specification
 
 Tried with a domain controller of Windows Server that hosts a domain-based namespace, reading only:
@@ -49,6 +67,8 @@ Tried with a domain controller of Windows Server that hosts a domain-based names
 ## Not here
 
 - `NetrDfsEnum`, which is for one namespace on each server: Windows Server 2003 and later have `NetrDfsEnumEx`.
+- `NetrDfsAdd2`, `NetrDfsRemove2` and `NetrDfsSetInfo2`, with which a client names the domain controller to use, and what tells
+  servers to read a namespace again or to use another domain controller.
 - What clients of a namespace ask to find its targets: that is a referral over SMB ([MS-DFSC]), in IronSMB.
 
 ## Filtering

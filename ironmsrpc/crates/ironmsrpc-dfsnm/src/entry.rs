@@ -61,6 +61,26 @@ pub enum VolumeState {
     Other(u32),
 }
 
+impl VolumeState {
+    fn read(state: u32) -> Self {
+        match state & volume::STATES {
+            1 => Self::Ok,
+            3 => Self::Offline,
+            4 => Self::Online,
+            other => Self::Other(other),
+        }
+    }
+
+    pub(crate) fn write(self) -> u32 {
+        match self {
+            Self::Ok => 1,
+            Self::Offline => 3,
+            Self::Online => 4,
+            Self::Other(other) => other,
+        }
+    }
+}
+
 /// Where the configuration of a namespace is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NamespaceKind {
@@ -111,6 +131,20 @@ impl TargetPriority {
             _ => return None,
         };
         Some(Self { class, rank: info.rank })
+    }
+
+    pub(crate) fn write(self) -> TargetPriorityInfo {
+        TargetPriorityInfo {
+            class: match self.class {
+                PriorityClass::SiteCostNormal => 0,
+                PriorityClass::GlobalHigh => 1,
+                PriorityClass::SiteCostHigh => 2,
+                PriorityClass::SiteCostLow => 3,
+                PriorityClass::GlobalLow => 4,
+            },
+            rank: self.rank,
+            reserved: 0,
+        }
     }
 }
 
@@ -205,12 +239,7 @@ impl Entry {
     fn summary(path: Option<WideString>, comment: Option<WideString>, state: u32, targets: u32) -> Checked<Self> {
         Ok(Self {
             comment: Some(comment.unwrap_or_default().0),
-            state: Some(match state & volume::STATES {
-                1 => VolumeState::Ok,
-                3 => VolumeState::Offline,
-                4 => VolumeState::Online,
-                other => VolumeState::Other(other),
-            }),
+            state: Some(VolumeState::read(state)),
             kind: NamespaceKind::of(state),
             target_count: Some(targets),
             ..Self::new(path)?

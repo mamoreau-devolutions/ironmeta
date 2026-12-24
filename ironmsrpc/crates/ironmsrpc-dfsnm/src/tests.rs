@@ -216,3 +216,99 @@ fn hostile_answers() {
     let unknown = hex("07000000 07000000 00000000 00000000");
     EnumResponse::decode(NdrSyntax::Ndr20, &unknown).unwrap_err();
 }
+
+#[test]
+fn change_bytes() {
+    check_request(
+        &Add {
+            entry_path: "p".into(),
+            server_name: "s".into(),
+            share_name: Some("t".into()),
+            comment: None,
+            flags: add::NEW_FOLDER,
+        },
+        "02000000 00000000 02000000 70000000 02000000 00000000 02000000 73000000
+         00000200 02000000 00000000 02000000 74000000 00000000 01000000",
+        "0200000000000000 0000000000000000 0200000000000000 70000000 00000000
+         0200000000000000 0000000000000000 0200000000000000 73000000 00000000
+         0000020000000000 0200000000000000 0000000000000000 0200000000000000 74000000 00000000
+         0000000000000000 01000000",
+    );
+    let set = |info: Info| SetInfo {
+        entry_path: "p".into(),
+        server_name: None,
+        share_name: None,
+        level: info.discriminant() as u32,
+        info,
+    };
+    let settings = Settings {
+        comment: "c".to_owned(),
+        state: VolumeState::Offline,
+        time_to_live: core::time::Duration::from_millis(300_900),
+        properties: PropertyChange::set(property::TARGET_FAILBACK),
+    };
+    check_request(
+        &set(Change::SettingsWithSecurity(settings, vec![1, 0]).into()),
+        "02000000 00000000 02000000 70000000 00000000 00000000 6B000000
+         6B000000 00000200 04000200 03000000 2C010000 08000000 08000000 02000000 08000200
+         02000000 00000000 02000000 63000000 02000000 0100",
+        "0200000000000000 0000000000000000 0200000000000000 70000000 00000000
+         0000000000000000 0000000000000000 6B000000 00000000
+         6B000000 00000000 0000020000000000
+         0400020000000000 03000000 2C010000 08000000 08000000 02000000 00000000 0800020000000000
+         0200000000000000 0000000000000000 0200000000000000 63000000 00000000 0200000000000000 0100",
+    );
+    let priority = TargetPriority {
+        class: PriorityClass::SiteCostHigh,
+        rank: 5,
+    };
+    check_request(
+        &set(TargetChange::OnlineAndPriority(false, priority).into()),
+        "02000000 00000000 02000000 70000000 00000000 00000000 6A000000
+         6A000000 00000200 01000000 02000000 0500 0000",
+        "0200000000000000 0000000000000000 0200000000000000 70000000 00000000
+         0000000000000000 0000000000000000 6A000000 00000000
+         6A000000 00000000 0000020000000000 01000000 02000000 0500 0000",
+    );
+    check_request(
+        &AddRootTarget {
+            dfs_path: None,
+            target_path: None,
+            major_version: 2,
+            comment: None,
+            new_namespace: true,
+            flags: 0,
+        },
+        "00000000 00000000 02000000 00000000 01 000000 00000000",
+        "0000000000000000 0000000000000000 02000000 00000000 0000000000000000 01 000000 00000000",
+    );
+    check_reply(&StatusResponse { status: 80 }, "50000000", "50000000");
+}
+
+/// A pointer to a pointer to a structure that ends with an array.
+#[test]
+fn root_list_bytes() {
+    let list = RootList {
+        count: 1,
+        entries: vec![RootListEntry {
+            server_share: Some("s".into()),
+        }],
+    };
+    check_reply(
+        &RootListResponse {
+            root_list: Some(Some(list)),
+            status: 0,
+        },
+        "00000200 04000200 01000000 01000000 08000200 02000000 00000000 02000000 73000000 00000000",
+        "0000020000000000 0400020000000000 0100000000000000 01000000 00000000 0800020000000000
+         0200000000000000 0000000000000000 0200000000000000 73000000 00000000",
+    );
+    check_reply(
+        &RootListResponse {
+            root_list: Some(None),
+            status: 5,
+        },
+        "00000200 00000000 05000000",
+        "0000020000000000 0000000000000000 05000000",
+    );
+}

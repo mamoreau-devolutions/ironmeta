@@ -4,10 +4,16 @@ use ironmsrpc_core::Uuid;
 use ironmsrpc_ndr::NdrEnum;
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
+use crate::change::{Change, TargetChange};
 use crate::entry::{Checked, Detail, Entry, Root, counted, descriptor, text};
-use crate::message::{EnumEx, GetInfo, GetSupportedNamespaceVersion, ManagerGetVersion, Method, Reply as _};
+use crate::message::{
+    Add, AddRootTarget, AddStdRoot, EnumEx, GetInfo, GetSupportedNamespaceVersion, ManagerGetVersion, Method, Move,
+    Remove, RemoveRootTarget, RemoveStdRoot, Reply as _, SetInfo,
+};
 use crate::pages::Pages;
-use crate::structures::{Container, EnumInfo, Info, Info50, NETDFS, SupportedVersions, error};
+use crate::structures::{
+    Container, EnumInfo, Info, Info50, MOVE_REPLACE, NETDFS, REMOVE_FORCED, SupportedVersions, add, error,
+};
 
 /// The server divides it by the size of a structure: some hundred entries in each page.
 const PAGE_LENGTH: u32 = 0x1_0000;
@@ -243,5 +249,155 @@ impl<T: Transport> DfsClient<T> {
                 .map_err(|what| unusable(GetInfo::NAME, what)),
             _ => Err(unusable(GetInfo::NAME, NOTHING)),
         }
+    }
+
+    /// Creates a folder with its first target.
+    ///
+    /// The server may look whether the target exists: [`Add`] with [`add::UNCHECKED`] makes it take one that does not.
+    pub async fn create_folder(&self, path: &str, server: &str, share: &str, comment: &str) -> Result<()> {
+        let request = Add {
+            entry_path: path.into(),
+            server_name: server.into(),
+            share_name: Some(share.into()),
+            comment: Some(comment.into()),
+            flags: add::NEW_FOLDER,
+        };
+        self.call(&request).await.map(drop)
+    }
+
+    /// Adds a target to a folder. When there is no such folder, the server creates it.
+    pub async fn add_target(&self, folder: &str, server: &str, share: &str) -> Result<()> {
+        let request = Add {
+            entry_path: folder.into(),
+            server_name: server.into(),
+            share_name: Some(share.into()),
+            comment: None,
+            flags: 0,
+        };
+        self.call(&request).await.map(drop)
+    }
+
+    /// Removes a folder from the namespace, with all its targets. The shared folders stay.
+    pub async fn remove_folder(&self, path: &str) -> Result<()> {
+        let request = Remove {
+            entry_path: path.into(),
+            server_name: None,
+            share_name: None,
+        };
+        self.call(&request).await.map(drop)
+    }
+
+    /// Removes a target from a folder. The folder goes with its last target.
+    pub async fn remove_target(&self, folder: &str, server: &str, share: &str) -> Result<()> {
+        let request = Remove {
+            entry_path: folder.into(),
+            server_name: Some(server.into()),
+            share_name: Some(share.into()),
+        };
+        self.call(&request).await.map(drop)
+    }
+
+    /// Gives a folder another path in the same namespace, or does so for all the folders below a path.
+    ///
+    /// With `replace`, it takes the place of a folder that has the new path.
+    pub async fn move_folder(&self, path: &str, new_path: &str, replace: bool) -> Result<()> {
+        let request = Move {
+            entry_path: path.into(),
+            new_entry_path: new_path.into(),
+            flags: if replace { MOVE_REPLACE } else { 0 },
+        };
+        self.call(&request).await.map(drop)
+    }
+
+    /// Changes a root or a folder.
+    pub async fn change(&self, path: &str, change: Change) -> Result<()> {
+        self.set(path, None, change.into()).await
+    }
+
+    /// Changes a target of a root or a folder.
+    pub async fn change_target(&self, path: &str, server: &str, share: &str, change: TargetChange) -> Result<()> {
+        self.set(path, Some((server, share)), change.into()).await
+    }
+
+    async fn set(&self, path: &str, target: Option<(&str, &str)>, info: Info) -> Result<()> {
+        let request = SetInfo {
+            entry_path: path.into(),
+            server_name: target.map(|(server, _)| server.into()),
+            share_name: target.map(|(_, share)| share.into()),
+            level: u32::try_from(info.discriminant()).unwrap_or_default(),
+            info,
+        };
+        self.call(&request).await.map(drop)
+    }
+
+    /// Creates a domain-based namespace, `\\domain\name`, with its first target, `\\server\share`: a share that must exist
+    /// on the server that is asked. The version is 1 for Windows 2000 mode and 2 for Windows Server 2008 mode.
+    ///
+    /// This is one step of several: the client first makes the object of the namespace in the directory, over LDAP, and
+    /// lets the server write to it ([MS-DFSNM] 3.1.4.1.9).
+    ///
+    /// Since Windows Server 2008.
+    pub async fn create_domain_namespace(&self, path: &str, target: &str, version: u32, comment: &str) -> Result<()> {
+        let request = AddRootTarget {
+            dfs_path: Some(path.into()),
+            target_path: Some(target.into()),
+            major_version: version,
+            comment: Some(comment.into()),
+            new_namespace: true,
+            flags: 0,
+        };
+        self.call(&request).await.map(drop)
+    }
+
+    /// Adds a target, `\\server\share`, to the root of a domain-based namespace: the server that is asked then hosts it too.
+    ///
+    /// Since Windows Server 2008.
+    pub async fn add_root_target(&self, namespace: &str, target: &str) -> Result<()> {
+        let request = AddRootTarget {
+            dfs_path: Some(namespace.into()),
+            target_path: Some(target.into()),
+            major_version: 0,
+            comment: None,
+            new_namespace: false,
+            flags: 0,
+        };
+        self.call(&request).await.map(drop)
+    }
+
+    /// Removes a target, `\\server\share`, from the root of a domain-based namespace. It must be of the server that is asked;
+    /// with `force`, it is one whose server is gone, and the server to ask is a domain controller.
+    ///
+    /// The namespace goes with its last target. In Windows Server 2008 mode, the client then deletes the object that is left
+    /// in the directory, over LDAP.
+    ///
+    /// Since Windows Server 2008.
+    pub async fn remove_root_target(&self, namespace: &str, target: &str, force: bool) -> Result<()> {
+        let request = RemoveRootTarget {
+            dfs_path: Some(namespace.into()),
+            target_path: Some(target.into()),
+            flags: if force { REMOVE_FORCED } else { 0 },
+        };
+        self.call(&request).await.map(drop)
+    }
+
+    /// Creates a stand-alone namespace on the server that is asked, with the name of a share that must exist there.
+    pub async fn create_standalone_namespace(&self, server: &str, share: &str, comment: &str) -> Result<()> {
+        let request = AddStdRoot {
+            server_name: server.into(),
+            root_share: share.into(),
+            comment: comment.into(),
+            api_flags: 0,
+        };
+        self.call(&request).await.map(drop)
+    }
+
+    /// Removes a stand-alone namespace, with its folders. The share stays.
+    pub async fn remove_standalone_namespace(&self, server: &str, share: &str) -> Result<()> {
+        let request = RemoveStdRoot {
+            server_name: server.into(),
+            root_share: share.into(),
+            api_flags: 0,
+        };
+        self.call(&request).await.map(drop)
     }
 }

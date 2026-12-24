@@ -9,7 +9,7 @@ use std::time::Duration;
 use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials};
 use ironmsrpc_core::Uuid;
 use ironmsrpc_dfsnm::*;
-use ironmsrpc_ndr::NdrSyntax;
+use ironmsrpc_ndr::{NdrSyntax, WideString};
 use ironmsrpc_pdu::{AuthLevel, SyntaxId, status};
 use ironmsrpc_proxy::{Policy, reoriginate_to};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
@@ -259,9 +259,249 @@ impl State {
                     },
                 }
             }),
+            Add::OPNUM => answer(syntax, stub, |request| status_of_change(self.add(request))),
+            Remove::OPNUM => answer(syntax, stub, |request| status_of_change(self.remove(&request))),
+            SetInfo::OPNUM => answer(syntax, stub, |request| status_of_change(self.set(request))),
+            Move::OPNUM => answer(syntax, stub, |request| status_of_change(self.rename(&request))),
+            AddStdRoot::OPNUM => answer(syntax, stub, |request: AddStdRoot| {
+                let path = format!(r"\\{}\{}", request.server_name.0, request.root_share.0);
+                let target = target(&request.server_name.0, &request.root_share.0, 0);
+                status_of_change(self.create(&path, 0x101, target, request.comment))
+            }),
+            RemoveStdRoot::OPNUM => answer(syntax, stub, |request: RemoveStdRoot| {
+                let path = format!(r"\\{}\{}", request.server_name.0, request.root_share.0);
+                status_of_change(self.remove_root(&path, &request.server_name.0, &request.root_share.0))
+            }),
+            AddRootTarget::OPNUM => answer(syntax, stub, |request| status_of_change(self.add_root_target(request))),
+            RemoveRootTarget::OPNUM => answer(syntax, stub, |request: RemoveRootTarget| {
+                let share = request.target_path.unwrap().0;
+                let (server, share) = split(&share);
+                // The server is fs1: it only removes itself, or one that is gone.
+                status_of_change(if server == "fs1" || request.flags == REMOVE_FORCED {
+                    self.remove_root(&request.dfs_path.unwrap().0, server, share)
+                } else {
+                    Err(error::FILE_NOT_FOUND)
+                })
+            }),
+            RemoveFtRoot::OPNUM => answer(syntax, stub, |request: RemoveFtRoot| {
+                assert_eq!(request.root_list, Some(None));
+                let path = format!(r"\\example.com\{}", request.ft_dfs_name.0);
+                let removed = self.remove_root(&path, &request.server_name.0, &request.root_share.0);
+                let entries: Vec<_> = self
+                    .namespace(&path)
+                    .iter()
+                    .flat_map(|n| n[0].storage.iter().flatten())
+                    .map(|t| RootListEntry {
+                        server_share: Some(
+                            format!(r"\\{}\{}", name(&t.server_name), name(&t.share_name))
+                                .as_str()
+                                .into(),
+                        ),
+                    })
+                    .collect();
+                RootListResponse {
+                    root_list: Some(Some(RootList {
+                        count: entries.len() as u32,
+                        entries,
+                    })),
+                    status: removed.err().unwrap_or_default(),
+                }
+            }),
             _ => Err(status::NCA_S_OP_RNG_ERROR),
         }
     }
+}
+
+type Changed = Result<(), u32>;
+
+fn status_of_change(changed: Changed) -> StatusResponse {
+    StatusResponse {
+        status: changed.err().unwrap_or_default(),
+    }
+}
+
+fn name(name: &Option<WideString>) -> &str {
+    &name.as_ref().unwrap().0
+}
+
+fn split(target: &str) -> (&str, &str) {
+    target.strip_prefix(r"\\").unwrap().split_once('\\').unwrap()
+}
+
+fn position(entry: &Info9, server: &str, share: &str) -> Option<usize> {
+    let targets = entry.storage.as_ref().unwrap();
+    targets
+        .iter()
+        .position(|t| name(&t.server_name) == server && name(&t.share_name) == share)
+}
+
+/// The changes, as [MS-DFSNM] 3.1.4 has them.
+impl State {
+    /// The namespace of a path, and the place of the entry in it if there is one.
+    fn find(&mut self, path: &str) -> Result<(&mut Vec<Info9>, Option<usize>), u32> {
+        let namespace = self.namespaces.iter_mut().find(|n| {
+            path.strip_prefix(name(&n[0].entry_path))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+        });
+        let namespace = namespace.ok_or(error::NOT_FOUND)?;
+        let place = namespace.iter().position(|e| is(e, path));
+        Ok((namespace, place))
+    }
+
+    fn add(&mut self, request: Add) -> Changed {
+        let (server, share) = (request.server_name.0, request.share_name.unwrap().0);
+        if server == "gone" && request.flags & add::UNCHECKED == 0 {
+            return Err(error::SHARE_NOT_FOUND);
+        }
+        let path = request.entry_path.0;
+        let (namespace, place) = self.find(&path)?;
+        let new = target(&server, &share, 0);
+        match place {
+            Some(place) => {
+                let entry = &mut namespace[place];
+                if request.flags & add::NEW_FOLDER != 0 || position(entry, &server, &share).is_some() {
+                    return Err(error::FILE_EXISTS);
+                }
+                entry.storage.as_mut().unwrap().push(new);
+                entry.number_of_storages += 1;
+            }
+            None => namespace.push(Info9 {
+                comment: request.comment,
+                ..stored(&path, 0x201, vec![new])
+            }),
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, request: &Remove) -> Changed {
+        let (namespace, place) = self.find(&request.entry_path.0)?;
+        let place = place.filter(|&place| place != 0).ok_or(error::NOT_FOUND)?;
+        match (&request.server_name, &request.share_name) {
+            (None, None) => drop(namespace.remove(place)),
+            (Some(server), Some(share)) => {
+                let entry = &mut namespace[place];
+                let target = position(entry, &server.0, &share.0).ok_or(error::FILE_NOT_FOUND)?;
+                entry.storage.as_mut().unwrap().remove(target);
+                entry.number_of_storages -= 1;
+                if entry.number_of_storages == 0 {
+                    namespace.remove(place);
+                }
+            }
+            _ => return Err(error::INVALID_PARAMETER),
+        }
+        Ok(())
+    }
+
+    fn set(&mut self, request: SetInfo) -> Changed {
+        assert_eq!(u64::from(request.level), request.info.discriminant());
+        let (namespace, place) = self.find(&request.entry_path.0)?;
+        let entry = &mut namespace[place.ok_or(error::NOT_FOUND)?];
+        if let (Some(server), Some(share)) = (&request.server_name, &request.share_name) {
+            let place = position(entry, &server.0, &share.0).ok_or(error::FILE_NOT_FOUND)?;
+            let target = &mut entry.storage.as_mut().unwrap()[place];
+            match request.info {
+                Info::Level101(Some(info)) => target.state = info.state,
+                Info::Level104(Some(info)) => target.priority = info.priority,
+                Info::Level106(Some(info)) => (target.state, target.priority) = (info.state, info.priority),
+                _ => return Err(error::INVALID_PARAMETER),
+            }
+            return Ok(());
+        }
+        let mut set_state = |state| entry.state = entry.state & 0x300 | state;
+        match request.info {
+            Info::Level100(Some(info)) => entry.comment = info.comment,
+            Info::Level101(Some(info)) => set_state(info.state),
+            Info::Level102(Some(info)) => entry.timeout = info.timeout,
+            Info::Level103(Some(info)) => change_flags(entry, info.property_flag_mask, info.property_flags),
+            Info::Level105(Some(info)) => {
+                set_state(info.state);
+                (entry.comment, entry.timeout) = (info.comment, info.timeout);
+                change_flags(entry, info.property_flag_mask, info.property_flags);
+            }
+            Info::Level107(Some(info)) => {
+                set_state(info.state);
+                (entry.comment, entry.timeout) = (info.comment, info.timeout);
+                change_flags(entry, info.property_flag_mask, info.property_flags);
+                entry.security_descriptor_length = info.security_descriptor_length;
+                entry.security_descriptor = info.security_descriptor;
+            }
+            Info::Level150(Some(info)) => {
+                entry.security_descriptor_length = info.security_descriptor_length;
+                entry.security_descriptor = info.security_descriptor;
+            }
+            _ => return Err(error::INVALID_PARAMETER),
+        }
+        Ok(())
+    }
+
+    fn rename(&mut self, request: &Move) -> Changed {
+        let (from, to) = (&request.entry_path.0, &request.new_entry_path.0);
+        let (namespace, taken) = self.find(to)?;
+        if let Some(taken) = taken {
+            if request.flags != MOVE_REPLACE {
+                return Err(error::FILE_EXISTS);
+            }
+            namespace.remove(taken);
+        }
+        let mut count = 0;
+        for entry in namespace {
+            let moved = name(&entry.entry_path)
+                .strip_prefix(from.as_str())
+                .filter(|rest| rest.is_empty() || rest.starts_with('\\'))
+                .map(|rest| format!("{to}{rest}"));
+            if let Some(moved) = moved {
+                entry.entry_path = Some(moved.as_str().into());
+                count += 1;
+            }
+        }
+        if count == 0 { Err(error::NOT_FOUND) } else { Ok(()) }
+    }
+
+    fn create(&mut self, path: &str, state: u32, target: StorageInfo1, comment: WideString) -> Changed {
+        if self.namespace(path).is_some() {
+            return Err(error::ALREADY_EXISTS);
+        }
+        self.namespaces.push(vec![Info9 {
+            comment: Some(comment),
+            ..stored(path, state, vec![target])
+        }]);
+        Ok(())
+    }
+
+    fn add_root_target(&mut self, request: AddRootTarget) -> Changed {
+        let (path, share) = (request.dfs_path.unwrap().0, request.target_path.unwrap().0);
+        let (server, share) = split(&share);
+        let target = target(server, share, 0);
+        if request.new_namespace {
+            assert_eq!(request.major_version, 2);
+            return self.create(&path, 0x201, target, request.comment.unwrap());
+        }
+        assert_eq!(request.major_version, 0);
+        let (namespace, _) = self.find(&path)?;
+        if position(&namespace[0], server, share).is_some() {
+            return Err(error::ALREADY_EXISTS);
+        }
+        namespace[0].storage.as_mut().unwrap().push(target);
+        namespace[0].number_of_storages += 1;
+        Ok(())
+    }
+
+    fn remove_root(&mut self, path: &str, server: &str, share: &str) -> Changed {
+        let place = self.namespaces.iter().position(|n| is(&n[0], path));
+        let place = place.ok_or(error::NOT_FOUND)?;
+        let root = &mut self.namespaces[place][0];
+        let target = position(root, server, share).ok_or(error::FILE_NOT_FOUND)?;
+        root.storage.as_mut().unwrap().remove(target);
+        root.number_of_storages -= 1;
+        if root.number_of_storages == 0 {
+            self.namespaces.remove(place);
+        }
+        Ok(())
+    }
+}
+
+fn change_flags(entry: &mut Info9, mask: u32, flags: u32) {
+    entry.property_flags = entry.property_flags & !mask | flags & mask;
 }
 
 fn is(entry: &Info9, path: &str) -> bool {
@@ -547,9 +787,206 @@ async fn a_proxy_that_only_lets_read() {
     assert_eq!(dfs.server_versions().await.unwrap().standalone_major, 1);
     assert_eq!(dfs.entries(ROOT, Detail::Full).collect().await.unwrap().len(), 5);
     dfs.entry(ROOT, Detail::Full).await.unwrap();
-    // `NetrDfsRemove`.
-    match dfs.rpc().call(&NETDFS, 2, None, &[]).await {
-        Err(Error::Fault { status: refusal, .. }) => assert_eq!(refusal, status::ERROR_ACCESS_DENIED),
-        other => panic!("expected a refusal, got {other:?}"),
+    for opnum in [
+        Add::OPNUM,
+        Remove::OPNUM,
+        SetInfo::OPNUM,
+        Move::OPNUM,
+        AddFtRoot::OPNUM,
+        RemoveFtRoot::OPNUM,
+        AddStdRoot::OPNUM,
+        RemoveStdRoot::OPNUM,
+        AddRootTarget::OPNUM,
+        RemoveRootTarget::OPNUM,
+    ] {
+        match dfs.rpc().call(&NETDFS, opnum, None, &[]).await {
+            Err(Error::Fault { status: refusal, .. }) => assert_eq!(refusal, status::ERROR_ACCESS_DENIED),
+            other => panic!("expected a refusal of {opnum}, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_folders_and_targets() {
+    for ndr64 in [false, true] {
+        let server = TestServer::new();
+        let dfs = server.connect(ndr64).await;
+        let folder = format!(r"{ROOT}\new\one");
+        let entry = async || dfs.entry(&folder, Detail::FullWithSecurity).await.unwrap();
+
+        dfs.create_folder(&folder, "fs1", "one", "First").await.unwrap();
+        assert_eq!(
+            status_of(dfs.create_folder(&folder, "fs2", "one", "").await),
+            error::FILE_EXISTS
+        );
+        dfs.add_target(&folder, "fs2", r"one\deeper").await.unwrap();
+        assert_eq!(
+            status_of(dfs.add_target(&folder, "fs2", r"one\deeper").await),
+            error::FILE_EXISTS
+        );
+        assert_eq!(
+            status_of(dfs.add_target(&folder, "gone", "one").await),
+            error::SHARE_NOT_FOUND
+        );
+        let unchecked = Add {
+            entry_path: folder.as_str().into(),
+            server_name: "gone".into(),
+            share_name: Some("one".into()),
+            comment: None,
+            flags: add::UNCHECKED,
+        };
+        dfs.call(&unchecked).await.unwrap();
+        let now = entry().await;
+        assert_eq!((now.comment.as_deref(), now.target_count), (Some("First"), Some(3)));
+        assert_eq!(now.targets.unwrap()[1].share, r"one\deeper");
+
+        for change in [
+            Change::Comment("Second".to_owned()),
+            Change::State(VolumeState::Offline),
+            Change::TimeToLive(Duration::from_secs(60)),
+            Change::Properties(PropertyChange::set(property::INSITE_REFERRALS)),
+            Change::SecurityDescriptor(DESCRIPTOR.to_vec()),
+        ] {
+            dfs.change(&folder, change).await.unwrap();
+        }
+        let now = entry().await;
+        assert_eq!(
+            (now.comment.as_deref(), now.state, now.time_to_live),
+            (
+                Some("Second"),
+                Some(VolumeState::Offline),
+                Some(Duration::from_secs(60))
+            )
+        );
+        assert_eq!(
+            now.properties,
+            Some(property::INSITE_REFERRALS | property::TARGET_FAILBACK)
+        );
+        assert_eq!(now.security_descriptor.as_deref(), Some(&DESCRIPTOR[..]));
+
+        let settings = Settings {
+            comment: "Third".to_owned(),
+            state: VolumeState::Online,
+            time_to_live: Duration::from_secs(90),
+            properties: PropertyChange::clear(property::TARGET_FAILBACK),
+        };
+        dfs.change(&folder, Change::Settings(settings.clone())).await.unwrap();
+        let now = entry().await;
+        assert_eq!(
+            (now.state, now.properties),
+            (Some(VolumeState::Online), Some(property::INSITE_REFERRALS))
+        );
+        assert_eq!(now.security_descriptor.as_deref(), Some(&DESCRIPTOR[..]));
+        dfs.change(&folder, Change::SettingsWithSecurity(settings, vec![1, 0]))
+            .await
+            .unwrap();
+        assert_eq!(entry().await.security_descriptor, Some(vec![1, 0]));
+
+        let priority = |class, rank| TargetPriority { class, rank };
+        dfs.change_target(&folder, "fs1", "one", TargetChange::Online(false))
+            .await
+            .unwrap();
+        let first = priority(PriorityClass::GlobalHigh, 1);
+        dfs.change_target(&folder, "fs1", "one", TargetChange::Priority(first))
+            .await
+            .unwrap();
+        let last = priority(PriorityClass::GlobalLow, 31);
+        dfs.change_target(&folder, "gone", "one", TargetChange::OnlineAndPriority(false, last))
+            .await
+            .unwrap();
+        let targets = entry().await.targets.unwrap();
+        assert_eq!(
+            targets.iter().map(|t| (t.is_online(), t.priority)).collect::<Vec<_>>(),
+            [
+                (false, Some(first)),
+                (true, Some(priority(PriorityClass::SiteCostNormal, 0))),
+                (false, Some(last))
+            ]
+        );
+        let missing = dfs.change_target(&folder, "fs9", "one", TargetChange::Online(true));
+        assert_eq!(status_of(missing.await), error::FILE_NOT_FOUND);
+
+        let elsewhere = format!(r"{ROOT}\elsewhere");
+        dfs.move_folder(&format!(r"{ROOT}\new"), &elsewhere, false)
+            .await
+            .unwrap();
+        assert_eq!(status_of(dfs.entry(&folder, Detail::Path).await), error::NOT_FOUND);
+        let (moved, taken) = (format!(r"{elsewhere}\one"), format!(r"{ROOT}\a"));
+        assert_eq!(
+            status_of(dfs.move_folder(&moved, &taken, false).await),
+            error::FILE_EXISTS
+        );
+        dfs.move_folder(&moved, &taken, true).await.unwrap();
+        assert_eq!(dfs.comment(&taken).await.unwrap(), "Third");
+
+        dfs.remove_target(&taken, "gone", "one").await.unwrap();
+        assert_eq!(
+            status_of(dfs.remove_target(&taken, "gone", "one").await),
+            error::FILE_NOT_FOUND
+        );
+        dfs.remove_folder(&taken).await.unwrap();
+        assert_eq!(status_of(dfs.remove_folder(&taken).await), error::NOT_FOUND);
+        // The last target takes the folder with it.
+        let last = format!(r"{ROOT}\c");
+        dfs.remove_target(&last, "fs1", "c").await.unwrap();
+        assert_eq!(status_of(dfs.entry(&last, Detail::Path).await), error::NOT_FOUND);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn creates_and_removes_namespaces() {
+    for ndr64 in [false, true] {
+        let server = TestServer::new();
+        let dfs = server.connect(ndr64).await;
+
+        dfs.create_standalone_namespace("fs1", "own", "Mine").await.unwrap();
+        assert_eq!(
+            status_of(dfs.create_standalone_namespace("fs1", "own", "").await),
+            error::ALREADY_EXISTS
+        );
+        let own = dfs.entry(r"\\fs1\own", Detail::Full).await.unwrap();
+        assert_eq!(
+            (own.kind, own.comment.as_deref()),
+            (Some(NamespaceKind::Standalone), Some("Mine"))
+        );
+        dfs.remove_standalone_namespace("fs1", "own").await.unwrap();
+        assert_eq!(
+            status_of(dfs.remove_standalone_namespace("fs1", "own").await),
+            error::NOT_FOUND
+        );
+
+        let path = r"\\example.com\team";
+        dfs.create_domain_namespace(path, r"\\fs1\team", 2, "Team")
+            .await
+            .unwrap();
+        assert_eq!(
+            status_of(dfs.create_domain_namespace(path, r"\\fs1\team", 2, "").await),
+            error::ALREADY_EXISTS
+        );
+        dfs.add_root_target(path, r"\\fs2\team").await.unwrap();
+        dfs.add_root_target(path, r"\\fs3\team").await.unwrap();
+        assert_eq!(dfs.entry(path, Detail::Summary).await.unwrap().target_count, Some(3));
+        assert_eq!(
+            status_of(dfs.remove_root_target(path, r"\\fs2\team", false).await),
+            error::FILE_NOT_FOUND
+        );
+        dfs.remove_root_target(path, r"\\fs2\team", true).await.unwrap();
+
+        // The older method says who else has to know.
+        let request = RemoveFtRoot {
+            server_name: "fs3".into(),
+            dc_name: "dc1".into(),
+            root_share: "team".into(),
+            ft_dfs_name: "team".into(),
+            api_flags: 0,
+            root_list: Some(None),
+        };
+        let list = dfs.call(&request).await.unwrap().root_list.unwrap().unwrap();
+        assert_eq!(
+            (list.count, list.entries[0].server_share.as_ref().unwrap().0.as_str()),
+            (1, r"\\fs1\team")
+        );
+        dfs.remove_root_target(path, r"\\fs1\team", false).await.unwrap();
+        assert_eq!(status_of(dfs.entry(path, Detail::Path).await), error::NOT_FOUND);
     }
 }

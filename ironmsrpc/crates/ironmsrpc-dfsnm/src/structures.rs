@@ -1,4 +1,4 @@
-//! The structures of the reading methods ([MS-DFSNM] 2.2), as they are on the wire.
+//! The structures of the methods ([MS-DFSNM] 2.2), as they are on the wire.
 
 use ironmsrpc_core::Uuid;
 use ironmsrpc_ndr::{WideString, ndr_struct, ndr_union};
@@ -21,14 +21,21 @@ pub const PIPE: &str = "netdfs";
 /// Win32 errors of the methods.
 pub mod error {
     pub const SUCCESS: u32 = 0;
+    /// The folder or the root has no such target.
+    pub const FILE_NOT_FOUND: u32 = 2;
     pub const ACCESS_DENIED: u32 = 5;
     pub const NOT_SUPPORTED: u32 = 50;
+    /// The folder, or its target, is already there, or folders are below its path.
     pub const FILE_EXISTS: u32 = 80;
     pub const INVALID_PARAMETER: u32 = 87;
     /// What Windows 2000 answers to a level that it does not have.
     pub const INVALID_LEVEL: u32 = 124;
+    /// The namespace is already there.
+    pub const ALREADY_EXISTS: u32 = 183;
     pub const NO_MORE_ITEMS: u32 = 259;
     pub const NOT_FOUND: u32 = 1168;
+    /// The server looked for the share of the target, and there is none.
+    pub const SHARE_NOT_FOUND: u32 = 2310;
 }
 
 /// The bits of `PropertyFlags`.
@@ -51,6 +58,19 @@ pub mod target_state {
     pub const OFFLINE: u32 = 1;
     pub const ONLINE: u32 = 2;
 }
+
+/// The bits of `Flags` of `NetrDfsAdd`.
+pub mod add {
+    /// Fail when the folder is already there, instead of adding a target to it.
+    pub const NEW_FOLDER: u32 = 1;
+    /// Do not look whether the target exists.
+    pub const UNCHECKED: u32 = 2;
+}
+
+/// `Flags` of `NetrDfsMove`: take the place of a folder that has the new path.
+pub const MOVE_REPLACE: u32 = 1;
+/// `Flags` of the methods that remove the target of a root: only from the directory, when its server is gone.
+pub const REMOVE_FORCED: u32 = 0x8000_0000;
 
 /// The bits of the `State` of a root or a folder.
 pub(crate) mod volume {
@@ -235,6 +255,94 @@ ndr_struct! {
 }
 
 ndr_struct! {
+    /// `DFS_INFO_101`, for a root, a folder or a target.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct Info101 {
+        pub state: u32,
+    }
+}
+
+ndr_struct! {
+    /// `DFS_INFO_102`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct Info102 {
+        /// In seconds.
+        pub timeout: u32,
+    }
+}
+
+ndr_struct! {
+    /// `DFS_INFO_103`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct Info103 {
+        /// Which flags change.
+        pub property_flag_mask: u32,
+        /// See [`property`].
+        pub property_flags: u32,
+    }
+}
+
+ndr_struct! {
+    /// `DFS_INFO_104`, for a target.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct Info104 {
+        pub priority: TargetPriorityInfo,
+    }
+}
+
+ndr_struct! {
+    /// `DFS_INFO_105`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct Info105 {
+        pub comment: Option<WideString>,
+        pub state: u32,
+        pub timeout: u32,
+        pub property_flag_mask: u32,
+        pub property_flags: u32,
+    }
+}
+
+ndr_struct! {
+    /// `DFS_INFO_106`, for a target.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct Info106 {
+        pub state: u32,
+        pub priority: TargetPriorityInfo,
+    }
+}
+
+ndr_struct! {
+    /// `DFS_INFO_107`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct Info107 {
+        pub comment: Option<WideString>,
+        pub state: u32,
+        pub timeout: u32,
+        pub property_flag_mask: u32,
+        pub property_flags: u32,
+        pub security_descriptor_length: u32,
+        pub security_descriptor: Option<Vec<u8>>,
+    }
+}
+
+ndr_struct! {
+    /// `DFSM_ROOT_LIST_ENTRY`: `\\server\share`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct RootListEntry {
+        pub server_share: Option<WideString>,
+    }
+}
+
+ndr_struct! {
+    /// `DFSM_ROOT_LIST`: the targets of a root to tell of a change, which the server did not tell itself.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct RootList {
+        pub count: u32,
+        pub entries: Vec<RootListEntry>,
+    }
+}
+
+ndr_struct! {
     /// `DFS_INFO_150`.
     #[derive(Debug, Clone, PartialEq, Eq, Default)]
     pub struct Info150 {
@@ -261,7 +369,7 @@ ndr_struct! {
 }
 
 ndr_union! {
-    /// `DFS_INFO_STRUCT`, with the levels of `NetrDfsGetInfo`.
+    /// `DFS_INFO_STRUCT`: up to 100, and 150, the levels of `NetrDfsGetInfo`; from 100, those of `NetrDfsSetInfo`.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum Info: u32 {
         1 => Level1(Option<Info1>),
@@ -275,6 +383,13 @@ ndr_union! {
         9 => Level9(Option<Info9>),
         50 => Level50(Option<Info50>),
         100 => Level100(Option<Info100>),
+        101 => Level101(Option<Info101>),
+        102 => Level102(Option<Info102>),
+        103 => Level103(Option<Info103>),
+        104 => Level104(Option<Info104>),
+        105 => Level105(Option<Info105>),
+        106 => Level106(Option<Info106>),
+        107 => Level107(Option<Info107>),
         150 => Level150(Option<Info150>),
     }
 }
