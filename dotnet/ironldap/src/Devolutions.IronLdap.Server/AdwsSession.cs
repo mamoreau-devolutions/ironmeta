@@ -174,6 +174,11 @@ internal sealed class AdwsSession(LdapServer server, ServerConnection connection
 
     private SoapMessage Run(SoapMessage message, AdwsService service)
     {
+        if (service is AdwsService.AccountManagement or AdwsService.TopologyManagement)
+        {
+            return server.Access(directory => Act(message, service, new AdwsTopology(directory))) ?? throw NoAction();
+        }
+
         var request = AdwsRequest.Read(message);
         var asked = request switch
         {
@@ -183,11 +188,7 @@ internal sealed class AdwsSession(LdapServer server, ServerConnection connection
         };
         if (request is null || asked != service)
         {
-            throw new Refusal(
-                Addressing,
-                AdwsProtocol.AddressingFaultAction,
-                "ActionNotSupported",
-                "The service does not have this action.");
+            throw NoAction();
         }
 
         if (AdwsRequest.DirectoryPort(message) != DirectoryPort)
@@ -226,6 +227,57 @@ internal sealed class AdwsSession(LdapServer server, ServerConnection connection
                     ? AdwsRequest.Release.Respond(message)
                     : throw NoContext();
         }
+    }
+
+    /// <summary>
+    /// Runs a custom action; null when the service does not have it. The version is of the service, not of a directory.
+    /// </summary>
+    private static SoapMessage? Act(SoapMessage message, AdwsService service, AdwsTopology topology) =>
+        service == AdwsService.AccountManagement
+            ? Act<GroupMembersAction, GroupMembersResponse>(message, topology.GetGroupMembers)
+                ?? Act<DirectGroupsAction, DirectGroupsResponse>(message, topology.GetDirectGroups)
+                ?? Act<AuthorizationGroupsAction, AuthorizationGroupsResponse>(message, topology.GetAuthorizationGroups)
+                ?? Act<TranslateNamesAction, TranslateNamesResponse>(message, topology.TranslateNames)
+            : Act<DomainAction, DomainResponse>(message, _ => topology.GetDomain())
+                ?? Act<ForestAction, ForestResponse>(message, _ => topology.GetForest())
+                ?? Act<DomainControllersAction, DomainControllersResponse>(message, topology.GetDomainControllers)
+                ?? AdwsAction.TryRead<VersionAction>(message)?.Respond(message, AdwsTopology.Version);
+
+    /// <summary>Answers <paramref name="message"/> when it is a <typeparamref name="TAction"/>.</summary>
+    private static SoapMessage? Act<TAction, TResponse>(SoapMessage message, Func<TAction, TResponse> run)
+        where TAction : AdwsAction<TResponse>, new()
+        where TResponse : AdwsContract, new()
+    {
+        AdwsActionError error;
+        try
+        {
+            if (AdwsAction.TryRead<TAction>(message) is not { } action)
+            {
+                return null;
+            }
+
+            if (AdwsAction.DirectoryPort(message) != DirectoryPort)
+            {
+                throw new AdwsActionException(
+                    new("The server has no such directory.") { ParameterName = "Server" });
+            }
+
+            return action.Respond(message, run(action));
+        }
+        catch (AdwsActionException e)
+        {
+            error = e.Error;
+        }
+        catch (WireFormatException e)
+        {
+            error = new(e.Message);
+        }
+
+        var fault = new TAction().Refuse(error);
+        throw new Refusal(AdwsContract.Namespace, AdwsProtocol.DataFaultAction, fault.Subcode, fault.Reason)
+        {
+            Fault = fault,
+        };
     }
 
     private SoapMessage Get(SoapMessage message, AdwsRequest.Get request)
@@ -403,6 +455,12 @@ internal sealed class AdwsSession(LdapServer server, ServerConnection connection
             _ => new("UnicodeString", false),
         };
     }
+
+    private static Refusal NoAction() => new(
+        Addressing,
+        AdwsProtocol.AddressingFaultAction,
+        "ActionNotSupported",
+        "The service does not have this action.");
 
     private static Refusal NoContext() => new(
         AdwsProtocol.Enumeration,

@@ -391,6 +391,17 @@ public sealed class LdapClient : IAsyncDisposable
                 "the server shows no domain of the forest: a global catalog does so on its LDAP port only");
     }
 
+    /// <summary>The optional features of the forest, and where they are enabled.</summary>
+    public async Task<IReadOnlyList<OptionalFeature>> GetOptionalFeaturesAsync(
+        CancellationToken cancellationToken = default)
+    {
+        var rootDse = await ReadRootDseAsync(cancellationToken).ConfigureAwait(false);
+        return rootDse.ConfigurationNamingContext is { } configuration
+            ? await ReadAllAsync(OptionalFeature.Request(configuration), OptionalFeature.FromEntry, cancellationToken)
+                .ConfigureAwait(false)
+            : [];
+    }
+
     /// <summary>
     /// The trusts of the domain of this domain controller, inside its forest and outside: whose accounts can be used here
     /// (<see cref="DomainTrust.IsOutbound"/>), and where those of this domain can.

@@ -309,7 +309,7 @@ public class ClientTests
         await serving.WaitAsync(ScriptedServer.Patience);
     }
 
-    private static LdapServer Server()
+    private static LdapDirectory Directory()
     {
         var guid = Enumerable.Range(0, 16).Select(i => (byte)i).ToArray();
         var directory = new LdapDirectory()
@@ -329,14 +329,21 @@ public class ClientTests
                 new("member", members));
         }
 
-        return new(directory, new LdapServerOptions
-        {
-            MaxValueRange = 5,
-            SecurityContextFactory = SspiSecurityContextFactory.Instance,
-        });
+        return directory;
     }
 
-    private static AdwsClientOptions Options(string password = TestServer.Password) => new()
+    private static AdwsClientOptions Options(string password = TestServer.Password) => OptionsOf(Directory(), password);
+
+    private static LdapServer Server() => ServerOf(Directory());
+
+    private static LdapServer ServerOf(LdapDirectory directory) => new(directory, new LdapServerOptions
+    {
+        MaxValueRange = 5,
+        SecurityContextFactory = SspiSecurityContextFactory.Instance,
+    });
+
+    /// <summary>For a client whose connections go to a server of <paramref name="directory"/>, in memory.</summary>
+    internal static AdwsClientOptions OptionsOf(LdapDirectory directory, string password = TestServer.Password) => new()
     {
         ServerName = "dc.example.com",
         Credentials = new LdapCredentials
@@ -344,7 +351,7 @@ public class ClientTests
             Credential = new NetworkCredential("admin", password, "EXAMPLE"),
             Package = SecurityPackage.Ntlm,
         },
-        Connector = new Connector(Server()),
+        Connector = new Connector(ServerOf(directory)),
     };
 
     /// <summary>Connects in memory.</summary>

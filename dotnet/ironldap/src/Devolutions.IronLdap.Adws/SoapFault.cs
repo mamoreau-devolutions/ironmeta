@@ -17,14 +17,14 @@ public sealed record SoapFault(string Code, string Subcode, string Reason)
     /// <summary>The <c>Detail</c> element.</summary>
     public XElement? Detail { get; init; }
 
-    /// <summary>The error of the directory, when it is one (MS-ADDM 2.6).</summary>
+    /// <summary>The error of the directory, when it is one (MS-ADDM 2.6, MS-ADCAP 2.2.4.7).</summary>
     public AdwsDirectoryError? DirectoryError
     {
         get
         {
             if (Detail?.Element(Ad + "FaultDetail")?.Element(Ad + "DirectoryError") is not { } error)
             {
-                return null;
+                return ActionError?.DirectoryError;
             }
 
             string? Text(string name) => error.Element(Ad + name)?.Value.Trim();
@@ -41,6 +41,9 @@ public sealed record SoapFault(string Code, string Subcode, string Reason)
             };
         }
     }
+
+    /// <summary>Why a custom action was refused (MS-ADCAP 2.2.4.6); null for a fault of something else.</summary>
+    public AdwsActionError? ActionError => Detail is null ? null : AdwsActionError.FromDetail(Detail);
 
     public static SoapFault FromElement(XElement fault)
     {

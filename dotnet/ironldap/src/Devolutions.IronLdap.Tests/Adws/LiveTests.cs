@@ -133,6 +133,53 @@ public class LiveTests
         Assert.Contains(logon.Status, new uint[] { 0x8009_030C, 0 });
     }
 
+    /// <summary>The custom actions, which agree with one another.</summary>
+    [SkippableFact]
+    public async Task RunsCustomActions()
+    {
+        var options = Options();
+        await using var client = new AdwsClient(options);
+        bool IsServer(string? name) => string.Equals(name, options.ServerName, StringComparison.OrdinalIgnoreCase);
+        var domain = await client.GetDomainAsync();
+        var partition = domain.DistinguishedName;
+        Assert.True(domain is { Class: "domainDNS", Level: > 0, Sid: not null, NetbiosName: not null });
+        Assert.Contains(domain.Controllers, IsServer);
+        var forest = await client.GetForestAsync();
+        Assert.Contains(domain.DnsRoot, forest.Domains);
+        Assert.NotEmpty(forest.Sites);
+        var controllers = await client.GetDomainControllersAsync();
+        Assert.Equal(domain.Controllers.Count + domain.ReadOnlyControllers.Count, controllers.Count);
+        var own = Assert.Single(controllers, controller => IsServer(controller.HostName));
+        Assert.True(own is { IsEnabled: true, LdapPort: 389, Site: not null });
+        Assert.Contains(partition, own.Partitions);
+        Assert.Contains(await client.GetOptionalFeaturesAsync(), feature => feature.Id == OptionalFeature.RecycleBin);
+
+        // Domain Admins, whose name depends on the language of the domain.
+        byte[] sid = [.. domain.Sid!, 0, 2, 0, 0];
+        sid[1]++;
+        var search = new SearchRequest(partition, SearchScope.WholeSubtree, Filter.Equal("objectSid", sid));
+        var admins = Assert.Single(await client.SearchAsync(search)).Entry.ObjectName;
+        var members = await client.GetGroupMembersAsync(partition, admins, isRecursive: true);
+        Assert.All(members, principal => Assert.True(principal.Class != "group" && principal.Sid is not null));
+        var member = members[0].DistinguishedName;
+        var groups = await client.GetAuthorizationGroupsAsync(partition, member);
+        var group = Assert.Single(groups, group => group.DistinguishedName == admins);
+        Assert.Equal((AdwsGroupScope.Global, AdwsGroupKind.Security), (group.Scope, group.Kind));
+        Assert.Equal(sid, group.Sid);
+        Assert.NotEmpty(await client.GetDirectGroupsAsync(partition, member));
+
+        var name = Assert.Single(await client.TranslateNamesAsync(
+            [member], AdwsNameFormat.DistinguishedName, AdwsNameFormat.CanonicalName)).Name!;
+        var back = await client.TranslateNamesAsync(
+            [name, $"{domain.DnsRoot}/nobody of this name"],
+            AdwsNameFormat.CanonicalName,
+            AdwsNameFormat.DistinguishedName);
+        Assert.Equal([(member, 0), (null, 2)], back.Select(result => (result.Name, result.Result)));
+        var error = await Assert.ThrowsAsync<AdwsFaultException>(
+            () => client.GetGroupMembersAsync(partition, $"CN=nobody,{partition}"));
+        Assert.True(error.Fault.ActionError is { Message.Length: > 0, DirectoryError: null });
+    }
+
     private static AdwsClientOptions Options(
         SecurityPackage package = SecurityPackage.Ntlm,
         SecurityBackend backend = SecurityBackend.Portable)

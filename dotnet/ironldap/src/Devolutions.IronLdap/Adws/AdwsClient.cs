@@ -15,13 +15,15 @@ namespace Devolutions.IronLdap.Adws;
 /// and the searches in progress with it. A request is never sent twice: a change that ended with such an exception may have been
 /// made.
 /// </remarks>
-public sealed class AdwsClient : IAsyncDisposable
+public sealed partial class AdwsClient : IAsyncDisposable
 {
     private readonly AdwsClientOptions _options;
     private readonly CapturedUser? _user;
     private readonly Slot _resource;
     private readonly Slot _factory;
     private readonly Slot _enumeration;
+    private readonly Slot _accounts;
+    private readonly Slot _topology;
     private bool _isDisposed;
 
     /// <summary>
@@ -42,6 +44,8 @@ public sealed class AdwsClient : IAsyncDisposable
         _resource = new(options, AdwsService.Resource);
         _factory = new(options, AdwsService.ResourceFactory);
         _enumeration = new(options, AdwsService.Enumeration);
+        _accounts = new(options, AdwsService.AccountManagement);
+        _topology = new(options, AdwsService.TopologyManagement);
     }
 
     /// <summary>Reads one object.</summary>
@@ -179,6 +183,8 @@ public sealed class AdwsClient : IAsyncDisposable
             await _resource.DisposeAsync().ConfigureAwait(false);
             await _factory.DisposeAsync().ConfigureAwait(false);
             await _enumeration.DisposeAsync().ConfigureAwait(false);
+            await _accounts.DisposeAsync().ConfigureAwait(false);
+            await _topology.DisposeAsync().ConfigureAwait(false);
             _user?.Dispose();
         }
     }

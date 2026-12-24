@@ -8,7 +8,7 @@ The C# implementation of [ironldap](../../ironldap/README.md): LDAP v3 (RFC 4511
 | --- | --- | --- |
 | `Devolutions.IronLdap.Pdu` | `ironldap-core`, `ironldap-pdu` | done: BER, messages, filters, URLs, controls, SDDL |
 | `Devolutions.IronLdap.Connector` | `ironldap-connector` | done: binds, their acceptor, the SASL layer, StartTLS, rootDSE, the relay and its policy |
-| `Devolutions.IronLdap.Adws` | `ironldap-adws` | sessions, binary XML, SOAP, searches and changes |
+| `Devolutions.IronLdap.Adws` | `ironldap-adws` | sessions, binary XML, SOAP, searches, changes and custom actions |
 | `Devolutions.IronLdap` | `ironldap-tokio` | done: the clients of LDAP and of Active Directory Web Services, over TCP or any `Stream`, and the referral follower |
 | `Devolutions.IronLdap.Server` | `ironldap-server` | done: an in-memory server for tests, with Active Directory Web Services, and a KDC proxy |
 | `Devolutions.IronLdap.Proxy` | `ironldap-tokio` (`proxy`) | done: a proxy that relays binds, or ends them and binds with credentials of its own |
@@ -220,6 +220,9 @@ await foreach (var page in client.SearchPagesAsync(request, cancellationToken: c
   sent as bytes; write the attribute as `name;binary` when its values are bytes that could be text. Changes were tried on the
   test server only. After an exception that is not of the server, a change may have been made: it is not sent again.
 - Unlike LDAP, the server refuses the name of an attribute that its schema does not have.
+- `GetGroupMembersAsync` (nested or not), `GetDirectGroupsAsync`, `GetAuthorizationGroupsAsync`, `TranslateNamesAsync`,
+  `GetDomainAsync`, `GetForestAsync` and `GetDomainControllersAsync` give in one request what takes many searches in LDAP.
+  `GetOptionalFeaturesAsync` is a search, which `LdapClient` has too.
 - A refused operation throws `AdwsFaultException`, whose `Fault.DirectoryError` has the result of LDAP, and refused
   credentials `AdwsLogonException`.
 - The binary XML is that of .NET (`XmlDictionaryReader`), with limits on the depth, the strings and the size.
