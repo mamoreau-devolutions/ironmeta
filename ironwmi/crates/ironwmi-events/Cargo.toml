@@ -18,7 +18,7 @@ doctest = false
 [dependencies]
 ironwmi-tokio = { workspace = true, features = ["winrm"] } # public
 ironmsrpc-tokio = { workspace = true } # public
-ironmsrpc-even6 = { path = "../../../ironmsrpc/crates/ironmsrpc-even6", version = "0.1.0" } # public
+ironmsrpc-even6 = { workspace = true } # public
 tokio = { workspace = true, features = ["time"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
