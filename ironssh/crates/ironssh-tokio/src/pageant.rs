@@ -6,11 +6,13 @@
 use std::ffi::c_void;
 use std::io;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+use std::path::Path;
 use std::ptr::null_mut;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_PIPE_BUSY, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
 use windows_sys::Win32::Security::{
     EqualSid, GetTokenInformation, InitializeSecurityDescriptor, OWNER_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES,
@@ -39,27 +41,44 @@ pub(crate) enum PageantStream {
     Window(DuplexStream),
 }
 
-pub(crate) fn connect() -> io::Result<PageantStream> {
-    if let Some(pipe) = connect_pipe(PIPE_PREFIX)? {
+pub(crate) async fn connect() -> io::Result<PageantStream> {
+    if let Some(pipe) = connect_pipe(PIPE_PREFIX).await? {
         return Ok(PageantStream::Pipe(pipe));
     }
     connect_window(WINDOW).map(PageantStream::Window)
 }
 
-/// The first pipe of this name that belongs to the user: anyone can make one.
-fn connect_pipe(prefix: &str) -> io::Result<Option<NamedPipeClient>> {
+/// The first pipe of this name that belongs to the user: anyone can make one. Pageant sets that owner itself, also where
+/// Windows would take the group of the administrators.
+async fn connect_pipe(prefix: &str) -> io::Result<Option<NamedPipeClient>> {
     let user = User::current()?;
     for entry in std::fs::read_dir(r"\\.\pipe\")?.flatten() {
         let is_pageant = entry.file_name().to_str().is_some_and(|name| name.starts_with(prefix));
         // The client lets the other end know who the user is, not act as them.
         if is_pageant
-            && let Ok(pipe) = ClientOptions::new().open(entry.path())
+            && let Ok(pipe) = open_pipe(&entry.path()).await
             && user.owns(pipe.as_raw_handle())
         {
             return Ok(Some(pipe));
         }
     }
     Ok(None)
+}
+
+/// Waits a second at most while the pipe is busy with others.
+async fn open_pipe(path: &Path) -> io::Result<NamedPipeClient> {
+    let start = Instant::now();
+    loop {
+        match ClientOptions::new().open(path) {
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_PIPE_BUSY.cast_signed())
+                    && start.elapsed() < Duration::from_secs(1) =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Each message written to the stream goes to the window, and the answer can be read from it.
@@ -172,6 +191,26 @@ impl User {
         unsafe { (*self.token_user.as_ptr().cast::<TOKEN_USER>()).User.Sid }
     }
 
+    /// Makes something that belongs to the user. Without this, what an administrator makes belongs to a group, which the
+    /// agent refuses.
+    fn with_attributes<T>(&self, make: impl FnOnce(&SECURITY_ATTRIBUTES) -> T) -> io::Result<T> {
+        let mut descriptor = SECURITY_DESCRIPTOR::default();
+        let descriptor_ptr = (&raw mut descriptor).cast();
+        // SAFETY: the descriptor is written.
+        if unsafe { InitializeSecurityDescriptor(descriptor_ptr, SECURITY_DESCRIPTOR_REVISION) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the descriptor points to the identifier from here on, which outlives it.
+        if unsafe { SetSecurityDescriptorOwner(descriptor_ptr, self.sid(), 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(make(&SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).map_err(io::Error::other)?,
+            lpSecurityDescriptor: descriptor_ptr,
+            bInheritHandle: 0,
+        }))
+    }
+
     fn owns(&self, handle: HANDLE) -> bool {
         let mut owner: PSID = null_mut();
         let mut descriptor = null_mut();
@@ -206,27 +245,13 @@ impl SharedMemory {
     /// `name` ends with a zero.
     fn create(name: &str, owner: &User) -> io::Result<Self> {
         debug_assert!(name.ends_with('\0'));
-        let mut descriptor = SECURITY_DESCRIPTOR::default();
-        let descriptor_ptr = (&raw mut descriptor).cast();
-        // SAFETY: the descriptor is written.
-        if unsafe { InitializeSecurityDescriptor(descriptor_ptr, SECURITY_DESCRIPTOR_REVISION) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // Without this, the memory of an administrator would belong to a group, which the agent refuses.
-        // SAFETY: the descriptor points to the identifier from here on, which outlives it.
-        if unsafe { SetSecurityDescriptorOwner(descriptor_ptr, owner.sid(), 0) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).map_err(io::Error::other)?,
-            lpSecurityDescriptor: descriptor_ptr,
-            bInheritHandle: 0,
-        };
         let len = u32::try_from(MAX_LEN).map_err(io::Error::other)?;
-        // SAFETY: the attributes and the name, which ends with a zero, are valid during the call.
-        let handle =
-            unsafe { CreateFileMappingA(INVALID_HANDLE_VALUE, &attributes, PAGE_READWRITE, 0, len, name.as_ptr()) };
-        let error = io::Error::last_os_error();
+        let (handle, error) = owner.with_attributes(|attributes| {
+            // SAFETY: the attributes and the name, which ends with a zero, are valid during the call.
+            let handle =
+                unsafe { CreateFileMappingA(INVALID_HANDLE_VALUE, attributes, PAGE_READWRITE, 0, len, name.as_ptr()) };
+            (handle, io::Error::last_os_error())
+        })?;
         if handle.is_null() {
             return Err(error);
         }
@@ -403,12 +428,32 @@ mod tests {
     #[tokio::test]
     async fn a_pipe() {
         let prefix = format!("ironssh-test-{}.", std::process::id());
-        assert!(connect_pipe(&prefix).unwrap().is_none());
-        let mut server = ServerOptions::new()
-            .create(format!(r"\\.\pipe\{prefix}user.0123"))
+        assert!(connect_pipe(&prefix).await.unwrap().is_none());
+        let path = format!(r"\\.\pipe\{prefix}user.0123");
+        // The owner that Pageant sets too.
+        let mut server = User::current()
+            .unwrap()
+            .with_attributes(|attributes| {
+                // SAFETY: the attributes are valid during the call, which does not write to them.
+                unsafe {
+                    ServerOptions::new()
+                        .max_instances(1)
+                        .create_with_security_attributes_raw(&path, (&raw const *attributes).cast_mut().cast())
+                }
+            })
+            .unwrap()
             .unwrap();
-        let mut client = connect_pipe(&prefix).unwrap().unwrap();
+
+        // Another client has the pipe for a while.
+        let other = connect_pipe(&prefix).await.unwrap().unwrap();
         server.connect().await.unwrap();
+        let (client, ()) = tokio::join!(connect_pipe(&prefix), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(other);
+            server.disconnect().unwrap();
+            server.connect().await.unwrap();
+        });
+        let mut client = client.unwrap().unwrap();
         client.write_all(b"request").await.unwrap();
         let mut request = [0; 7];
         server.read_exact(&mut request).await.unwrap();
