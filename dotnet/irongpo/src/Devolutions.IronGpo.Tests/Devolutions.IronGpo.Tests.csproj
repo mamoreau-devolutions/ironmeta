@@ -15,6 +15,8 @@
   <ItemGroup>
     <ProjectReference Include="..\Devolutions.IronGpo\Devolutions.IronGpo.csproj" />
     <ProjectReference Include="..\Devolutions.IronGpo.Pdu\Devolutions.IronGpo.Pdu.csproj" />
+    <ProjectReference Include="..\Devolutions.IronGpo.Proxy\Devolutions.IronGpo.Proxy.csproj" />
+    <ProjectReference Include="..\..\..\ironldap\src\Devolutions.IronLdap.Proxy\Devolutions.IronLdap.Proxy.csproj" />
     <ProjectReference Include="..\..\..\ironldap\src\Devolutions.IronLdap.Server\Devolutions.IronLdap.Server.csproj" />
     <ProjectReference Include="..\..\..\ironsmb\src\Devolutions.IronSmb.Server\Devolutions.IronSmb.Server.csproj" />
   </ItemGroup>

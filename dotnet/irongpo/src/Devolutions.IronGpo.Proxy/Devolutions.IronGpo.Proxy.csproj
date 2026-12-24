@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>Limits the clients of an LDAP and an SMB proxy to reading one group policy.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Devolutions.IronGpo.Pdu\Devolutions.IronGpo.Pdu.csproj" />
+    <ProjectReference Include="..\..\..\ironldap\src\Devolutions.IronLdap.Connector\Devolutions.IronLdap.Connector.csproj" />
+    <ProjectReference Include="..\..\..\ironsmb\src\Devolutions.IronSmb.Proxy\Devolutions.IronSmb.Proxy.csproj" />
+  </ItemGroup>
+
+</Project>

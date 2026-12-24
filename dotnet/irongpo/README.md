@@ -8,6 +8,7 @@ a user, and a client that reads and changes them on a domain controller. It is t
 | --- | --- | --- |
 | `Devolutions.IronGpo.Pdu` | `irongpo-core` | formats, versions, permissions, order of the policies, backups, plans for changes; no I/O |
 | `Devolutions.IronGpo` | `irongpo-tokio` | reads the policies of a domain, over LDAP and SMB, backs them up into folders, and carries out plans |
+| `Devolutions.IronGpo.Proxy` | `irongpo-proxy` | the rules for the LDAP and the SMB proxy together, for clients that may read one policy and nothing else |
 
 ```csharp
 var policy = RegistryPolicy.Parse(file);
@@ -84,5 +85,5 @@ What cannot be read is a `WireFormatException`; what could not be read back as i
 `dotnet test irongpo/Devolutions.IronGpo.slnx --artifacts-path ../target/dotnet/irongpo`, from `dotnet/`. With
 `IRONGPO_TEST_POLICIES` set to a copy of the folder `Policies` in SYSVOL, its files are read and written too.
 
-`ClientTests` and `ChangeTests` have the test servers of ironldap and ironsmb in memory, also with Kerberos. `LiveTests` reads from a real domain,
+`ClientTests`, `ChangeTests` and `ProxyTests` have the test servers of ironldap and ironsmb in memory, also with Kerberos. `LiveTests` reads from a real domain,
 changes nothing, and takes the [variables of the Rust side](../../irongpo/crates/irongpo-tokio/README.md).
