@@ -38,6 +38,13 @@ export IRONLDAP_TEST_RUST_CLI=$PWD/target/debug/ironldap
 export IRONLDAP_TEST_RUST_SERVER=$PWD/target/debug/examples/ldap_test_server
 ```
 
+`AdwsInteropTests` does so for Active Directory Web Services, with one Rust program for the client and the server:
+
+```sh
+cargo build -p ironldap-server --example adws_interop
+export IRONLDAP_TEST_RUST_ADWS=$PWD/target/debug/examples/adws_interop
+```
+
 ## Client
 
 ```csharp
