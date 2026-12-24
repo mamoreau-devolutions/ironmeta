@@ -97,7 +97,7 @@ fn parse_args() -> Result<Args, String> {
             "--no-compression" => config.compression.clear(),
             "-v" | "--verbose" => verbose = true,
             "-h" | "--help" => return Err(String::new()),
-            other if other.starts_with('-') => return Err(format!("unknown option `{other}`")),
+            other if other.starts_with('-') => return Err(format!("unknown option `{}`", name_of(other))),
             _ => positional.push(arg),
         }
     }
@@ -286,6 +286,19 @@ fn print_info(client: &Client, tree: &Tree) {
     println!("share flags:   {:?}", tree.share_flags());
 }
 
+/// An unknown option as an error shows it: without a value that was put to it, as in `--password=secret` or `-psecret`.
+fn name_of(option: &str) -> String {
+    let end = if option.starts_with("--") {
+        option.find('=')
+    } else {
+        option.char_indices().nth(2).map(|(end, _)| end)
+    };
+    end.map_or_else(
+        || option.to_owned(),
+        |end| format!("{}...", option.get(..end).unwrap_or_default()),
+    )
+}
+
 /// The names and texts of the server must not steer the terminal: `?` for its control and format characters.
 fn printable(text: &str) -> String {
     let steers = |c: char| {
@@ -313,5 +326,14 @@ mod tests {
     #[test]
     fn texts_of_the_server_are_printable() {
         assert_eq!(printable("a\u{1b}[2Jb\u{202e}é"), "a?[2Jb?é");
+    }
+
+    #[test]
+    fn errors_do_not_show_the_value_of_an_option() {
+        assert_eq!(name_of("--password=secret"), "--password...");
+        assert_eq!(name_of("-psecret"), "-p...");
+        assert_eq!(name_of("-p=secret"), "-p...");
+        assert_eq!(name_of("-é"), "-é");
+        assert_eq!(name_of("--verbos"), "--verbos");
     }
 }

@@ -28,12 +28,21 @@ const DEFAULT_KDC_PORT: u16 = 88;
 const MAX_KDC_REPLY: usize = 1024 * 1024;
 
 /// Outcome of one `InitializeSecurityContext` call.
-#[derive(Debug)]
 pub struct SspiOutput {
     /// Token to send to the server; may be empty.
     pub token: Vec<u8>,
     /// `true` when the security context is complete on the client side.
     pub complete: bool,
+}
+
+/// Without the token, only its length.
+impl core::fmt::Debug for SspiOutput {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SspiOutput")
+            .field("token", &format_args!("{} bytes", self.token.len()))
+            .field("complete", &self.complete)
+            .finish()
+    }
 }
 
 struct PortableContext {
@@ -546,5 +555,15 @@ mod tests {
         };
         let error = KdcClient.send(&request).expect_err("no HTTP client").to_string();
         assert!(error.contains("HTTP client"), "{error}");
+    }
+
+    #[test]
+    fn debug_output_has_no_tokens() {
+        let output = SspiOutput {
+            token: vec![201, 202, 203],
+            complete: true,
+        };
+        let text = format!("{output:?}");
+        assert!(text.contains("3 bytes") && !text.contains("202"), "{text}");
     }
 }

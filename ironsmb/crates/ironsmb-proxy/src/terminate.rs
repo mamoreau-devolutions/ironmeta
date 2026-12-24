@@ -1,6 +1,7 @@
 //! The client side of a terminated session: the proxy negotiates, authenticates the client and protects the
 //! messages itself, and hands every other request over as a [`Call`] to make again on its own session.
 
+use core::fmt;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,7 +22,6 @@ const MAX_CREDITS: u32 = 512;
 const MAX_AUTHENTICATING: usize = 64;
 
 /// One step of an inbound authentication.
-#[derive(Debug)]
 pub enum AuthStep {
     /// Send this token with `STATUS_MORE_PROCESSING_REQUIRED`.
     Continue(Vec<u8>),
@@ -33,6 +33,23 @@ pub enum AuthStep {
         user: String,
         session_key: Vec<u8>,
     },
+}
+
+/// Without the session key, and only the length of the token.
+impl fmt::Debug for AuthStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Continue(token) => f
+                .debug_tuple("Continue")
+                .field(&format_args!("{} bytes", token.len()))
+                .finish(),
+            Self::Done { token, user, .. } => f
+                .debug_struct("Done")
+                .field("token", &format_args!("{} bytes", token.len()))
+                .field("user", user)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 /// Authenticates clients to the proxy (an SPNEGO acceptor), one per session setup.
@@ -64,8 +81,8 @@ pub struct InboundConfig {
     pub authenticator: AuthenticatorFactory,
 }
 
-impl core::fmt::Debug for InboundConfig {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Debug for InboundConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InboundConfig")
             .field("dialects", &self.dialects)
             .field("ciphers", &self.ciphers)
@@ -183,8 +200,8 @@ pub struct Terminator {
     pending_session: Option<u64>,
 }
 
-impl core::fmt::Debug for Terminator {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Debug for Terminator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Terminator")
             .field("dialect", &self.negotiated.as_ref().map(|n| n.dialect))
             .field("sessions", &self.sessions.keys().collect::<Vec<_>>())
@@ -898,4 +915,21 @@ enum Local {
     Close(&'static str),
     Answer(Result<ResponseBody, NtStatus>),
     Forward(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_output_has_no_keys_or_tokens() {
+        let done = AuthStep::Done {
+            token: vec![201, 202],
+            user: String::from("alice"),
+            session_key: vec![203, 204],
+        };
+        let text = format!("{done:?} {:?}", AuthStep::Continue(vec![205, 206]));
+        assert!(text.contains("alice"), "{text}");
+        assert!(!["201", "203", "205"].iter().any(|byte| text.contains(byte)), "{text}");
+    }
 }

@@ -427,7 +427,7 @@ pub fn transform_session_id(transform: &[u8]) -> Option<u64> {
 }
 
 /// The keys of an authenticated session ([MS-SMB2] 3.2.5.3.1, 3.3.5.5.3).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SessionKeys {
     /// Signs messages in both directions.
     pub signer: Signer,
@@ -437,6 +437,16 @@ pub struct SessionKeys {
     pub server_to_client: Option<EncryptionKey>,
     /// `Session.ApplicationKey` (3.x), or the session key (2.x).
     pub application_key: Vec<u8>,
+}
+
+impl fmt::Debug for SessionKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionKeys")
+            .field("signer", &self.signer)
+            .field("client_to_server", &self.client_to_server)
+            .field("server_to_client", &self.server_to_client)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SessionKeys {
@@ -642,5 +652,21 @@ mod tests {
         hash.update(b"negotiate response");
         assert_ne!(first, hash);
         assert_ne!(hash.value(), &[0; 64]);
+    }
+
+    #[test]
+    fn debug_output_has_no_keys() {
+        for dialect in [Dialect::SMB_2_1, Dialect::SMB_3_0] {
+            let keys = SessionKeys::derive(
+                dialect,
+                &[0xA7; 16],
+                None,
+                Some(Cipher::Aes128Ccm),
+                SigningAlgorithm::AesCmac,
+            );
+            let text = format!("{keys:?}");
+            let key = format!("{:?}", keys.application_key);
+            assert!(!text.contains(key.trim_matches(['[', ']'])), "{text}");
+        }
     }
 }

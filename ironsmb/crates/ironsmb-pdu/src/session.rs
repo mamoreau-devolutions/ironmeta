@@ -1,5 +1,7 @@
 //! SMB2 SESSION_SETUP ([MS-SMB2] 2.2.5, 2.2.6) and LOGOFF (2.2.7, 2.2.8).
 
+use core::fmt;
+
 use bitflags::bitflags;
 use ironsmb_core::{DecodeResult, EncodeResult, ReadCursor, WriteBuf};
 
@@ -25,7 +27,7 @@ bitflags! {
 }
 
 /// SMB2 SESSION_SETUP Request.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct SessionSetupRequest {
     pub flags: SessionSetupFlags,
     /// Only the low byte of [`SecurityMode`] is sent.
@@ -35,6 +37,20 @@ pub struct SessionSetupRequest {
     pub previous_session_id: u64,
     /// GSS token.
     pub security_buffer: Vec<u8>,
+}
+
+/// Without the token, only its length.
+impl fmt::Debug for SessionSetupRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionSetupRequest")
+            .field("flags", &self.flags)
+            .field("security_mode", &self.security_mode)
+            .field("capabilities", &self.capabilities)
+            .field("channel", &self.channel)
+            .field("previous_session_id", &self.previous_session_id)
+            .field("security_buffer", &format_args!("{} bytes", self.security_buffer.len()))
+            .finish()
+    }
 }
 
 impl SessionSetupRequest {
@@ -76,11 +92,21 @@ impl SessionSetupRequest {
 }
 
 /// SMB2 SESSION_SETUP Response.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct SessionSetupResponse {
     pub session_flags: SessionFlags,
     /// GSS token.
     pub security_buffer: Vec<u8>,
+}
+
+/// Without the token, only its length.
+impl fmt::Debug for SessionSetupResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionSetupResponse")
+            .field("session_flags", &self.session_flags)
+            .field("security_buffer", &format_args!("{} bytes", self.security_buffer.len()))
+            .finish()
+    }
 }
 
 impl SessionSetupResponse {
@@ -128,5 +154,26 @@ impl EmptyBody {
         // Some servers omit the reserved field.
         let _ = src.read_u16();
         Ok(Self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A token has what a password can be guessed from, or a ticket.
+    #[test]
+    fn debug_output_has_no_tokens() {
+        let request = SessionSetupRequest {
+            security_buffer: vec![201, 202, 203],
+            ..SessionSetupRequest::default()
+        };
+        let response = SessionSetupResponse {
+            security_buffer: vec![201, 202, 203],
+            ..SessionSetupResponse::default()
+        };
+        for text in [format!("{request:?}"), format!("{response:?}")] {
+            assert!(text.contains("3 bytes") && !text.contains("202"), "{text}");
+        }
     }
 }
