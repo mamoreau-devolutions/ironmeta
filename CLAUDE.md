@@ -80,6 +80,7 @@ Every project is implemented twice, in Rust and in C# under `dotnet/<project>/`.
 | `ironmsrpc` | implemented (client, DCOM, interface crates, test server, proxy, web client) | sspi; `ironmsrpc-tokio` → ironsmb (named pipes) |
 | `ironssh` | implemented (client, SFTP, test server, proxy, web client, fuzzing) | sspi, picky |
 | `ironradius` | implemented (client, accounting, RadSec, test server, proxy) | — |
+| `ironrdweb` | implemented (RemoteApp and desktop feeds: client, test server, proxy) | sspi |
 | `ironwmi` | implemented (DCOM and WinRM clients, test server, proxy, web client, fuzzing) | ironmsrpc (NDR, DCOM, Tokio, proxy, server); WinRM is its own `ironwmi-wsman`, not ironposh |
 
 - In-tree crates use **picky from crates.io**, and **sspi from the `sspi-rs/` submodule's `ironmeta` branch**
