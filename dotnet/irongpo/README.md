@@ -57,6 +57,10 @@ await client.ApplyAsync(await client.Plan.LinkAsync("OU=Staff,DC=example,DC=com"
 default policies of the domain are never deleted, and changed only by plans of `PlanWithDefaultPolicies`. The
 [README of the Rust client](../../irongpo/crates/irongpo-tokio/README.md#changes) says more about each change.
 
+`BackUpAsync` makes a backup of a policy, and `BackupFolder` writes and reads its folder. `Plan.RestoreAsync` makes a new policy
+from one, and `Plan.RestoreOverAsync` puts one in place of the settings of a policy. `PolicyRestoreOptions` has the map for
+accounts and paths. The warnings of the plan say what of another domain is not in it.
+
 The directory and SYSVOL are read from the same domain controller, `client.Controller`. With a `Locator`, `Server` is the domain,
 and DNS says which one. What is wrong with the policies is a `GroupPolicyException`; errors of the connections are those of the
 LDAP and SMB clients.

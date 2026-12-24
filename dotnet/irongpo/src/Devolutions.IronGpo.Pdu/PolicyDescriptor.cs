@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Numerics;
 
 using Devolutions.IronMeta.Core;
 
@@ -180,6 +181,60 @@ internal static class PolicyDescriptor
         // The list is defaulted, auto-inherited or protected as before.
         var control = BinaryPrimitives.ReadUInt16LittleEndian(from[2..]);
         return Create((ushort)(control & 0x1408), reader.Owner, AccessListReader.ReadGroup(from), entries);
+    }
+
+    /// <summary>
+    /// The access list of a backup with other accounts, for a policy that has the descriptor <paramref name="now"/>, or for a new
+    /// one. The directory gives a new one its owner, and the entries from above.
+    /// </summary>
+    public static byte[] WithAccounts(ReadOnlySpan<byte> backup, byte[]? now, Func<Sid, Sid> map)
+    {
+        const int Protected = 0x1000;
+        const int AutoInherited = 0x0400;
+
+        var reader = Open(backup);
+        var control = BinaryPrimitives.ReadUInt16LittleEndian(backup[2..]);
+        var isProtected = (control & Protected) != 0;
+        var entries = new List<byte[]>();
+        while (reader.Next())
+        {
+            if ((reader.Flags & Inherited) != 0 && !isProtected)
+            {
+                continue;
+            }
+
+            var contents = reader.Contents.ToArray();
+            if (reader.ReadEntry() is { } entry)
+            {
+                // After the mask, and the kinds of objects that the entry is for.
+                var at = 4;
+                if (reader.IsForObject)
+                {
+                    at += 4 + (16 * BitOperations.PopCount(contents[4] & 3u));
+                }
+
+                contents = [.. contents[..at], .. map(entry.Sid).ToBytes(), .. contents[(at + entry.Sid.ToBytes().Length)..]];
+            }
+
+            entries.Add(Entry(reader.Kind, reader.Flags, contents));
+        }
+
+        if (now is null)
+        {
+            return Create((ushort)(control & Protected), null, null, entries);
+        }
+
+        var old = Open(now);
+        while (!isProtected && old.Next())
+        {
+            if ((old.Flags & Inherited) != 0)
+            {
+                entries.Add(Entry(old.Kind, old.Flags, old.Contents));
+            }
+        }
+
+        return Create(
+            (ushort)(control & (Protected | AutoInherited)), old.Owner, AccessListReader.ReadGroup(now), entries);
     }
 
     public static byte[] Entry(byte kind, byte flags, ReadOnlySpan<byte> contents) =>

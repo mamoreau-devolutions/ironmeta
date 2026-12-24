@@ -174,6 +174,20 @@ public sealed class RegistryPolicy
 
     public IReadOnlyList<RegistryEntry> Entries => _entries;
 
+    /// <summary>Puts other entries in place of some of them, and says whether there were any.</summary>
+    internal bool Map(Func<RegistryEntry, RegistryEntry> map)
+    {
+        var isChanged = false;
+        for (var index = 0; index < _entries.Count; index++)
+        {
+            var entry = map(_entries[index]);
+            isChanged |= !ReferenceEquals(entry, _entries[index]);
+            _entries[index] = entry;
+        }
+
+        return isChanged;
+    }
+
     /// <summary>
     /// What this policy sets for loopback processing, from the settings for computers. Null when it says nothing about it.
     /// </summary>

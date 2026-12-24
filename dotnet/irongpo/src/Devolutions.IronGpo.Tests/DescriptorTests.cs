@@ -83,13 +83,13 @@ public class DescriptorTests
         return plan.Steps.Count == 0 ? Descriptor(s_policy) : Assert.IsType<PolicyStep.SetSecurity>(plan.Steps[0]).To;
     }
 
-    private static byte[] Descriptor(Item[] items)
+    internal static byte[] Descriptor(Item[] items, byte control = 0x90, string account = "S-1-5-32-544")
     {
-        var owner = Sid.Parse("S-1-5-32-544").ToBytes();
+        var owner = Sid.Parse(account).ToBytes();
         byte[] list = [.. items.SelectMany(item => item.ToBytes())];
         return
         [
-            1, 0, 4, 0x90, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, .. Number(20 + (uint)owner.Length), .. owner,
+            1, 0, 4, control, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, .. Number(20 + (uint)owner.Length), .. owner,
             4, 0, .. Number((uint)list.Length + 8)[..2], .. Number((uint)items.Length)[..2], 0, 0, .. list,
         ];
     }
@@ -102,7 +102,7 @@ public class DescriptorTests
     }
 
     /// <summary>An entry; those of the kinds 5 and 6 are for "Apply Group Policy".</summary>
-    private sealed record Item(byte Kind, byte Flags, uint Mask, string Account)
+    internal sealed record Item(byte Kind, byte Flags, uint Mask, string Account)
     {
         public byte[] ToBytes()
         {

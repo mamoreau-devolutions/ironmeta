@@ -73,6 +73,54 @@ public sealed class GroupPolicyPlanner
         return new PolicyEdit(policy.Name, policy.Folder, policy.Attributes, files);
     }
 
+    /// <summary>
+    /// A new policy from a backup, with another identifier. It gets no links: see <see cref="PolicyBackup.Links"/>. Gives its
+    /// identifier too.
+    /// </summary>
+    /// <param name="name">Null for that of the backup.</param>
+    /// <exception cref="ArgumentException">The map cannot be used.</exception>
+    public async Task<(Guid Id, PolicyPlan Plan)> RestoreAsync(
+        PolicyBackup backup,
+        string? name = null,
+        PolicyRestoreOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        var id = Guid.NewGuid();
+        options = await WithDomainAsync(options, cancellationToken).ConfigureAwait(false);
+        return (id, PolicyRestore.Create(backup, _client.PolicyName(id), _client.Controller.Domain, id, name, options));
+    }
+
+    /// <summary>
+    /// Puts a backup in place of all settings of a policy, which may be another one than that of the backup. Its name and its
+    /// links stay.
+    /// </summary>
+    /// <exception cref="ArgumentException">The map cannot be used.</exception>
+    public async Task<PolicyPlan> RestoreOverAsync(
+        Guid id,
+        PolicyBackup backup,
+        PolicyRestoreOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        options = await WithDomainAsync(options, cancellationToken).ConfigureAwait(false);
+        var edit = await EditAsync(id, cancellationToken).ConfigureAwait(false);
+        return edit.ToRestorePlan(backup, _client.Controller.Domain, options);
+    }
+
+    private async Task<PolicyRestoreOptions> WithDomainAsync(
+        PolicyRestoreOptions? options, CancellationToken cancellationToken)
+    {
+        options ??= new PolicyRestoreOptions();
+        if (options.DomainSid is not null)
+        {
+            return options;
+        }
+
+        var attributes = await _client.ReadAttributesAsync(_client.DomainName, cancellationToken).ConfigureAwait(false) ?? [];
+        var sid = attributes
+            .FirstOrDefault(item => item.Name.Equals("objectSid", StringComparison.OrdinalIgnoreCase)).Value;
+        return sid is null ? options : options with { DomainSid = Sid.FromBytes(sid) };
+    }
+
     public async Task<PolicyPlan> RenameAsync(Guid id, string name, CancellationToken cancellationToken = default)
     {
         var policy = await FindAsync(id, cancellationToken).ConfigureAwait(false);

@@ -180,4 +180,42 @@ public abstract record PolicyWarning
     {
         public override string ToString() => "the policy applies to nobody";
     }
+
+    /// <summary>
+    /// An account of another domain that the map does not have. It stays as it is, and most often means nobody here.
+    /// </summary>
+    /// <param name="Place">The path of the file, or "permissions".</param>
+    public sealed record AccountNotMapped(string Place, string Account) : PolicyWarning
+    {
+        public override string ToString() => $"{Place}: account {Account} is not in the map";
+    }
+
+    /// <summary>A path to a server that the map does not have. It stays as it is.</summary>
+    public sealed record PathNotMapped(string Place, string Path) : PolicyWarning
+    {
+        public override string ToString() => $"{Place}: path {Path} is not in the map";
+    }
+
+    /// <summary>The accounts and paths in this file are not looked for.</summary>
+    public sealed record FileNotSearched(string Path) : PolicyWarning
+    {
+        public override string ToString() => $"{Path}: accounts and paths are not looked for";
+    }
+
+    /// <summary>
+    /// The policy gets the permissions of any new policy, or keeps those that it has: the backup has none, or they are not
+    /// wanted. It may apply to more accounts than before.
+    /// </summary>
+    public sealed record PermissionsLeftOut : PolicyWarning
+    {
+        public override string ToString() => "the permissions of the backup are not restored";
+    }
+
+    /// <summary>
+    /// The policy does not get its WMI filter, which is in another domain, and applies without it.
+    /// </summary>
+    public sealed record WmiFilterLeftOut : PolicyWarning
+    {
+        public override string ToString() => "the WMI filter is in another domain, and is left out";
+    }
 }

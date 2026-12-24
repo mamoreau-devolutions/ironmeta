@@ -279,6 +279,51 @@ public class ChangeTests
     }
 
     [Fact]
+    public async Task Restore()
+    {
+        using var domain = new TestDomain { IsWritable = true };
+        await using var client = await domain.ConnectAsync();
+        await SecureAsync(client);
+        var backup = await client.BackUpAsync(Id(4));
+
+        // A new one, which needs no permissions from the directory.
+        var (id, plan) = await client.Plan.RestoreAsync(backup, "Copy");
+        Assert.Empty(plan.Warnings);
+        await client.ApplyAsync(plan);
+        var copy = await client.BackUpAsync(id);
+        Assert.Equal(("Copy", new GpoVersion(1, 0)), (copy.ToContainer().DisplayName, copy.ToContainer().Version));
+        const string File = @"Machine\registry.pol";
+        Assert.Equal(backup.Files[File], copy.Files[File]);
+
+        // Over the same one, after changes, with an interruption at every step.
+        for (var stop = 1; stop <= 6; stop++)
+        {
+            await client.ApplyAsync(await client.Plan.SetPermissionAsync(
+                Id(4), Sid.Parse("S-1-5-21-1-2-3-1200"), PermissionLevel.Full, true));
+            var edit = await client.Plan.EditAsync(Id(4));
+            edit.SetRegistry(PolicySides.Machine, null);
+            edit.SetRegistry(PolicySides.User, Setting("Other"));
+            await client.ApplyAsync(edit.ToPlan());
+
+            plan = await client.Plan.RestoreOverAsync(Id(4), backup);
+            Assert.Equal(6, plan.Steps.Count);
+            await client.ApplyAsync(First(plan, Math.Min(stop, 5)));
+            Assert.NotEmpty(await FindProblemsAsync(client));
+            await client.ResumeAsync(plan, stop - 1);
+            Assert.Empty(await FindProblemsAsync(client));
+            var now = await client.BackUpAsync(Id(4));
+            Assert.Equal(backup.Files[File], now.Files[File]);
+            Assert.Null(now.Files[@"User\registry.pol"]);
+            Assert.True(PolicyPermissions.Parse(now.ToContainer().SecurityDescriptor)
+                .IsSameAs(PolicyPermissions.Parse(backup.ToContainer().SecurityDescriptor)));
+            Assert.Empty((await client.Plan.RestoreOverAsync(Id(4), backup)).Steps);
+        }
+
+        await RefusesAsync(
+            GroupPolicyError.Refused, () => client.Plan.RestoreOverAsync(DefaultPolicies.Domain, backup));
+    }
+
+    [Fact]
     public async Task FilesThatAreGone()
     {
         using var domain = new TestDomain { IsWritable = true };

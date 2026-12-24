@@ -16,8 +16,8 @@ public sealed class PolicyEdit
     private readonly IReadOnlyList<(string Name, byte[] Value)> _attributes;
     private readonly PolicyFiles _before;
     private readonly GptIni _gptIni;
-    private readonly GpoExtensions _machine;
-    private readonly GpoExtensions _user;
+    private GpoExtensions _machine;
+    private GpoExtensions _user;
     private readonly List<PolicyFile> _files;
 
     /// <summary>Takes a policy as it is in both places.</summary>
@@ -103,9 +103,71 @@ public sealed class PolicyEdit
     /// Writes the changes: first the versions and the extensions in the directory, then the files, and <c>gpt.ini</c> last.
     /// Without changes, there are no steps.
     /// </summary>
-    public PolicyPlan ToPlan()
+    public PolicyPlan ToPlan() => ToPlan([]);
+
+    /// <summary>
+    /// Puts the settings of a backup in place of all settings of this policy, with which halves are enabled, the WMI filter, and
+    /// the permissions. The name and the links stay. Changes that were made to this edit before are lost.
+    /// </summary>
+    /// <param name="domain">The DNS name of the domain of this policy.</param>
+    /// <exception cref="ArgumentException">The map cannot be used, or this policy has no identifier.</exception>
+    /// <exception cref="WireFormatException">Something in the backup cannot be read.</exception>
+    public PolicyPlan ToRestorePlan(PolicyBackup backup, string domain, PolicyRestoreOptions options)
     {
+        var now = GroupPolicyContainer.FromAttributes(_name, _attributes);
+        var id = now.Id ?? throw new ArgumentException("The policy has no identifier.");
+        var mapped = PolicyRestore.Map(backup, domain, id, options, now.SecurityDescriptor);
+        foreach (var file in _files.Where(file => !IsGptIni(file) && mapped.Files[file.Path] is null).ToList())
+        {
+            _files.Remove(file);
+        }
+
+        foreach (var file in mapped.Files.Files)
+        {
+            Set(file.Path, file.Data);
+        }
+
+        var container = backup.ToContainer();
+        (_machine, _user) = (container.MachineExtensions, container.UserExtensions);
         var changes = new List<AttributeChange>();
+        if (now.Flags != container.Flags)
+        {
+            Add("flags", PolicyPlan.Signed((uint)container.Flags));
+        }
+
+        if ((now.WmiFilter?.ToString() ?? "") != mapped.WmiFilter)
+        {
+            Add("gPCWQLFilter", mapped.WmiFilter);
+        }
+
+        var plan = ToPlan(changes);
+        var steps = plan.Steps.ToList();
+        if (now.SecurityDescriptor is { } from
+            && mapped.SecurityDescriptor is { } to
+            && !PolicyPermissions.Parse(from).IsSameAs(PolicyPermissions.Parse(to)))
+        {
+            // After the versions, which show an interruption, and before the files, which inherit the permissions.
+            steps.InsertRange(
+                Math.Min(steps.Count, 1),
+                [new PolicyStep.SetSecurity(_name, from, to, "all accounts"), new PolicyStep.SecureFolder(_folder, _name)]);
+        }
+
+        return new PolicyPlan(steps, [.. plan.Warnings, .. mapped.Warnings]);
+
+        void Add(string name, string value)
+        {
+            if (AttributeChange.Create(_attributes, name, value) is { } change)
+            {
+                changes.Add(change);
+            }
+        }
+    }
+
+    private static bool IsGptIni(PolicyFile file) => FileText.Same(file.Path, GpoFiles.GptIni);
+
+    /// <param name="changes">Of other attributes. They raise no version.</param>
+    private PolicyPlan ToPlan(List<AttributeChange> changes)
+    {
         var sides = PolicySides.None;
         var before = GroupPolicyContainer.FromAttributes(_name, _attributes);
         foreach (var (name, side) in ((string, PolicySides)[])
@@ -137,7 +199,7 @@ public sealed class PolicyEdit
 
         if (sides == PolicySides.None)
         {
-            return PolicyPlan.Empty;
+            return changes.Count == 0 ? PolicyPlan.Empty : new PolicyPlan([new PolicyStep.ModifyObject(_name, changes)], []);
         }
 
         var versions = Versions.Raise(sides);

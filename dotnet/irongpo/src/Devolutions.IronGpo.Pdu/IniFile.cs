@@ -156,6 +156,28 @@ public sealed class IniFile
     public bool RemoveKey(string section, string key) =>
         Remove(section, item => item.Key is not null && FileText.Same(item.Key, key)) > 0;
 
+    /// <summary>
+    /// Writes each line that is neither empty nor a comment in another way. <paramref name="map"/> gets the name of the section.
+    /// </summary>
+    /// <exception cref="ArgumentException">A new line cannot be in the file.</exception>
+    internal void MapLines(Func<string, string, string> map) => Change(() =>
+    {
+        var section = "";
+        for (var index = 0; index < _lines.Count; index++)
+        {
+            var (text, ending) = _lines[index];
+            if (SectionName(text) is { } name)
+            {
+                section = name;
+            }
+            else if (Item(text) is not null && map(section, text) is var line && line != text)
+            {
+                Check(section, line);
+                _lines[index] = new Line(line, ending);
+            }
+        }
+    });
+
     /// <summary>Does several changes, or none of them when one fails.</summary>
     internal void Change(Action change)
     {
