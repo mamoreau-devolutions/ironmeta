@@ -16,7 +16,7 @@ public readonly record struct HttpNegotiateResponse(bool IsAuthenticated, string
 /// <summary>A client that is authenticated. It is not authorized to anything yet.</summary>
 public sealed class HttpNegotiateClient
 {
-    internal HttpNegotiateClient(string name, ClientIdentity? identity, bool? isChannelBound)
+    internal HttpNegotiateClient(string name, KerberosIdentity? identity, bool? isChannelBound)
     {
         Name = name;
         Identity = identity;
@@ -33,7 +33,7 @@ public sealed class HttpNegotiateClient
     /// The SIDs of the account and of its groups. Null only if the ticket has none, which takes
     /// <see cref="HttpNegotiateAcceptor.AcceptMissingIdentity"/>: a client whose PAC failed a check is not authenticated.
     /// </summary>
-    public ClientIdentity? Identity { get; }
+    public KerberosIdentity? Identity { get; }
 
     /// <summary>
     /// Whether the login is bound to the TLS connection; null when the client sent a binding and the server has none to check it
@@ -193,7 +193,7 @@ public sealed class HttpNegotiateAcceptor : IDisposable
         _context = null;
     }
 
-    private ClientIdentity? CheckIdentity(ISecurityContext context) => context.GetClientIdentity() switch
+    private KerberosIdentity? CheckIdentity(ISecurityContext context) => context.GetClientIdentity() switch
     {
         null when !AcceptMissingIdentity => throw new SecurityContextException(
             SecurityError.LogonDenied, "the ticket has no PAC, and the identity of the client is required"),

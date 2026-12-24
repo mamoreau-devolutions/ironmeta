@@ -108,7 +108,7 @@ internal sealed class ServerSspiContext : SspiContext
 
     protected override bool? EncryptionRequested => _isKerberos ? _request?.Confidentiality : _authenticate.CanSeal;
 
-    protected override ClientIdentity? ReadClientIdentity() =>
+    protected override KerberosIdentity? ReadClientIdentity() =>
         !_isKerberos ? base.ReadClientIdentity()
         : SspiCalls.QueryClientPac(Context) is { } pac ? PacReader.Read(pac)
         : null;

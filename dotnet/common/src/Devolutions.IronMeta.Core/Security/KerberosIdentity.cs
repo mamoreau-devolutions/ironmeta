@@ -46,7 +46,7 @@ public enum TicketNameKind
 /// has, so they are not checked. Whoever has the key of the service can thus make a ticket with any identity.
 /// </para>
 /// </remarks>
-public sealed class ClientIdentity
+public sealed class KerberosIdentity
 {
     /// <summary>The SID of the account, such as <c>S-1-5-21-1-2-3-1105</c>: the value to authorize on.</summary>
     public required string UserSid { get; init; }

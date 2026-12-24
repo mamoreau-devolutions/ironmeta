@@ -40,7 +40,7 @@ internal static class PacReader
     private static readonly UnicodeEncoding s_utf16 = new(bigEndian: false, byteOrderMark: false, throwOnInvalidBytes: true);
 
     /// <exception cref="SecurityContextException">The PAC is malformed, or has two different accounts.</exception>
-    internal static ClientIdentity Read(ReadOnlySpan<byte> pac)
+    internal static KerberosIdentity Read(ReadOnlySpan<byte> pac)
     {
         var logon = ReadLogon(Find(pac, LogonInfo, out var found));
         if (!found)
@@ -75,7 +75,7 @@ internal static class PacReader
         // The time of the logon, then the name of the ticket (MS-PAC 2.7).
         client.Skip(sizeof(ulong));
         var ticketName = Utf16(client.Bytes(client.UInt16()));
-        return new ClientIdentity
+        return new KerberosIdentity
         {
             UserSid = user,
             GroupSids = groups,

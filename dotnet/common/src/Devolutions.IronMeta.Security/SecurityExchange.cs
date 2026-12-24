@@ -97,7 +97,7 @@ internal abstract class SecurityExchange : ISecurityContext
 
     protected virtual bool HasDelegated => false;
 
-    protected virtual ClientIdentity? ReadClientIdentity() =>
+    protected virtual KerberosIdentity? ReadClientIdentity() =>
         throw new NotSupportedException("only the server of a Kerberos client knows the client's groups");
 
     /// <summary>Whether <see cref="Seal"/> and <see cref="Wrap"/> are allowed, and what the peer's NTLM messages are.</summary>
@@ -213,7 +213,7 @@ internal abstract class SecurityExchange : ISecurityContext
         }
     }
 
-    public ClientIdentity? GetClientIdentity()
+    public KerberosIdentity? GetClientIdentity()
     {
         ThrowIfUnusable();
         return ReadClientIdentity();

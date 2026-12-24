@@ -178,7 +178,7 @@ public sealed class PacReaderTests
         }
     }
 
-    private static ClientIdentity Read(TestPac pac) => PacReader.Read(Build(pac));
+    private static KerberosIdentity Read(TestPac pac) => PacReader.Read(Build(pac));
 
     private static byte[] Build(TestPac pac) => pac.Build(new byte[32], DateTimeOffset.UnixEpoch);
 }
