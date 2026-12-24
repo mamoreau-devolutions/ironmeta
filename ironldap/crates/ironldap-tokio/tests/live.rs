@@ -17,7 +17,7 @@
 
 #![expect(clippy::unwrap_used, reason = "test code")]
 
-use ironldap_connector::{Credentials, SaslMechanism, SspiPackage};
+use ironldap_connector::{ConnectorError, Credentials, SaslMechanism, SspiPackage};
 use ironldap_pdu::{Filter, SearchRequest, SearchScope};
 use std::sync::Arc;
 
@@ -3456,4 +3456,119 @@ async fn result_limits_and_doubled_controls() {
     let twice = client.search(request, vec![control.clone(), control]).await.unwrap();
     let refused = twice.collect().await.unwrap_err();
     assert_eq!(refused.result_code(), Some(ResultCode::PROTOCOL_ERROR));
+}
+
+/// A request too large for the security layer fails alone: a change notification search goes on beside it, on the same
+/// sealed connection. A paged search that the domain controller refuses is over, and does not start again.
+#[tokio::test]
+async fn failures_that_end_one_operation() {
+    use std::time::Duration;
+
+    use ironldap_pdu::Control;
+    use ironldap_pdu::ad::Notification;
+    use ironldap_tokio::Error;
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    let client = Client::connect(&config).await.unwrap();
+    assert!(client.has_sasl_layer());
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+
+    let watched = SearchRequest::new(
+        format!("CN=Builtin,{base}"),
+        SearchScope::BaseObject,
+        Filter::present("objectClass"),
+    );
+    let notification = Control::from_value(&Notification, true).unwrap();
+    let mut watch = client.search(watched, vec![notification]).await.unwrap();
+    let large = SearchRequest::new(
+        &base,
+        SearchScope::BaseObject,
+        Filter::eq("description", "x".repeat(11 * 1024 * 1024)),
+    );
+    let refused = match client.search(large, Vec::new()).await {
+        Ok(mut search) => search.next().await.err(),
+        Err(error) => Some(error),
+    };
+    assert!(
+        matches!(&refused, Some(Error::Connector(ConnectorError::Config(_)))),
+        "{refused:?}"
+    );
+    assert_identity(&client.who_am_i().await.unwrap(), &lab);
+    let quiet = tokio::time::timeout(Duration::from_millis(500), watch.next()).await;
+    assert!(quiet.is_err(), "{quiet:?}");
+
+    let missing = SearchRequest::new(
+        format!("OU=ironldap-missing,{base}"),
+        SearchScope::WholeSubtree,
+        Filter::present("objectClass"),
+    );
+    let mut paged = client.search_paged(missing, 2, Vec::new());
+    let refused = paged.next().await.unwrap_err();
+    assert_eq!(refused.result_code(), Some(ironldap_pdu::ResultCode::NO_SUCH_OBJECT));
+    let after = paged.next().await;
+    assert!(matches!(after, Ok(None)), "{after:?}");
+    client.unbind().unwrap();
+}
+
+/// The relay when a side leaves in the middle. The domain controller refuses a message over its size limit and closes
+/// the connection while more of it comes: what it answered before still reaches the client. A client that goes during a
+/// search does not keep the relay.
+#[tokio::test]
+async fn relay_when_a_side_leaves() {
+    use std::time::Duration;
+
+    use ironldap_connector::{Direction, Verdict};
+    use ironldap_pdu::{LdapMessage, ProtocolOp, encode_vec, message_id, message_len};
+    use ironldap_tokio::proxy::{ProxyConfig, relay};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ProxyConfig::new(ClientConfig::new(&lab.host).with_port(lab.port));
+    let root_dse = |id| {
+        let request = SearchRequest::new("", SearchScope::BaseObject, Filter::present("objectClass"));
+        encode_vec(&LdapMessage::new(id, ProtocolOp::SearchRequest(request))).unwrap()
+    };
+    for server_leaves in [true, false] {
+        let (mut client, end) = tokio::io::duplex(64 * 1024);
+        let config = config.clone();
+        let serving =
+            tokio::spawn(async move { relay(end, &config, |_: Direction, _: &LdapMessage| Verdict::Forward).await });
+        client.write_all(&root_dse(1)).await.unwrap();
+        if server_leaves {
+            let large = SearchRequest::new(
+                "",
+                SearchScope::BaseObject,
+                Filter::eq("description", "x".repeat(20 * 1024 * 1024)),
+            );
+            let large = encode_vec(&LdapMessage::new(2, ProtocolOp::SearchRequest(large))).unwrap();
+            let (mut receiver, mut sender) = tokio::io::split(client);
+            let sending = tokio::spawn(async move {
+                let sent = sender.write_all(&large).await;
+                (sender, sent)
+            });
+            let mut received = Vec::new();
+            let ended = tokio::time::timeout(Duration::from_secs(30), receiver.read_to_end(&mut received)).await;
+            assert!(ended.is_ok(), "the relay keeps the client");
+            let _ = sending.await.unwrap();
+            let mut ids = Vec::new();
+            while let Ok(len) = message_len(&received) {
+                let message: Vec<u8> = received.drain(..len).collect();
+                ids.push(message_id(&message).unwrap());
+            }
+            assert_eq!(
+                ids.first_chunk(),
+                Some(&[1, 1]),
+                "the entry and the end of the first search: {ids:?}"
+            );
+        } else {
+            drop(client);
+        }
+        let ended = tokio::time::timeout(Duration::from_secs(30), serving).await;
+        assert!(ended.is_ok(), "the relay goes on");
+    }
 }

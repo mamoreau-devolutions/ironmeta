@@ -4,6 +4,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
+using Devolutions.IronLdap.Proxy;
 using Devolutions.IronMeta.Security;
 using Xunit;
 
@@ -220,6 +221,79 @@ public partial class LiveTests
             Assert.False(client.HasSaslLayer);
             await AssertIdentityAsync(client);
         }
+    }
+
+    /// <summary>
+    /// A request too large for the security layer fails alone: a change notification search goes on beside it, on the
+    /// same sealed connection. A paged search that the domain controller refuses is over, and does not start again.
+    /// </summary>
+    [SkippableFact]
+    public async Task FailuresThatEndOneOperation()
+    {
+        await using var client = await LdapClient.ConnectAsync(Options with { Authentication = Ntlm() });
+        Assert.True(client.HasSaslLayer);
+        var root = await BaseAsync(client);
+        using var watch = client.Search(
+            new SearchRequest($"CN=Builtin,{root}", SearchScope.BaseObject, Filter.MatchAll),
+            [Control.Create(new Notification(), true)]);
+        var watching = watch.ReadAsync().AsTask();
+        var large = Filter.Equal("description", new string('x', 11 * 1024 * 1024));
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => client.SearchAsync(new SearchRequest(root, SearchScope.BaseObject, large)));
+        await AssertIdentityAsync(client);
+        await Task.Delay(500);
+        Assert.False(watching.IsCompleted);
+
+        using var paged = client.SearchPaged(
+            new SearchRequest($"OU=ironldap-missing,{root}", SearchScope.WholeSubtree, Filter.MatchAll),
+            2);
+        for (var i = 0; i < 2; i++)
+        {
+            var refused = await Assert.ThrowsAnyAsync<LdapResultException>(() => paged.ReadAsync().AsTask());
+            Assert.Equal(ResultCode.NoSuchObject, refused.ResultCode);
+            Assert.Equal(1, paged.Pages);
+        }
+    }
+
+    /// <summary>
+    /// The relay when a side leaves in the middle. The domain controller refuses a message over its size limit and
+    /// closes the connection while more of it comes: what it answered before still reaches the client. A client that
+    /// goes during a search does not keep the relay.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RelayWhenASideLeaves(bool serverLeaves)
+    {
+        var patience = TimeSpan.FromSeconds(30);
+        var (client, end) = Duplex.Create();
+        var proxy = new LdapProxy(new LdapProxyOptions { Upstream = Options });
+        var serving = proxy.RelayAsync(end);
+        await client.WriteAsync(new LdapMessage(1, Request(Filter.MatchAll)).Encode());
+        if (serverLeaves)
+        {
+            var large = Filter.Equal("description", new string('x', 20 * 1024 * 1024));
+            var sending = client.WriteAsync(new LdapMessage(2, Request(large)).Encode()).AsTask();
+            var received = new MemoryStream();
+            await client.CopyToAsync(received).WaitAsync(patience);
+            await Record.ExceptionAsync(() => sending.WaitAsync(patience));
+            var rest = received.ToArray();
+            List<int> ids = [];
+            while (LdapMessage.TryGetLength(rest, out var length) && length <= rest.Length)
+            {
+                ids.Add(LdapMessage.DecodeMessageId(rest.AsSpan(0, (int)length)));
+                rest = rest[(int)length..];
+            }
+
+            // The entry and the end of the first search.
+            Assert.Equal([1, 1], ids.Take(2));
+        }
+
+        await client.DisposeAsync();
+        await Record.ExceptionAsync(() => serving.WaitAsync(patience));
+        Assert.True(serving.IsCompleted);
+
+        static SearchRequest Request(Filter filter) => new("", SearchScope.BaseObject, filter);
     }
 
     [SkippableFact]
