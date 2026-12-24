@@ -379,6 +379,11 @@ public class WinRmLiveTests
         var fault = await Assert.ThrowsAsync<WsManFaultException>(
             async () => await client.QueryAsync("SELECT * FROM Win32_NoSuchClass").ToListAsync());
         Assert.NotEmpty(fault.Fault.Message!);
+
+        // The definition of a class that does not exist: the message says it, and the reason is empty.
+        fault = await Assert.ThrowsAsync<WsManFaultException>(() => client.GetClassAsync("Win32_NoSuchClass"));
+        Assert.Equal(("w:InternalError", ""), (fault.Fault.Subcode, fault.Fault.Reason));
+        Assert.Contains("Win32_NoSuchClass", fault.Fault.Message, StringComparison.Ordinal);
         Assert.NotEmpty((await client.IdentifyAsync()).ProductVersion);
     }
 }

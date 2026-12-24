@@ -198,7 +198,7 @@ enum Transport {
 /// How to connect a [`WinRmClient`], for the settings the `connect` functions leave at their defaults:
 ///
 /// ```no_run
-/// # async fn f(credentials: ironwmi_tokio::Credentials) -> ironwmi_tokio::Result<()> {
+/// # async fn f(credentials: ironwmi_tokio::Credentials) -> Result<(), Box<dyn std::error::Error>> {
 /// use ironwmi_tokio::{KdcProxyConfig, WinRmConnector};
 ///
 /// let credentials = ironwmi_tokio::Credentials {

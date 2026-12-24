@@ -57,7 +57,10 @@ public class WinRmClientTests
         Assert.Equal(("ProcessId", (CimValue?)new CimValue.Uint32(4242)), output[1]);
 
         var fault = await Assert.ThrowsAsync<WsManFaultException>(() => client.GetClassAsync("Win32_Nothing"));
-        Assert.NotEmpty(fault.Fault.Reason);
+
+        // As Windows, which gives no reason here.
+        Assert.Equal(("w:InternalError", ""), (fault.Fault.Subcode, fault.Fault.Reason));
+        Assert.Contains("Win32_Nothing", fault.Fault.Message, StringComparison.Ordinal);
         Assert.NotEmpty((await client.IdentifyAsync()).ProductVersion);
     }
 
