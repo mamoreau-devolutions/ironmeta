@@ -143,7 +143,9 @@ only speaks TCP and UDP.
   abandoned (`Association::orphan`): its answer is discarded and, when the bind negotiated
   `KEEP_CONNECTION_ON_ORPHAN` ([MS-RPCE] 3.3.1.5.10), an orphaned PDU tells the server. The bind sets
   `PFC_CONC_MPX`, as Windows clients do: without it Windows answers a second outstanding request with
-  `nca_s_proto_error`. When the connection fails, every waiting call gets the error. `epm::map_tcp` resolves a
+  `nca_s_proto_error`. A response over `MAX_STUB_SIZE` fails its own call only, which is then abandoned the same
+  way. When the client is dropped, what is left to write has 10 seconds, for a server that no longer reads.
+  When the connection fails, every waiting call gets the error. `epm::map_tcp` resolves a
   dynamic port with an unauthenticated `ept_map`.
   Streaming calls (`start_call`, for pipes) hold a sending lock from their first fragment to their last, which
   other calls take to queue theirs, so that no other request's fragment comes between; the association cuts

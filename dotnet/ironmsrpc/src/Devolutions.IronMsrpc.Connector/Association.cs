@@ -65,7 +65,11 @@ public abstract record Received
     /// </summary>
     public sealed record ResponsePart(uint CallId, byte[] StubData, bool IsLast) : Received;
 
-    /// <summary>The call failed.</summary>
+    /// <summary>
+    /// The call failed. With <see cref="RpcStatus.NcaSOutArgsTooBig"/> the server may still be sending a response over
+    /// <see cref="Association.MaxStubSize"/>, whose rest is discarded: <see cref="Association.Orphan"/> gives what tells it to
+    /// stop.
+    /// </summary>
     public sealed record Fault(uint CallId, uint Status) : Received;
 
     /// <summary>
@@ -453,10 +457,16 @@ public sealed class Association : IDisposable
             return new Received.ResponsePart(pdu.CallId, stub.ToArray(), pdu.IsLastFragment);
         }
 
+        if (outstanding.IsTooBig)
+        {
+            return new Received.Fragment(pdu.CallId);
+        }
+
         if (outstanding.Stub.Length + stub.Length > MaxStubSize)
         {
-            _outstanding.Remove(pdu.CallId);
-            throw new WireFormatException("the response is too large");
+            outstanding.IsTooBig = true;
+            outstanding.Stub = new WireWriter();
+            return new Received.Fault(pdu.CallId, RpcStatus.NcaSOutArgsTooBig);
         }
 
         outstanding.Stub.WriteBytes(stub);
@@ -568,11 +578,14 @@ public sealed class Association : IDisposable
     {
         public ushort ContextId => contextId;
 
-        public WireWriter Stub { get; } = new();
+        public WireWriter Stub { get; set; } = new();
 
         public bool IsStarted { get; set; }
 
         /// <summary>Response fragments are handed over one by one, not reassembled.</summary>
         public bool IsStreaming { get; set; }
+
+        /// <summary>The response went over <see cref="MaxStubSize"/>: the call failed, and the rest is discarded.</summary>
+        public bool IsTooBig { get; set; }
     }
 }

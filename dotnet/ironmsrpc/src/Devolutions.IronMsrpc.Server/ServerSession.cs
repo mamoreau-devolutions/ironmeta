@@ -156,7 +156,11 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
                 case ServerEvent.Close:
                     return false;
                 case ServerEvent.Call call:
-                    await CallAsync(call.Incoming, cancellationToken).ConfigureAwait(false);
+                    if (!await CallAsync(call.Incoming, cancellationToken).ConfigureAwait(false))
+                    {
+                        return true;
+                    }
+
                     break;
                 case ServerEvent.StreamStart start:
                     if (!await StreamAsync(start.Incoming, start.IsLast, cancellationToken).ConfigureAwait(false))
@@ -192,18 +196,74 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
         }
     }
 
-    private async Task CallAsync(IncomingCall call, CancellationToken cancellationToken)
+    /// <summary>
+    /// Runs a call to its end, and answers it unless the client gave it up, which cancels it. False when the connection ended
+    /// meanwhile.
+    /// </summary>
+    private async Task<bool> CallAsync(IncomingCall call, CancellationToken cancellationToken)
     {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         byte[]? response = null;
         var described = Describe(call);
-        var status = await RunAsync(
-            call,
-            async service => response = await service
-                .CallAsync(described, call.Stub, cancellationToken).ConfigureAwait(false),
-            cancellationToken).ConfigureAwait(false);
-        await SendAsync(
-            status is null ? connection.Respond(call, response) : [Fault(call, status.Value)],
-            cancellationToken).ConfigureAwait(false);
+        var stopped = stop.Token;
+        var isOpen = true;
+        try
+        {
+            var running = RunAsync(
+                call,
+                async service => response = await service.CallAsync(described, call.Stub, stopped).ConfigureAwait(false),
+                stopped);
+
+            // The client is heard meanwhile, as far as what it sends ahead can be kept.
+            var waiting = _pending.Sum(e => (long)SizeOf(e));
+            var isAborted = _pending.Any(IsAborted);
+            while (!isAborted && waiting <= server.Options.MaxBuffered)
+            {
+                _arrival ??= _incoming.Reader.WaitToReadAsync(cancellationToken).AsTask();
+                if (await Task.WhenAny(running, _arrival).ConfigureAwait(false) == running)
+                {
+                    break;
+                }
+
+                isOpen = await _arrival.ConfigureAwait(false);
+                _arrival = null;
+                if (!isOpen)
+                {
+                    break;
+                }
+
+                if (_incoming.Reader.TryRead(out var pdu))
+                {
+                    foreach (var received in await connection.ReceiveAsync(pdu, cancellationToken).ConfigureAwait(false))
+                    {
+                        waiting += SizeOf(received);
+                        isAborted |= IsAborted(received);
+                        _pending.Enqueue(received);
+                    }
+                }
+            }
+
+            if (isAborted || !isOpen)
+            {
+                await stop.CancelAsync().ConfigureAwait(false);
+                await running.ConfigureAwait(false);
+                return isOpen;
+            }
+
+            var status = await running.ConfigureAwait(false);
+            await SendAsync(
+                status is null ? connection.Respond(call, response) : [Fault(call, status.Value)],
+                cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        finally
+        {
+            // After a failure, the service learns that nobody listens.
+            await stop.CancelAsync().ConfigureAwait(false);
+        }
+
+        bool IsAborted(ServerEvent received) =>
+            received is ServerEvent.StreamAborted aborted && aborted.CallId == call.CallId;
     }
 
     /// <summary>

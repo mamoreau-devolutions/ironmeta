@@ -258,6 +258,12 @@ public sealed class RpcClient : IAsyncDisposable
             throw;
         }
 
+        if (received is Received.Fault { Status: RpcStatus.NcaSOutArgsTooBig })
+        {
+            // A response that is too large goes on.
+            Abandon(call.CallId);
+        }
+
         return received switch
         {
             Received.Response response => response.StubData,

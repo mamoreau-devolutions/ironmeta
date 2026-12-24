@@ -242,6 +242,37 @@ public class RpcServerTests
     }
 
     /// <summary>An alter_context given up before its answer: the next one waits for that answer.</summary>
+    /// <summary>An operation that waits went on for ever after its client left, and the connection with it.</summary>
+    [Fact]
+    public async Task AWaitingOperationLearnsThatTheClientLeft()
+    {
+        var (client, other) = DuplexStream.Create();
+        var serving = new RpcServer([_echo]).ServeAsync(new StreamTransport(other));
+        var rpc = await RpcClient.BindAsync(
+            new StreamTransport(client), new Binder(new BindConfig(EchoService.First))).WaitAsync(EchoService.Limit);
+        var call = CallAsync(rpc, EchoService.Waiting);
+        await _echo.Waits.Task.WaitAsync(EchoService.Limit);
+        await rpc.DisposeAsync();
+        await Assert.ThrowsAnyAsync<Exception>(() => call);
+        await _echo.Left.Task.WaitAsync(EchoService.Limit);
+        await serving.WaitAsync(EchoService.Limit);
+    }
+
+    /// <summary>One whose client gave up the call held up the next calls of the connection for ever.</summary>
+    [Fact]
+    public async Task AWaitingOperationLearnsThatItsAnswerIsNotWanted()
+    {
+        await using var rpc = await TestServer.ConnectAsync(new RpcServer([_echo]), EchoService.First);
+        using var cancellation = new CancellationTokenSource();
+        var call = rpc.CallAsync(EchoService.First, EchoService.Waiting, default, null, cancellation.Token);
+        await _echo.Waits.Task.WaitAsync(EchoService.Limit);
+        var next = CallAsync(rpc, EchoService.Echo, [1]);
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
+        await _echo.Left.Task.WaitAsync(EchoService.Limit);
+        Assert.Equal([1], await next.WaitAsync(EchoService.Limit));
+    }
+
     [Fact]
     public async Task AbandonedAlterContext()
     {

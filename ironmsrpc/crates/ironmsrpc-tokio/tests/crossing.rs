@@ -6,9 +6,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use ironmsrpc_connector::{BindConfig, Binder};
+use ironmsrpc_connector::{BindConfig, Binder, MAX_STUB_SIZE};
 use ironmsrpc_core::{Decode as _, ReadCursor, Uuid, encode_vec};
-use ironmsrpc_pdu::{BindAck, ContextResult, NDR20, Pdu, PduBody, SyntaxId};
+use ironmsrpc_pdu::{BindAck, ContextResult, NDR20, Pdu, PduBody, PfcFlags, Response, SyntaxId, status};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, StubInput, StubOutput};
 use ironmsrpc_tokio::{Error, RpcClient, StreamTransport};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
@@ -105,6 +105,40 @@ async fn the_connection_ends_while_a_request_is_stuck() {
         .unwrap();
 }
 
+/// A client is dropped while the server no longer reads: what was left to write held the connection open for ever.
+#[tokio::test(start_paused = true)]
+async fn a_client_is_dropped_while_a_request_is_stuck() {
+    let (client, mut server) = connect().await;
+    let mut streaming = client.start_call(&ECHO, 3, None).await.unwrap();
+    streaming.send(&vec![0; 1 << 20]).await.unwrap();
+    drop(streaming);
+    drop(client);
+    tokio::time::sleep(LIMIT).await;
+    // What the server finds when it reads at last: what had been written, then the end.
+    let mut rest = Vec::new();
+    tokio::time::timeout(LIMIT, server.read_to_end(&mut rest))
+        .await
+        .expect("the connection ended")
+        .unwrap();
+    assert!(rest.len() <= 64 * 1024, "{} bytes", rest.len());
+}
+
+/// A client is dropped right after a call that it did not wait for: the server gets all of it.
+#[tokio::test(start_paused = true)]
+async fn a_client_is_dropped_before_its_request_is_written() {
+    let (client, mut server) = connect().await;
+    let mut streaming = client.start_call(&ECHO, 3, None).await.unwrap();
+    streaming.send(&vec![0; 1 << 20]).await.unwrap();
+    drop(streaming);
+    drop(client);
+    let mut rest = Vec::new();
+    tokio::time::timeout(LIMIT, server.read_to_end(&mut rest))
+        .await
+        .expect("the connection ends")
+        .unwrap();
+    assert!(rest.len() > 1 << 20, "{} bytes", rest.len());
+}
+
 struct Echo;
 
 impl Service for Echo {
@@ -165,4 +199,65 @@ async fn a_context_replaced_while_a_call_waits_for_its_turn() {
     assert_ne!(altered.unwrap().context_id, first.context_id);
     assert_eq!(second.unwrap(), b"second");
     assert_eq!(answer.unwrap(), b"third");
+}
+
+/// Reads one PDU of the client.
+async fn receive(server: &mut DuplexStream) -> Pdu {
+    let mut bytes = vec![0; 16];
+    server.read_exact(&mut bytes).await.unwrap();
+    bytes.resize(usize::from(u16::from_le_bytes([bytes[8], bytes[9]])), 0);
+    server.read_exact(&mut bytes[16..]).await.unwrap();
+    Pdu::decode(&mut ReadCursor::new(&bytes)).unwrap()
+}
+
+/// Part of the response to a call on the first interface.
+fn response(call_id: u32, stub: &[u8], flags: PfcFlags) -> Vec<u8> {
+    let response = Response {
+        context_id: 0,
+        stub_data: stub.to_vec(),
+        ..Response::default()
+    };
+    encode_vec(&Pdu::new(call_id, PduBody::Response(response)).with_flags(flags)).unwrap()
+}
+
+/// A response larger than the client takes failed the whole connection, with its other calls.
+#[tokio::test]
+async fn a_response_that_is_too_large_fails_its_call_only() {
+    let (client, mut server) = connect().await;
+    let serving = async {
+        let large = receive(&mut server).await.call_id;
+        let other = receive(&mut server).await.call_id;
+        let part = vec![0; 60_000];
+        let mut flags = PfcFlags::FIRST_FRAG;
+        for _ in 0..=MAX_STUB_SIZE / part.len() {
+            server.write_all(&response(large, &part, flags)).await.unwrap();
+            flags = PfcFlags::empty();
+        }
+        // The client tells the server to stop, which had more on its way.
+        let orphaned = receive(&mut server).await;
+        assert_eq!((orphaned.call_id, orphaned.body), (large, PduBody::Orphaned));
+        server.write_all(&response(large, &part, flags)).await.unwrap();
+        server
+            .write_all(&response(large, &part, PfcFlags::LAST_FRAG))
+            .await
+            .unwrap();
+        server
+            .write_all(&response(other, b"other", PfcFlags::SINGLE_FRAG))
+            .await
+            .unwrap();
+    };
+    let (large, other, ()) = tokio::time::timeout(LIMIT, async {
+        tokio::join!(
+            client.call(&ECHO, 1, None, b""),
+            client.call(&ECHO, 1, None, b""),
+            serving
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(large, Err(Error::Fault { status, .. }) if status == status::NCA_S_OUT_ARGS_TOO_BIG),
+        "{large:?}"
+    );
+    assert_eq!(other.unwrap(), b"other");
 }

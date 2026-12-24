@@ -13,8 +13,9 @@ use ironmsrpc_connector::{
 use ironmsrpc_core::Uuid;
 use ironmsrpc_ndr::{NdrDecode, NdrEncode};
 use ironmsrpc_pdu::SyntaxId;
+use ironmsrpc_pdu::status::NCA_S_OUT_ARGS_TOO_BIG;
 
-use tokio::sync::{Mutex, MutexGuard as AsyncMutexGuard, OwnedMutexGuard, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, MutexGuard as AsyncMutexGuard, Notify, OwnedMutexGuard, mpsc, oneshot, watch};
 
 use crate::transport::{SessionKey, TcpTransport, Transport, TransportReader, TransportWriter};
 use crate::{Error, Result};
@@ -90,6 +91,8 @@ struct Shared {
     waiters: StdMutex<Waiters>,
     /// Whether the connection ended or failed, for those that wait for something else than an answer.
     ended: watch::Sender<bool>,
+    /// The client was dropped: what is left to write has [`CLOSE_TIMEOUT`].
+    dropped: Notify,
 }
 
 type StreamWaiter = mpsc::Sender<Result<Received>>;
@@ -256,9 +259,18 @@ async fn write_loop<W: TransportWriter>(
     mut queue: mpsc::UnboundedReceiver<Outgoing>,
     shared: Arc<Shared>,
 ) -> W {
+    let mut given_up = core::pin::pin!(async {
+        shared.dropped.notified().await;
+        tokio::time::sleep(CLOSE_TIMEOUT).await;
+    });
     while let Some(outgoing) = queue.recv().await {
         for pdu in &outgoing.pdus {
-            match shared.unless_ended(writer.send(pdu)).await {
+            let sent = tokio::select! {
+                biased;
+                sent = shared.unless_ended(writer.send(pdu)) => sent,
+                () = &mut given_up => return writer,
+            };
+            match sent {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     tracing::debug!(%error, "RPC connection failed while writing");
@@ -360,6 +372,7 @@ impl<T: Transport> RpcClient<T> {
             association: StdMutex::new(association),
             waiters: StdMutex::new(Waiters::default()),
             ended: watch::Sender::new(false),
+            dropped: Notify::new(),
         });
         let reader = tokio::spawn(read_loop(reader, Arc::clone(&shared)));
         let (queue, outgoing) = mpsc::unbounded_channel();
@@ -487,7 +500,14 @@ impl<T: Transport> RpcClient<T> {
             answered: false,
         };
         let answer = answer.await;
-        pending.answered = true;
+        // A response that is too large goes on: the call is abandoned.
+        pending.answered = !matches!(
+            answer,
+            Ok(Ok(Received::Fault {
+                status: NCA_S_OUT_ARGS_TOO_BIG,
+                ..
+            }))
+        );
         match answer.map_err(|_| Error::Closed)?? {
             Received::Response { stub_data, .. } => Ok(stub_data),
             Received::Fault { status, .. } => Err(Error::Fault { opnum, status }),
@@ -595,6 +615,7 @@ impl<T: Transport> Drop for RpcClient<T> {
         if let Some(reader) = &self.reader {
             reader.abort();
         }
+        self.shared.dropped.notify_one();
     }
 }
 

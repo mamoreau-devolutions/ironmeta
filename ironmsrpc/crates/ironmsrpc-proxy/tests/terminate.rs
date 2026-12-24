@@ -327,3 +327,41 @@ async fn a_silent_answer_that_is_not_wanted_ends() {
     echo.released.store(true, Ordering::SeqCst);
     assert_eq!(next.expect("the call ended"), Err(status::ERROR_ACCESS_DENIED));
 }
+
+/// Allows [`OP_WAIT`] only, once it has seen its stub.
+struct WholeRequests;
+
+impl Filter for WholeRequests {
+    fn wants_stub(&mut self, _: &RequestInfo) -> bool {
+        true
+    }
+
+    fn on_request(&mut self, request: &RequestInfo, _: Option<&[u8]>) -> Verdict {
+        if request.opnum == OP_WAIT {
+            Verdict::Allow
+        } else {
+            Verdict::deny()
+        }
+    }
+}
+
+/// The same for a call whose request the filter wanted whole, which the server does not answer at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_never_comes_is_not_waited_for() {
+    let echo = Arc::new(Echo::default());
+    let server = start_server(Arc::clone(&echo));
+    let (mut client, _, connections) = connect(move || server.connect_in_memory(), WholeRequests).await;
+    client.fragment(2, OP_WAIT, PfcFlags::SINGLE_FRAG, b"a").await;
+    while connections.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(SOON).await;
+    client.send(&Pdu::new(2, PduBody::Orphaned)).await;
+    client.fragment(3, OP_ECHO, PfcFlags::SINGLE_FRAG, b"next").await;
+    let next = tokio::time::timeout(Duration::from_secs(5), client.answer()).await;
+    echo.released.store(true, Ordering::SeqCst);
+    assert_eq!(
+        next.expect("the next call is not held up"),
+        (3, Err(status::ERROR_ACCESS_DENIED))
+    );
+}

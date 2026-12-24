@@ -43,6 +43,9 @@ internal sealed class EchoService(SyntaxId syntax) : IRpcService
 
     public const ushort EchoAgain = 12;
 
+    /// <summary>Never answers: it waits until it is canceled.</summary>
+    public const ushort Waiting = 13;
+
     public const uint Failure = 0x1234;
 
     public static readonly SyntaxId First = new("12345678-9abc-def0-0102-030405060708", 1, 0);
@@ -59,7 +62,10 @@ internal sealed class EchoService(SyntaxId syntax) : IRpcService
     /// <summary>Whether <see cref="Scale"/> sent part of its response before the end of its request.</summary>
     public bool HasRespondedEarly { get; private set; }
 
-    /// <summary>Ends when <see cref="Endless"/> learns that the client left.</summary>
+    /// <summary>Ends when <see cref="Waiting"/> starts to wait.</summary>
+    public TaskCompletionSource Waits { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Ends when <see cref="Endless"/> or <see cref="Waiting"/> learns that the client left.</summary>
     public TaskCompletionSource Left { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>A stub for <see cref="Gated"/> or <see cref="Blocking"/>, and its number.</summary>
@@ -94,6 +100,18 @@ internal sealed class EchoService(SyntaxId syntax) : IRpcService
             case Blocking:
                 Assert.True(Gate(BinaryPrimitives.ReadUInt32LittleEndian(stub.Span)).Task.Wait(Limit));
                 return stub.ToArray();
+            case Waiting:
+                Waits.TrySetResult();
+                try
+                {
+                    await Task.Delay(Timeout.Infinite, cancellationToken);
+                }
+                finally
+                {
+                    Left.TrySetResult();
+                }
+
+                return [];
             case Download:
                 return new byte[BinaryPrimitives.ReadInt32LittleEndian(stub.Span)];
             case Broken:

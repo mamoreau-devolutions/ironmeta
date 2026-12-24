@@ -9,6 +9,7 @@ use ironmsrpc_connector::{
 };
 use ironmsrpc_core::Uuid;
 use ironmsrpc_ndr::{NdrDecode, NdrEncode};
+use ironmsrpc_pdu::status::NCA_S_OUT_ARGS_TOO_BIG;
 use ironmsrpc_pdu::{HEADER_SIZE, PacketType, SyntaxId, frame_len};
 
 use crate::{Error, Result};
@@ -256,7 +257,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRpcClient<S> {
         self.in_flight = Some(call.call_id);
         self.send(call.fragments).await?;
         let answer = self.answer(call.call_id).await;
-        self.in_flight = None;
+        // A response that is too large goes on: the next operation abandons the call.
+        if !matches!(
+            answer,
+            Ok(Received::Fault {
+                status: NCA_S_OUT_ARGS_TOO_BIG,
+                ..
+            })
+        ) {
+            self.in_flight = None;
+        }
         match answer? {
             Received::Response { stub_data, .. } => Ok(stub_data),
             Received::Fault { status, .. } => Err(Error::Fault { opnum, status }),

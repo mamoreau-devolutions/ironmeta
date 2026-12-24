@@ -33,6 +33,36 @@ public class CrossingTests
         Assert.Equal([7], await next.WaitAsync(Soon));
     }
 
+    /// <summary>A response larger than the client takes failed the whole connection, with its other calls.</summary>
+    [Fact]
+    public async Task AResponseThatIsTooLargeFailsItsCallOnly()
+    {
+        var (client, server) = await ScriptedServer.ConnectAsync(new BindConfig(InterfaceA));
+        await using var closingClient = client;
+        await using var closingServer = server;
+        var large = client.CallAsync(InterfaceA, 1, default);
+        var other = client.CallAsync(InterfaceA, 1, default);
+        var (largeId, _) = await server.ReceiveRequestAsync();
+        var (otherId, _) = await server.ReceiveRequestAsync();
+        var part = new byte[60_000];
+        var flags = PfcFlags.FirstFragment;
+        for (var sent = 0; sent <= Association.MaxStubSize; sent += part.Length)
+        {
+            await server.RespondAsync(largeId, part, flags);
+            flags = PfcFlags.None;
+        }
+
+        // The client tells the server to stop, which had more on its way.
+        var failure = await Assert.ThrowsAsync<RpcException>(() => large.WaitAsync(Soon));
+        Assert.Equal(RpcStatus.NcaSOutArgsTooBig, failure.Status);
+        var orphaned = await server.ReceiveAsync();
+        Assert.Equal((largeId, PacketType.Orphaned), (orphaned.CallId, orphaned.PacketType));
+        await server.RespondAsync(largeId, part, flags);
+        await server.RespondAsync(largeId, part, PfcFlags.LastFragment);
+        await server.RespondAsync(otherId, [7]);
+        Assert.Equal([7], await other.WaitAsync(Soon));
+    }
+
     /// <summary>The same when the client is closed: whoever read the response waited for ever.</summary>
     [Fact]
     public async Task AClientClosedWhileALastFragmentWaits()

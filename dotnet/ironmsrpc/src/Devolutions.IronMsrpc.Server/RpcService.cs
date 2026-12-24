@@ -60,7 +60,7 @@ public interface IRpcService
     /// The request. After a verification trailer (<see cref="RpcCall.IsVerified"/>) was removed, it keeps the zero octets that
     /// aligned it to 4 bytes: NDR ignores them, but a service that reads raw octets sees them, as on Windows.
     /// </param>
-    /// <param name="cancellationToken">Canceled when the server stops.</param>
+    /// <param name="cancellationToken">Canceled when the client gives up the call or leaves, and when the server stops.</param>
     ValueTask<byte[]> CallAsync(RpcCall call, ReadOnlyMemory<byte> stub, CancellationToken cancellationToken);
 
     /// <summary>

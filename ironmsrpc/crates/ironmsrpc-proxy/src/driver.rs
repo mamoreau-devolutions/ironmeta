@@ -611,12 +611,23 @@ where
             };
             let result = match stub {
                 Ok(stub) => {
-                    let forwarded = inbound.attend(async {
-                        let association = outbound.association(identity.as_ref(), &interfaces).await?;
-                        forward(association, &call.context.interface, call.context.syntax, &info, &stub).await
-                    });
-                    match forwarded.await? {
-                        Some(result) => result,
+                    // Not given up with the call: the next ones need it.
+                    let association = inbound.attend(outbound.association(identity.as_ref(), &interfaces));
+                    match association.await? {
+                        Some(Ok(association)) => {
+                            let forwarded =
+                                forward(association, &call.context.interface, call.context.syntax, &info, &stub);
+                            match inbound.attend_unless(Some(call.call_id), forwarded).await? {
+                                Attended::Done(result) => result,
+                                // Dropped, the outbound call is abandoned too.
+                                Attended::Aborted => {
+                                    tracing::debug!(call_id = call.call_id, "the client abandoned a call");
+                                    continue;
+                                }
+                                Attended::Closed => return Ok(End::Client),
+                            }
+                        }
+                        Some(Err(status)) => Err(status),
                         None => return Ok(End::Client),
                     }
                 }
@@ -883,26 +894,29 @@ impl Inbound<'_> {
     ) -> Result<Option<Result<(), u32>>, ProxyError> {
         let interface = call.context.interface;
         let gone = || ProxyError::Transport(Error::Closed);
+        // Waits for the server, until the client gives the call up.
+        macro_rules! attend {
+            ($server:expr) => {
+                match self.attend_unless(Some(call.call_id), $server).await? {
+                    Attended::Done(answer) => answer,
+                    // Dropped, the outbound call is abandoned too.
+                    Attended::Aborted => return Ok(None),
+                    Attended::Closed => return Err(gone()),
+                }
+            };
+        }
         // Whether the client's request was read to its end.
         let mut done = last;
-        let context = self
-            .attend(outbound_context(outbound, &interface, call.context.syntax))
-            .await?
-            .ok_or_else(gone)?;
-        let status = match context {
-            Ok(()) => match self
-                .attend(outbound.start_call(&interface, call.opnum, call.object))
-                .await?
-                .ok_or_else(gone)?
-            {
+        let status = match attend!(outbound_context(outbound, &interface, call.context.syntax)) {
+            Ok(()) => match attend!(outbound.start_call(&interface, call.opnum, call.object)) {
                 Ok(mut request) => {
-                    let mut sent = self.attend(request.send(&call.stub)).await?.ok_or_else(gone)?;
+                    let mut sent = attend!(request.send(&call.stub));
                     while !done {
                         match self.next_part(call.call_id).await? {
                             Part::Data(stub, l) => {
                                 done = l;
                                 if sent.is_ok() {
-                                    sent = self.attend(request.send(&stub)).await?.ok_or_else(gone)?;
+                                    sent = attend!(request.send(&stub));
                                 }
                             }
                             // Dropped, the outbound call is abandoned too.

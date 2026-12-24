@@ -102,7 +102,8 @@ pub enum Received {
         stub_data: Vec<u8>,
         last: bool,
     },
-    /// The call failed.
+    /// The call failed. With `NCA_S_OUT_ARGS_TOO_BIG` the server may still be sending a response over
+    /// [`MAX_STUB_SIZE`], whose rest is discarded: [`Association::orphan`] gives what tells it to stop.
     Fault { call_id: u32, status: u32 },
     /// The server answered an alter_context: these contexts were added (none if it rejected the interface).
     ContextsAltered(Vec<PresentationContext>),
@@ -117,6 +118,8 @@ struct Outstanding {
     started: bool,
     /// Response fragments are handed over one by one, not reassembled.
     streaming: bool,
+    /// The response went over [`MAX_STUB_SIZE`]: the call failed, and the rest is discarded.
+    too_big: bool,
 }
 
 #[derive(Debug)]
@@ -355,6 +358,7 @@ impl Association {
                 stub: Vec::new(),
                 started: false,
                 streaming: false,
+                too_big: false,
             },
         );
         Ok(RequestStream {
@@ -591,9 +595,19 @@ impl Association {
                         last,
                     });
                 }
-                if outstanding.stub.len() + stub.len() > MAX_STUB_SIZE {
-                    self.outstanding.remove(&call_id);
-                    return Err(ConnectorError::protocol("response too large"));
+                if outstanding.too_big || outstanding.stub.len() + stub.len() > MAX_STUB_SIZE {
+                    let is_known = core::mem::replace(&mut outstanding.too_big, true);
+                    outstanding.stub = Vec::new();
+                    if pdu.is_last_frag() {
+                        self.outstanding.remove(&call_id);
+                    }
+                    if is_known {
+                        return Ok(Received::Fragment { call_id });
+                    }
+                    return Ok(Received::Fault {
+                        call_id,
+                        status: ironmsrpc_pdu::status::NCA_S_OUT_ARGS_TOO_BIG,
+                    });
                 }
                 outstanding.stub.extend_from_slice(stub);
                 if !pdu.is_last_frag() {
