@@ -49,11 +49,26 @@ public sealed class SmartCardInteropTests
             ("SSPI_SCARD_CA_CERT_DATA", Convert.ToBase64String(TestPki.Authority.RawData)),
             (KdcVariable, Convert.ToBase64String(certificate.RawData)),
             (KdcKeyVariable, ExportKey(certificate)),
+            ("VSTEST_CONNECTION_TIMEOUT", "30"),
+            ("DOTNET_CLI_UI_LANGUAGE", "en"),
         })
         {
             start.Environment[name] = value;
         }
 
+        // The runner and its host talk over TCP, which Windows loses now and then on its way to itself. No test ran then.
+        var (exitCode, output) = await RunAsync(start);
+        for (var attempt = 1; attempt < 3 && output.Contains("failed to connect to testhost process"); attempt++)
+        {
+            (exitCode, output) = await RunAsync(start);
+        }
+
+        Assert.True(exitCode == 0, output);
+        Assert.Matches(@"Passed: +2\b", output);
+    }
+
+    private static async Task<(int ExitCode, string Output)> RunAsync(ProcessStartInfo start)
+    {
         using var process = Process.Start(start)!;
         using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         try
@@ -61,8 +76,7 @@ public sealed class SmartCardInteropTests
             var output = process.StandardOutput.ReadToEndAsync(limit.Token);
             var errors = process.StandardError.ReadToEndAsync(limit.Token);
             await process.WaitForExitAsync(limit.Token);
-            Assert.True(process.ExitCode == 0, await output + await errors);
-            Assert.Matches(@"Passed: +2\b", await output);
+            return (process.ExitCode, await output + await errors);
         }
         finally
         {
