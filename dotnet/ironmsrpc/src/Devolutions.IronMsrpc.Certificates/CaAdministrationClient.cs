@@ -302,7 +302,9 @@ public sealed class CaAdministrationClient : IAsyncDisposable
         SetRevocationAsync(serialNumber, uint.MaxValue, null, cancellationToken);
 
     /// <summary>
-    /// What the CA says of a serial number in hexadecimal digits, and why the certificate is revoked if it is.
+    /// What the CA says of a serial number in hexadecimal digits, and why the certificate is revoked if it is. A certificate
+    /// is good until the clock of the CA has passed the date since which it is revoked: just after a revocation, that can
+    /// take a moment.
     /// </summary>
     public async Task<(CaCertificateState State, RevocationReason? Reason)> GetCertificateStateAsync(
         string serialNumber, CancellationToken cancellationToken = default)

@@ -1,7 +1,7 @@
 //! Reads the administration of a Windows CA. Does nothing unless `IRONMSRPC_TEST_CA_SERVER`, `IRONMSRPC_TEST_USER`
 //! (`DOMAIN\user`, who may read the database) and `IRONMSRPC_TEST_PASSWORD` are set. It prints numbers and names of
-//! columns, no value. With `IRONMSRPC_TEST_CA_TEMPLATE`, such as `User`, it also has the CA **issue a certificate** of
-//! that template, puts it on hold, lifts the hold and revokes it.
+//! columns, no value. With `IRONMSRPC_TEST_CA_TEMPLATE`, such as `User`, it also has the CA **issue two certificates** of
+//! that template, over RPC and over DCOM, puts each on hold, lifts the hold and revokes it.
 
 #![allow(
     clippy::unwrap_used,
@@ -12,11 +12,11 @@
     unused_crate_dependencies
 )]
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use ironmsrpc_connector::Credentials;
 use ironmsrpc_csra::icpr::picky::key::PrivateKey;
-use ironmsrpc_csra::icpr::{CertRequestClient, Outcome, RequestBuilder};
+use ironmsrpc_csra::icpr::{CertPassageClient, CertRequestClient, IssuedCertificate, Outcome, RequestBuilder};
 use ironmsrpc_csra::{
     CaAdminClient, CertificateState, DefaultColumns, ResultRow, RevocationReason, SeekOperator, SortOrder, Table,
     Value, ViewQuery, column, request_disposition,
@@ -157,29 +157,50 @@ async fn read_a_ca() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn revoke_an_own_certificate() {
+async fn enroll_and_revoke() {
     let (Some(dcom), Some(template)) = (lab(), env("IRONMSRPC_TEST_CA_TEMPLATE")) else {
         return;
     };
     let requests = CertRequestClient::connect_by_server(&dcom).await.expect("the class");
-    let key = PrivateKey::generate_rsa(2048).unwrap();
-    let request = RequestBuilder::new(&template).unwrap().sign(&key).unwrap();
-    let Outcome::Issued(issued) = requests.submit(&request).await.expect("an answer") else {
-        panic!("not issued");
-    };
-    println!("request {} issued", issued.request_id);
-
+    let server = env("IRONMSRPC_TEST_CA_SERVER").unwrap();
+    let credentials = Credentials::new(
+        env("IRONMSRPC_TEST_USER").unwrap(),
+        env("IRONMSRPC_TEST_PASSWORD").unwrap(),
+    );
+    let passage = CertPassageClient::connect(&server, &credentials).await.expect("TCP");
     let client = CaAdminClient::connect(&dcom, requests.authority()).await.unwrap();
+    for over_dcom in [false, true] {
+        let key = PrivateKey::generate_rsa(2048).unwrap();
+        let request = RequestBuilder::new(&template).unwrap().sign(&key).unwrap();
+        let outcome = if over_dcom {
+            requests.submit(&request).await
+        } else {
+            passage.submit(requests.authority(), &request).await
+        };
+        let Outcome::Issued(issued) = outcome.expect("an answer") else {
+            panic!("not issued");
+        };
+        println!("request {} issued", issued.request_id);
+        let again = requests.retrieve(issued.request_id).await;
+        // Whatever the checks say, it is revoked first.
+        revoke(&client, &issued).await;
+        assert!(!issued.chain.is_empty());
+        assert!(matches!(again, Ok(Outcome::Issued(again)) if again.certificate == issued.certificate));
+    }
+}
+
+/// Finds a certificate in the database, puts it on hold, lifts the hold, then revokes it.
+async fn revoke(client: &CaAdminClient, issued: &IssuedCertificate) {
     let schema = client.columns(Table::Requests).await.unwrap();
     let query = schema.issued([column::SERIAL_NUMBER, column::RAW_CERTIFICATE]).unwrap();
     let query = schema
         .restrict(query, column::REQUEST_ID, SeekOperator::Equal, issued.request_id)
         .unwrap();
-    let page = rows(&client, query, 2).await;
+    let page = rows(client, query, 2).await;
     let [row] = page.as_slice() else {
         panic!("not one row");
     };
-    assert_eq!(row.cells[1].value, Some(Value::Binary(issued.certificate)));
+    assert_eq!(row.cells[1].value, Some(Value::Binary(issued.certificate.clone())));
     let Some(Value::Text(serial)) = &row.cells[0].value else {
         panic!("no serial number");
     };
@@ -194,9 +215,19 @@ async fn revoke_an_own_certificate() {
     let query = schema
         .restrict(query, column::REQUEST_ID, SeekOperator::Equal, issued.request_id)
         .unwrap();
-    let page = rows(&client, query, 2).await;
+    let page = rows(client, query, 2).await;
     let cells = &page.first().expect("the revoked certificate").cells;
     assert_eq!(cells[0].value, Some(Value::Integer(reason.value())));
     assert_eq!(cells[1].value, Some(Value::Integer(request_disposition::REVOKED)));
     println!("request {} revoked", issued.request_id);
+    // Until the clock of the CA has passed the date of the revocation, the certificate is good.
+    let mut state = CertificateState::Valid;
+    for _ in 0..50 {
+        state = client.certificate_state(serial).await.unwrap();
+        if state != CertificateState::Valid {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(state, CertificateState::Revoked(reason));
 }

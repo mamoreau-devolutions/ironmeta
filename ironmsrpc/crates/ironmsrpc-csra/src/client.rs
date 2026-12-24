@@ -428,7 +428,8 @@ impl CaAdminClient {
             .await
     }
 
-    /// What the CA says of a serial number in hexadecimal digits.
+    /// What the CA says of a serial number in hexadecimal digits. A certificate is good until the clock of the CA has passed
+    /// the date since which it is revoked: just after a revocation, that can take a moment.
     pub async fn certificate_state(&self, digits: &str) -> Result<CertificateState> {
         let serial = serial_number(digits)?;
         let read = |d: &mut NdrDecoder<'_>| Ok((d.read_value()?, d.read_value::<u32>()?, d.read_value()?));

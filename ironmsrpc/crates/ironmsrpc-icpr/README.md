@@ -79,7 +79,8 @@ it has its own permissions, and conditions that the directory does not show.
 | --- | --- |
 | `IRONMSRPC_TEST_CA_SERVER` | the server of a CA |
 | `IRONMSRPC_TEST_USER`, `IRONMSRPC_TEST_PASSWORD` | an account, `DOMAIN\user` |
-| `IRONMSRPC_TEST_CA_TEMPLATE` | a template, such as `User`: the CA **issues two certificates** for the account, which have to be revoked afterwards |
+
+Those of [ironmsrpc-csra] ask for certificates, and revoke them.
 
 [MS-ICPR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-icpr/
 [MS-WCCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wcce/

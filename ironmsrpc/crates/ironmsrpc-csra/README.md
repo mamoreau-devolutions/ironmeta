@@ -74,7 +74,7 @@ that an LDAP client gives it, and `icpr::EnterpriseCa` the CAs of a domain. Noth
 | --- | --- |
 | `IRONMSRPC_TEST_CA_SERVER` | the server of a CA |
 | `IRONMSRPC_TEST_USER`, `IRONMSRPC_TEST_PASSWORD` | an account, `DOMAIN\user`, that may administer it |
-| `IRONMSRPC_TEST_CA_TEMPLATE` | a template, such as `User`: the CA **issues a certificate** for the account, and the test revokes it |
+| `IRONMSRPC_TEST_CA_TEMPLATE` | a template, such as `User`: the CA **issues two certificates** for the account, over RPC and over DCOM, and the test revokes them |
 
 [MS-CSRA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-csra/
 [ironmsrpc-icpr]: ../ironmsrpc-icpr

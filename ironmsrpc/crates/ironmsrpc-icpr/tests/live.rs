@@ -1,7 +1,6 @@
 //! Reads the properties of a Windows CA, and asks for a request that does not exist. Does nothing unless
-//! `IRONMSRPC_TEST_CA_SERVER`, `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set. With
-//! `IRONMSRPC_TEST_CA_TEMPLATE`, such as `User`, it also has the CA **issue a certificate** of that template twice, over
-//! RPC and over DCOM, and prints their numbers and nothing else: revoke them afterwards.
+//! `IRONMSRPC_TEST_CA_SERVER`, `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set. The live
+//! tests of `ironmsrpc-csra` ask for certificates, and revoke them.
 
 #![allow(
     clippy::unwrap_used,
@@ -11,11 +10,8 @@
     unused_crate_dependencies
 )]
 
-use ironmsrpc_icpr::picky::key::PrivateKey;
 use ironmsrpc_icpr::picky::x509::Cert;
-use ironmsrpc_icpr::{
-    CertPassageClient, CertRequestClient, ICERT_PASSAGE, Outcome, PIPE, RequestBuilder, property, status,
-};
+use ironmsrpc_icpr::{CertPassageClient, CertRequestClient, ICERT_PASSAGE, PIPE, property, status};
 use ironmsrpc_tokio::connector::{BindConfig, Credentials};
 use ironmsrpc_tokio::dcom::DcomClient;
 use ironmsrpc_tokio::{Error, RpcClient, Transport, smb, sspi_binder};
@@ -96,33 +92,4 @@ async fn read_a_ca() {
     .unwrap();
     let rpc = RpcClient::connect_pipe(&ipc, PIPE, binder).await.expect("the pipe");
     missing_request(&CertPassageClient::new(rpc).unwrap(), client.authority()).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn enroll() {
-    let (Some((server, user, password)), Some(template)) = (lab(), env("IRONMSRPC_TEST_CA_TEMPLATE")) else {
-        return;
-    };
-    let credentials = Credentials::new(user, password);
-    let dcom = DcomClient::new(server.clone(), credentials.clone());
-    let client = CertRequestClient::connect_by_server(&dcom)
-        .await
-        .expect("the class of the CA");
-    let passage = CertPassageClient::connect(&server, &credentials).await.expect("TCP");
-    for over_dcom in [false, true] {
-        let key = PrivateKey::generate_rsa(2048).unwrap();
-        let request = RequestBuilder::new(&template).unwrap().sign(&key).unwrap();
-        let outcome = if over_dcom {
-            client.submit(&request).await
-        } else {
-            passage.submit(client.authority(), &request).await
-        };
-        let Outcome::Issued(issued) = outcome.expect("an answer") else {
-            panic!("not issued");
-        };
-        println!("request {} issued: revoke it", issued.request_id);
-        assert!(!issued.chain.is_empty());
-        let again = client.retrieve(issued.request_id).await.expect("the same certificate");
-        assert!(matches!(again, Outcome::Issued(again) if again.certificate == issued.certificate));
-    }
 }

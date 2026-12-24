@@ -38,7 +38,7 @@ ironmsrpc-icpr = { workspace = true, features = ["server", "tokio"] }
 ironmsrpc-proxy = { workspace = true, features = ["tokio"] }
 ironmsrpc-server = { workspace = true, features = ["tokio"] }
 ironmsrpc-tokio = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "rt", "rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["io-util", "rt", "rt-multi-thread", "macros", "time"] }
 
 [lints]
 workspace = true

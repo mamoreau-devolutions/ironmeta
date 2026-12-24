@@ -1,5 +1,6 @@
 using System.Net;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.NamedPipes;
@@ -45,16 +46,17 @@ public class CertificateLiveTests(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// Has the CA <b>issue two certificates</b> of the template <c>IRONMSRPC_TEST_CA_TEMPLATE</c>, such as <c>User</c>, and
-    /// tells their numbers: revoke them afterwards.
+    /// Has the CA <b>issue two certificates</b> of the template <c>IRONMSRPC_TEST_CA_TEMPLATE</c>, such as <c>User</c>, over
+    /// RPC and over DCOM, and revokes them. The account has to be allowed to do so.
     /// </summary>
     [SkippableFact]
-    public async Task Enroll()
+    public async Task EnrollAndRevoke()
     {
         var template = Require("IRONMSRPC_TEST_CA_TEMPLATE");
         var (server, options) = Lab();
         await using var client = await CertificateAuthorityClient.ConnectAsync(server, options);
         await using var passage = await CertificatePassageClient.ConnectAsync(server, options);
+        await using var administration = await CaAdministrationClient.ConnectAsync(server, options);
         foreach (var isDcom in new[] { false, true })
         {
             using var key = RSA.Create(2048);
@@ -63,10 +65,30 @@ public class CertificateLiveTests(ITestOutputHelper output)
                 ? await client.SubmitAsync(request)
                 : await passage.SubmitAsync(client.Authority, request);
             var issued = Assert.IsType<EnrollmentOutcome.Issued>(outcome);
-            output.WriteLine($"request {issued.RequestId} issued: revoke it");
+            output.WriteLine($"request {issued.RequestId} issued");
+            EnrollmentOutcome again;
+            using var certificate = X509CertificateLoader.LoadCertificate(issued.Certificate);
+            try
+            {
+                again = await client.RetrieveAsync(issued.RequestId);
+            }
+            finally
+            {
+                await administration.RevokeAsync(certificate.SerialNumber, RevocationReason.CessationOfOperation);
+                output.WriteLine($"request {issued.RequestId} revoked");
+            }
+
+            // Until the clock of the CA has passed the date of the revocation, the certificate is good.
+            var state = await administration.GetCertificateStateAsync(certificate.SerialNumber);
+            for (var i = 0; i < 50 && state.State == CaCertificateState.Valid; i++)
+            {
+                await Task.Delay(100);
+                state = await administration.GetCertificateStateAsync(certificate.SerialNumber);
+            }
+
+            Assert.Equal((CaCertificateState.Revoked, RevocationReason.CessationOfOperation), state);
             Assert.NotEmpty(issued.Chain);
-            var again = Assert.IsType<EnrollmentOutcome.Issued>(await client.RetrieveAsync(issued.RequestId));
-            Assert.Equal(issued.Certificate, again.Certificate);
+            Assert.Equal(issued.Certificate, Assert.IsType<EnrollmentOutcome.Issued>(again).Certificate);
         }
     }
 
