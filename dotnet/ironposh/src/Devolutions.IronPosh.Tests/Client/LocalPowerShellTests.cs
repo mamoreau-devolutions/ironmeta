@@ -381,6 +381,57 @@ public class LocalPowerShellTests
 
     private sealed class SilentHost : PsHost;
 
+    private sealed class Screen : PsHost
+    {
+        public List<string> Calls { get; } = [];
+
+        public override void ClearScreen() => Calls.Add("clear");
+
+        public override void SetWindowTitle(string title) => Calls.Add($"title {title}");
+
+        public override void SetForegroundColor(ConsoleColor color) => Calls.Add($"foreground {color}");
+
+        public override void SetBackgroundColor(ConsoleColor color) => Calls.Add($"background {color}");
+
+        public override void SetCursorPosition(PsCoordinates position) => Calls.Add($"cursor {position.X},{position.Y}");
+
+        public override void FlushInput() => Calls.Add("flush");
+
+        public override ValueTask<PsKeyInfo> ReadKeyAsync(PsReadKeyOptions options, CancellationToken cancellationToken)
+        {
+            Calls.Add($"key {options}");
+            return new(PsKeyInfo.From(new ConsoleKeyInfo('Q', ConsoleKey.Q, shift: true, alt: false, control: true)));
+        }
+    }
+
+    [SkippableTheory]
+    [MemberData(nameof(Executables))]
+    public async Task Screen_is_changed(string executable)
+    {
+        var host = new Screen();
+        await using var pool = await OpenAsync(executable, new() { Host = host });
+        var result = await pool.InvokeAsync("""
+            $ui = $Host.UI.RawUI
+            Clear-Host
+            $ui.WindowTitle = 'x'
+            $ui.ForegroundColor, $ui.BackgroundColor = 'Red', 'Blue'
+            $ui.CursorPosition = @{ X = 3; Y = 4 }
+            $ui.FlushInputBuffer()
+            $key = $ui.ReadKey('NoEcho,IncludeKeyDown')
+            "$($key.VirtualKeyCode) $($key.Character) $($key.ControlKeyState) $($key.KeyDown)"
+            "$($ui.WindowTitle) $($ui.ForegroundColor) $($ui.CursorPosition)"
+            $line = [System.Management.Automation.Host.Rectangle]::new(0, 0, 9, 0)
+            $ui.SetBufferContents($line, [System.Management.Automation.Host.BufferCell]::new(' ', 'Red', 'Blue', 'Complete'))
+            """);
+        Assert.Equal(["81 Q LeftCtrlPressed, ShiftPressed True", "x Red 3,4"], result.EnsureNoErrors().Output.Select(o => o.AsString()));
+
+        // Where Clear-Host is that of Unix, it writes to the terminal of the server.
+        Assert.Equal(
+            [.. OperatingSystem.IsWindows() ? ["cursor 0,0", "clear"] : Array.Empty<string>(),
+                "title x", "foreground Red", "background Blue", "cursor 3,4", "flush", "key NoEcho, IncludeKeyDown"],
+            host.Calls);
+    }
+
     /// <summary>As with <c>Enter-PSSession</c>, but without a server.</summary>
     [SkippableTheory]
     [InlineData(true)]

@@ -165,12 +165,60 @@ internal sealed class Tool
 
         public override void WriteErrorLine(string text) => tool.Error.WriteLine(text);
 
+        /// <summary>Whether a window shows the output, and not a file.</summary>
+        private bool HasScreen => tool.Output == System.Console.Out && !System.Console.IsOutputRedirected;
+
+        private bool HasKeyboard => tool.Input == System.Console.In && !System.Console.IsInputRedirected;
+
+        public override void ClearScreen()
+        {
+            if (HasScreen)
+            {
+                System.Console.Clear();
+            }
+        }
+
+        public override void SetWindowTitle(string title)
+        {
+            if (HasScreen)
+            {
+                System.Console.Title = title;
+            }
+        }
+
+        public override async ValueTask<PsKeyInfo> ReadKeyAsync(PsReadKeyOptions options, CancellationToken cancellationToken)
+        {
+            if (!HasKeyboard)
+            {
+                var one = new char[1];
+                return await tool.Input.ReadAsync(one, cancellationToken) == 1
+                    ? new PsKeyInfo(0, one[0])
+                    : throw new NotSupportedException("the input has ended");
+            }
+
+            // Ctrl+C has to end this too.
+            while (!System.Console.KeyAvailable)
+            {
+                await Task.Delay(20, cancellationToken);
+            }
+
+            return PsKeyInfo.From(System.Console.ReadKey(intercept: options.HasFlag(PsReadKeyOptions.NoEcho)));
+        }
+
+        public override void FlushInput()
+        {
+            while (HasKeyboard && System.Console.KeyAvailable)
+            {
+                System.Console.ReadKey(intercept: true);
+            }
+        }
+
         public override async ValueTask<string> ReadLineAsync(CancellationToken cancellationToken) =>
             await tool.Input.ReadLineAsync(cancellationToken)
             ?? throw new NotSupportedException("the input has ended");
 
         public override async ValueTask<PsSecureString> ReadLineAsSecureStringAsync(CancellationToken cancellationToken) =>
-            PsSecureString.From(tool.Input == System.Console.In && !System.Console.IsInputRedirected
+            PsSecureString.From(HasKeyboard
                 ? ReadHidden()
                 : await ReadLineAsync(cancellationToken));
 

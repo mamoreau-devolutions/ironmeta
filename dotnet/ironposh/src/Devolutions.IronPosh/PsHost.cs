@@ -42,6 +42,61 @@ public sealed record PsChoice(string Label, string? HelpMessage)
         : throw new PsrpException("the choices of a prompt are not in a list");
 }
 
+/// <summary>What <see cref="PsHost.ReadKeyAsync"/> waits for: <c>ReadKeyOptions</c>.</summary>
+[Flags]
+public enum PsReadKeyOptions
+{
+    None = 0,
+
+    /// <summary>Ctrl+C is a key, and does not stop the pipeline.</summary>
+    AllowCtrlC = 1,
+
+    /// <summary>The key is not shown.</summary>
+    NoEcho = 2,
+
+    IncludeKeyDown = 4,
+    IncludeKeyUp = 8,
+}
+
+/// <summary>The keys that are held, and the locks that are on: <c>ControlKeyStates</c>.</summary>
+[Flags]
+public enum PsControlKeyStates
+{
+    None = 0,
+    RightAlt = 0x1,
+    LeftAlt = 0x2,
+    RightCtrl = 0x4,
+    LeftCtrl = 0x8,
+    Shift = 0x10,
+    NumLock = 0x20,
+    ScrollLock = 0x40,
+    CapsLock = 0x80,
+    EnhancedKey = 0x100,
+}
+
+/// <summary>A key of <see cref="PsHost.ReadKeyAsync"/> (MS-PSRP 2.2.3.26).</summary>
+/// <param name="VirtualKeyCode">The code of Windows, which <see cref="ConsoleKey"/> has too.</param>
+/// <param name="Character">The character; 0 for a key without one.</param>
+/// <param name="ControlKeyState">What else is pressed.</param>
+/// <param name="IsDown">False when it was released.</param>
+public sealed record PsKeyInfo(
+    int VirtualKeyCode, char Character, PsControlKeyStates ControlKeyState = PsControlKeyStates.None, bool IsDown = true)
+{
+    /// <summary>From <see cref="Console.ReadKey()"/>.</summary>
+    public static PsKeyInfo From(ConsoleKeyInfo key) => new(
+        (int)key.Key,
+        key.KeyChar,
+        (key.Modifiers.HasFlag(ConsoleModifiers.Shift) ? PsControlKeyStates.Shift : 0)
+            | (key.Modifiers.HasFlag(ConsoleModifiers.Alt) ? PsControlKeyStates.LeftAlt : 0)
+            | (key.Modifiers.HasFlag(ConsoleModifiers.Control) ? PsControlKeyStates.LeftCtrl : 0));
+
+    internal PsValue ToValue() => PsObject.Create(
+        ("virtualKeyCode", VirtualKeyCode), ("character", Character), ("controlKeyState", (int)ControlKeyState), ("keyDown", IsDown));
+
+    /// <summary>Not the key: it may be of a secret.</summary>
+    public override string ToString() => nameof(PsKeyInfo);
+}
+
 /// <summary>
 /// The user interface of a session: what the server calls to write and to ask. Without a host, commands that ask fail on
 /// the server, and what they write arrives as records anyway.
@@ -157,6 +212,26 @@ public abstract class PsHost
                     p.Value(3) is PsCollection defaults ? [.. defaults.Select<PsValue, int>(d => d.AsInt32() ?? 0)] : [],
                     cancellationToken).ConfigureAwait(false);
                 return PsCollection.ArrayList(selected.Select(s => (PsValue)s));
+            case PsHostMethod.SetWindowTitle:
+                SetWindowTitle(p.Text(0));
+                return null;
+            case PsHostMethod.SetForegroundColor:
+                SetForegroundColor((ConsoleColor)p.Int32(0));
+                return null;
+            case PsHostMethod.SetBackgroundColor:
+                SetBackgroundColor((ConsoleColor)p.Int32(0));
+                return null;
+            case PsHostMethod.SetCursorPosition:
+                SetCursorPosition(PsCoordinates.Read(p.Value(0)));
+                return null;
+            case PsHostMethod.SetBufferContents1 when IsWholeBuffer(p.Value(0)):
+                ClearScreen();
+                return null;
+            case PsHostMethod.ReadKey:
+                return (await ReadKeyAsync((PsReadKeyOptions)p.Int32(0), cancellationToken).ConfigureAwait(false)).ToValue();
+            case PsHostMethod.FlushInputBuffer:
+                FlushInput();
+                return null;
             default:
                 throw NotSupported(call.Method);
         }
@@ -230,6 +305,48 @@ public abstract class PsHost
     public virtual ValueTask<IReadOnlyList<int>> PromptForChoicesAsync(
         string caption, string message, IReadOnlyList<PsChoice> choices, IReadOnlyList<int> defaultChoices,
         CancellationToken cancellationToken) => throw NotSupported(PsHostMethod.PromptForChoiceMultipleSelection);
+
+    /// <summary><c>Clear-Host</c>, which moves the cursor to the first place before.</summary>
+    /// <remarks>
+    /// The server waits for no answer to this and the other methods that return nothing, and scripts do not learn of their
+    /// failure. What <c>$Host.UI.RawUI</c> tells afterwards is what the script has set, with <see cref="Console"/> for a start.
+    /// </remarks>
+    public virtual void ClearScreen()
+    {
+    }
+
+    /// <summary><c>$Host.UI.RawUI.WindowTitle = 'title'</c>.</summary>
+    public virtual void SetWindowTitle(string title)
+    {
+    }
+
+    /// <summary><c>$Host.UI.RawUI.ForegroundColor</c>, for text that is written without a color.</summary>
+    public virtual void SetForegroundColor(ConsoleColor color)
+    {
+    }
+
+    /// <inheritdoc cref="SetForegroundColor"/>
+    public virtual void SetBackgroundColor(ConsoleColor color)
+    {
+    }
+
+    /// <summary><c>$Host.UI.RawUI.CursorPosition</c>, in the buffer of the console.</summary>
+    public virtual void SetCursorPosition(PsCoordinates position)
+    {
+    }
+
+    /// <summary><c>$Host.UI.RawUI.ReadKey()</c>.</summary>
+    public virtual ValueTask<PsKeyInfo> ReadKeyAsync(PsReadKeyOptions options, CancellationToken cancellationToken) =>
+        throw NotSupported(PsHostMethod.ReadKey);
+
+    /// <summary>Forgets the keys that were typed and not read.</summary>
+    public virtual void FlushInput()
+    {
+    }
+
+    /// <summary>Scripts fill the rectangle of which every side is -1 to clear all.</summary>
+    private static bool IsWholeBuffer(PsValue rectangle) =>
+        new[] { "left", "top", "right", "bottom" }.All(side => rectangle[side]?.AsInt32() == -1);
 
     private static NotSupportedException NotSupported(PsHostMethod method) => new($"the host does not support {method}");
 

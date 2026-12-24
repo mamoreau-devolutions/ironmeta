@@ -60,6 +60,13 @@ public class ToolTests
         Assert.Contains("Usage: ironposh", error, StringComparison.Ordinal);
     }
 
+    [SkippableFact]
+    public async Task Screen_calls_are_harmless_without_a_screen()
+    {
+        var result = await RunLocalAsync("q", "run", "Clear-Host; $Host.UI.RawUI.WindowTitle = 'x'; $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown').Character");
+        Assert.Equal((0, "q\n"), (result.Code, result.Output));
+    }
+
     /// <summary>What may be a password stays out of the error, which a script may log.</summary>
     [Theory]
     [InlineData("run 1 --pasword=hunter2", "unknown option --pasword...")]

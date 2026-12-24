@@ -92,6 +92,8 @@ host key that is refused is a `RunspacePoolException` with the `SshException` in
   be identified, or the anonymous one, cannot sign in as the current user: that is an error.
   .NET loads assemblies when they are first used, as the user of the thread: open a first session, or load them, before
   impersonating someone who may not read the files of the application.
+- `Clear-Host`, the title of the window, colors and `ReadKey` are methods of `PsHost` too. Scripts go on when it has none of
+  them, except for `ReadKey`. The contents of the screen cannot be read: PowerShell does not allow it to a script of a session.
 - The host is called at once, even when earlier output has not been read yet. A console sets `CallHostInOrder`.
 - Canceling, or disposing a running pipeline, stops it on the server. A pipeline may stay silent for as long as it
   wants; opening, closing, starting a pipeline and requests to the pool have time limits.
