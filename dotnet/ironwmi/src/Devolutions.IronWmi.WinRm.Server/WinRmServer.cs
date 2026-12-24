@@ -160,6 +160,9 @@ public sealed class WinRmServer
             {
                 ServerCertificateContext = Options.Certificate,
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+
+                // Windows would also resume a session of another server of this process, which asks for certificates.
+                AllowTlsResume = false,
             };
 
             // Not as a user whom the application impersonates, to whom Windows may refuse TLS.

@@ -307,6 +307,8 @@ WinRM server:
   slow client gets its last answer. It has five seconds for each sign of life and thirty in all. That
   needs a `NetworkStream` or HTTPS (`WinRmServerTls.Accept`); any other stream is disposed of at once, and has to see to it
   itself, as `WebSocketTunnelStream` does.
+- The WinRM server resumes no TLS sessions: Windows would mix them up with those of another server of the process that has the
+  same certificate and asks for one of the client. A caller that does TLS itself has to see to it (`AllowTlsResume`).
 - A caller that does TLS itself (`WinRmServerTls.Terminated`) passes a `TlsStream` of `Devolutions.IronMeta.Core`. Any other
   `SslStream` cannot end its writing while it reads: its client is not told that nothing more comes, but has the same time to
   close the connection.
