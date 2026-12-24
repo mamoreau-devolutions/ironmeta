@@ -28,6 +28,11 @@ internal static unsafe partial class Secur32
 
     [LibraryImport(Library)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial uint SetCredentialsAttributesW(
+        SecHandle* credentials, uint attribute, void* buffer, uint length);
+
+    [LibraryImport(Library)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial uint InitializeSecurityContextW(
         SecHandle* credentials,
         SecHandle* oldContext,
@@ -125,6 +130,25 @@ internal unsafe struct AuthIdentity
     internal uint Flags;
     internal char* PackageList;
     internal uint PackageListLength;
+}
+
+/// <summary><c>SecPkgCredentials_KdcProxySettingsW</c>, which the name of the proxy follows.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct KdcProxySettings
+{
+    internal const uint CurrentVersion = 1;
+
+    /// <summary>
+    /// <c>KDC_PROXY_SETTINGS_FLAGS_FORCEPROXY</c>. Without it, Windows only does what it would do otherwise.
+    /// </summary>
+    internal const uint Force = 1;
+
+    internal uint Version;
+    internal uint Flags;
+    internal ushort ProxyOffset;
+    internal ushort ProxyLength;
+    internal ushort ClientTlsOffset;
+    internal ushort ClientTlsLength;
 }
 
 /// <summary><c>SecPkgContext_Sizes</c>.</summary>

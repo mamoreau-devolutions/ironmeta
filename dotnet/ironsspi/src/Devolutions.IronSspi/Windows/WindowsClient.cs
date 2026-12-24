@@ -50,14 +50,19 @@ internal sealed class WindowsClient : Mechanism
             SecurityPackage.Negotiate => ("Negotiate", "kerberos,ntlm"),
             _ => throw new ArgumentOutOfRangeException(nameof(options), options.Package, "unknown security package"),
         };
+
+        // NTLM asks no KDC.
+        var kdcProxy = options.KdcUrl is { } url && options.Package != SecurityPackage.Ntlm
+            ? WindowsKdcProxy.NameOf(url)
+            : null;
         _context = new SafeContextHandle();
         if (options.UseCurrentUser)
         {
-            _currentUser = SecurityPackages.AcquireCurrentUser(package, packageList);
+            _currentUser = SecurityPackages.AcquireCurrentUser(package, packageList, kdcProxy);
         }
         else
         {
-            _account = new WindowsAccount(package, packageList, options.Credential!);
+            _account = new WindowsAccount(package, packageList, options.Credential!, kdcProxy);
         }
     }
 

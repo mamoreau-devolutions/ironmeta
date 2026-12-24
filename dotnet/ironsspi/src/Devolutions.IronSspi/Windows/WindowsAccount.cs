@@ -36,7 +36,9 @@ internal sealed class WindowsAccount : IDisposable
     /// <summary>
     /// Asks Windows for nothing yet: <see cref="Acquire"/> may have to wait, which a constructor should not.
     /// </summary>
-    internal WindowsAccount(string package, string? packageList, NetworkCredential credential)
+    /// <param name="kdcProxy">Its name for Windows, or null: see <see cref="WindowsKdcProxy"/>.</param>
+    internal WindowsAccount(
+        string package, string? packageList, NetworkCredential credential, string? kdcProxy = null)
     {
         var name = AccountName.Of(credential);
         if (name.User.Length == 0)
@@ -48,7 +50,7 @@ internal sealed class WindowsAccount : IDisposable
         _password = credential.Password;
         _packageList = packageList;
         var mac = HMACSHA256.HashData(s_macKey, MemoryMarshal.AsBytes(_password.AsSpan()));
-        _key = new Key(package, name, Convert.ToHexString(mac));
+        _key = new Key(package, name, Convert.ToHexString(mac), kdcProxy);
         _gate = EnterGate(name);
     }
 
@@ -81,7 +83,7 @@ internal sealed class WindowsAccount : IDisposable
         {
             if (!TryShare())
             {
-                Share(SecurityPackages.AcquireAccount(_key.Package, _packageList, _key.Name, _password));
+                Share(SecurityPackages.AcquireAccount(_key.Package, _packageList, _key.Name, _password, _key.KdcProxy));
             }
         }
         finally
@@ -199,7 +201,8 @@ internal sealed class WindowsAccount : IDisposable
     }
 
     /// <param name="PasswordMac">With a key of this process, so that the password is not kept.</param>
-    private readonly record struct Key(string Package, AccountName Name, string PasswordMac);
+    private readonly record struct Key(
+        string Package, AccountName Name, string PasswordMac, string? KdcProxy);
 
     private sealed class Shared(SafeCredentialsHandle credentials)
     {

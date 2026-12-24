@@ -50,9 +50,10 @@ What is not there is a `NotSupportedException` when the context is created, such
 `Devolutions.IronMeta.Security`: Negotiate, Kerberos and NTLM, with delegation.
 
 - `Auto`, the default, is the port for an account, and Windows for `UseCurrentUser`, whose credentials nothing else has.
-- `System` is Windows for an account with its password too. Windows finds the KDC itself, so a `KdcUrl` is refused, and so are a
-  password that is an NT hash and the `KerberosClientOptions` below. Elsewhere than on Windows, it is a
-  `PlatformNotSupportedException`.
+- `System` is Windows for an account with its password too. Windows finds the KDC itself, or asks the KDC proxy of an
+  `https://` `KdcUrl`, whose certificate the machine must trust. The URL of a KDC is refused, and so are a password that is an
+  NT hash and the `KerberosClientOptions` below. Elsewhere than on Windows, it is a `PlatformNotSupportedException`, also for
+  the current user.
 - `Portable` is always the port, and an error for the current user.
 
 A login with NTLM through Windows may fail with `InvalidToken` when the same process gives the same user to Windows again

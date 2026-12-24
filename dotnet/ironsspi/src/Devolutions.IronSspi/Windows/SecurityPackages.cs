@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -30,13 +31,15 @@ internal static unsafe class SecurityPackages
     private const uint ChannelBindingsBuffer = 14;
     private const uint OutboundCredentials = 2;
     private const uint NativeDataRepresentation = 0x10;
+    private const uint KdcProxyAttribute = 3;
     private const uint SizesAttribute = 0;
     private const uint SessionKeyAttribute = 9;
     private const uint NegotiationInfoAttribute = 12;
 
     /// <summary>The credentials that Windows keeps for the user of this thread.</summary>
     /// <param name="packageList">What SPNEGO may choose from; null for another package.</param>
-    internal static SafeCredentialsHandle AcquireCurrentUser(string package, string? packageList)
+    /// <param name="kdcProxy">Its name for Windows, or null: see <see cref="WindowsKdcProxy"/>.</param>
+    internal static SafeCredentialsHandle AcquireCurrentUser(string package, string? packageList, string? kdcProxy)
     {
         using (var user = WindowsIdentity.GetCurrent(TokenAccessLevels.Query))
         {
@@ -48,20 +51,20 @@ internal static unsafe class SecurityPackages
             }
         }
 
-        return Acquire(package, null, packageList, null);
+        return Acquire(package, null, packageList, null, kdcProxy);
     }
 
     /// <summary>The credentials of an account, which Windows does not check yet.</summary>
     internal static SafeCredentialsHandle AcquireAccount(
-        string package, string? packageList, AccountName name, string password) =>
-        Acquire(package, name, packageList, password);
+        string package, string? packageList, AccountName name, string password, string? kdcProxy) =>
+        Acquire(package, name, packageList, password, kdcProxy);
 
     /// <param name="name">Null for the current user.</param>
     /// <param name="password">
     /// Empty when the account has none. Null means that Windows is to take the current user's.
     /// </param>
     private static SafeCredentialsHandle Acquire(
-        string package, AccountName? name, string? packageList, string? password)
+        string package, AccountName? name, string? packageList, string? password, string? kdcProxy)
     {
         var handle = new SafeCredentialsHandle();
         try
@@ -101,6 +104,10 @@ internal static unsafe class SecurityPackages
                 }
 
                 Check("AcquireCredentialsHandle", status);
+                if (kdcProxy is not null)
+                {
+                    SetKdcProxy(lease.Pointer, kdcProxy);
+                }
             }
 
             return handle;
@@ -109,6 +116,30 @@ internal static unsafe class SecurityPackages
         {
             handle.Dispose();
             throw;
+        }
+    }
+
+    /// <summary>Windows asks this KDC proxy for the tickets of the credentials, and no KDC itself.</summary>
+    private static void SetKdcProxy(SecHandle* credentials, string proxy)
+    {
+        // The name follows the structure.
+        var length = checked((ushort)(proxy.Length * sizeof(char)));
+        var buffer = new byte[sizeof(KdcProxySettings) + length];
+        proxy.CopyTo(MemoryMarshal.Cast<byte, char>(buffer.AsSpan(sizeof(KdcProxySettings))));
+        MemoryMarshal.Write(
+            buffer,
+            new KdcProxySettings
+            {
+                Version = KdcProxySettings.CurrentVersion,
+                Flags = KdcProxySettings.Force,
+                ProxyOffset = (ushort)sizeof(KdcProxySettings),
+                ProxyLength = length,
+            });
+        fixed (byte* pointer = buffer)
+        {
+            Check(
+                "SetCredentialsAttributes",
+                Secur32.SetCredentialsAttributesW(credentials, KdcProxyAttribute, pointer, (uint)buffer.Length));
         }
     }
 

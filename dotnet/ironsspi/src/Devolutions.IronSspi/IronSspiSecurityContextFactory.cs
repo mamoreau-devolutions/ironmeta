@@ -104,6 +104,9 @@ public sealed class IronSspiSecurityContextFactory : ISecurityContextFactory
 
         return OperatingSystem.IsWindows()
             ? new SecurityExchangeContext(new WindowsClient(options), isClient: true)
-            : throw new PlatformNotSupportedException("only Windows has its SSPI");
+            : throw new PlatformNotSupportedException(
+                options.UseCurrentUser
+                    ? "this library authenticates as the current user on Windows only"
+                    : "only Windows has its SSPI");
     }
 }

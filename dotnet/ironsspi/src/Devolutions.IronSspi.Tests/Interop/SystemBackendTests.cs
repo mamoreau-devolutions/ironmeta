@@ -1,7 +1,9 @@
 using System.Buffers.Binary;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Security;
+using System.Net.Sockets;
 using System.Runtime.Versioning;
 using System.Security.Principal;
 using System.Text;
@@ -475,7 +477,7 @@ public sealed class SystemBackendTests
             }
             else
             {
-                Assert.Throws<PlatformNotSupportedException>(() => options.ResolveBackend());
+                // The system may have the ticket of the current user, but this library does not read it.
                 Assert.Throws<PlatformNotSupportedException>(() => CreateClient(options));
             }
         }
@@ -556,6 +558,116 @@ public sealed class SystemBackendTests
             binding: s_binding,
             dceStyle: dceStyle));
         await KerberosServerTests.AuthenticatesAsync(client, service, package, dceStyle, live.Credential.UserName);
+    }
+
+    [Theory]
+    [InlineData("https://gateway.example.com/KdcProxy", "gateway.example.com:443:KdcProxy")]
+    [InlineData("https://Gateway.example.com:7171/jet/KdcProxy/a.b-c_d", "gateway.example.com:7171:jet/KdcProxy/a.b-c_d")]
+    [InlineData("https://192.0.2.1/KdcProxy/", "192.0.2.1:443:KdcProxy/")]
+    public void WindowsKnowsAKdcProxyByAName(string url, string name) =>
+        Assert.Equal(name, WindowsKdcProxy.NameOf(new Uri(url)));
+
+    [SkippableTheory]
+    [InlineData("https://gateway.example.com", true)]
+    [InlineData("https://gateway.example.com/", true)]
+    [InlineData("https://gateway.example.com/KdcProxy?token=1", false)]
+    [InlineData("https://user@gateway.example.com/KdcProxy", false)]
+    [InlineData("https://[2001:db8::1]/KdcProxy", false)]
+    public void WhatTheNameOfAKdcProxyCannotSayIsAnError(string url, bool isArgument)
+    {
+        SkipElsewhere();
+        foreach (var account in new[] { s_carol, null })
+        {
+            var error = Record.Exception(() => CreateClient(Options(account, kdcUrl: new Uri(url))));
+            Assert.IsType(isArgument ? typeof(ArgumentException) : typeof(NotSupportedException), error);
+
+            // It has no use for one.
+            CreateClient(Options(account, SecurityPackage.Ntlm, kdcUrl: new Uri(url))).Dispose();
+        }
+    }
+
+    [SkippableFact]
+    public async Task WindowsAsksTheKdcProxyForAnAccount()
+    {
+        SkipElsewhere();
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var proxy = FirstByteAsync(listener, limit.Token);
+
+        // A realm that nobody asked for yet, as Windows remembers what became of it.
+        var realm = $"R{Guid.NewGuid():N}.EXAMPLE.COM";
+        using var context = CreateClient(Options(
+            new NetworkCredential("carol", "Correct horse 9", realm),
+            SecurityPackage.Kerberos,
+            kdcUrl: new Uri($"https://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}/KdcProxy")));
+        await Assert.ThrowsAsync<SecurityContextException>(async () => await context.StepAsync(default, limit.Token));
+
+        const byte tlsHandshake = 22;
+        Assert.Equal(tlsHandshake, await proxy);
+
+        static async Task<byte> FirstByteAsync(TcpListener listener, CancellationToken cancellationToken)
+        {
+            using var client = await listener.AcceptTcpClientAsync(cancellationToken);
+            var first = new byte[1];
+            await client.GetStream().ReadExactlyAsync(first, cancellationToken);
+
+            // Windows tries again.
+            listener.Stop();
+            return first[0];
+        }
+    }
+
+    /// <summary>
+    /// Through the KDC proxy at <c>IRONMETA_TEST_KDC_PROXY</c>, whose certificate this machine trusts. The current user is the
+    /// live account, which this machine or its domain has to know: see <see cref="ClientSecurityOptions.KdcUrl"/>.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Negotiate, false)]
+    [InlineData(SecurityPackage.Kerberos, false)]
+    [InlineData(SecurityPackage.Negotiate, true)]
+    [InlineData(SecurityPackage.Kerberos, true)]
+    public async Task ReachesTheKdcThroughAProxy(SecurityPackage package, bool isCurrentUser)
+    {
+        var live = LiveServer.Get();
+        var options = Options(
+            isCurrentUser ? null : CurrentUserTests.Account(live),
+            package,
+            target: $"ldap/{live.Host}",
+            kdcUrl: new Uri(LiveServer.Variable("IRONMETA_TEST_KDC_PROXY")));
+        if (!OperatingSystem.IsWindows())
+        {
+            throw WindowsOnly();
+        }
+
+        using var context = isCurrentUser ? CreateAs(live.Credential, options) : CreateClient(options);
+        using var ldap = await LiveLdap.ConnectAsync(live.Host);
+        if (package == SecurityPackage.Kerberos)
+        {
+            await ldap.BindGssApiAsync(context);
+        }
+        else
+        {
+            Assert.Equal(0, await ldap.BindAsync(context));
+        }
+
+        Assert.Equal("Kerberos", context.PackageName);
+        Assert.EndsWith(
+            $@"\{live.Credential.UserName}", await ldap.WhoAmIAsync(context), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static ISecurityContext CreateAs(NetworkCredential account, ClientSecurityOptions options)
+    {
+        try
+        {
+            using var token = WindowsUser.LogOnHere(account);
+            return WindowsIdentity.RunImpersonated(token, () => CreateClient(options));
+        }
+        catch (Win32Exception e)
+        {
+            throw new SkipException($"the live account cannot log on to this machine: {e.Message}");
+        }
     }
 
     [SkippableTheory]
