@@ -226,7 +226,7 @@ public class FilterTests
             Encode(Filter.Parse("(cn:dn:1.2:=x)")));
     }
 
-    /// <summary>What users write: the forms in Remote Desktop Manager's own tests, and those of other tools.</summary>
+    /// <summary>What users write: the forms that common tools accept.</summary>
     [Theory]
     [InlineData("(&(a=1)(b=2))", "(&(a=1)(b=2))")]
     [InlineData("&(a=*b*)(!c:1.2.840.113556.1.4.803:=2)", "(&(a=*b*)(!(c:1.2.840.113556.1.4.803:=2)))")]

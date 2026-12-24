@@ -8,8 +8,8 @@ using Xunit;
 
 namespace Devolutions.IronSql.Tests.Session;
 
-/// <summary>What Remote Desktop Manager and Devolutions Server do with SqlClient, against a real SQL Server.</summary>
-public sealed class RdmLiveTests
+/// <summary>What applications commonly do with SqlClient, against a real SQL Server.</summary>
+public sealed class ApplicationLiveTests
 {
     private const string EveryType =
         "bi BIGINT, i INT, si SMALLINT, ti TINYINT, b BIT, r REAL, f FLOAT, d DECIMAL(20,5), m MONEY, sm SMALLMONEY, "
