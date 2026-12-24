@@ -164,6 +164,61 @@ public class WinRmLiveTests
         await pool.CloseAsync();
     }
 
+    private sealed class Silent : PsHost;
+
+    /// <summary>From the PowerShell of this computer, with the WinRM client of Windows.</summary>
+    [SkippableFact]
+    public async Task Local_process_enters_the_session_of_a_server()
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "PowerShell has WinRM on Windows only");
+        await using var pool = await RunspacePool.OpenAsync(
+            LocalPowerShell.Start(new() { Executables = [LocalPowerShellOptions.PowerShell] }),
+            new() { Host = new Silent(), CanEnterSessions = true });
+        await CheckEnteringAsync(pool, PsPipeline.Script(
+            """
+            param($credential, $server)
+            $options = New-PSSessionOption -SkipCACheck -SkipCNCheck -SkipRevocationCheck
+            Enter-PSSession -ComputerName $server -Credential $credential -UseSSL -SessionOption $options
+            """).AddParameter("server", Variable("IRONPOSH_TEST_HTTPS_SERVER")));
+    }
+
+    /// <param name="pool">With the runspace that enters another.</param>
+    /// <param name="enter">Enters, with the parameter <c>credential</c>.</param>
+    internal static async Task CheckEnteringAsync(RunspacePool pool, PsPipeline enter)
+    {
+        const string script = "$PID; [bool] (Get-Process -Id $PID | Where-Object Name -eq wsmprovhost); [Environment]::UserName";
+        var credential = new PsCredential(Variable("IRONPOSH_TEST_USER"), PsSecureString.From(Variable("IRONPOSH_TEST_PASSWORD")));
+        var before = (await pool.InvokeAsync("$x = 5; " + script)).EnsureNoErrors().Output;
+        Assert.False(before[1].AsBoolean());
+
+        (await pool.InvokeAsync(enter.AddParameter("credential", credential.ToValue()))).EnsureNoErrors();
+        var inside = (await pool.InvokeAsync($"$y = 7; {script}; $x")).EnsureNoErrors().Output;
+        Assert.NotEqual(before[0].AsInt32(), inside[0].AsInt32());
+        Assert.True(inside[1].AsBoolean());
+        Assert.Equal(credential.UserName.Split('\\')[^1], inside[2].AsString(), ignoreCase: true);
+        Assert.True(inside[3].IsNull);
+        Assert.Equal(7, (await pool.InvokeAsync("$y")).EnsureNoErrors().Output[0].AsInt32());
+
+        await ExitAsync(pool, "Exit-PSSession");
+        var after = (await pool.InvokeAsync("$PID; $x")).EnsureNoErrors().Output;
+        Assert.Equal((before[0].AsInt32(), 5), (after[0].AsInt32(), after[1].AsInt32()));
+    }
+
+    /// <summary>
+    /// The session ends while its last pipeline still runs: how that one ends is a matter of luck. PowerShell refuses others
+    /// until the session is closed.
+    /// </summary>
+    internal static async Task ExitAsync(RunspacePool pool, string script)
+    {
+        var error = await Record.ExceptionAsync(() => pool.InvokeAsync(script));
+        for (var watch = Stopwatch.StartNew(); error is not null; error = await Record.ExceptionAsync(() => pool.InvokeAsync("1")))
+        {
+            Assert.True(error is PipelineStoppedException or PipelineFailedException, error.ToString());
+            Assert.InRange(watch.Elapsed, TimeSpan.Zero, TimeSpan.FromSeconds(30));
+            await Task.Delay(20);
+        }
+    }
+
     [SkippableTheory]
     [InlineData(1)]
     [InlineData(5)]

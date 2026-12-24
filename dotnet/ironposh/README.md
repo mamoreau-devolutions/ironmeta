@@ -67,6 +67,9 @@ await using var pool = await RunspacePool.OpenAsync(new SshShellTransport("serve
 It also takes an `SshClient` that is connected already, which may have several sessions and goes on after them. A login or a
 host key that is refused is a `RunspacePoolException` with the `SshException` in it.
 
+- `LocalPowerShell` runs as this process. For another account, `Enter-PSSession -ComputerName . -Credential` works in it, as
+  to any computer, when the pool has `CanEnterSessions`, with PowerShell 7 and where the computer takes WinRM. Windows
+  PowerShell refuses it: there, and in general, WinRM to this computer is the simpler way.
 - WinRM needs a request that waits for each stream of output. `MaxConnections` is 1 by default, for tunnels that allow a
   single connection: everything works, but sending may wait for up to a second. Otherwise allow two more than the number of
   pipelines that run at the same time.

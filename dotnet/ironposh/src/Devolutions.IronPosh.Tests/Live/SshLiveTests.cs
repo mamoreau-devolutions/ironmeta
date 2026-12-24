@@ -139,6 +139,17 @@ public class SshLiveTests
         await Assert.ThrowsAsync<RunspacePoolException>(async () => await records.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30)));
     }
 
+    /// <summary>
+    /// What a console does that starts PowerShell and becomes another account in it: from there on, scripts run in WinRM.
+    /// </summary>
+    [SkippableFact]
+    public async Task Session_enters_the_same_computer()
+    {
+        await using var ssh = await ConnectAsync(Way.Password);
+        await using var pool = await RunspacePool.OpenAsync(ssh.Transport, new() { Host = new Host(), CanEnterSessions = true });
+        await WinRmLiveTests.CheckEnteringAsync(pool, PsPipeline.Script("param($credential) Enter-PSSession -ComputerName . -Credential $credential"));
+    }
+
     /// <summary>The key that the server showed is known from then on, and another one refused.</summary>
     [SkippableFact]
     public async Task Changed_host_key_is_refused()

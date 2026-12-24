@@ -128,7 +128,7 @@ public sealed class RunspacePool : IAsyncDisposable
                 PsrpMessageType.InitRunspacePool,
                 Guid.Empty,
                 new InitRunspacePool(
-                    _options.MinRunspaces, _options.MaxRunspaces, host, _options.ApplicationArguments,
+                    _options.MinRunspaces, _options.MaxRunspaces, host, _options.AllArguments(),
                     _options.ThreadOptions, _options.ApartmentState).ToValue()));
 
         ExpectSessionData(1);

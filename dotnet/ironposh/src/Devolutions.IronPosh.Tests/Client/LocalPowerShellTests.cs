@@ -3,6 +3,7 @@ using System.Net;
 using System.Security;
 using Devolutions.IronMeta.Common.Tests;
 using Devolutions.IronPosh.Psrp;
+using Devolutions.IronPosh.Tests.Live;
 using Devolutions.IronPosh.Tests.Server;
 using Xunit;
 
@@ -376,6 +377,43 @@ public class LocalPowerShellTests
         // What it does not have is an exception for the script.
         var caught = await pool.InvokeAsync("try { $Host.UI.RawUI.ReadKey() } catch { \"$_\" }");
         Assert.Contains("ReadKey", caught.Output[0].AsString());
+    }
+
+    private sealed class SilentHost : PsHost;
+
+    /// <summary>As with <c>Enter-PSSession</c>, but without a server.</summary>
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Scripts_enter_other_sessions_when_allowed(bool isAllowed)
+    {
+        await using var other = await RunspacePool.OpenAsync(Start("pwsh"));
+        await using var pool = await RunspacePool.OpenAsync(
+            Start("pwsh"),
+            new() { Host = new SilentHost(), CanEnterSessions = isAllowed, ApplicationArguments = Arguments() });
+        var here = (await pool.InvokeAsync("$PID; $PSSenderInfo.ApplicationArguments['a']")).EnsureNoErrors().Output;
+        Assert.Equal(1, here[1].AsInt32());
+        var there = (await other.InvokeAsync("$PID")).Output[0].AsInt32();
+        var entered = await pool.InvokeAsync($"Enter-PSHostProcess -Id {there}");
+        var now = (await pool.InvokeAsync("$PID")).EnsureNoErrors().Output[0].AsInt32();
+        if (!isAllowed)
+        {
+            Assert.Contains("debugger", Assert.Single(entered.Errors).Message, StringComparison.Ordinal);
+            Assert.Equal(here[0].AsInt32(), now);
+            return;
+        }
+
+        entered.EnsureNoErrors();
+        Assert.Equal(there, now);
+        await WinRmLiveTests.ExitAsync(pool, "Exit-PSHostProcess");
+        Assert.Equal(here[0].AsInt32(), (await pool.InvokeAsync("$PID")).EnsureNoErrors().Output[0].AsInt32());
+
+        static PsDictionary Arguments()
+        {
+            var arguments = PsDictionary.PrimitiveDictionary();
+            arguments.Set("a", 1);
+            return arguments;
+        }
     }
 
     [SkippableTheory]

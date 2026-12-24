@@ -29,6 +29,40 @@ public sealed record RunspacePoolOptions
     /// </summary>
     public PsDictionary? ApplicationArguments { get; init; }
 
+    /// <summary>
+    /// Whether scripts may enter another session with <c>Enter-PSSession</c>, as another account with
+    /// <c>-ComputerName . -Credential</c>, for PowerShell 7 at the other end and a pool of one runspace. What the pool
+    /// invokes runs there until <c>Exit-PSSession</c>. That pipeline may end as stopped or failed, for it loses its session,
+    /// and others are refused for a moment, until the session is closed.
+    /// </summary>
+    /// <remarks>
+    /// PowerShell allows this to clients that say they can debug, which this one cannot: a script of Windows PowerShell that
+    /// stops at <c>Wait-Debugger</c> or a breakpoint then waits until it is stopped. Windows PowerShell never enters
+    /// a session from within one.
+    /// </remarks>
+    public bool CanEnterSessions { get; init; }
+
+    /// <summary>With the version of PowerShell that the server takes for one that debugs.</summary>
+    internal PsDictionary? AllArguments()
+    {
+        const string name = "PSVersionTable";
+        if (!CanEnterSessions || ApplicationArguments?[name] is not null)
+        {
+            return ApplicationArguments;
+        }
+
+        var arguments = PsDictionary.PrimitiveDictionary();
+        foreach (var (key, value) in ApplicationArguments ?? [])
+        {
+            arguments.Set(key, value);
+        }
+
+        var table = PsDictionary.PrimitiveDictionary();
+        table.Set("PSVersion", new Version(7, 6, 0, 0));
+        arguments.Set(name, table);
+        return arguments;
+    }
+
     public PsApartmentState ApartmentState { get; init; } = PsApartmentState.Unknown;
 
     public PsThreadOptions ThreadOptions { get; init; }
