@@ -563,6 +563,82 @@ async fn links(dcom: &WmiClient, winrm: &mut ironwmi_tokio::WinRmClient) {
     assert_eq!(results[0], results[1]);
 }
 
+/// An object in another, of a class that the namespace does not have.
+#[cfg(feature = "winrm")]
+async fn an_object_of_an_unknown_class(dcom: &WmiClient, winrm: &mut ironwmi_tokio::WinRmClient) {
+    use ironwmi_tokio::connector::{PutClass, PutInstance};
+    use ironwmi_tokio::wmio::{CimBaseType, ClassAndMethods, ClassPart, ClassType, ObjectBlock, Property, Qualifier};
+    use ironwmi_tokio::wmio::{InstanceType, QualifierFlavor};
+
+    let define = |name: &str, properties: &[(&str, CimBaseType, &str)]| {
+        let to_all = QualifierFlavor::PROPAGATE_TO_INSTANCE | QualifierFlavor::PROPAGATE_TO_DERIVED_CLASS;
+        let properties = properties.iter().zip(0..).map(|((name, ty, kind), order)| {
+            let mut property = Property::new(*name, (*ty).into(), order, 0);
+            let kind = CimValue::String((*kind).into());
+            let kind = Qualifier::new("CIMTYPE", to_all, CimBaseType::String.into(), kind);
+            property.qualifiers.push(kind);
+            if order == 0 {
+                let key = Qualifier::flag("key", to_all | QualifierFlavor::NOT_OVERRIDABLE);
+                property.qualifiers.push(key);
+            }
+            property
+        });
+        let mut class = ClassPart {
+            name: Some(name.into()),
+            properties: properties.collect(),
+            ..ClassPart::default()
+        };
+        class.sort_properties();
+        ClassType {
+            parent: ClassAndMethods::default(),
+            current: ClassAndMethods { class, methods: vec![] },
+        }
+    };
+    let set = |instance: &mut InstanceType, name: &str, value| instance.set(name, value).expect(name);
+    let string = |s: &str| CimValue::String(s.into());
+    let name = ("Name", CimBaseType::String, "string");
+    let since = CimValue::DateTime("20261220084529.500000-300".into());
+    let count = ("Count", CimBaseType::Uint32, "uint32");
+    let mut elsewhere = define(
+        "IronWmi_Elsewhere",
+        &[name, count, ("Since", CimBaseType::DateTime, "datetime")],
+    )
+    .spawn_instance();
+    set(&mut elsewhere, "Name", string("x"));
+    set(&mut elsewhere, "Count", CimValue::Uint32(3));
+    set(&mut elsewhere, "Since", since.clone());
+    let holder = define("IronWmi_Holder", &[name, ("Held", CimBaseType::Object, "object")]);
+    dcom.put_class(&PutClass::new(holder)).await.expect("PutClass");
+    let mut holder = dcom.get_class("IronWmi_Holder").await.expect("class").spawn_instance();
+    for name in ["empty", "full"] {
+        set(&mut holder, "Name", string(name));
+        dcom.put_instance(&PutInstance::new(holder.clone()))
+            .await
+            .expect("PutInstance");
+        let held = CimValue::Object(Box::new(ObjectBlock::instance(elsewhere.clone())));
+        set(&mut holder, "Held", held);
+    }
+    let query = "SELECT * FROM IronWmi_Holder";
+    for (rows, is_typed) in [
+        (winrm.query_rows(query).await.expect("WinRM rows"), false),
+        (dcom.query_rows(query).await.expect("DCOM rows"), true),
+    ] {
+        assert_eq!(rows.len(), 2);
+        let full = |row: &&ironwmi_tokio::Row| row.get("Name") == Some(&string("full"));
+        let held = rows
+            .iter()
+            .find(full)
+            .and_then(|row| row.object("Held"))
+            .expect("an object");
+        assert_eq!(held.class_name(), "IronWmi_Elsewhere");
+        assert_eq!(held.get("Name"), Some(&string("x")));
+        let count = if is_typed { CimValue::Uint32(3) } else { string("3") };
+        assert_eq!(held.get("Count"), Some(&count));
+        assert_eq!(held.get("Since"), Some(&since));
+    }
+    dcom.delete_class("IronWmi_Holder").await.expect("DeleteClass");
+}
+
 /// `PutClass` of a static class in a throwaway namespace, an instance of it, then `DeleteClass` and the
 /// deletion of the namespace.
 #[tokio::test(flavor = "multi_thread")]
@@ -686,6 +762,7 @@ async fn class_put_and_delete() {
             .expect("PutClass");
         links(&client, &mut winrm).await;
         client.delete_class("IronWmi_Link").await.expect("DeleteClass");
+        an_object_of_an_unknown_class(&client, &mut winrm).await;
     }
 
     client.delete_class("IronWmi_Thing").await.expect("DeleteClass");

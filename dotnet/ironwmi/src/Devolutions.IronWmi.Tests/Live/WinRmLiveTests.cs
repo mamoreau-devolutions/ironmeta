@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
@@ -179,6 +181,61 @@ public class WinRmLiveTests
         () => Assert.Equal(isKerberos ? "Kerberos" : "NTLM", factory.Package));
     }
 
+    /// <summary>Keeps what the client encrypts.</summary>
+    private sealed class Listener(ConcurrentQueue<string> sent) : ISecurityContextFactory
+    {
+        public ISecurityContext CreateClient(ClientSecurityOptions options) =>
+            new Context(SspiSecurityContextFactory.Instance.CreateClient(options), sent);
+
+        public ISecurityContext CreateServer(ServerSecurityOptions options) => throw new NotSupportedException();
+
+        private sealed class Context(ISecurityContext inner, ConcurrentQueue<string> sent) : ISecurityContext
+        {
+            public bool IsComplete => inner.IsComplete;
+
+            public string PackageName => inner.PackageName;
+
+            public string? ClientName => inner.ClientName;
+
+            public bool? IsChannelBound => inner.IsChannelBound;
+
+            public bool? IsSigningRequested => inner.IsSigningRequested;
+
+            public bool? IsEncryptionRequested => inner.IsEncryptionRequested;
+
+            public SecuritySizes Sizes => inner.Sizes;
+
+            public ValueTask<SecurityStep> StepAsync(ReadOnlyMemory<byte> token, CancellationToken cancellationToken = default) =>
+                inner.StepAsync(token, cancellationToken);
+
+            public byte[] GetSessionKey() => inner.GetSessionKey();
+
+            public byte[] Seal(ReadOnlySpan<byte> signedPrefix, Span<byte> data, ReadOnlySpan<byte> signedSuffix)
+            {
+                sent.Enqueue(System.Text.Encoding.UTF8.GetString(data));
+                return inner.Seal(signedPrefix, data, signedSuffix);
+            }
+
+            public void Unseal(
+                ReadOnlySpan<byte> signedPrefix, Span<byte> data, ReadOnlySpan<byte> signedSuffix, ReadOnlySpan<byte> token) =>
+                inner.Unseal(signedPrefix, data, signedSuffix, token);
+
+            public byte[] Sign(ReadOnlySpan<byte> data) => inner.Sign(data);
+
+            public void VerifySignature(ReadOnlySpan<byte> data, ReadOnlySpan<byte> token) => inner.VerifySignature(data, token);
+
+            public byte[] Wrap(ReadOnlySpan<byte> data)
+            {
+                sent.Enqueue(System.Text.Encoding.UTF8.GetString(data));
+                return inner.Wrap(data);
+            }
+
+            public byte[] Unwrap(ReadOnlySpan<byte> token, out bool encrypted) => inner.Unwrap(token, out encrypted);
+
+            public void Dispose() => inner.Dispose();
+        }
+    }
+
     private sealed class RecordingFactory : ISecurityContextFactory
     {
         private ISecurityContext? _context;
@@ -236,6 +293,59 @@ public class WinRmLiveTests
         Assert.Equal("Running", spooler.Text("State"));
         var output = await client.InvokeTypedAsync("Win32_Service", [("Name", "WinRM")], "InterrogateService");
         Assert.Equal("ReturnValue", output[0].Name);
+    }
+
+    /// <summary>The rest of what the caller canceled is released on the server, over the same connection, which goes on.</summary>
+    [SkippableFact]
+    public async Task ACanceledEnumeration()
+    {
+        var sent = new ConcurrentQueue<string>();
+        await using var client = new WinRmClient(Options() with { MaxConnections = 1, SecurityContextFactory = new Listener(sent) })
+        {
+            BatchSize = 5,
+        };
+        using var cancellation = new CancellationTokenSource();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+        {
+            await foreach (var service in client.QueryAsync("SELECT * FROM Win32_Service", cancellation.Token))
+            {
+                await cancellation.CancelAsync();
+                cancellation.Token.ThrowIfCancellationRequested();
+            }
+        });
+        Assert.Equal(["Enumerate", "Release"], sent.Select(Action));
+        Assert.Equal("Running", (await client.GetAsync("Win32_Service", [("Name", "WinRM")])).Text("State"));
+        Assert.Equal(["Enumerate", "Release", "Get"], sent.Select(Action));
+
+        static string Action(string envelope) => new[] { "Enumerate", "Release", "Pull", "Get" }
+            .Single(a => envelope.Contains($"/{a}</a:Action>", StringComparison.Ordinal));
+    }
+
+    /// <summary>A ping that nobody answers takes longer than the options give a request; the client goes on after it.</summary>
+    [SkippableTheory]
+    [InlineData(4, false)]
+    [InlineData(90, true)]
+    public async Task TheTimeOfARequest(int seconds, bool isEnough)
+    {
+        await using var client = new WinRmClient(Options() with { RequestTimeout = TimeSpan.FromSeconds(seconds) });
+        await client.ConnectAsync();
+        const string Query = "SELECT StatusCode FROM Win32_PingStatus WHERE Address = '192.0.2.1' AND Timeout = 15000";
+        var start = Stopwatch.GetTimestamp();
+        var ping = client.QueryAsync(Query).ToListAsync().AsTask();
+        if (isEnough)
+        {
+            Assert.Single(await ping);
+        }
+        else
+        {
+            var error = await Assert.ThrowsAnyAsync<Exception>(() => ping);
+
+            // The server, which knows the time too, answers first: ERROR_WSMAN_OPERATION_TIMEDOUT.
+            Assert.Equal(0x8033_8029, (uint)WmiError.HResultOf(error));
+            Assert.InRange(Stopwatch.GetElapsedTime(start).TotalSeconds, 2, 10);
+        }
+
+        Assert.Equal("Running", (await client.GetAsync("Win32_Service", [("Name", "WinRM")])).Text("State"));
     }
 
     [SkippableFact]

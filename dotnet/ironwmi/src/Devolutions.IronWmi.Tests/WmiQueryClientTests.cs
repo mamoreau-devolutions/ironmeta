@@ -515,29 +515,29 @@ public partial class WmiQueryClientTests
         }
     }
 
-    /// <summary>The classes as the MOF compiler makes them: WinRM finds no key without these qualifiers.</summary>
-    private static async Task DefineLinksAsync(string ns)
+    /// <summary>As the MOF compiler makes them: WinRM finds no key without these qualifiers.</summary>
+    private static Property Declare(string name, CimBaseType type, string cimType, ushort order, bool isKey)
     {
         const QualifierFlavor ToAll = QualifierFlavor.PropagateToInstance | QualifierFlavor.PropagateToDerivedClass;
-        static Property Declare(string name, CimBaseType type, string cimType, ushort order, bool isKey)
+        var property = new Property(name, type, order, 0);
+        property.Qualifiers.Add(new Qualifier("CIMTYPE", ToAll, CimBaseType.String, new CimValue.String(cimType)));
+        if (isKey)
         {
-            var property = new Property(name, type, order, 0);
-            property.Qualifiers.Add(new Qualifier("CIMTYPE", ToAll, CimBaseType.String, new CimValue.String(cimType)));
-            if (isKey)
-            {
-                property.Qualifiers.Add(Qualifier.Flag("key", ToAll | QualifierFlavor.NotOverridable));
-            }
-
-            return property;
+            property.Qualifiers.Add(Qualifier.Flag("key", ToAll | QualifierFlavor.NotOverridable));
         }
 
-        static ClassType Define(string name, List<Property> properties, params List<Qualifier> qualifiers)
-        {
-            var part = new ClassPart { Name = name, Properties = properties, Qualifiers = qualifiers };
-            part.SortProperties();
-            return new ClassType { Current = new ClassAndMethods { Class = part } };
-        }
+        return property;
+    }
 
+    private static ClassType Define(string name, List<Property> properties, params List<Qualifier> qualifiers)
+    {
+        var part = new ClassPart { Name = name, Properties = properties, Qualifiers = qualifiers };
+        part.SortProperties();
+        return new ClassType { Current = new ClassAndMethods { Class = part } };
+    }
+
+    private static async Task DefineLinksAsync(string ns)
+    {
         await using var client = await WmiClient.ConnectAsync(LabOptions() with { Namespace = ns });
         await client.PutClassAsync(Define(
             "IronWmi_Thing",
