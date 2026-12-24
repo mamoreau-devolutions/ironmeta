@@ -60,7 +60,13 @@ struct Args {
     verbose: bool,
 }
 
-fn parse_args() -> Result<Args, String> {
+const COMMANDS: &[&str] = &[
+    "resolve", "shares", "info", "watch", "ls", "dir", "stat", "cat", "get", "put", "mkdir", "rm", "del", "rmdir",
+    "mv", "rename",
+];
+
+/// Reads the command line, without the name of the program.
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut positional = Vec::new();
     let mut credentials = Credentials::default();
     let mut config = ClientConfig::default();
@@ -71,7 +77,7 @@ fn parse_args() -> Result<Args, String> {
     let mut host = None;
     let mut verbose = false;
     let mut kdc_proxy = KdcProxyOptions::default();
-    let mut args = std::env::args().skip(1);
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
         match arg.as_str() {
@@ -113,6 +119,10 @@ fn parse_args() -> Result<Args, String> {
     config = config.with_dialect_range(min, max);
     let mut positional = positional.into_iter();
     let command = positional.next().ok_or("missing command")?;
+    if !COMMANDS.contains(&command.as_str()) {
+        // Not named: it is the second word of the password in `-p my secret`.
+        return Err(String::from("unknown command"));
+    }
     let target = positional.next().ok_or("missing \\\\server\\share path")?;
     Ok(Args {
         command,
@@ -128,7 +138,7 @@ fn parse_args() -> Result<Args, String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let args = match parse_args() {
+    let args = match parse_args(std::env::args().skip(1)) {
         Ok(args) => args,
         Err(e) => {
             if !e.is_empty() {
@@ -266,7 +276,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         "rm" | "del" => tree.remove_file(&path.path).await?,
         "rmdir" => tree.remove_directory(&path.path).await?,
         "mv" | "rename" => tree.rename(&path.path, &extra()?, false).await?,
-        other => return Err(format!("unknown command `{other}`").into()),
+        _ => return Err("unknown command".into()),
     }
     Ok(())
 }
@@ -335,5 +345,12 @@ mod tests {
         assert_eq!(name_of("-p=secret"), "-p...");
         assert_eq!(name_of("-é"), "-é");
         assert_eq!(name_of("--verbos"), "--verbos");
+        let words = ["-u", "me", "-p", "my", "secret", "ls", "\\\\files\\data"];
+        let error = parse_args(words.map(String::from)).err();
+        assert_eq!(error.as_deref(), Some("unknown command"));
+        for command in COMMANDS {
+            let parsed = parse_args([command, "\\\\files\\data"].map(String::from));
+            assert!(parsed.is_ok_and(|args| args.command == *command));
+        }
     }
 }
