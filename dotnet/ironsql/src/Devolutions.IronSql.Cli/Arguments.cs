@@ -10,6 +10,9 @@ internal sealed record Arguments(string? Connection, string? Query, bool Help)
         Without -q, batches are read from standard input and run on each line containing only GO.
         """;
 
+    /// <summary>Without the connection string, which holds a password.</summary>
+    public override string ToString() => $"connection {(Connection is null ? "none" : "***")}, query {Query}, help {Help}";
+
     /// <exception cref="UsageException">
     /// The arguments make no sense. The message does not repeat them: a connection string holds a password.
     /// </exception>

@@ -531,6 +531,35 @@ public sealed class AdoTests
         Assert.IsType<SqlConnectionStringBuilder>(factory.CreateConnectionStringBuilder());
     }
 
+    /// <summary>What follows a semicolon in a password without quotes is a keyword that nobody knows.</summary>
+    [Theory]
+    [InlineData("Server=db;Password=x;secret=y")]
+    [InlineData("Server=db;Password=x;secret")]
+    [InlineData("Server=db;Connect Timeout=15 Password=secret")]
+    [InlineData("Server=db;Encrypt=true Password=secret")]
+    [InlineData("Server=db;Authentication=Ntlm Password=secret")]
+    public void Errors_do_not_repeat_a_connection_string(string text)
+    {
+        var builder = new SqlConnectionStringBuilder();
+        foreach (var error in new[]
+        {
+            Assert.ThrowsAny<ArgumentException>(() => new SqlConnectionStringBuilder(text)),
+            Assert.ThrowsAny<ArgumentException>(() => builder.ConnectionString = text),
+            Assert.ThrowsAny<ArgumentException>(() => new SqlConnection(text)),
+        })
+        {
+            Assert.DoesNotContain("secret", error.ToString());
+        }
+    }
+
+    [Fact]
+    public void The_key_of_a_pool_does_not_show_its_secrets()
+    {
+        var key = new ConnectionPool.Key("Server=db;Password=secret", "secret", @"DOMAIN\user", Options);
+        Assert.DoesNotContain("secret", key.ToString());
+        Assert.Contains(@"DOMAIN\user", key.ToString());
+    }
+
     [Fact]
     public void Builds_connection_strings()
     {

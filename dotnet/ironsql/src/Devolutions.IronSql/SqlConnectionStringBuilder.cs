@@ -310,7 +310,9 @@ public sealed class SqlConnectionStringBuilder : DbConnectionStringBuilder
     private static string Find(string keyword)
     {
         ArgumentNullException.ThrowIfNull(keyword);
-        return Keywords.Find(keyword) ?? throw new ArgumentException($"Keyword not supported: '{keyword}'.");
+
+        // Not shown: in a connection string, it may be the end of a password with a semicolon.
+        return Keywords.Find(keyword) ?? throw new ArgumentException("Keyword not supported.", nameof(keyword));
     }
 
     private static string Written(string name) =>

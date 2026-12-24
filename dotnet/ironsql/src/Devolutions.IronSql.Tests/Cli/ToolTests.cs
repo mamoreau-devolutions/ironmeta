@@ -18,6 +18,9 @@ public class ToolTests
         // A statement may start with a dash (a comment).
         Assert.Equal("-- nothing", Arguments.Parse(["--query", "-- nothing"]).Query);
         Assert.True(Arguments.Parse(["--help"]).Help);
+
+        // Not shown: it holds a password.
+        Assert.DoesNotContain("secret", Arguments.Parse(["Server=db;Password=secret"]).ToString());
     }
 
     [Theory]

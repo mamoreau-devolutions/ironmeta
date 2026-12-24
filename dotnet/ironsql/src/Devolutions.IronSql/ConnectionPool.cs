@@ -39,7 +39,11 @@ internal sealed class ConnectionPool
     /// another one.
     /// </summary>
     /// <param name="User">Who the current user is, when the connections log in as them.</param>
-    internal readonly record struct Key(string ConnectionString, string? AccessToken, string? User, ClientOptions Options);
+    internal readonly record struct Key(string ConnectionString, string? AccessToken, string? User, ClientOptions Options)
+    {
+        /// <summary>Without the connection string and the token, which are secrets.</summary>
+        public override string ToString() => $"pool of {User ?? "the credentials given"}";
+    }
 
     private sealed record Idle(PooledClient Client, long Since);
 
