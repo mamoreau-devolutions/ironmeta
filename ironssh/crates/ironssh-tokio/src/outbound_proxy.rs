@@ -141,7 +141,8 @@ impl OutboundProxy {
             OutboundProxyKind::Telnet => {
                 watch = Some(Watch::new(Who::Proxy(format!("{}:{}", self.host, self.port))));
                 let command = self.telnet_line(&target, port)?;
-                send(&mut stream, &command).await.map_err(TokioError::Io)
+                send(&mut stream, &command).await;
+                Ok(())
             }
         };
         match done {
@@ -212,7 +213,7 @@ impl OutboundProxy {
             request.extend_from_slice(socks_field(&name, "the name of the server")?);
             request.push(0);
         }
-        send(stream, &request).await?;
+        send(stream, &request).await;
         let [version, code, ..] = read_array::<8, _>(stream).await?;
         if version != 0 {
             return Err(self.error("does not speak SOCKS 4"));
@@ -240,7 +241,7 @@ impl OutboundProxy {
                 &[5, 1, 0]
             },
         )
-        .await?;
+        .await;
         let [version, method] = read_array(stream).await?;
         if version != 5 {
             return Err(self.error(NOT_SOCKS));
@@ -252,7 +253,7 @@ impl OutboundProxy {
                 let mut login = Zeroizing::new(vec![1]);
                 push_counted(&mut login, username, "the user name")?;
                 push_counted(&mut login, password, "the password")?;
-                send(stream, &login).await?;
+                send(stream, &login).await;
                 let [_, status] = read_array(stream).await?;
                 if status != 0 {
                     return Err(self.error(format!("refused the user name and password (status {status})")));
@@ -278,7 +279,7 @@ impl OutboundProxy {
             }
         }
         request.extend_from_slice(&port.to_be_bytes());
-        send(stream, &request).await?;
+        send(stream, &request).await;
         let [version, code, _, address_type] = read_array(stream).await?;
         if version != 5 {
             return Err(self.error(NOT_SOCKS));
@@ -330,7 +331,7 @@ impl OutboundProxy {
             request.push_str("\r\n");
         }
         request.push_str("\r\n");
-        send(stream, request.as_bytes()).await?;
+        send(stream, request.as_bytes()).await;
 
         // A byte at a time: what follows the header is the server's.
         let mut header = Vec::new();
@@ -693,7 +694,14 @@ impl<S: AsyncRead + Unpin> AsyncRead for ProxiedStream<S> {
         let before = buf.filled().len();
         let has_room = buf.remaining() > 0;
         if !matches!(&this.watch, Some(Watch { who: Who::Asked(_), .. })) {
-            ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
+            match (ready!(Pin::new(&mut this.inner).poll_read(cx, buf)), &mut this.watch) {
+                (Ok(()), _) => {}
+                // A reset ends it as well. The error of another proxy on the way says more.
+                (Err(e), Some(watch)) if !e.get_ref().is_some_and(|e| e.is::<TokioError>()) => {
+                    return watch.poll_error(cx).map(Err);
+                }
+                (Err(e), _) => return Poll::Ready(Err(e)),
+            }
         }
         if let Some(watch) = &mut this.watch {
             let data = buf.filled().get(before..).unwrap_or_default();
@@ -762,9 +770,11 @@ fn push_counted(request: &mut Vec<u8>, text: &str, what: &str) -> TokioResult<()
     Ok(())
 }
 
-async fn send<S: AsyncWrite + Unpin>(stream: &mut S, data: &[u8]) -> io::Result<()> {
-    stream.write_all(data).await?;
-    stream.flush().await
+/// A failure is left to what is read next: the proxy may have said why it hung up.
+async fn send<S: AsyncWrite + Unpin>(stream: &mut S, data: &[u8]) {
+    if stream.write_all(data).await.is_ok() {
+        let _ = stream.flush().await;
+    }
 }
 
 async fn read_array<const N: usize, S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<[u8; N]> {

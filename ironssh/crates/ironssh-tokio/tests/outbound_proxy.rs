@@ -4,6 +4,8 @@
 
 mod common;
 
+use core::time::Duration;
+
 use ironssh_tokio::{
     AuthMethodKind, Client, Config, Credentials, HostKeyPolicy, OutboundProxy, OutboundProxyKind, ProxyCommand,
     TokioError,
@@ -226,6 +228,34 @@ async fn refusals() {
     assert_eq!(refusal(&proxy, &[5, 0xff]).await, "the proxy proxy:99 wants a login");
 }
 
+/// Proxies that hang up before they are told anything.
+#[tokio::test]
+async fn hung_up_on() {
+    use OutboundProxyKind::{Http, Socks5, Telnet};
+
+    for (kind, answer, message) in [
+        (
+            Http,
+            &b"HTTP/1.1 403 No\r\n\r\n"[..],
+            "refused to connect to server:22: 403 No",
+        ),
+        (Socks5, b"", "ended the connection without an answer"),
+        (Telnet, b"Access denied\r\n", "ended the connection: Access denied"),
+    ] {
+        let (stream, mut end) = tokio::io::duplex(1024);
+        end.write_all(answer).await.unwrap();
+        drop(end);
+        let error = match OutboundProxy::new(kind, "proxy", 99)
+            .connect_over(stream, "server", 22)
+            .await
+        {
+            Ok(stream) => Client::connect_stream(stream, config()).await.unwrap_err(),
+            Err(error) => error,
+        };
+        assert_eq!(error.to_string(), format!("the proxy proxy:99 {message}"));
+    }
+}
+
 /// What could not be said, or would say something else.
 #[tokio::test]
 async fn what_no_proxy_is_told() {
@@ -302,6 +332,14 @@ async fn commands_that_fail() {
     assert!(message.starts_with("the proxy command ended with exit"), "{message}");
     assert!(message.contains(": 3: to server 22 % "), "{message}");
     assert!(message.ends_with("no route"), "{message}");
+
+    // It ended before the client wrote anything, so that writing fails first.
+    let mut stream = command.connect("server", 22).unwrap();
+    while stream.write_all(b"x").await.is_ok() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let error = Client::connect_stream(stream, config()).await.unwrap_err();
+    assert_eq!(error.to_string(), message);
 
     let error = ProxyCommand::new("ironssh-no-such-program", [""; 0])
         .connect("server", 22)

@@ -33,7 +33,17 @@ internal class AnsweringStream(Stream inner, Func<string, CancellationToken, Val
 
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        var count = await inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+        int count;
+        try
+        {
+            count = await inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+        }
+        catch (IOException e) when (!_isServer && e is not SshException)
+        {
+            // A reset ends it as well. The error of another proxy on the way says more.
+            count = 0;
+        }
+
         if (!_isServer)
         {
             if (count == 0 && buffer.Length > 0)

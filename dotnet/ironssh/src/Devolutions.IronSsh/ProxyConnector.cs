@@ -113,8 +113,7 @@ public sealed class ProxyConnector : IStreamConnector
                     await ConnectHttpAsync(stream, name, port, user, password, cancellationToken).ConfigureAwait(false);
                     break;
                 default:
-                    await stream.WriteAsync(telnet, cancellationToken).ConfigureAwait(false);
-                    await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                    await SendAsync(stream, telnet!, cancellationToken).ConfigureAwait(false);
                     stream = new AnsweringStream(stream, (text, _) => new ValueTask<string>(
                         $"the proxy {Host}:{Port} ended the connection{(text.Length == 0 ? "" : $": {text}")}"));
                     break;
@@ -370,8 +369,15 @@ public sealed class ProxyConnector : IStreamConnector
 
     private static async Task SendAsync(Stream stream, byte[] data, CancellationToken cancellationToken)
     {
-        await stream.WriteAsync(data, cancellationToken).ConfigureAwait(false);
-        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await stream.WriteAsync(data, cancellationToken).ConfigureAwait(false);
+            await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (IOException)
+        {
+            // What is read next tells: the proxy may have said why it hung up.
+        }
     }
 
     private static async Task<byte[]> ReadAsync(Stream stream, int count, CancellationToken cancellationToken)

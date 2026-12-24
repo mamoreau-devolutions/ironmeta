@@ -208,7 +208,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         let reading = async {
             while left > 0 {
                 match self.reader.read(&mut buf).await {
-                    Ok(0) | Err(_) => return None,
+                    Ok(0) => return None,
+                    // A proxy ended the connection, and the stream says why.
+                    Err(e) => return Some(TokioError::from(e)).filter(|e| matches!(e, TokioError::Proxy { .. })),
                     Ok(n) => {
                         left = left.saturating_sub(n);
                         if let Err(e) = self.connector.receive(&buf[..n]) {

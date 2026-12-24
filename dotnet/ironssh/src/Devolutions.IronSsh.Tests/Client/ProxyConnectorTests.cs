@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Text;
 using Devolutions.IronMeta.Core;
@@ -124,6 +125,24 @@ public class ProxyConnectorTests
         Assert.DoesNotContain("cret", error.ToString(), StringComparison.Ordinal);
     }
 
+    /// <summary>Proxies that hang up before they are told anything: writing to them fails.</summary>
+    [Theory]
+    [InlineData(ProxyKind.Http, "HTTP/1.1 403 No\r\n\r\n", "refused to connect to server:22: 403 No")]
+    [InlineData(ProxyKind.Socks5, "", "ended the connection without an answer")]
+    [InlineData(ProxyKind.Telnet, "Access denied\r\n", "ended the connection: Access denied")]
+    public async Task HungUpOn(ProxyKind kind, string answer, string message)
+    {
+        var (stream, end) = DuplexStream.Create(1024);
+        await end.WriteAsync(Encoding.UTF8.GetBytes(answer));
+        end.EndWriting();
+        var error = await Assert.ThrowsAsync<SshException>(() => SshClient.ConnectAsync(
+            "server", 22, ClientFixture.Options() with
+            {
+                StreamConnector = new ProxyConnector(kind, "proxy", 99) { StreamConnector = new Given(new Unwritable(stream)) },
+            }).WaitAsync(ClientFixture.Limit));
+        Assert.Equal($"the proxy proxy:99 {message}", error.Message);
+    }
+
     [Fact]
     public async Task AProxyThatWantsALogin()
     {
@@ -204,6 +223,21 @@ public class ProxyConnectorTests
         var error = await FailAsync(CommandConnector.FromShell("echo to %host %p %%&& echo no route 1>&2&& exit 3"));
         Assert.Equal(SshError.Unreachable, error.Error);
         Assert.Matches("the proxy command ended with code 3: to server 22 % +no route$", error.Message);
+
+        // It ended before the client wrote anything, so that writing fails first.
+        var connector = CommandConnector.FromShell("echo to %host %p %%&& echo no route 1>&2&& exit 3");
+        var stream = (await connector.ConnectAsync("server", 22)).Stream;
+        await Assert.ThrowsAsync<IOException>(async () =>
+        {
+            for (var time = Stopwatch.StartNew(); time.Elapsed < ClientFixture.Limit; await Task.Delay(5))
+            {
+                await stream.WriteAsync("x"u8.ToArray());
+            }
+        });
+        var second = await Assert.ThrowsAsync<SshException>(
+            () => SshClient.ConnectAsync(stream, ClientFixture.Options()).WaitAsync(ClientFixture.Limit));
+        Assert.Equal(error.Message, second.Message);
+
         error = await FailAsync(new CommandConnector("ironssh-no-such-program"));
         Assert.Contains("cannot run the proxy command", error.Message, StringComparison.Ordinal);
 
@@ -217,6 +251,12 @@ public class ProxyConnectorTests
     }
 
     private static string Text(string text) => Convert.ToHexString(Encoding.UTF8.GetBytes(text));
+
+    private sealed class Unwritable(Stream inner) : StubbornStream(inner)
+    {
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
+            ValueTask.FromException(new IOException("broken pipe"));
+    }
 
     private sealed class Given(Stream stream) : IStreamConnector
     {
