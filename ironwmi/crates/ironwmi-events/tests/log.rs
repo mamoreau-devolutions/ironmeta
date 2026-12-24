@@ -346,8 +346,14 @@ async fn ids(events: &mut LogSubscription<Transport>, count: usize) -> Vec<u64> 
 
 /// Nothing comes for a while.
 async fn silence(events: &mut LogSubscription<Transport>) {
-    let next = tokio::time::timeout(Duration::from_millis(60), events.next()).await;
-    assert!(next.is_err(), "{next:?}");
+    loop {
+        let next = tokio::time::timeout(Duration::from_millis(60), events.next()).await;
+        assert!(next.is_err(), "{next:?}");
+        // On a busy machine, it may not have been connected yet.
+        if events.bookmark().is_some() {
+            break;
+        }
+    }
 }
 
 #[tokio::test]

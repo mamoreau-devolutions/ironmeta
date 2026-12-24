@@ -170,6 +170,15 @@ pub fn is_transient(error: &Error) -> bool {
         ),
         Error::Rpc(RpcError::Closed | RpcError::EndpointNotFound) => true,
         Error::Rpc(RpcError::Fault { status, .. }) if *status == CONTEXT_MISMATCH => true,
+        // The client of WinRM connected again by itself, to a server that does not know the subscription.
+        Error::WsMan(ironwmi_tokio::wsman::Error::Fault(fault))
+            if fault
+                .subcode
+                .as_deref()
+                .is_some_and(|s| s.ends_with(":InvalidEnumerationContext")) =>
+        {
+            true
+        }
         Error::Rpc(RpcError::Connector(ConnectorError::BindNak(reason))) => {
             matches!(
                 *reason,
@@ -216,6 +225,15 @@ mod tests {
             status: CONTEXT_MISMATCH
         })));
         assert!(is_transient(&status(1722)));
+        let fault = |subcode: &str| {
+            let fault = ironwmi_tokio::wsman::Fault {
+                subcode: Some(subcode.to_owned()),
+                ..Default::default()
+            };
+            Error::WsMan(ironwmi_tokio::wsman::Error::Fault(fault))
+        };
+        assert!(is_transient(&fault("n:InvalidEnumerationContext")));
+        assert!(!is_transient(&fault("w:AccessDenied")));
         // A certificate that is not trusted.
         assert!(!is_transient(&io(io::ErrorKind::InvalidData)));
         // Access denied, locked account, wrong password, unknown channel.
