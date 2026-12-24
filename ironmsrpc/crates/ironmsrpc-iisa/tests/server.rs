@@ -189,6 +189,25 @@ async fn the_password_of_an_account() {
         .await
         .unwrap();
 
+    // The defaults use an account only as long as they are of a specific user: its name may stay there after that.
+    let place = IdentityPlace::ApplicationPoolDefaults;
+    iis.set_identity(&place, r"EXAMPLE\left", "x").await.unwrap();
+    let is_used = async || iis.identities().await.unwrap().iter().any(|u| u.place == place);
+    assert!(is_used().await);
+    let pools = iis.section(APPLICATION_POOLS, APPHOST).await.unwrap();
+    let defaults = pools.element("applicationPoolDefaults").await.unwrap();
+    let kind = defaults
+        .element("processModel")
+        .await
+        .unwrap()
+        .property("identityType")
+        .await;
+    kind.unwrap()
+        .set_value(&"ApplicationPoolIdentity".into())
+        .await
+        .unwrap();
+    assert!(!is_used().await);
+
     let nowhere = IdentityPlace::VirtualDirectory {
         site: String::from("Default Web Site"),
         application: String::from("/"),

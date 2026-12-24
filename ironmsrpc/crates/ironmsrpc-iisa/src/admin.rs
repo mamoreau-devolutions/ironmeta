@@ -278,7 +278,13 @@ impl IisAdmin {
             IdentityPlace::ApplicationPoolDefaults,
             IdentityPlace::VirtualDirectoryDefaults,
         ] {
-            let user_name = text(&self.holder(&place).await?, "userName").await?;
+            let holder = self.holder(&place).await?;
+            // The name stays there when the defaults change to an account of the system.
+            if place == IdentityPlace::ApplicationPoolDefaults && text(&holder, "identityType").await? != "SpecificUser"
+            {
+                continue;
+            }
+            let user_name = text(&holder, "userName").await?;
             uses.push(IdentityUse { place, user_name });
         }
         uses.retain(|used| !used.user_name.is_empty());

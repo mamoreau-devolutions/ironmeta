@@ -80,6 +80,14 @@ public sealed class IisAdmin : IAsyncDisposable
             var holder = await GetHolderAsync(place, cancellationToken).ConfigureAwait(false);
             await using (holder.ConfigureAwait(false))
             {
+                // The name stays there when the defaults change to an account of the system.
+                if (place is IdentityPlace.PoolDefaults
+                    && await ReadAsync(holder, "identityType", cancellationToken).ConfigureAwait(false)
+                        != nameof(PoolIdentityType.SpecificUser))
+                {
+                    continue;
+                }
+
                 uses.Add(new(place, await ReadAsync(holder, "userName", cancellationToken).ConfigureAwait(false)));
             }
         }

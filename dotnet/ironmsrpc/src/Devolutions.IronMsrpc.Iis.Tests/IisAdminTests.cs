@@ -101,6 +101,19 @@ public class IisAdminTests
         await iis.SetIdentityAsync(new IdentityPlace.PoolDefaults(), "defaults", "x");
         await iis.SetIdentityAsync(new IdentityPlace.DirectoryDefaults(), "defaults", "x");
         Assert.Equal(4, (await iis.GetIdentitiesAsync()).Count);
+
+        // The defaults use an account only as long as they are of a specific user: its name may stay there after that.
+        await using (var pools = await iis.Manager.GetSectionAsync(AppHostPath.ApplicationPools))
+        {
+            await using var defaults = await pools.GetElementAsync("applicationPoolDefaults");
+            await using var process = await defaults.GetElementAsync("processModel");
+            await using var kind = await process.GetPropertyAsync("identityType");
+            await kind.SetValueAsync(nameof(PoolIdentityType.ApplicationPoolIdentity));
+        }
+
+        uses = await iis.GetIdentitiesAsync();
+        Assert.Equal(3, uses.Count);
+        Assert.DoesNotContain(uses, used => used.Place is IdentityPlace.PoolDefaults);
         await FailsAsync(
             AppHostError.InvalidIndex,
             iis.SetPasswordAsync(new IdentityPlace.Directory("Default Web Site", "/", "/missing"), "new secret"));
