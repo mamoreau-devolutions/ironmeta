@@ -1,4 +1,4 @@
-//! Jobs and the virtual machines of Hyper-V, over DCOM.
+//! Jobs, the virtual machines of Hyper-V, and the shares of a server, over DCOM.
 
 use core::future::Future;
 use core::marker::PhantomData;
@@ -7,7 +7,9 @@ use core::time::Duration;
 use ironmsrpc_async::dcom::Connect;
 use ironwmi_connector::arguments::{changed, cim_xml, set_all, within};
 use ironwmi_connector::row::Home;
-use ironwmi_connector::{HyperV, Jobs, NotificationQuery, Query, Row, RowClient, RowError};
+use ironwmi_connector::{
+    HyperV, Jobs, NotificationQuery, PutInstance, Query, Row, RowClient, RowError, ServerOverview, Shares,
+};
 use ironwmi_pdu::flags;
 use ironwmi_wmio::{CimValue, InstanceType, path_class};
 
@@ -46,6 +48,16 @@ impl<C: Connect> WmiClient<C> {
     /// The virtual machines of the server. The client is on the namespace `root\virtualization\v2`.
     pub fn hyperv<T: Clock>(&self) -> HyperV<WithClock<'_, C, T>> {
         HyperV::new(self.with_clock())
+    }
+
+    /// What to know first about the server. The client is on the namespace `root\cimv2`.
+    pub async fn overview<T: Clock>(&self) -> Result<ServerOverview> {
+        ServerOverview::read(self.with_clock::<T>()).await
+    }
+
+    /// The SMB shares of the server. The client is on the namespace `root\Microsoft\Windows\SMB`.
+    pub fn shares<T: Clock>(&self) -> Shares<WithClock<'_, C, T>> {
+        Shares::new(self.with_clock())
     }
 
     fn home(&self) -> Home<'_> {
@@ -119,6 +131,20 @@ impl<C: Connect, T: Clock> RowClient for WithClock<'_, C, T> {
             &properties,
             self.client.namespace(),
         )?)
+    }
+
+    async fn update(&mut self, path: &str, properties: &[(&str, CimValue)]) -> Result<()> {
+        let path = within(path, self.client.namespace())?;
+        let mut instance = self.client.get_instance(path).await?;
+        set_all(&mut instance, properties, self.client.namespace())?;
+        let mut request = PutInstance::new(instance);
+        request.flags = flags::UPDATE_ONLY;
+        self.client.put_instance(&request).await
+    }
+
+    async fn delete(&mut self, path: &str) -> Result<()> {
+        let path = within(path, self.client.namespace())?;
+        self.client.delete_instance(path).await
     }
 
     async fn subscribe_rows(&mut self, wql: &str) -> Result<EventSubscription<C>> {

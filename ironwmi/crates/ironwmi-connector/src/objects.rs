@@ -10,7 +10,7 @@ use ironwmi_pdu::{
 use ironwmi_pdu::{NamespaceResponse, OPNUM_OPEN_NAMESPACE, open_namespace_request};
 use ironwmi_pdu::{OPNUM_CREATE_CLASS_ENUM, create_class_enum_request};
 use ironwmi_pdu::{OPNUM_DELETE_CLASS, OPNUM_PUT_CLASS, delete_class_request, put_class_request};
-use ironwmi_wmio::{ClassType, EncodingUnit, InstanceType, ObjectBlock};
+use ironwmi_wmio::{ClassType, Encoding, EncodingUnit, InstanceType, ObjectBlock};
 
 use crate::call_result::{object_call_result, status_call_result};
 use crate::error::{Error, Result, check};
@@ -123,13 +123,15 @@ impl ExecMethod {
     pub fn response(stub: &[u8]) -> Result<Option<InstanceType>> {
         let response = ObjectResponse::decode(stub)?;
         check("IWbemServices::ExecMethod", response.status)?;
-        match response.object {
-            None => Ok(None),
-            Some(unit) => unit
-                .object
-                .into_instance()
-                .map(Some)
-                .ok_or_else(|| Error::Protocol("ExecMethod returned a class as output parameters".into())),
+        Ok(response.object.map(Self::output))
+    }
+
+    /// The output parameters in an object: that of a method is an instance, or a class whose default values they are, as the
+    /// providers of the Windows Management Infrastructure give it.
+    pub fn output(unit: EncodingUnit) -> InstanceType {
+        match unit.object.encoding {
+            Encoding::Instance(instance) => instance,
+            Encoding::Class(class) => class.spawn_instance(),
         }
     }
 }
@@ -430,5 +432,29 @@ impl ClassEnum {
         response
             .interface
             .ok_or_else(|| Error::Protocol("CreateClassEnum succeeded without IEnumWbemClassObject".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ironwmi_wmio::{CimBaseType, CimType, CimValue, Property};
+
+    use super::*;
+
+    #[test]
+    fn output_parameters_of_a_class() {
+        let mut class = ClassType::default();
+        class.current.class.name = Some("__PARAMETERS".to_owned());
+        let result = Property {
+            default: Some(CimValue::Uint32(5)),
+            ..Property::new("ReturnValue", CimType::scalar(CimBaseType::Uint32), 0, 0)
+        };
+        class.current.class.properties = vec![
+            Property::new("Output", CimType::scalar(CimBaseType::String), 1, 0),
+            result,
+        ];
+        let output = ExecMethod::output(EncodingUnit::new(ObjectBlock::class(class)));
+        assert_eq!(output.get("ReturnValue"), Some(&CimValue::Uint32(5)));
+        assert_eq!(output.get("Output"), None);
     }
 }

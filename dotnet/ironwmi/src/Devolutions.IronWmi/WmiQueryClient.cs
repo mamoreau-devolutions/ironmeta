@@ -300,6 +300,13 @@ public sealed class WmiQueryClient : IAsyncDisposable
             WmiRow row, IReadOnlyList<(string Name, object? Value)>? changes, CancellationToken cancellationToken) =>
             client.ToCimXmlAsync(row, changes, cancellationToken);
 
+        public Task UpdateRowAsync(
+            string path, IReadOnlyList<(string Name, object? Value)> properties, CancellationToken cancellationToken) =>
+            client.UpdateAsync(Full(path), properties, cancellationToken);
+
+        public Task DeleteRowAsync(string path, CancellationToken cancellationToken) =>
+            client.DeleteAsync(Full(path), cancellationToken);
+
         public async IAsyncEnumerable<WmiRow> WatchRowsAsync(
             string wql, [EnumeratorCancellation] CancellationToken cancellationToken)
         {

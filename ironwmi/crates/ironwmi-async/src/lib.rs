@@ -15,5 +15,9 @@ pub use ironwmi_connector::{
     Checkpoint, CheckpointKind, HyperV, JobStatus, Jobs, MachineAction, MachineError, MachineSummary, OFF, RUNNING,
     RowError, Thumbnail, VirtualMachine,
 };
+pub use ironwmi_connector::{InstalledUpdate, RestartReason, ServerOverview, StoppedService};
+pub use ironwmi_connector::{
+    NewShare, Share, ShareAccess, ShareChanges, ShareOpenFile, ShareRight, ShareSession, Shares,
+};
 pub use refresher::Refresher;
 pub use {ironmsrpc_async, ironwmi_connector as connector, ironwmi_pdu as pdu, ironwmi_wmio as wmio};

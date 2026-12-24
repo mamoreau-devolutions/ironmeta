@@ -58,12 +58,12 @@ public static class CallResultOperation
         });
     }
 
-    /// <summary>The output parameters of a method, which are an instance.</summary>
-    /// <exception cref="WireFormatException">They are a class.</exception>
-    public static InstanceType? OutputParameters(EncodingUnit? value) => value is null
-        ? null
-        : value.Object.AsInstance()
-            ?? throw new WireFormatException("a class instead of the output parameters of a method");
+    /// <summary>
+    /// The output parameters of a method: an instance, or a class whose default values they are, as the providers of the Windows
+    /// Management Infrastructure give it.
+    /// </summary>
+    public static InstanceType? OutputParameters(EncodingUnit? value) =>
+        value?.Object.AsInstance() ?? value?.Object.AsClass()?.SpawnInstance();
 
     private static WmiOperation<Poll<T>> New<T, TResponse>(
         string name,

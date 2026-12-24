@@ -9,10 +9,12 @@ mod hyperv;
 mod jobs;
 mod login;
 mod objects;
+mod overview;
 mod query;
 mod refresher;
 #[doc(hidden)]
 pub mod row;
+mod shares;
 
 pub use access::{RowClient, RowError};
 pub use call_result::{CallResult, Poll};
@@ -25,6 +27,8 @@ pub use jobs::{JobStatus, Jobs, Started};
 pub use login::Login;
 pub use objects::{ClassEnum, OpenNamespace};
 pub use objects::{DeleteClass, DeleteInstance, ExecMethod, GetObject, InstanceEnum, PutClass, PutInstance};
+pub use overview::{InstalledUpdate, RestartReason, ServerOverview, StoppedService};
 pub use query::{EnumeratorControl, NotificationQuery, Page, Query, QueryEnumeration, SmartEnumeration};
 pub use refresher::{Added, RefreshEntry, RefreshMode, RefreshTarget, Refreshed, RefresherState};
 pub use row::{Row, RowValue};
+pub use shares::{NewShare, Share, ShareAccess, ShareChanges, ShareOpenFile, ShareRight, ShareSession, Shares};

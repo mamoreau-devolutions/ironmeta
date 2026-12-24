@@ -1,71 +1,27 @@
 //! Jobs, and the virtual machines of Hyper-V, against ironwmi-server, over DCOM and WinRM. The classes have the members that
 //! Hyper-V gives them, of which only those that the client uses are here.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use ironwmi_server::wsman::{Instance, Value};
-use ironwmi_server::{Repository, ServerConfig, WinRmServer, WmiDcomServer};
+use ironwmi_server::{ServerConfig, WinRmServer, WmiDcomServer};
 use ironwmi_tokio::connector::Login;
 use ironwmi_tokio::wmio::CimValue;
 use ironwmi_tokio::{
     AuthPackage, Checkpoint, CheckpointKind, ClusterMachine, Credentials, DcomClient, Error, JobStatus, MachineAction,
-    MachineError, OFF, RUNNING, Thumbnail, WinRmConnector, WmiClient, WmiQueryClient, WmiTransport,
+    MachineError, OFF, RUNNING, Thumbnail, WinRmConnector, WmiClient, WmiTransport,
 };
 
 #[path = "common/hyperv.rs"]
 mod common;
+#[path = "common/transports.rs"]
+mod transports;
 
 use common::*;
-
-/// A server of one transport.
-struct Server {
-    _dcom: Option<WmiDcomServer>,
-    _winrm: Option<WinRmServer>,
-    repository: Arc<Mutex<Repository>>,
-}
+use transports::*;
 
 impl Server {
-    /// With a client on another namespace than that of Hyper-V.
-    async fn start(transport: WmiTransport, repository: Repository) -> (Self, WmiQueryClient) {
-        let config = ServerConfig::with_user("alice", "s3cret!");
-        let credentials = || Credentials::new("alice", "s3cret!").with_package(AuthPackage::Ntlm);
-        let dcom_client = DcomClient::new("127.0.0.1", credentials());
-        let connect = async |port, dcom| {
-            let winrm = WinRmConnector::http(&format!("127.0.0.1:{port}"), credentials());
-            let client = WmiQueryClient::connect(winrm, dcom, "root\\cimv2").await;
-            client.expect("connect")
-        };
-        let (server, client) = match transport {
-            WmiTransport::Dcom => {
-                let server = WmiDcomServer::start(config, repository).await.expect("server");
-                // Nothing listens there.
-                let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-                let port = listener.local_addr().expect("address").port();
-                drop(listener);
-                let client = connect(port, dcom_client.with_connector(server.connector())).await;
-                let server = Self {
-                    repository: server.repository(),
-                    _dcom: Some(server),
-                    _winrm: None,
-                };
-                (server, client)
-            }
-            WmiTransport::WinRm => {
-                let server = WinRmServer::start(config, repository).await.expect("server");
-                let client = connect(server.address().port(), dcom_client).await;
-                let server = Self {
-                    repository: server.repository(),
-                    _dcom: None,
-                    _winrm: Some(server),
-                };
-                (server, client)
-            }
-        };
-        assert_eq!(client.transport(), transport);
-        (server, client)
-    }
-
     fn replace(&self, instance: Instance) {
         self.repository.lock().expect("lock").replace(NAMESPACE, instance);
     }
@@ -81,8 +37,6 @@ impl Server {
         }
     }
 }
-
-const TRANSPORTS: [WmiTransport; 2] = [WmiTransport::WinRm, WmiTransport::Dcom];
 
 #[tokio::test]
 async fn machines() {

@@ -107,6 +107,14 @@ impl RowClient for &WmiClient {
         self.row_cim_xml(row, changes).await
     }
 
+    async fn update(&mut self, path: &str, properties: &[(&str, CimValue)]) -> Result<()> {
+        self.update_row(path, properties).await
+    }
+
+    async fn delete(&mut self, path: &str) -> Result<()> {
+        self.delete_row(path).await
+    }
+
     async fn subscribe_rows(&mut self, wql: &str) -> Result<RowEvents> {
         let query = NotificationQuery::new(wql);
         Ok(RowEvents::Dcom(self.exec_notification_query(&query).await?))
@@ -194,6 +202,14 @@ impl RowClient for &mut crate::WinRmClient {
         self.row_cim_xml(row, changes).await
     }
 
+    async fn update(&mut self, path: &str, properties: &[(&str, CimValue)]) -> Result<()> {
+        self.update_row(path, properties).await
+    }
+
+    async fn delete(&mut self, path: &str) -> Result<()> {
+        self.delete_row(path).await
+    }
+
     async fn subscribe_rows(&mut self, wql: &str) -> Result<RowEvents> {
         WinRmEvents::start(self, wql.to_owned(), None)
             .await
@@ -236,11 +252,25 @@ impl RowClient for InNamespace<'_> {
     }
 
     async fn call(&mut self, path: &str, method: &str, arguments: &[(&str, CimValue)]) -> Result<Row> {
-        self.client.invoke(path, method, arguments).await
+        // A class by its name is one of this namespace.
+        let path = if path.contains([':', '\\']) {
+            path.to_owned()
+        } else {
+            format!("{}:{path}", self.namespace)
+        };
+        self.client.invoke(&path, method, arguments).await
     }
 
     async fn text_of(&mut self, row: &Row, changes: &[(&str, CimValue)]) -> Result<String> {
         self.client.row_cim_xml(row, changes).await
+    }
+
+    async fn update(&mut self, path: &str, properties: &[(&str, CimValue)]) -> Result<()> {
+        self.client.update(path, properties).await
+    }
+
+    async fn delete(&mut self, path: &str) -> Result<()> {
+        self.client.delete(path).await
     }
 
     async fn subscribe_rows(&mut self, wql: &str) -> Result<RowEvents> {

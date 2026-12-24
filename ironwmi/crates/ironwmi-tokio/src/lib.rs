@@ -15,6 +15,7 @@ mod refresher;
 mod row;
 mod rows;
 mod scope;
+mod server;
 
 #[cfg(feature = "winrm")]
 pub use access::InNamespace;
@@ -34,7 +35,11 @@ pub use ironwmi_connector::{
     Checkpoint, CheckpointKind, HyperV, MachineAction, MachineChange, MachineError, MachineSummary, MachineWatch, OFF,
     RUNNING, Thumbnail, VirtualMachine,
 };
+pub use ironwmi_connector::{InstalledUpdate, RestartReason, ServerOverview, StoppedService};
 pub use ironwmi_connector::{JobStatus, Jobs, Started};
+pub use ironwmi_connector::{
+    NewShare, Share, ShareAccess, ShareChanges, ShareOpenFile, ShareRight, ShareSession, Shares,
+};
 pub use ironwmi_connector::{Row, RowValue};
 pub use ironwmi_pdu::{CimStatus, ContextValue, WbemContext};
 pub use object::Timeouts;

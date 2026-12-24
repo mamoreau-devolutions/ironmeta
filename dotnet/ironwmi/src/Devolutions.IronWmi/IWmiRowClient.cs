@@ -1,8 +1,8 @@
 namespace Devolutions.IronWmi;
 
 /// <summary>
-/// The objects of a namespace over DCOM or WinRM, the same by both: what <see cref="WmiJobs"/> and <see cref="HyperVManager"/>
-/// work with. <see cref="WmiClient"/> and <see cref="WinRmClient"/> are one, and <see cref="WmiQueryClient.InNamespace"/> gives
+/// The objects of a namespace over DCOM or WinRM, the same by both: what <see cref="WmiJobs"/>, <see cref="HyperVManager"/> and
+/// <see cref="SmbShareManager"/> work with. <see cref="WmiClient"/> and <see cref="WinRmClient"/> are one, and <see cref="WmiQueryClient.InNamespace"/> gives
 /// one.
 /// </summary>
 public interface IWmiRowClient
@@ -25,6 +25,13 @@ public interface IWmiRowClient
         WmiRow row,
         IReadOnlyList<(string Name, object? Value)>? changes = null,
         CancellationToken cancellationToken = default);
+
+    /// <inheritdoc cref="WmiClient.UpdateRowAsync"/>
+    Task UpdateRowAsync(
+        string path, IReadOnlyList<(string Name, object? Value)> properties, CancellationToken cancellationToken = default);
+
+    /// <inheritdoc cref="WmiClient.DeleteRowAsync"/>
+    Task DeleteRowAsync(string path, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// The events of a WQL event query, such as

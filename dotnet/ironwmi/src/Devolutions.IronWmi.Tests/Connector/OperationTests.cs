@@ -147,4 +147,23 @@ public class OperationTests
         Assert.Null(state.Remove(loose.Id));
         Assert.Throws<ArgumentException>(() => state.Remove(loose.Id));
     }
+
+    /// <summary>The providers of the Windows Management Infrastructure answer with a class, whose defaults are the values.</summary>
+    [Fact]
+    public void OutputParametersOfAClass()
+    {
+        var part = new ClassPart
+        {
+            Name = "__PARAMETERS",
+            Properties =
+            [
+                new Property("Output", CimBaseType.String, 1, 0),
+                new Property("ReturnValue", CimBaseType.Uint32, 0, 0) { Default = new CimValue.Uint32(5) },
+            ],
+        };
+        var unit = new EncodingUnit(ObjectBlock.Class(new ClassType { Current = new ClassAndMethods { Class = part } }));
+        var output = CallResultOperation.OutputParameters(unit);
+        Assert.Equal(5, WmiRow.From(output!).GetValue<int>("ReturnValue"));
+        Assert.Null(output!.Get("Output"));
+    }
 }

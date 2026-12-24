@@ -65,6 +65,14 @@ name = "http_proxy"
 required-features = ["winrm"]
 
 [[test]]
+name = "server_manager"
+required-features = ["winrm"]
+
+[[test]]
+name = "server_manager_live"
+required-features = ["winrm"]
+
+[[test]]
 name = "hyperv"
 required-features = ["winrm"]
 

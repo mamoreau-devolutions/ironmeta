@@ -36,6 +36,12 @@ pub trait RowClient {
     fn text_of(&mut self, row: &Row, changes: &[(&str, CimValue)])
     -> impl Future<Output = Result<String, Self::Error>>;
 
+    /// Gives `properties` new values in the object at `path`.
+    fn update(&mut self, path: &str, properties: &[(&str, CimValue)]) -> impl Future<Output = Result<(), Self::Error>>;
+
+    /// Deletes the object at `path`, which is not a class.
+    fn delete(&mut self, path: &str) -> impl Future<Output = Result<(), Self::Error>>;
+
     fn subscribe_rows(&mut self, wql: &str) -> impl Future<Output = Result<Self::Events, Self::Error>>;
 
     /// The events that come within `wait`, less than half a minute: none is not an error.
