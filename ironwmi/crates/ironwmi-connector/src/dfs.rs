@@ -33,6 +33,14 @@ impl DfsKind {
             _ => Self::DomainV2,
         }
     }
+
+    fn code(self) -> u32 {
+        match self {
+            Self::Standalone => 0,
+            Self::DomainV1 => 1,
+            Self::DomainV2 => 2,
+        }
+    }
 }
 
 /// How the servers of a namespace choose the targets that a client gets. A folder has only the two that say so.
@@ -51,6 +59,9 @@ pub struct DfsSettings {
 }
 
 impl DfsSettings {
+    /// Those that a folder has.
+    const OF_FOLDER: u32 = Self::IN_SITE | Self::FAILBACK;
+
     const IN_SITE: u32 = 1;
     const SCALABLE: u32 = 2;
     const SITE_COST: u32 = 4;
@@ -66,6 +77,17 @@ impl DfsSettings {
             is_scalable: bits & Self::SCALABLE != 0,
             hides_unreadable: bits & Self::HIDES != 0,
         }
+    }
+
+    fn bits(self) -> u32 {
+        let bits = [
+            (self.is_in_site_only, Self::IN_SITE),
+            (self.fails_back, Self::FAILBACK),
+            (self.uses_site_cost, Self::SITE_COST),
+            (self.is_scalable, Self::SCALABLE),
+            (self.hides_unreadable, Self::HIDES),
+        ];
+        bits.iter().filter(|(is_set, _)| *is_set).map(|(_, bit)| bit).sum()
     }
 }
 
@@ -156,6 +178,16 @@ impl DfsPriority {
             _ => Self::Normal,
         }
     }
+
+    fn code(self) -> i32 {
+        match self {
+            Self::Normal => 0,
+            Self::First => 1,
+            Self::FirstOfSameCost => 2,
+            Self::LastOfSameCost => 3,
+            Self::Last => 4,
+        }
+    }
 }
 
 /// A share that a namespace or a folder leads to: `MSFT_DfsNamespaceRootTarget` or `MSFT_DfsNamespaceFolderTarget`.
@@ -184,6 +216,116 @@ impl DfsTarget {
             rank: row.number("ReferralPriorityRank"),
             row,
         }
+    }
+
+    /// Whether it is one of a namespace, instead of a folder.
+    fn is_of_root(&self) -> bool {
+        self.row.class_name().eq_ignore_ascii_case(ROOT_TARGET)
+    }
+
+    /// The arguments that say which one it is.
+    fn key(&self) -> [(&'static str, CimValue); 2] {
+        let (namespace, target) = if self.is_of_root() {
+            ("NamespaceRoot", "RootTargetPath")
+        } else {
+            ("NamespacePath", "TargetPath")
+        };
+        [(namespace, string(&self.namespace_path)), (target, string(&self.path))]
+    }
+}
+
+/// A namespace to create.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewDfsNamespace {
+    /// Such as `\\contoso.com\public`, or `\\srv1\public` for one of a server.
+    pub path: String,
+    /// The share of its first server, which is there already, such as `\\srv1\public`.
+    pub target: String,
+    pub kind: DfsKind,
+    pub description: String,
+    pub settings: DfsSettings,
+    /// How many seconds clients keep the targets that they got: five minutes by default.
+    pub time_to_live: Option<u32>,
+}
+
+impl NewDfsNamespace {
+    /// One of a domain, as Windows Server 2008 and later have it.
+    pub fn new(path: impl Into<String>, target: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            target: target.into(),
+            kind: DfsKind::DomainV2,
+            description: String::new(),
+            settings: DfsSettings::default(),
+            time_to_live: None,
+        }
+    }
+}
+
+/// A folder to create in a namespace.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewDfsFolder {
+    /// Such as `\\contoso.com\public\tools\new`. The folders before the last need not be there.
+    pub path: String,
+    /// The first share that it leads to.
+    pub target: String,
+    pub description: String,
+    pub settings: DfsSettings,
+    /// How many seconds clients keep the targets that they got: half an hour by default.
+    pub time_to_live: Option<u32>,
+}
+
+/// What to change in a namespace or a folder. The rest stays.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DfsChanges {
+    pub description: Option<String>,
+    /// Offline, clients get no target of it any more.
+    pub is_online: Option<bool>,
+    pub time_to_live: Option<u32>,
+    pub settings: Option<DfsSettings>,
+}
+
+impl DfsChanges {
+    fn arguments(&self, settings: u32) -> Vec<(&'static str, CimValue)> {
+        let mut arguments = Vec::new();
+        if let Some(description) = &self.description {
+            arguments.push(("Description", string(description)));
+        }
+        if let Some(is_online) = self.is_online {
+            arguments.push(("State", state(is_online)));
+        }
+        if let Some(time) = self.time_to_live {
+            arguments.push(("TimeToLive", CimValue::Uint32(time)));
+        }
+        if let Some(changed) = self.settings {
+            arguments.push(("Flags", CimValue::Uint32(changed.bits() & settings)));
+        }
+        arguments
+    }
+}
+
+/// How clients get a target.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DfsTargetChanges {
+    pub is_online: Option<bool>,
+    pub priority: Option<DfsPriority>,
+    /// 0 to 31, the first is 0.
+    pub rank: Option<u32>,
+}
+
+impl DfsTargetChanges {
+    fn arguments(&self) -> Vec<(&'static str, CimValue)> {
+        let mut arguments = Vec::new();
+        if let Some(is_online) = self.is_online {
+            arguments.push(("State", state(is_online)));
+        }
+        if let Some(priority) = self.priority {
+            arguments.push(("ReferralPriorityClass", CimValue::Sint32(priority.code())));
+        }
+        if let Some(rank) = self.rank {
+            arguments.push(("ReferralPriorityRank", CimValue::Uint32(rank)));
+        }
+        arguments
     }
 }
 
@@ -250,18 +392,216 @@ impl<C: RowClient> DfsNamespaces<C> {
         Ok(found.iter().map(|row| row.text("AccountName").to_owned()).collect())
     }
 
+    /// Creates a namespace, of a share that is there.
+    pub async fn create(&mut self, namespace: &NewDfsNamespace) -> Result<DfsNamespace, C::Error> {
+        let mut arguments = vec![
+            ("NamespaceRoot", string(&namespace.path)),
+            ("NamespaceRootTarget", string(&namespace.target)),
+            ("Type", CimValue::Uint32(namespace.kind.code())),
+            ("Description", string(&namespace.description)),
+            ("Flags", CimValue::Uint32(namespace.settings.bits())),
+        ];
+        arguments.extend(
+            namespace
+                .time_to_live
+                .map(|time| ("TimeToLive", CimValue::Uint32(time))),
+        );
+        self.call(NAMESPACE, "NewNamespace", &arguments).await?;
+        self.named(&namespace.path).await
+    }
+
+    pub async fn change(&mut self, namespace: &DfsNamespace, changes: &DfsChanges) -> Result<(), C::Error> {
+        self.set(namespace, changes.arguments(u32::MAX)).await
+    }
+
+    /// Lets accounts (`DOMAIN\name`) administer a namespace.
+    pub async fn grant_administration(
+        &mut self,
+        namespace: &DfsNamespace,
+        accounts: &[String],
+    ) -> Result<(), C::Error> {
+        self.set(namespace, vec![("GrantAdminAccess", strings(accounts))]).await
+    }
+
+    /// Takes away what [`DfsNamespaces::grant_administration`] gave.
+    pub async fn revoke_administration(
+        &mut self,
+        namespace: &DfsNamespace,
+        accounts: &[String],
+    ) -> Result<(), C::Error> {
+        self.set(namespace, vec![("RevokeAdminAccess", strings(accounts))])
+            .await
+    }
+
+    /// Removes a namespace **with all its folders**. The shares and their files stay.
+    pub async fn remove_with_folders(&mut self, namespace: &DfsNamespace) -> Result<(), C::Error> {
+        let arguments = [("NamespaceRoot", string(&namespace.path))];
+        self.call(NAMESPACE, "RemoveNamespace", &arguments).await?;
+        Ok(())
+    }
+
+    /// Adds a server to a namespace, by a share that is there.
+    pub async fn add_target(
+        &mut self,
+        namespace: &DfsNamespace,
+        target: &str,
+        settings: &DfsTargetChanges,
+    ) -> Result<(), C::Error> {
+        let mut arguments = settings.arguments();
+        arguments.push(("NamespaceRoot", string(&namespace.path)));
+        arguments.push(("RootTargetPath", string(target)));
+        self.call(ROOT_TARGET, "AddNamespaceRootTarget", &arguments).await?;
+        Ok(())
+    }
+
+    /// Creates a folder that leads to a share.
+    pub async fn create_folder(&mut self, folder: &NewDfsFolder) -> Result<DfsFolder, C::Error> {
+        let flags = folder.settings.bits() & DfsSettings::OF_FOLDER;
+        let mut arguments = vec![
+            ("NamespacePath", string(&folder.path)),
+            ("TargetPath", string(&folder.target)),
+            ("Description", string(&folder.description)),
+            ("Flags", CimValue::Uint32(flags)),
+        ];
+        arguments.extend(folder.time_to_live.map(|time| ("TimeToLive", CimValue::Uint32(time))));
+        self.call(FOLDER, "NewNamespaceFolder", &arguments).await?;
+        let found = self
+            .get(FOLDER, "GetNamespaceFolder", &[("NamespacePath", &folder.path)])
+            .await?;
+        Ok(DfsFolder::read(one(found)?))
+    }
+
+    pub async fn change_folder(&mut self, folder: &DfsFolder, changes: &DfsChanges) -> Result<(), C::Error> {
+        let mut arguments = changes.arguments(DfsSettings::OF_FOLDER);
+        if arguments.is_empty() {
+            return Ok(());
+        }
+        arguments.push(("NamespacePath", string(&folder.path)));
+        self.call(FOLDER, "SetNamespaceFolder", &arguments).await?;
+        Ok(())
+    }
+
+    /// Gives a folder another path in its namespace.
+    pub async fn move_folder(&mut self, folder: &DfsFolder, path: &str) -> Result<(), C::Error> {
+        let arguments = [
+            ("NamespacePath", string(&folder.path)),
+            ("NewNamespacePath", string(path)),
+        ];
+        self.call(FOLDER, "MoveNamespaceFolder", &arguments).await?;
+        Ok(())
+    }
+
+    /// Removes a folder from its namespace, with all its targets. The shares and their files stay.
+    pub async fn remove_folder(&mut self, folder: &DfsFolder) -> Result<(), C::Error> {
+        let arguments = [("NamespacePath", string(&folder.path))];
+        self.call(FOLDER, "RemoveNamespaceFolder", &arguments).await?;
+        Ok(())
+    }
+
+    /// Lets a folder lead to one more share.
+    pub async fn add_folder_target(
+        &mut self,
+        folder: &DfsFolder,
+        target: &str,
+        settings: &DfsTargetChanges,
+    ) -> Result<(), C::Error> {
+        let mut arguments = settings.arguments();
+        arguments.push(("NamespacePath", string(&folder.path)));
+        arguments.push(("TargetPath", string(target)));
+        self.call(FOLDER_TARGET, "AddNamespaceFolderTarget", &arguments).await?;
+        Ok(())
+    }
+
+    /// Changes how clients get a target, of a namespace or a folder.
+    pub async fn change_target(&mut self, target: &DfsTarget, changes: &DfsTargetChanges) -> Result<(), C::Error> {
+        let mut arguments = changes.arguments();
+        if arguments.is_empty() {
+            return Ok(());
+        }
+        arguments.extend(target.key());
+        let (class, method) = if target.is_of_root() {
+            (ROOT_TARGET, "SetNamespaceRootTarget")
+        } else {
+            (FOLDER_TARGET, "SetNamespaceFolderTarget")
+        };
+        self.call(class, method, &arguments).await?;
+        Ok(())
+    }
+
+    /// Takes a target away, from a namespace or a folder. The share and its files stay.
+    pub async fn remove_target(&mut self, target: &DfsTarget) -> Result<(), C::Error> {
+        let (class, method) = if target.is_of_root() {
+            (ROOT_TARGET, "RemoveNamespaceRootTarget")
+        } else {
+            (FOLDER_TARGET, "RemoveNamespaceFolderTarget")
+        };
+        self.call(class, method, &target.key()).await?;
+        Ok(())
+    }
+
+    /// Lets accounts (`DOMAIN\name`) see a folder: [`DfsNamespaces::access`].
+    pub async fn grant_access(&mut self, folder: &DfsFolder, accounts: &[String]) -> Result<(), C::Error> {
+        self.set_access(folder, "GrantNamespaceAccessRights", accounts).await
+    }
+
+    /// Hides a folder from accounts, whatever else lets them see it.
+    pub async fn refuse_access(&mut self, folder: &DfsFolder, accounts: &[String]) -> Result<(), C::Error> {
+        self.set_access(folder, "RevokeNamespaceAccessRights", accounts).await
+    }
+
+    /// Takes back what [`DfsNamespaces::grant_access`] and [`DfsNamespaces::refuse_access`] did.
+    pub async fn remove_access(&mut self, folder: &DfsFolder, accounts: &[String]) -> Result<(), C::Error> {
+        self.set_access(folder, "RemoveNamespaceAccessRights", accounts).await
+    }
+
+    async fn set(
+        &mut self,
+        namespace: &DfsNamespace,
+        mut arguments: Vec<(&'static str, CimValue)>,
+    ) -> Result<(), C::Error> {
+        if arguments.is_empty() {
+            return Ok(());
+        }
+        arguments.push(("NamespaceRoot", string(&namespace.path)));
+        self.call(NAMESPACE, "SetNamespace", &arguments).await?;
+        Ok(())
+    }
+
+    async fn set_access(&mut self, folder: &DfsFolder, method: &str, accounts: &[String]) -> Result<(), C::Error> {
+        let arguments = [
+            ("NamespacePath", string(&folder.path)),
+            ("AccountName", strings(accounts)),
+        ];
+        self.call(ACCESS, method, &arguments).await?;
+        Ok(())
+    }
+
     async fn get(&mut self, class: &str, method: &str, arguments: &[(&str, &str)]) -> Result<Vec<Row>, C::Error> {
-        let arguments: Vec<_> = arguments
-            .iter()
-            .map(|(name, value)| (*name, CimValue::String((*value).to_owned())))
-            .collect();
-        let output = self.client.call(class, method, &arguments).await?;
+        let arguments: Vec<_> = arguments.iter().map(|(name, value)| (*name, string(value))).collect();
+        let output = self.call(class, method, &arguments).await?;
+        Ok(output.objects(OUTPUT).to_vec())
+    }
+
+    async fn call(&mut self, class: &str, method: &str, arguments: &[(&str, CimValue)]) -> Result<Row, C::Error> {
+        let output = self.client.call(class, method, arguments).await?;
         // They give none: a failure is an error of WMI.
         if output.return_value().is_some() {
             output.check(method)?;
         }
-        Ok(output.objects(OUTPUT).to_vec())
+        Ok(output)
     }
+}
+
+fn string(text: &str) -> CimValue {
+    CimValue::String(text.to_owned())
+}
+
+fn strings(texts: &[String]) -> CimValue {
+    CimValue::Array(texts.iter().map(|text| string(text)).collect())
+}
+
+fn state(is_online: bool) -> CimValue {
+    CimValue::Uint32(if is_online { 4 } else { 3 })
 }
 
 fn is_online(row: &Row) -> bool {

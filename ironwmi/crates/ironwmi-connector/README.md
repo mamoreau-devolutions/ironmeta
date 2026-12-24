@@ -14,7 +14,7 @@ for a driver that owns the DCOM objects (`ironwmi-tokio` with `ironmsrpc-tokio`)
 
 `Jobs` and `HyperV` are the calls for methods that give a job and for virtual machines, over any `RowClient`: the clients of
 `ironwmi-tokio`, over DCOM and WinRM, and of `ironwmi-async`. `ServerOverview`, `Features`, `Storage` and `Shares` are those for
-what Server Manager does. `Row` is an object as every client gives it.
+what Server Manager does, `DfsNamespaces` and `Replication` those for DFS. `Row` is an object as every client gives it.
 
 Object calls, each a request builder and a response parser: `GetObject` (a class or an instance by path),
 `ExecMethod` (input parameters → output parameters), `PutInstance`, `DeleteInstance`, `PutClass`,

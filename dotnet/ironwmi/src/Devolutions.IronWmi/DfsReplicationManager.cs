@@ -294,6 +294,36 @@ public sealed class DfsReplicationManager(IWmiRowClient client)
         ];
     }
 
+    /// <summary>Lets the service read its configuration in the directory now.</summary>
+    /// <param name="controller">The DNS name of a domain controller; null for any.</param>
+    /// <param name="cancellationToken">Cancels the call.</param>
+    public Task ReadConfigurationAsync(string? controller = null, CancellationToken cancellationToken = default) =>
+        CallAsync("DfsrConfig", "PollDsNow", [("DcDnsName", controller ?? "")], cancellationToken);
+
+    /// <summary>Replicates by a connection for a time, a week at most, whatever its schedule.</summary>
+    public Task ReplicateNowAsync(
+        DfsReplicationConnection connection, TimeSpan time, CancellationToken cancellationToken = default) =>
+        ForceAsync(connection, 2, time, cancellationToken);
+
+    /// <summary>
+    /// Stops the replication by a connection for a time, a week at most. Then its schedule counts again.
+    /// </summary>
+    public Task PauseAsync(
+        DfsReplicationConnection connection, TimeSpan time, CancellationToken cancellationToken = default) =>
+        ForceAsync(connection, 3, time, cancellationToken);
+
+    /// <summary>
+    /// Ends what <see cref="ReplicateNowAsync"/> and <see cref="PauseAsync"/> did: the schedule counts.
+    /// </summary>
+    public Task FollowScheduleAsync(DfsReplicationConnection connection, CancellationToken cancellationToken = default) =>
+        ForceAsync(connection, 1, TimeSpan.Zero, cancellationToken);
+
+    /// <summary>
+    /// Lets the service clean up the folder of the files that lost a conflict and of those deleted: <b>they are lost</b>.
+    /// </summary>
+    public Task DeleteConflictFilesAsync(DfsReplicatedFolder folder, CancellationToken cancellationToken = default) =>
+        OnFolderAsync(folder, "CleanupConflictDirectory", [], cancellationToken);
+
     internal static DateTimeOffset? Date(WmiRow row, string name) =>
         row.TryGetValue(name, out var value) ? value as DateTimeOffset? : null;
 
@@ -310,6 +340,19 @@ public sealed class DfsReplicationManager(IWmiRowClient client)
         }
 
         return all;
+    }
+
+    private Task ForceAsync(
+        DfsReplicationConnection connection, uint mode, TimeSpan time, CancellationToken cancellationToken)
+    {
+        // All of it, as in a schedule.
+        const uint FullBandwidth = 15;
+        ArgumentNullException.ThrowIfNull(connection);
+        return CallAsync(
+            connection.Path ?? throw new ArgumentException("the service does not know the connection", nameof(connection)),
+            "ForceReplication",
+            [("Mode", mode), ("DurationInMin", checked((uint)time.TotalMinutes)), ("Bandwidth", FullBandwidth)],
+            cancellationToken);
     }
 
     private Task<WmiRow> OnFolderAsync(

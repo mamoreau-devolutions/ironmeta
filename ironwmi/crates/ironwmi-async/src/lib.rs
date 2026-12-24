@@ -20,7 +20,10 @@ pub use ironwmi_connector::{
     Checkpoint, CheckpointKind, HyperV, JobStatus, Jobs, MachineAction, MachineError, MachineSummary, OFF, RUNNING,
     RowError, Thumbnail, VirtualMachine,
 };
-pub use ironwmi_connector::{DfsFolder, DfsKind, DfsNamespace, DfsNamespaces, DfsPriority, DfsSettings, DfsTarget};
+pub use ironwmi_connector::{
+    DfsChanges, DfsFolder, DfsKind, DfsNamespace, DfsNamespaces, DfsPriority, DfsSettings, DfsTarget, DfsTargetChanges,
+    NewDfsFolder, NewDfsNamespace,
+};
 pub use ironwmi_connector::{
     Disk, FormatOptions, NewLetter, NewPartition, Partition, PartitionStyle, Storage, StorageHealth, Volume,
 };

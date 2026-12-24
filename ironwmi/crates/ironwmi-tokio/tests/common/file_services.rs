@@ -5,8 +5,8 @@ use std::sync::Arc;
 use ironwmi_server::Repository;
 use ironwmi_server::wsman::{Instance, Value};
 use ironwmi_tokio::{
-    DfsKind, DfsPriority, DfsSettings, Error, ReplicatedFolderState, ReplicationConnectionState,
-    ReplicationServiceState,
+    DfsChanges, DfsKind, DfsPriority, DfsSettings, DfsTargetChanges, Error, NewDfsFolder, NewDfsNamespace,
+    ReplicatedFolderState, ReplicationConnectionState, ReplicationServiceState,
 };
 
 use super::classes::*;
@@ -82,36 +82,158 @@ fn dfs_server(calls: &Calls) -> Repository {
         (
             "MSFT_DFSNamespace",
             &root,
-            &[(
-                "GetNamespaces",
-                &["Domain:string", "NamespaceRoot:string", "Server:string"],
-            )],
+            &[
+                (
+                    "GetNamespaces",
+                    &["Domain:string", "NamespaceRoot:string", "Server:string"],
+                ),
+                (
+                    "NewNamespace",
+                    &[
+                        "NamespaceRoot:string",
+                        "NamespaceRootTarget:string",
+                        "Type:uint32",
+                        "Flags:uint32",
+                        "Description:string",
+                        "State:uint32",
+                        "TimeToLive:uint32",
+                    ],
+                ),
+                (
+                    "SetNamespace",
+                    &[
+                        "NamespaceRoot:string",
+                        "Flags:uint32",
+                        "Description:string",
+                        "State:uint32",
+                        "TimeToLive:uint32",
+                        "GrantAdminAccess:string[]",
+                        "RevokeAdminAccess:string[]",
+                    ],
+                ),
+                ("RemoveNamespace", &["NamespaceRoot:string"]),
+            ],
         ),
         (
             "MSFT_DfsNamespaceFolder",
             &link,
-            &[("GetNamespaceFolder", &["NamespacePath:string"])],
+            &[
+                ("GetNamespaceFolder", &["NamespacePath:string"]),
+                (
+                    "NewNamespaceFolder",
+                    &[
+                        "NamespacePath:string",
+                        "Flags:uint32",
+                        "State:uint32",
+                        "TimeToLive:uint32",
+                        "Description:string",
+                        "TargetPath:string",
+                        "TargetState:uint32",
+                    ],
+                ),
+                (
+                    "SetNamespaceFolder",
+                    &[
+                        "NamespacePath:string",
+                        "Flags:uint32",
+                        "State:uint32",
+                        "TimeToLive:uint32",
+                        "Description:string",
+                    ],
+                ),
+                ("RemoveNamespaceFolder", &["NamespacePath:string"]),
+                (
+                    "MoveNamespaceFolder",
+                    &["NamespacePath:string", "NewNamespacePath:string"],
+                ),
+            ],
         ),
         (
             "MSFT_DfsNamespaceRootTarget",
             &target,
-            &[(
-                "GetNamespaceRootTarget",
-                &["NamespaceRoot:string", "RootTargetPath:string"],
-            )],
+            &[
+                (
+                    "GetNamespaceRootTarget",
+                    &["NamespaceRoot:string", "RootTargetPath:string"],
+                ),
+                (
+                    "AddNamespaceRootTarget",
+                    &[
+                        "NamespaceRoot:string",
+                        "RootTargetPath:string",
+                        "State:uint32",
+                        "ReferralPriorityClass:sint32",
+                        "ReferralPriorityRank:uint32",
+                    ],
+                ),
+                (
+                    "SetNamespaceRootTarget",
+                    &[
+                        "NamespaceRoot:string",
+                        "RootTargetPath:string",
+                        "State:uint32",
+                        "ReferralPriorityClass:sint32",
+                        "ReferralPriorityRank:uint32",
+                    ],
+                ),
+                (
+                    "RemoveNamespaceRootTarget",
+                    &["NamespaceRoot:string", "RootTargetPath:string"],
+                ),
+            ],
         ),
         (
             "MSFT_DfsNamespaceFolderTarget",
             &target,
-            &[(
-                "GetNamespaceFolderTarget",
-                &["NamespacePath:string", "TargetPath:string"],
-            )],
+            &[
+                (
+                    "GetNamespaceFolderTarget",
+                    &["NamespacePath:string", "TargetPath:string"],
+                ),
+                (
+                    "AddNamespaceFolderTarget",
+                    &[
+                        "NamespacePath:string",
+                        "TargetPath:string",
+                        "State:uint32",
+                        "ReferralPriorityClass:sint32",
+                        "ReferralPriorityRank:uint32",
+                    ],
+                ),
+                (
+                    "SetNamespaceFolderTarget",
+                    &[
+                        "NamespacePath:string",
+                        "TargetPath:string",
+                        "State:uint32",
+                        "ReferralPriorityClass:sint32",
+                        "ReferralPriorityRank:uint32",
+                    ],
+                ),
+                (
+                    "RemoveNamespaceFolderTarget",
+                    &["NamespacePath:string", "TargetPath:string"],
+                ),
+            ],
         ),
         (
             "MSFT_DfsNamespaceAccess",
             &access,
-            &[("GetNamespaceAccessRights", &["NamespacePath:string"])],
+            &[
+                ("GetNamespaceAccessRights", &["NamespacePath:string"]),
+                (
+                    "GrantNamespaceAccessRights",
+                    &["NamespacePath:string", "AccountName:string[]", "AccessType:uint32"],
+                ),
+                (
+                    "RevokeNamespaceAccessRights",
+                    &["NamespacePath:string", "AccountName:string[]", "AccessType:uint32"],
+                ),
+                (
+                    "RemoveNamespaceAccessRights",
+                    &["NamespacePath:string", "AccountName:string[]", "AccessType:uint32"],
+                ),
+            ],
         ),
     ];
     for (class, properties, methods) in classes {
@@ -206,11 +328,110 @@ async fn dfs_namespaces() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn dfs_namespace_changes() {
+    for transport in TRANSPORTS {
+        let calls = Calls::default();
+        let (_server, mut client) = Server::start(transport, dfs_server(&calls)).await;
+        let mut dfs = client.dfs_namespaces();
+        let mut wanted = NewDfsNamespace::new(NAMESPACE, "\\\\dc1\\public");
+        wanted.settings.hides_unreadable = true;
+        wanted.time_to_live = Some(600);
+        let namespace = dfs.create(&wanted).await.expect("create");
+        assert_eq!(namespace.path, NAMESPACE);
+        let wanted = NewDfsFolder {
+            path: FOLDER.to_owned(),
+            target: "\\\\srv1\\tools".to_owned(),
+            description: "Tools".to_owned(),
+            // A folder has only the first.
+            settings: DfsSettings {
+                fails_back: true,
+                uses_site_cost: true,
+                ..DfsSettings::default()
+            },
+            time_to_live: None,
+        };
+        let folder = dfs.create_folder(&wanted).await.expect("create a folder");
+        assert_eq!(folder.path, FOLDER);
+        let root = dfs.targets(&namespace).await.expect("targets").remove(0);
+        let target = dfs.folder_targets(&folder).await.expect("targets").remove(0);
+        calls.lock().expect("lock").drain(1..2);
+        calls.lock().expect("lock").truncate(2);
+
+        let accounts = ["CONTOSO\\eve".to_owned(), "CONTOSO\\bob".to_owned()];
+        let changes = DfsChanges {
+            description: Some(String::new()),
+            is_online: Some(false),
+            settings: Some(DfsSettings::default()),
+            ..DfsChanges::default()
+        };
+        dfs.change(&namespace, &changes).await.expect("change");
+        dfs.change(&namespace, &DfsChanges::default()).await.expect("nothing");
+        dfs.grant_administration(&namespace, &accounts).await.expect("grant");
+        dfs.revoke_administration(&namespace, &accounts[..1])
+            .await
+            .expect("revoke");
+        dfs.change_folder(&folder, &changes).await.expect("change a folder");
+        dfs.move_folder(&folder, &format!("{NAMESPACE}\\old"))
+            .await
+            .expect("move");
+        let last = DfsTargetChanges {
+            is_online: Some(true),
+            priority: Some(DfsPriority::Last),
+            rank: Some(3),
+        };
+        let none = DfsTargetChanges::default();
+        dfs.add_target(&namespace, "\\\\dc2\\public", &none).await.expect("add");
+        dfs.change_target(&root, &last).await.expect("change a target");
+        dfs.remove_target(&root).await.expect("remove a target");
+        dfs.add_folder_target(&folder, "\\\\srv3\\tools", &last)
+            .await
+            .expect("add");
+        dfs.change_target(&target, &last).await.expect("change a target");
+        dfs.change_target(&target, &none).await.expect("nothing");
+        dfs.remove_target(&target).await.expect("remove a target");
+        dfs.grant_access(&folder, &accounts).await.expect("grant");
+        dfs.refuse_access(&folder, &accounts[..1]).await.expect("refuse");
+        dfs.remove_access(&folder, &accounts[..1]).await.expect("remove access");
+        dfs.remove_folder(&folder).await.expect("remove a folder");
+        dfs.remove_with_folders(&namespace).await.expect("remove");
+        let calls = calls.lock().expect("lock");
+        let calls: Vec<_> = calls
+            .iter()
+            .map(|call| call.split_once(' ').expect("a class").1)
+            .collect();
+        assert_eq!(calls, DFS_CHANGES);
+    }
+}
+
+/// The calls of the test, without their classes.
+const DFS_CHANGES: [&str; 18] = [
+    r"NewNamespace Description= Flags=32 NamespaceRoot=\\contoso.com\public NamespaceRootTarget=\\dc1\public TimeToLive=600 Type=2",
+    r"NewNamespaceFolder Description=Tools Flags=8 NamespacePath=\\contoso.com\public\tools\new TargetPath=\\srv1\tools",
+    r"SetNamespace Description= Flags=0 NamespaceRoot=\\contoso.com\public State=3",
+    r"SetNamespace GrantAdminAccess=CONTOSO\eve+CONTOSO\bob NamespaceRoot=\\contoso.com\public",
+    r"SetNamespace NamespaceRoot=\\contoso.com\public RevokeAdminAccess=CONTOSO\eve",
+    r"SetNamespaceFolder Description= Flags=0 NamespacePath=\\contoso.com\public\tools\new State=3",
+    r"MoveNamespaceFolder NamespacePath=\\contoso.com\public\tools\new NewNamespacePath=\\contoso.com\public\old",
+    r"AddNamespaceRootTarget NamespaceRoot=\\contoso.com\public RootTargetPath=\\dc2\public",
+    r"SetNamespaceRootTarget NamespaceRoot=\\contoso.com\public ReferralPriorityClass=4 ReferralPriorityRank=3 RootTargetPath=\\dc1\public State=4",
+    r"RemoveNamespaceRootTarget NamespaceRoot=\\contoso.com\public RootTargetPath=\\dc1\public",
+    r"AddNamespaceFolderTarget NamespacePath=\\contoso.com\public\tools\new ReferralPriorityClass=4 ReferralPriorityRank=3 State=4 TargetPath=\\srv3\tools",
+    r"SetNamespaceFolderTarget NamespacePath=\\contoso.com\public\tools\new ReferralPriorityClass=4 ReferralPriorityRank=3 State=4 TargetPath=\\srv1\tools",
+    r"RemoveNamespaceFolderTarget NamespacePath=\\contoso.com\public\tools\new TargetPath=\\srv1\tools",
+    r"GrantNamespaceAccessRights AccountName=CONTOSO\eve+CONTOSO\bob NamespacePath=\\contoso.com\public\tools\new",
+    r"RevokeNamespaceAccessRights AccountName=CONTOSO\eve NamespacePath=\\contoso.com\public\tools\new",
+    r"RemoveNamespaceAccessRights AccountName=CONTOSO\eve NamespacePath=\\contoso.com\public\tools\new",
+    r"RemoveNamespaceFolder NamespacePath=\\contoso.com\public\tools\new",
+    r"RemoveNamespace NamespaceRoot=\\contoso.com\public",
+];
+
 fn replication_server(calls: &Calls) -> Repository {
     let mut repository = repository();
     let vector = ["VersionVector:string"];
     let on_folder = [
         method("GetVersionVector", false, &[], &vector),
+        method("CleanupConflictDirectory", false, &[], &[]),
         method(
             "GetOutboundBacklogFileCount",
             false,
@@ -224,7 +445,12 @@ fn replication_server(calls: &Calls) -> Repository {
             &["BacklogIdRecords:string<DfsrIdRecordInfo>[]", "IdRecordIndex:uint32"],
         ),
     ];
-    let classes: [(&str, &[&str], &[String]); 8] = [
+    let classes: [(&str, &[&str], &[String]); 9] = [
+        (
+            "DfsrConfig",
+            &["*Name:string"],
+            &[method("PollDsNow", true, &["DcDnsName:string"], &[])],
+        ),
         (
             "DfsrInfo",
             &["State:uint8", "ServiceStartTime:datetime", "LastErrorCode:uint32"],
@@ -297,7 +523,12 @@ fn replication_server(calls: &Calls) -> Repository {
                 "LastSuccessfulSyncTime:datetime",
                 "LastErrorCode:uint32",
             ],
-            &[],
+            &[method(
+                "ForceReplication",
+                false,
+                &["Mode:uint32", "DurationInMin:uint32", "Bandwidth:uint32"],
+                &[],
+            )],
         ),
         (
             "DfsrIdRecordInfo",
@@ -385,6 +616,27 @@ fn replication_server(calls: &Calls) -> Repository {
     ] {
         repository.add(DFSR, object);
     }
+    for (class, method, key) in [
+        ("DfsrConfig", "PollDsNow", None),
+        ("DfsrConnectionInfo", "ForceReplication", Some("ConnectionGuid")),
+        (
+            "DfsrReplicatedFolderInfo",
+            "CleanupConflictDirectory",
+            Some("ReplicatedFolderGuid"),
+        ),
+    ] {
+        let calls = Arc::clone(calls);
+        repository.on_method(
+            DFSR,
+            class,
+            method,
+            Box::new(move |target, input| {
+                let id = key.map(|key| target.and_then(|object| object.text(key)).expect("the object"));
+                record(&calls, id.unwrap_or(class), method, input);
+                Ok(vec![("ReturnValue".to_owned(), text("0"))])
+            }),
+        );
+    }
     for method in [
         "GetVersionVector",
         "GetOutboundBacklogFileCount",
@@ -453,12 +705,24 @@ async fn replication() {
         let files = replication.backlog_files(folder, &vector).await.expect("files");
         assert_eq!((files.len(), files[0].path.as_str()), (1, "D:\\Tools\\a.txt"));
         assert!(matches!(replication.version_vector(off).await, Err(Error::Wmi(_))));
+
+        let controller = Some("dc1.contoso.com");
+        replication.read_configuration(controller).await.expect("read");
+        replication.replicate_now(&connection, 60).await.expect("replicate");
+        replication.pause(&connection, 5).await.expect("pause");
+        replication.follow_schedule(&connection).await.expect("follow");
+        replication.delete_conflict_files(folder).await.expect("clean up");
         assert_eq!(
             *calls.lock().expect("lock"),
             [
                 "F1 GetVersionVector",
                 "F1 GetOutboundBacklogFileCount VersionVector=v1",
                 "F1 GetOutboundBacklogFileIdRecords VersionVector=v1",
+                "DfsrConfig PollDsNow DcDnsName=dc1.contoso.com",
+                "C1 ForceReplication Bandwidth=15 DurationInMin=60 Mode=2",
+                "C1 ForceReplication Bandwidth=15 DurationInMin=5 Mode=3",
+                "C1 ForceReplication Bandwidth=15 DurationInMin=0 Mode=1",
+                "F1 CleanupConflictDirectory",
             ]
         );
     }

@@ -22,7 +22,10 @@ mod storage;
 
 pub use access::{RowClient, RowError};
 pub use call_result::{CallResult, Poll};
-pub use dfs::{DfsFolder, DfsKind, DfsNamespace, DfsNamespaces, DfsPriority, DfsSettings, DfsTarget};
+pub use dfs::{
+    DfsChanges, DfsFolder, DfsKind, DfsNamespace, DfsNamespaces, DfsPriority, DfsSettings, DfsTarget, DfsTargetChanges,
+    NewDfsFolder, NewDfsNamespace,
+};
 pub use error::{Error, Result};
 pub use features::{FeatureChange, FeatureKind, FeatureRequest, FeatureState, FeatureStatus, Features, ServerFeature};
 pub use hyperv::{

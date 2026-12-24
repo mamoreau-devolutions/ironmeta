@@ -111,6 +111,12 @@ firewall lets DCOM in; with `IRONWMI_SQLSERVER_TEST_WRITE=1`, it creates an alia
   a Windows Server, and a share made there; the other changes were tried with the test server only. The features of a Windows
   Server are more than the 500 KB that its WinRM gives by default (`MaxEnvelopeSizekb`): list them over DCOM, or raise it there
   and in `WinRmConnector::with_max_envelope_size`
+- DFS, over DCOM and WinRM: namespaces with their settings, administrators, servers, folders, targets with their priority, and
+  the accounts that see a folder, listed, created, changed and removed; the replication of a server, with its groups, folders,
+  connections and backlog, replicated now or paused. The groups and folders of replication are configured in the directory: WMI
+  only reads them. Read on a domain controller; the changes were tried with the test server only. Not covered is what only the RPC protocol of namespaces ([MS-DFSNM]) has: servers before Windows Server 2012, whose WMI lacks
+  these classes; the size of the metadata, the GUID and the security descriptor of a namespace or folder; and letting a server read
+  its namespaces again at once
 - Windows: restart and shutdown, and reading the registry in its 64-bit or 32-bit view, over DCOM
 - Transports: DCOM ([MS-DCOM] over MS-RPC, with `ironmsrpc-dcom` of [ironmsrpc]) and WS-Management ([MS-WSMV], `ironwmi-wsman`, over HTTP
   with WinRM message encryption)
@@ -156,6 +162,7 @@ option.
 [MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/
 [MS-WMIO]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmio/
 [MS-DCOM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dcom/
+[MS-DFSNM]: https://learn.microsoft.com/openspecs/windows_protocols/ms-dfsnm/
 [MS-WSMV]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wsmv/
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [sspi-rs]: https://github.com/Devolutions/sspi-rs

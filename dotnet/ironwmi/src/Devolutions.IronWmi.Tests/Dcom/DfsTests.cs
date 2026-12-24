@@ -53,6 +53,83 @@ public class DfsTests
     [Theory]
     [InlineData(WmiTransport.WinRm)]
     [InlineData(WmiTransport.Dcom)]
+    public async Task NamespaceChanges(WmiTransport transport)
+    {
+        var server = NamespaceServer();
+        await using var host = await server.StartAsync(transport);
+        var dfs = new DfsNamespaceManager(host.Client);
+        var root = await dfs.CreateAsync(new NewDfsNamespace
+        {
+            Path = Root,
+            Target = @"\\dc1\public",
+            Settings = DfsSettings.HidesUnreadable,
+            TimeToLive = TimeSpan.FromMinutes(10),
+        });
+        Assert.Equal(Root, root.Path);
+
+        // A folder has only the first of the settings.
+        var folder = await dfs.CreateFolderAsync(new NewDfsFolder
+        {
+            Path = Folder,
+            Target = @"\\srv1\tools",
+            Description = "Tools",
+            Settings = DfsSettings.FailsBack | DfsSettings.SiteCost,
+        });
+        Assert.Equal(Folder, folder.Path);
+        var rootTarget = Assert.Single(await dfs.GetTargetsAsync(root));
+        var target = (await dfs.GetTargetsAsync(folder))[0];
+
+        string[] accounts = [@"CONTOSO\eve", @"CONTOSO\bob"];
+        var changes = new DfsChanges { Description = "", IsOnline = false, Settings = DfsSettings.None };
+        await dfs.ChangeAsync(root, changes);
+        await dfs.ChangeAsync(root, new());
+        await dfs.GrantAdministrationAsync(root, accounts);
+        await dfs.RevokeAdministrationAsync(root, accounts[..1]);
+        await dfs.ChangeFolderAsync(folder, changes);
+        await dfs.MoveFolderAsync(folder, $@"{Root}\old");
+        var last = new DfsTargetChanges { IsOnline = true, Priority = DfsPriority.Last, Rank = 3 };
+        await dfs.AddTargetAsync(root, @"\\dc2\public");
+        await dfs.ChangeTargetAsync(rootTarget, last);
+        await dfs.RemoveTargetAsync(rootTarget);
+        await dfs.AddTargetAsync(folder, @"\\srv3\tools", last);
+        await dfs.ChangeTargetAsync(target, last);
+        await dfs.ChangeTargetAsync(target, new());
+        await dfs.RemoveTargetAsync(target);
+        await dfs.GrantAccessAsync(folder, accounts);
+        await dfs.RefuseAccessAsync(folder, accounts[..1]);
+        await dfs.RemoveAccessAsync(folder, accounts[..1]);
+        await dfs.RemoveFolderAsync(folder);
+        await dfs.RemoveWithFoldersAsync(root);
+
+        // Without the classes, and without what was read.
+        string[] expected =
+        [
+            @"NewNamespace Description= Flags=32 NamespaceRoot=\\contoso.com\public NamespaceRootTarget=\\dc1\public TimeToLive=600 Type=2",
+            @"NewNamespaceFolder Description=Tools Flags=8 NamespacePath=\\contoso.com\public\tools\new TargetPath=\\srv1\tools",
+            @"SetNamespace Description= Flags=0 NamespaceRoot=\\contoso.com\public State=3",
+            @"SetNamespace GrantAdminAccess=CONTOSO\eve+CONTOSO\bob NamespaceRoot=\\contoso.com\public",
+            @"SetNamespace NamespaceRoot=\\contoso.com\public RevokeAdminAccess=CONTOSO\eve",
+            @"SetNamespaceFolder Description= Flags=0 NamespacePath=\\contoso.com\public\tools\new State=3",
+            @"MoveNamespaceFolder NamespacePath=\\contoso.com\public\tools\new NewNamespacePath=\\contoso.com\public\old",
+            @"AddNamespaceRootTarget NamespaceRoot=\\contoso.com\public RootTargetPath=\\dc2\public",
+            @"SetNamespaceRootTarget NamespaceRoot=\\contoso.com\public ReferralPriorityClass=4 ReferralPriorityRank=3 RootTargetPath=\\dc1\public State=4",
+            @"RemoveNamespaceRootTarget NamespaceRoot=\\contoso.com\public RootTargetPath=\\dc1\public",
+            @"AddNamespaceFolderTarget NamespacePath=\\contoso.com\public\tools\new ReferralPriorityClass=4 ReferralPriorityRank=3 State=4 TargetPath=\\srv3\tools",
+            @"SetNamespaceFolderTarget NamespacePath=\\contoso.com\public\tools\new ReferralPriorityClass=4 ReferralPriorityRank=3 State=4 TargetPath=\\srv1\tools",
+            @"RemoveNamespaceFolderTarget NamespacePath=\\contoso.com\public\tools\new TargetPath=\\srv1\tools",
+            @"GrantNamespaceAccessRights AccountName=CONTOSO\eve+CONTOSO\bob NamespacePath=\\contoso.com\public\tools\new",
+            @"RevokeNamespaceAccessRights AccountName=CONTOSO\eve NamespacePath=\\contoso.com\public\tools\new",
+            @"RemoveNamespaceAccessRights AccountName=CONTOSO\eve NamespacePath=\\contoso.com\public\tools\new",
+            @"RemoveNamespaceFolder NamespacePath=\\contoso.com\public\tools\new",
+            @"RemoveNamespace NamespaceRoot=\\contoso.com\public",
+        ];
+        Assert.Equal(
+            expected, server.Calls.Select(c => c[(c.IndexOf(' ') + 1)..]).Where(c => !c.StartsWith("Get", StringComparison.Ordinal)));
+    }
+
+    [Theory]
+    [InlineData(WmiTransport.WinRm)]
+    [InlineData(WmiTransport.Dcom)]
     public async Task Replication(WmiTransport transport)
     {
         var server = ReplicationServer();
@@ -82,14 +159,101 @@ public class DfsTests
         Assert.Equal(250u, await replication.GetBacklogAsync(folder, vector));
         Assert.Equal(@"D:\Tools\a.txt", Assert.Single(await replication.GetBacklogFilesAsync(folder, vector)).Path);
         await Assert.ThrowsAsync<ArgumentException>(() => replication.GetVersionVectorAsync(folders[1]));
+
+        await replication.ReadConfigurationAsync("dc1.contoso.com");
+        await replication.ReplicateNowAsync(connection, TimeSpan.FromHours(1));
+        await replication.PauseAsync(connection, TimeSpan.FromMinutes(5));
+        await replication.FollowScheduleAsync(connection);
+        await replication.DeleteConflictFilesAsync(folder);
         Assert.Equal(
             [
                 "F1 GetVersionVector",
                 "F1 GetOutboundBacklogFileCount VersionVector=v1",
                 "F1 GetOutboundBacklogFileIdRecords VersionVector=v1",
+                "DfsrConfig PollDsNow DcDnsName=dc1.contoso.com",
+                "C1 ForceReplication Bandwidth=15 DurationInMin=60 Mode=2",
+                "C1 ForceReplication Bandwidth=15 DurationInMin=5 Mode=3",
+                "C1 ForceReplication Bandwidth=15 DurationInMin=0 Mode=1",
+                "F1 CleanupConflictDirectory",
             ],
             server.Calls);
     }
+
+    /// <summary>The methods that change something.</summary>
+    private static readonly (string Class, string Method, string Inputs)[] Changes =
+    [
+        (
+            "MSFT_DFSNamespace",
+            "NewNamespace",
+            "NamespaceRoot:string NamespaceRootTarget:string Type:uint32 Flags:uint32 Description:string "
+            + "State:uint32 TimeToLive:uint32"),
+        (
+            "MSFT_DFSNamespace",
+            "SetNamespace",
+            "NamespaceRoot:string Flags:uint32 Description:string State:uint32 TimeToLive:uint32 "
+            + "GrantAdminAccess:string[] RevokeAdminAccess:string[]"),
+        (
+            "MSFT_DFSNamespace",
+            "RemoveNamespace",
+            "NamespaceRoot:string"),
+        (
+            "MSFT_DfsNamespaceFolder",
+            "NewNamespaceFolder",
+            "NamespacePath:string Flags:uint32 State:uint32 TimeToLive:uint32 Description:string "
+            + "TargetPath:string TargetState:uint32"),
+        (
+            "MSFT_DfsNamespaceFolder",
+            "SetNamespaceFolder",
+            "NamespacePath:string Flags:uint32 State:uint32 TimeToLive:uint32 Description:string"),
+        (
+            "MSFT_DfsNamespaceFolder",
+            "RemoveNamespaceFolder",
+            "NamespacePath:string"),
+        (
+            "MSFT_DfsNamespaceFolder",
+            "MoveNamespaceFolder",
+            "NamespacePath:string NewNamespacePath:string"),
+        (
+            "MSFT_DfsNamespaceRootTarget",
+            "AddNamespaceRootTarget",
+            "NamespaceRoot:string RootTargetPath:string State:uint32 ReferralPriorityClass:sint32 "
+            + "ReferralPriorityRank:uint32"),
+        (
+            "MSFT_DfsNamespaceRootTarget",
+            "SetNamespaceRootTarget",
+            "NamespaceRoot:string RootTargetPath:string State:uint32 ReferralPriorityClass:sint32 "
+            + "ReferralPriorityRank:uint32"),
+        (
+            "MSFT_DfsNamespaceRootTarget",
+            "RemoveNamespaceRootTarget",
+            "NamespaceRoot:string RootTargetPath:string"),
+        (
+            "MSFT_DfsNamespaceFolderTarget",
+            "AddNamespaceFolderTarget",
+            "NamespacePath:string TargetPath:string State:uint32 ReferralPriorityClass:sint32 "
+            + "ReferralPriorityRank:uint32"),
+        (
+            "MSFT_DfsNamespaceFolderTarget",
+            "SetNamespaceFolderTarget",
+            "NamespacePath:string TargetPath:string State:uint32 ReferralPriorityClass:sint32 "
+            + "ReferralPriorityRank:uint32"),
+        (
+            "MSFT_DfsNamespaceFolderTarget",
+            "RemoveNamespaceFolderTarget",
+            "NamespacePath:string TargetPath:string"),
+        (
+            "MSFT_DfsNamespaceAccess",
+            "GrantNamespaceAccessRights",
+            "NamespacePath:string AccountName:string[] AccessType:uint32"),
+        (
+            "MSFT_DfsNamespaceAccess",
+            "RevokeNamespaceAccessRights",
+            "NamespacePath:string AccountName:string[] AccessType:uint32"),
+        (
+            "MSFT_DfsNamespaceAccess",
+            "RemoveNamespaceAccessRights",
+            "NamespacePath:string AccountName:string[] AccessType:uint32"),
+    ];
 
     private static Instance Target(string className, string path, string target, string priority) => New(
         className,
@@ -161,7 +325,25 @@ public class DfsTests
 
         void Add(string className, string[] properties, string method, string[] inputs, params Instance[] output)
         {
-            server.AddClass(className, properties, Method(method, true, inputs, [$"cmdletOutput:string<{className}>[]"]));
+            string[] given = [$"cmdletOutput:string<{className}>[]"];
+            var changes = Changes.Where(c => c.Class == className).ToArray();
+            server.AddClass(
+                className,
+                properties,
+                [
+                    Method(method, true, inputs, given),
+                    .. changes.Select(c => Method(c.Method, true, c.Inputs.Split(' '), given)),
+                ]);
+            foreach (var (_, change, _) in changes)
+            {
+                server.Repository.OnMethod(DfsNamespaceManager.Namespace, className, change, call =>
+                {
+                    Assert.Null(call.Target);
+                    server.Record(className, change, call.Input);
+                    return [];
+                });
+            }
+
             server.Repository.OnMethod(DfsNamespaceManager.Namespace, className, method, call =>
             {
                 Assert.Null(call.Target);
@@ -191,6 +373,7 @@ public class DfsTests
             "DfsrReplicatedFolderInfo",
             ["*ReplicatedFolderGuid:string", "State:uint8", "CurrentStageSizeInMb:uint32", "LastErrorCode:uint32"],
             Method("GetVersionVector", false, [], vector),
+            Method("CleanupConflictDirectory", false, [], []),
             Method("GetOutboundBacklogFileCount", false, vector, ["BacklogFileCount:uint32", "IdRecordIndex:uint32"]),
             Method(
                 "GetOutboundBacklogFileIdRecords",
@@ -201,7 +384,10 @@ public class DfsTests
             "DfsrConnectionConfig",
             ["*ConnectionGuid:string", "PartnerName:string", "Inbound:boolean", "Enabled:boolean"]);
         server.AddClass(
-            "DfsrConnectionInfo", ["*ConnectionGuid:string", "State:uint32", "LastSuccessfulSyncTime:datetime"]);
+            "DfsrConnectionInfo",
+            ["*ConnectionGuid:string", "State:uint32", "LastSuccessfulSyncTime:datetime"],
+            Method("ForceReplication", false, ["Mode:uint32", "DurationInMin:uint32", "Bandwidth:uint32"], []));
+        server.AddClass("DfsrConfig", ["*Name:string"], Method("PollDsNow", true, ["DcDnsName:string"], []));
         server.AddClass(
             "DfsrIdRecordInfo", ["*Uid:string", "FileName:string", "FullPathName:string", "UpdateTime:datetime"]);
         server.Add("DfsrInfo", ("State", "1"), ("ServiceStartTime", Time), ("LastErrorCode", "0"));
@@ -237,6 +423,20 @@ public class DfsTests
             ("Inbound", "true"),
             ("Enabled", "true"));
         server.Add("DfsrConnectionInfo", ("ConnectionGuid", "C1"), ("State", "1"), ("LastSuccessfulSyncTime", Time));
+        foreach (var (className, method, key) in new[]
+        {
+            ("DfsrConfig", "PollDsNow", null),
+            ("DfsrConnectionInfo", "ForceReplication", "ConnectionGuid"),
+            ("DfsrReplicatedFolderInfo", "CleanupConflictDirectory", "ReplicatedFolderGuid"),
+        })
+        {
+            server.Repository.OnMethod(DfsReplicationManager.Namespace, className, method, call =>
+            {
+                server.Record(key is null ? className : call.Target!.Text(key)!, method, call.Input);
+                return [("ReturnValue", Value.Text("0"))];
+            });
+        }
+
         var file = New(
             "DfsrIdRecordInfo", ("FileName", "a.txt"), ("FullPathName", @"D:\Tools\a.txt"), ("UpdateTime", Time));
         foreach (var (method, output) in new (string, (string, Value))[]

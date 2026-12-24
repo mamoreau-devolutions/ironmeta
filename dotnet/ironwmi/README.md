@@ -184,8 +184,13 @@ foreach (var disk in await new StorageManager(client).GetDisksAsync())
 - `StorageManager`: disks, partitions and volumes. Nothing in it deletes a partition or clears a disk;
   `FormatAndEraseVolumeAsync` is the only call that destroys data.
 - `SmbShareManager`: shares, their permissions, sessions and open files.
+- `DfsNamespaceManager`: the namespaces of DFS, their servers, folders and targets, and who sees a folder; listed, created,
+  changed and removed. `RemoveWithFoldersAsync` says what it takes along; no call touches the files.
+- `DfsReplicationManager`: the replication of a server, with its backlog; it can replicate now or pause. Its groups and folders
+  are configured in the directory, and WMI only reads them. `DeleteConflictFilesAsync` destroys files.
 
-They were read on a Windows Server, and a share made there; the other changes only ran against the test server. The features of a
+They were read on a Windows Server, and a share made there; the other changes only ran against the test server. For namespaces,
+the RPC protocol (MS-DFSNM) has a few things that WMI does not: see the README of the Rust crates. The features of a
 Windows Server are more than the 500 KB that its WinRM gives by default: list them over DCOM, or raise `MaxEnvelopeSizekb` on
 the server and `MaxEnvelopeSize` of the client.
 

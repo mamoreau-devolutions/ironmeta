@@ -315,6 +315,54 @@ impl<C: RowClient> Replication<C> {
         Ok(output.objects("BacklogIdRecords").iter().map(read).collect())
     }
 
+    /// Lets the service read its configuration in the directory now: from the domain controller of that DNS name, or any.
+    pub async fn read_configuration(&mut self, controller: Option<&str>) -> Result<(), C::Error> {
+        const METHOD: &str = "PollDsNow";
+        let controller = CimValue::String(controller.unwrap_or_default().to_owned());
+        let output = self
+            .client
+            .call("DfsrConfig", METHOD, &[("DcDnsName", controller)])
+            .await?;
+        Ok(output.check(METHOD)?)
+    }
+
+    /// Replicates by a connection whatever its schedule, for `minutes`, a week at most.
+    pub async fn replicate_now(&mut self, connection: &ReplicationConnection, minutes: u32) -> Result<(), C::Error> {
+        self.force(connection, 2, minutes).await
+    }
+
+    /// Stops the replication by a connection for `minutes`, a week at most. Then its schedule counts again.
+    pub async fn pause(&mut self, connection: &ReplicationConnection, minutes: u32) -> Result<(), C::Error> {
+        self.force(connection, 3, minutes).await
+    }
+
+    /// Ends what [`Replication::replicate_now`] and [`Replication::pause`] did: the schedule counts.
+    pub async fn follow_schedule(&mut self, connection: &ReplicationConnection) -> Result<(), C::Error> {
+        self.force(connection, 1, 0).await
+    }
+
+    /// Lets the service clean up the folder of the files that lost a conflict and of those deleted: **they are lost**.
+    pub async fn delete_conflict_files(&mut self, folder: &ReplicatedFolder) -> Result<(), C::Error> {
+        self.on_folder(folder, "CleanupConflictDirectory", &[]).await?;
+        Ok(())
+    }
+
+    async fn force(&mut self, connection: &ReplicationConnection, mode: u32, minutes: u32) -> Result<(), C::Error> {
+        const METHOD: &str = "ForceReplication";
+        /// All of it, as in a schedule.
+        const FULL_BANDWIDTH: u32 = 15;
+        let Some(path) = &connection.path else {
+            return crate::access::fail(crate::access::protocol("the service does not know the connection"));
+        };
+        let arguments = [
+            ("Mode", CimValue::Uint32(mode)),
+            ("DurationInMin", CimValue::Uint32(minutes)),
+            ("Bandwidth", CimValue::Uint32(FULL_BANDWIDTH)),
+        ];
+        let output = self.client.call(path, METHOD, &arguments).await?;
+        Ok(output.check(METHOD)?)
+    }
+
     async fn on_folder(
         &mut self,
         folder: &ReplicatedFolder,
