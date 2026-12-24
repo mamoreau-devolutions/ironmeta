@@ -340,3 +340,39 @@ fn maps_that_cannot_be() {
         assert!(NewPolicy::from_backup(&backup(), "CN=x", "new.example", id(2), None, &options).is_err());
     }
 }
+
+/// Two accounts of the old place are one in the new.
+#[test]
+fn two_accounts_as_one() {
+    let map = |accounts: &[(&str, &str)]| RestoreOptions {
+        accounts: accounts
+            .iter()
+            .map(|(from, to)| ((*from).into(), (*to).into()))
+            .collect(),
+        ..options()
+    };
+    let restore =
+        |options: &RestoreOptions| NewPolicy::from_backup(&backup(), "CN=x", "new.example", id(2), None, options);
+    let (policy, _) = restore(&map(&[(r"OLD\bob", r"NEW\all"), (r"OLD\carol", r"new\All")])).unwrap();
+    let template = policy.files.security_template().unwrap().unwrap();
+    let accounts = template.accounts_with_right("SeBackupPrivilege").unwrap();
+    assert_eq!(accounts.len(), 3, "{accounts:?}");
+
+    // Each of these groups has its own line, and the members of one would be lost.
+    let mut both = backup();
+    let mut files = both.files.files().to_vec();
+    let text = String::from_utf8(files[1].data.clone()).unwrap();
+    files[1].data = text.replace("Staff__Memberof", "Staff__Members").into();
+    both.files = PolicyFiles::new(files, both.files.folders().to_vec()).unwrap();
+    let options = map(&[(r"OLD\Staff", r"NEW\all"), (&format!("{OLD}-1200"), "S-1-5-21-7-8-9-1")]);
+    assert!(NewPolicy::from_backup(&both, "CN=x", "new.example", id(2), None, &options).is_ok());
+    let options = map(&[
+        (r"OLD\Staff", "S-1-5-21-7-8-9-1"),
+        (&format!("{OLD}-1200"), "S-1-5-21-7-8-9-1"),
+    ]);
+    assert!(NewPolicy::from_backup(&both, "CN=x", "new.example", id(2), None, &options).is_err());
+
+    // One account as two.
+    assert!(restore(&map(&[(r"OLD\bob", r"NEW\a"), (r"old\BOB", r"NEW\b")])).is_err());
+    assert!(restore(&map(&[(r"OLD\bob", r"NEW\a"), (r"old\BOB", r"NEW\A")])).is_ok());
+}

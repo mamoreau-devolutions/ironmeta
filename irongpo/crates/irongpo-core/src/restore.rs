@@ -1,6 +1,6 @@
 //! What a backup is in another place: its accounts and paths there.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::descriptor::with_accounts;
 use crate::{
@@ -17,6 +17,7 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RestoreOptions {
     /// SIDs to SIDs (`S-1-5-21-...`), and names as they are in the security template (`EXAMPLE\alice`) to names or SIDs.
+    /// Several may become one, except groups of the security template that have a line each: one of these lines would be lost.
     pub accounts: Vec<(String, String)>,
     /// The beginning of a path (`\\old\share`) to another one. The longest counts.
     pub paths: Vec<(String, String)>,
@@ -46,6 +47,9 @@ struct Mapper {
     has_map: bool,
     unknown_accounts: BTreeSet<(String, String)>,
     unknown_paths: BTreeSet<(String, String)>,
+    /// The new name of each group of the template, as a key in small letters, and its old one.
+    groups: BTreeMap<String, String>,
+    merged: Option<String>,
 }
 
 /// The last parts of the SIDs of the groups and the accounts that every domain has. Those of the forest are not here: only its
@@ -84,6 +88,15 @@ impl Mapper {
             let is_name = |name: &str| !name.is_empty() && name.trim() == name && !name.contains(['"', ',', '=', '*']);
             if !is_name(from) || !is_name(to) || (is_sid(from) && !is_sid(to)) {
                 return Err(Error::not_writable("map", format!("the account {from:?} as {to:?}")));
+            }
+        }
+        for (index, (from, to)) in options.accounts.iter().enumerate() {
+            let mut before = options.accounts.iter().take(index);
+            if before.any(|(other, target)| other.eq_ignore_ascii_case(from) && !target.eq_ignore_ascii_case(to)) {
+                return Err(Error::not_writable(
+                    "map",
+                    format!("{from:?} as {to:?}, and as another account"),
+                ));
             }
         }
         for (from, to) in &options.paths {
@@ -132,6 +145,8 @@ impl Mapper {
             has_map: !options.accounts.is_empty() || !options.paths.is_empty(),
             unknown_accounts: BTreeSet::new(),
             unknown_paths: BTreeSet::new(),
+            groups: BTreeMap::new(),
+            merged: None,
         })
     }
 
@@ -227,13 +242,32 @@ impl Mapper {
         // What the line is about is a group, before "__Members" or "__Memberof".
         let at = key.to_ascii_lowercase().rfind(&SUFFIX.to_ascii_lowercase());
         let key = match at.filter(|_| is_groups).and_then(|at| key.split_at_checked(at)) {
-            Some((group, suffix)) => format!("{}{suffix}", self.account(place, group)),
+            Some((group, suffix)) => {
+                let new = format!("{}{suffix}", self.account(place, group));
+                let old = key.trim().to_lowercase();
+                let known = self
+                    .groups
+                    .entry(new.trim().to_lowercase())
+                    .or_insert_with(|| old.clone());
+                // Two lines about one group: only one of them would work.
+                if *known != old {
+                    self.merged.get_or_insert_with(|| new.clone());
+                }
+                new
+            }
             None => key.to_owned(),
         };
         if value.trim().is_empty() {
             return format!("{key}={value}");
         }
-        let accounts: Vec<_> = value.split(',').map(|account| self.account(place, account)).collect();
+        let mut accounts: Vec<String> = Vec::new();
+        for old in value.split(',') {
+            let new = self.account(place, old);
+            let is_there = |other: &String| other.trim().eq_ignore_ascii_case(new.trim());
+            if new == old || !accounts.iter().any(is_there) {
+                accounts.push(new);
+            }
+        }
         format!("{key}={}", accounts.join(","))
     }
 
@@ -312,6 +346,10 @@ impl Mapper {
         if is(Side::Machine, file::SECURITY_TEMPLATE) {
             let mut ini = IniFile::parse(&item.data)?;
             ini.map_lines(|section, line| self.template_line(place, section, line))?;
+            if let Some(line) = &self.merged {
+                let text = format!("two groups as one, for which {place} then has {line:?} twice");
+                return Err(Error::not_writable("map", text));
+            }
             return Ok(ini.to_bytes());
         }
         if is_any(file::SCRIPTS) || is_any(file::POWERSHELL_SCRIPTS) {
@@ -462,7 +500,7 @@ impl Edit {
             && !is_same_security(&from, &to)
         {
             // After the versions, which show an interruption, and before the files, which inherit the permissions.
-            let at = plan.steps.len().min(1);
+            let at = usize::from(matches!(plan.steps.first(), Some(Step::ModifyObject { .. })));
             let steps = [
                 Step::SetSecurity {
                     dn: self.dn().to_owned(),

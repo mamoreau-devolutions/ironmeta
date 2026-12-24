@@ -222,10 +222,12 @@ impl Edit {
             }
         }
         let mut plan = Plan::default();
-        if sides.is_empty() && writes.is_empty() {
+        if sides.is_empty() {
+            // Files of no side, such as a comment on the policy, have no version.
             if !changes.is_empty() {
                 plan.steps.push(self.modify(changes));
             }
+            plan.steps.extend(writes);
             return Ok(plan);
         }
         let change = self.versions.raise(sides);
