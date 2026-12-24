@@ -6,6 +6,7 @@ mod client;
 mod dns;
 mod entra;
 mod error;
+mod interfaces;
 mod kdc_proxy;
 mod mars;
 mod net;

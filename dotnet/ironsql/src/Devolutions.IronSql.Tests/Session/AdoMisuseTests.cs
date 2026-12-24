@@ -1,6 +1,7 @@
 using System.Data;
 using System.Diagnostics;
 using System.Globalization;
+using System.Net;
 using System.Net.Sockets;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronSql.Connector;
@@ -220,6 +221,52 @@ public sealed class AdoMisuseTests
                 new("DB1", "SQLEXPRESS", true, "15.0.2000.5", null, @"\\DB1\pipe\MSSQL$SQLEXPRESS\sql\query"),
             ],
             instances);
+    }
+
+    /// <summary>What every browser told, once, whatever else answers.</summary>
+    [Fact]
+    public async Task Lists_the_instances_of_every_browser()
+    {
+        static byte[] Response(string text) =>
+            [5, (byte)text.Length, (byte)(text.Length >> 8), .. System.Text.Encoding.ASCII.GetBytes(text)];
+
+        const string One = "ServerName;DB1;InstanceName;MSSQLSERVER;IsClustered;No;Version;16.0.1000.6;tcp;1433;;";
+        using var first = Listen();
+        using var second = Listen();
+        IPEndPoint closed;
+        using (var socket = Listen())
+        {
+            // Windows tells a socket that nobody listens.
+            closed = (IPEndPoint)socket.LocalEndPoint!;
+        }
+
+        var listing = SqlServerBrowser.ListInstancesAsync(
+            [(IPEndPoint)first.LocalEndPoint!, closed, (IPEndPoint)second.LocalEndPoint!],
+            TimeSpan.FromSeconds(2),
+            default);
+        await AnswerAsync(first, Response(One), Response(One));
+        await AnswerAsync(second, "garbage"u8.ToArray(), [], Response("ServerName;DB0;InstanceName;A;;"));
+        Assert.Equal(
+            [new("DB0", "A", false, "", null, null), new("DB1", "MSSQLSERVER", false, "16.0.1000.6", 1433, null)],
+            (await listing).OrderBy(found => found.ServerName));
+
+        static Socket Listen()
+        {
+            var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            return socket;
+        }
+
+        static async Task AnswerAsync(Socket browser, params byte[][] answers)
+        {
+            var request = new byte[8];
+            var received = await browser.ReceiveFromAsync(request, new IPEndPoint(IPAddress.Any, 0)).WaitAsync(ProxyFixture.Limit);
+            Assert.Equal([2], request[..received.ReceivedBytes]);
+            foreach (var answer in answers)
+            {
+                await browser.SendToAsync(answer, received.RemoteEndPoint);
+            }
+        }
     }
 
     /// <summary>A value that does not fit says which one, whatever its type.</summary>

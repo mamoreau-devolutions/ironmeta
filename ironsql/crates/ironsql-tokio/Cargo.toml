@@ -36,7 +36,11 @@ tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "fs", "s
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -1,4 +1,6 @@
+using System.Buffers.Binary;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
 using Devolutions.IronMeta.Core;
@@ -23,9 +25,10 @@ public static class SqlServerBrowser
     public const int Port = 1434;
 
     private const byte BroadcastRequest = 0x02;
+    private const byte ServerRequest = 0x03;
     private const byte InstanceRequest = 0x04;
     private const byte Response = 0x05;
-    private const int MaxResponse = 64 * 1024;
+    private const int MaxResponse = (64 * 1024) + 3;
 
     /// <summary>
     /// Finds an instance of <paramref name="host"/>. Every address of the host is asked at once, and the first good answer
@@ -40,20 +43,45 @@ public static class SqlServerBrowser
         TimeSpan timeout,
         CancellationToken cancellationToken = default)
     {
+        return await AskAny(host, [InstanceRequest, .. Encoding.UTF8.GetBytes(instance), 0], Find, timeout, cancellationToken)
+            .ConfigureAwait(false);
+
+        SqlServerInstance Find(byte[] response) =>
+            Parse(response).Find(found => found.InstanceName.Equals(instance, StringComparison.OrdinalIgnoreCase))
+                ?? throw new SqlProtocolException($"instance {instance} not found by SQL Server Browser");
+    }
+
+    /// <summary>Lists the instances of <paramref name="host"/>, as <see cref="FindInstanceAsync"/> finds one.</summary>
+    /// <exception cref="WireFormatException">The answer makes no sense.</exception>
+    /// <exception cref="SocketException">The host cannot be reached.</exception>
+    /// <exception cref="TimeoutException">Nothing answered.</exception>
+    public static async Task<IReadOnlyList<SqlServerInstance>> ListInstancesAsync(
+        string host,
+        TimeSpan timeout,
+        CancellationToken cancellationToken = default) =>
+        await AskAny(host, [ServerRequest], response => Parse(response), timeout, cancellationToken).ConfigureAwait(false);
+
+    private static async Task<T> AskAny<T>(
+        string host,
+        byte[] request,
+        Func<byte[], T> parse,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         limit.CancelAfter(timeout);
         Exception? error = null;
         try
         {
             var addresses = await HostNames.FindAddressesAsync(host, limit.Token).ConfigureAwait(false);
-            var requests = addresses.Select(address => Ask(new IPEndPoint(address, Port), instance, limit.Token)).ToList();
+            var requests = addresses.Select(address => Ask(new IPEndPoint(address, Port), request, limit.Token)).ToList();
             while (requests.Count != 0)
             {
                 var answer = await Task.WhenAny(requests).ConfigureAwait(false);
                 requests.Remove(answer);
                 try
                 {
-                    return await answer.ConfigureAwait(false);
+                    return parse(await answer.ConfigureAwait(false));
                 }
                 catch (Exception e) when (e is SocketException or WireFormatException)
                 {
@@ -74,12 +102,19 @@ public static class SqlServerBrowser
     }
 
     /// <summary>
-    /// Lists the instances of the local network that answer a broadcast within <paramref name="wait"/>. Browsers that are
+    /// Lists the instances of the local networks that answer a broadcast within <paramref name="wait"/>. Browsers that are
     /// stopped, and networks behind a router, are not heard.
     /// </summary>
-    public static async Task<IReadOnlyList<SqlServerInstance>> ListInstancesAsync(
+    public static Task<IReadOnlyList<SqlServerInstance>> ListInstancesAsync(
         TimeSpan wait,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        ListInstancesAsync(BroadcastAddresses().Select(address => new IPEndPoint(address, Port)), wait, cancellationToken);
+
+    /// <summary>Asks every browser from one socket, and collects what is answered until the time is up.</summary>
+    internal static async Task<IReadOnlyList<SqlServerInstance>> ListInstancesAsync(
+        IEnumerable<IPEndPoint> browsers,
+        TimeSpan wait,
+        CancellationToken cancellationToken)
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         limit.CancelAfter(wait);
@@ -89,26 +124,43 @@ public static class SqlServerBrowser
         var buffer = new byte[MaxResponse];
         try
         {
-            await socket.SendToAsync(
-                new[] { BroadcastRequest },
-                SocketFlags.None,
-                new IPEndPoint(IPAddress.Broadcast, Port),
-                limit.Token).ConfigureAwait(false);
-            while (true)
+            SocketException? error = null;
+            var sent = false;
+            foreach (var browser in browsers)
             {
-                var received = await socket
-                    .ReceiveFromAsync(buffer, SocketFlags.None, new IPEndPoint(IPAddress.Any, 0), limit.Token)
-                    .ConfigureAwait(false);
                 try
                 {
+                    await socket.SendToAsync(new[] { BroadcastRequest }, SocketFlags.None, browser, limit.Token)
+                        .ConfigureAwait(false);
+                    sent = true;
+                }
+                catch (SocketException e)
+                {
+                    // A network that is down does not keep the others from answering.
+                    error = e;
+                }
+            }
+
+            if (!sent && error is not null)
+            {
+                throw error;
+            }
+
+            while (true)
+            {
+                try
+                {
+                    var received = await socket
+                        .ReceiveFromAsync(buffer, SocketFlags.None, new IPEndPoint(IPAddress.Any, 0), limit.Token)
+                        .ConfigureAwait(false);
                     foreach (var instance in Parse(buffer.AsSpan(0, received.ReceivedBytes)))
                     {
                         found[(instance.ServerName.ToUpperInvariant(), instance.InstanceName.ToUpperInvariant())] = instance;
                     }
                 }
-                catch (WireFormatException)
+                catch (Exception e) when (e is WireFormatException or SocketException)
                 {
-                    // Anything may answer a broadcast.
+                    // Anything may answer a broadcast, also that there is no browser.
                 }
             }
         }
@@ -118,20 +170,46 @@ public static class SqlServerBrowser
         }
     }
 
-    private static async Task<SqlServerInstance> Ask(IPEndPoint browser, string instance, CancellationToken cancellationToken)
+    /// <summary>
+    /// The broadcast address of every network this computer is in, and the one of all: systems send that to one of them only.
+    /// </summary>
+    private static HashSet<IPAddress> BroadcastAddresses()
+    {
+        var found = new HashSet<IPAddress> { IPAddress.Broadcast };
+        foreach (var network in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (network.OperationalStatus != OperationalStatus.Up || network.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+            {
+                continue;
+            }
+
+            foreach (var own in network.GetIPProperties().UnicastAddresses)
+            {
+                // A network of one or two addresses has no broadcast.
+                if (own.Address.AddressFamily == AddressFamily.InterNetwork && own.PrefixLength is > 0 and < 31)
+                {
+                    var bytes = own.Address.GetAddressBytes();
+                    BinaryPrimitives.WriteUInt32BigEndian(
+                        bytes,
+                        BinaryPrimitives.ReadUInt32BigEndian(bytes) | (uint.MaxValue >> own.PrefixLength));
+                    found.Add(new IPAddress(bytes));
+                }
+            }
+        }
+
+        return found;
+    }
+
+    private static async Task<byte[]> Ask(IPEndPoint browser, byte[] request, CancellationToken cancellationToken)
     {
         using var socket = new Socket(browser.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
 
         // Connected: datagrams from anyone else are not received.
         await socket.ConnectAsync(browser, cancellationToken).ConfigureAwait(false);
-        await socket
-            .SendAsync((byte[])[InstanceRequest, .. Encoding.UTF8.GetBytes(instance), 0], cancellationToken)
-            .ConfigureAwait(false);
+        await socket.SendAsync(request, cancellationToken).ConfigureAwait(false);
         var buffer = new byte[MaxResponse];
         var length = await socket.ReceiveAsync(buffer, cancellationToken).ConfigureAwait(false);
-        return Parse(buffer.AsSpan(0, length))
-                .Find(found => found.InstanceName.Equals(instance, StringComparison.OrdinalIgnoreCase))
-            ?? throw new SqlProtocolException($"instance {instance} not found by SQL Server Browser");
+        return buffer[..length];
     }
 
     /// <summary>Instances are separated by <c>;;</c>, and their fields are keys and values.</summary>

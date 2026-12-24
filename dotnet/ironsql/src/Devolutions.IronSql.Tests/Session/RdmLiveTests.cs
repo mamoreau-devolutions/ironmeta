@@ -222,6 +222,21 @@ public sealed class RdmLiveTests
         Assert.Equal(6063, count);
     }
 
+    /// <summary>With <c>IRONSQL_LAB_BROWSER=1</c>: SQL Server Browser runs there, in a network of this computer.</summary>
+    [SkippableFact]
+    public async Task Sql_server_browser_lists_the_instance()
+    {
+        Skip.If(Environment.GetEnvironmentVariable("IRONSQL_LAB_BROWSER") is null, "IRONSQL_LAB_BROWSER is not set");
+        using var connection = Open();
+        var name = (string)Command(connection, "SELECT CAST(SERVERPROPERTY('MachineName') AS nvarchar(128))").ExecuteScalar()!;
+        var sources = SqlDataSourceEnumerator.Instance.GetDataSources();
+        Assert.Contains(sources.Rows.Cast<DataRow>(), row => name.Equals((string)row["ServerName"], StringComparison.OrdinalIgnoreCase));
+
+        var host = connection.DataSource.Split(',', '\\')[0].Replace("tcp:", "", StringComparison.OrdinalIgnoreCase);
+        var instances = await SqlServerBrowser.ListInstancesAsync(host, TimeSpan.FromSeconds(3));
+        Assert.Contains(instances, found => name.Equals(found.ServerName, StringComparison.OrdinalIgnoreCase));
+    }
+
     [SkippableFact]
     public void Clears_a_pool()
     {

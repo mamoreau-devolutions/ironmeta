@@ -11,7 +11,8 @@
 //! - `IRONSQL_LAB_KDC_PROXY`: a KDC proxy URL (MS-KKDCP), such as `https://dc.example.com/KdcProxy`;
 //! - `IRONSQL_LAB_KDC_PROXY_CA`: path to the KDC proxy's root CA (PEM or DER);
 //! - `IRONSQL_LAB_EXTENDED_PROTECTION=required`: the server's Extended Protection is set to Required (only then
-//!   does `extended_protection_required` run).
+//!   does `extended_protection_required` run);
+//! - `IRONSQL_LAB_BROWSER=1`: SQL Server Browser runs there, in a network of this computer.
 
 #![expect(clippy::unwrap_used, reason = "tests")]
 #![expect(clippy::print_stderr, reason = "skip notices")]
@@ -967,4 +968,27 @@ async fn text_of_clr_types_is_that_of_the_server() {
     }
     assert_eq!(count, 6063);
     client.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sql_server_browser_lists_the_instance() {
+    use std::time::Duration;
+
+    use ironsql_tokio::browser::{list_instances, list_instances_of};
+
+    let Some(lab) = Lab::get("sql_server_browser_lists_the_instance") else {
+        return;
+    };
+    if env("IRONSQL_LAB_BROWSER").is_none() {
+        eprintln!("skipping: IRONSQL_LAB_BROWSER is not set");
+        return;
+    }
+    let short = lab.host().split('.').next().unwrap_or_default();
+    for found in [
+        list_instances(Duration::from_secs(3)).await.unwrap(),
+        list_instances_of(lab.host(), Duration::from_secs(3)).await.unwrap(),
+    ] {
+        let instance = found.iter().find(|found| found.server_name.eq_ignore_ascii_case(short));
+        assert!(instance.is_some_and(|found| !found.version.is_empty()), "{found:?}");
+    }
 }
