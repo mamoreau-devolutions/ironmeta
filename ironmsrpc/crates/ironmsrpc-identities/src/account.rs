@@ -147,6 +147,7 @@ fn qualified(written: &str, computer: &DomainInfo) -> String {
 }
 
 async fn look_up<T: Transport>(lsa: &LsaClient<T>, policy: &ContextHandle, written: &str) -> Result<Option<Account>> {
+    let written = written.trim();
     let computer = computer(lsa, policy).await?;
     let sid = if is_sid(written) {
         parse_sid(written)
@@ -187,7 +188,7 @@ async fn look_up<T: Transport>(lsa: &LsaClient<T>, policy: &ContextHandle, writt
         account = account.with_spelling(name);
     }
     if written.contains('@') {
-        account = account.with_spelling(written.trim());
+        account = account.with_spelling(written);
     }
     Ok(Some(account.with_sid(sid)))
 }

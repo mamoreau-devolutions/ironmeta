@@ -364,6 +364,8 @@ async fn uses_of_an_account() {
     let written = sid(DOMAIN, BACKUP).to_string();
     let same = Account::look_up(&lsa, &written).await.unwrap().unwrap();
     assert_eq!(same, account);
+    let spaced = Account::look_up(&lsa, &format!(" {written} ")).await.unwrap();
+    assert_eq!(spaced, Some(same.clone()));
     let found = find_uses(&sources, &same, None::<&LsaClient<Stream>>).await;
     assert_eq!(places(&found.uses), ["Backup", r"\Nightly", r"\Vendor\Sync"]);
 

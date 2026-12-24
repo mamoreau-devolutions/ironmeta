@@ -19,8 +19,8 @@ pub struct ServiceSource<T: Transport> {
 /// managed service accounts, whose names end with `$`.
 fn has_password(account: &str) -> bool {
     let account = account.to_lowercase();
-    let is_system = account == "localsystem"
-        || [r"nt authority\", r"nt service\", r".\localsystem"]
+    let is_system = matches!(account.as_str(), "localsystem" | r".\localsystem")
+        || [r"nt authority\", r"nt service\"]
             .iter()
             .any(|start| account.starts_with(start));
     !is_system && !account.is_empty() && !account.ends_with('$')
@@ -116,5 +116,32 @@ impl<T: Transport> IdentitySource for ServiceSource<T> {
             let _closed = self.client.close(&manager).await;
             result
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accounts_with_a_password() {
+        for account in [
+            r"EXAMPLE\backup",
+            r".\backup",
+            r".\LocalSystemBackup",
+            "backup@example.com",
+        ] {
+            assert!(has_password(account), "{account}");
+        }
+        for account in [
+            "",
+            "LocalSystem",
+            r".\localsystem",
+            r"NT AUTHORITY\LocalService",
+            r"NT Service\Backup",
+            r"EXAMPLE\managed$",
+        ] {
+            assert!(!has_password(account), "{account}");
+        }
     }
 }
