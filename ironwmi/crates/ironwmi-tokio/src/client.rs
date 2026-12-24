@@ -48,7 +48,8 @@ impl WmiClient {
     /// Connects to `namespace` (such as `root\cimv2`) of `host` as `credentials`, at `PKT_PRIVACY`.
     ///
     /// Kerberos reaches the KDC URL of `credentials`: `tcp://`, `udp://`, or a KDC proxy (`https://`, see
-    /// [`WmiClient::connect_with_kdc_proxy`]).
+    /// [`WmiClient::connect_with_kdc_proxy`]). The library of Windows takes the last only, of a proxy whose certificate
+    /// the machine trusts.
     pub async fn connect(host: &str, credentials: Credentials, namespace: &str) -> Result<Self> {
         Self::connect_with_kdc_proxy(host, credentials, namespace, KdcProxyConfig::default()).await
     }
@@ -159,9 +160,9 @@ impl WmiClient {
     }
 
     /// The port of the callback server (by default any free port, which the sinks' OBJREFs name). A Windows
-    /// server ignores that port and resolves the sinks at the object resolver's well-known endpoint, 135
-    /// ([MS-DCOM] 3.2.4.1.2.2): for one, set 135, on an address where no other object resolver listens (not
-    /// a Windows client's, whose RPCSS holds 135). Set it before the first asynchronous call.
+    /// server fails the call with `RPC_S_SERVER_UNAVAILABLE` for a sink whose address has a port, and resolves the
+    /// others at the object resolver's well-known endpoint, 135 ([MS-DCOM] 3.2.4.1.2.2): for one, set 135, which
+    /// a Windows client cannot listen on, as its RPCSS does. Set it before the first asynchronous call.
     ///
     /// [MS-DCOM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dcom/
     #[cfg(feature = "async-calls")]

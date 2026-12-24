@@ -52,9 +52,10 @@ returns them as `SinkEvent`s (`next`), all at once (`finish`, an error status as
 (`cancel`, `CancelAsyncCall`). `QueryResults::next_async` and `EventSubscription::next_async`
 (`IEnumWbemClassObject::NextAsync`) deliver the next page of an enumeration to a sink the same way. The sinks live on a callback server of the client (ironmsrpc-server, object
 resolver and exporter) that accepts unauthenticated calls only, on the local address that reaches the server
-(`set_callback_address`) and a free port (`set_callback_port`). Windows resolves the sinks on port 135 whatever
-the OBJREF says ([MS-DCOM] 3.2.4.1.2.2), so against Windows the callback server needs port 135 of an address
-where no other object resolver listens (not a Windows client, whose RPCSS holds it), and the server must accept
+(`set_callback_address`) and a free port (`set_callback_port`). Windows (Server 2025) fails such a call at once
+with `RPC_S_SERVER_UNAVAILABLE` (0x800706BA) when the address of the sink has a port, without a connection, and connects to port
+135 when it has none ([MS-DCOM] 3.2.4.1.2.2). So against Windows, `set_callback_port(135)` is needed, on a client that is not
+Windows (whose RPCSS holds 135 on all addresses) and that the server reaches through the firewalls. The server must also accept
 to call back without authentication: `AllowAnonymousCallback` = 1 and `UnsecAppAccessControlDefault` = 0 in its
 `HKLM\SOFTWARE\Microsoft\WBEM\CIMOM`, otherwise it calls back only as its machine account.
 
@@ -86,7 +87,8 @@ Kerberos reaches the KDC given by the `kdc_url` of the `Credentials`: `tcp://` o
 ([MS-KKDCP], `https://gateway.example.com/KdcProxy` or `http://`) over DCOM and on every WinRM path
 (Negotiate, Kerberos, CredSSP); `WmiClient::connect_with_kdc_proxy` takes the same settings for DCOM. `WinRmConnector` sets how the proxy is reached (`KdcProxyConfig`: the CA certificate to trust it
 through, a timeout, a response size cap); over HTTPS the WinRM TLS settings are used by default. System roots
-are not loaded; `https://` proxies need the `winrm-tls` feature.
+are not loaded; `https://` proxies need the `winrm-tls` feature. With `SspiBackend::System`, Windows asks the KDC or the proxy
+itself: it takes the `https://` URL of a proxy whose certificate the machine trusts, no other, and none of these settings.
 
 ```rust,ignore
 let credentials = Credentials { kdc_url: Some("https://gateway/KdcProxy".into()), ..credentials };

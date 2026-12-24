@@ -1035,9 +1035,9 @@ async fn refresher() {
 }
 
 /// Asynchronous calls: the server calls back the sink the client hosts. The server must reach the client (its
-/// address toward the server, or `IRONWMI_TEST_CALLBACK_ADDRESS`) on port 135 (`IRONWMI_TEST_CALLBACK_PORT`
-/// otherwise: Windows resolves the sinks there, so the client host must not run its own object resolver,
-/// as a Windows client does) and accept to call back without
+/// address toward the server, or `IRONWMI_TEST_CALLBACK_ADDRESS`) on port 135: Windows resolves the sinks there and
+/// refuses an address with another port (`IRONWMI_TEST_CALLBACK_PORT`). So the client is not Windows, whose own object
+/// resolver listens there, but such as a Linux machine in the server's network. The server must accept to call back without
 /// authentication ([MS-WMI] 3.1.1.1.3: `AllowAnonymousCallback` 1 and `UnsecAppAccessControlDefault` 0 in
 /// `HKLM\SOFTWARE\Microsoft\WBEM\CIMOM`). Skipped unless `IRONWMI_TEST_ASYNC` is set.
 ///

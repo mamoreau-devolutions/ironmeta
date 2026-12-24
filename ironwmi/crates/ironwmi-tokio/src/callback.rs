@@ -3,9 +3,9 @@
 //!
 //! The sinks live on a callback server of the client: an object resolver and exporter (ironmsrpc-server) on a local
 //! port, whose address each sink's OBJREF carries (`saResAddr`), so the WMI server resolves and connects to it there.
-//! Windows ignores a port there and resolves at 135, the object resolver's well-known endpoint ([MS-DCOM] 3.2.4.1.2.2):
-//! against Windows, the callback server needs port 135 of an address where no other resolver listens
-//! ([`WmiClient::set_callback_port`]). The callback server accepts unauthenticated calls only: Windows calls back as
+//! Windows refuses an address with a port there, and resolves at 135, the object resolver's well-known endpoint
+//! ([MS-DCOM] 3.2.4.1.2.2): against Windows, the callback server needs port 135 ([`WmiClient::set_callback_port`]), so a
+//! client that is not Windows itself. The callback server accepts unauthenticated calls only: Windows calls back as
 //! its machine account, which a client cannot verify, and falls back to an unauthenticated call when the server's
 //! `HKLM\SOFTWARE\Microsoft\WBEM\CIMOM` has `AllowAnonymousCallback` = 1 and `UnsecAppAccessControlDefault` = 0. Anyone
 //! who reaches the port and knows a sink's IPID (random, never sent in clear above packet privacy) can deliver results

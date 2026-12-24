@@ -192,7 +192,7 @@ to classical groups and to TLS 1.2 with peers that lack them.
 
 ### KDC proxy
 
-sspi-rs asks its network client for every KDC exchange. For `http(s)://` KDC URLs it hands over a
+sspi-rs asks its network client for every KDC exchange (Windows' SSPI does its own, also with a KDC proxy: `system-sspi`). For `http(s)://` KDC URLs it hands over a
 `KDC-PROXY-MESSAGE` ([MS-KKDCP]) to POST. `kdc::KdcNetwork` makes that POST on a thread of its own with a
 current-thread runtime, since sspi-rs calls it synchronously from inside an authentication step that runs on the
 caller's runtime (which may be a current-thread one); `tcp://` and `udp://` go to ironmsrpc's `KdcClient`.
@@ -268,9 +268,12 @@ pages an enumeration to a sink the same way. The test server's `*Async` methods 
 their result as the synchronous ones and a spawned task calls the sink back with ironmsrpc-tokio's
 `DcomClient::unauthenticated` (it unmarshals the sink with `ResolveOxid2` on the named resolver, calls it on
 the exporter and releases it). Windows calls back as its machine account first, which the client cannot accept, and without
-authentication only when its registry allows it. It also ignores the port in `saResAddr` and resolves on 135,
-the resolver's well-known endpoint ([MS-DCOM] 3.2.4.1.2.2): a client on Windows, where RPCSS holds 135, cannot
-host sinks for a Windows server, and a live check from the lab (all Windows) ended in `RPC_S_SERVER_UNAVAILABLE`.
+authentication only when its registry allows it. It resolves on 135,
+the resolver's well-known endpoint ([MS-DCOM] 3.2.4.1.2.2). Seen on Windows Server 2025: with a port in `saResAddr`, the
+`*Async` call fails at once with `RPC_S_SERVER_UNAVAILABLE` and no connection is tried; without one, the RPCSS of the server
+connects to 135 of that address before the call returns. A client on Windows cannot host sinks for it, as its own RPCSS listens
+on 135 of all addresses and lets nobody share it. The callbacks themselves, after the resolution, are untested against Windows:
+that takes a client that is not Windows, whose port 135 the server reaches.
 A proxy inspects the `*Async` calls as their synchronous forms (same leading parameters), so the class and
 read-only policies apply to them; `CancelAsyncCall` names no target.
 

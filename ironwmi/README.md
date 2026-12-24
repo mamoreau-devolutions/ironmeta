@@ -4,7 +4,7 @@ A Rust implementation of WMI remoting: the [MS-WMI] DCOM interfaces with the [MS
 CIM over WinRM, following the architecture of [IronRDP]: encoding and the client sequence are sans-I/O, and
 the I/O layer is a thin driver on top.
 
-**Status: WQL queries over DCOM work against Windows.** `ironwmi-wmio` (the [MS-WMIO] object encoding of
+**Status: works against Windows, over DCOM and over WinRM.** `ironwmi-wmio` (the [MS-WMIO] object encoding of
 classes and instances) is tested against the examples of [MS-WMIO]. Over DCOM, the client activates
 `WbemLevel1Login`, logs in to a namespace with `NTLMLogin`, runs `IWbemServices::ExecQuery` and pages the
 results through the network-optimized enumerator (`IWbemWCOSmartEnum`, falling back to
@@ -14,7 +14,11 @@ events (`ExecNotificationQuery`), creates and deletes classes (`PutClass`, `Dele
 instances (`PutInstance`, `DeleteInstance`) and enumerates instances (`CreateInstanceEnum`), with an optional
 `IWbemContext` on every call, synchronously or semisynchronously (`IWbemCallResult`). A `Refresher`
 (`IWbemRefreshingServices`, `IWbemRemoteRefresher`) reads objects and enumerations again with one call, as
-`Win32_PerfRawData_*` counters are read on Windows. Asynchronous calls (`IWbemObjectSink`) are not done yet.
+`Win32_PerfRawData_*` counters are read on Windows. Asynchronous calls (feature `async-calls` of `ironwmi-tokio`), where the
+server calls an `IWbemObjectSink` of the client, work with the test server. Windows as the server wants the client on port 135,
+which a client that is itself Windows cannot give: see
+[ironwmi-tokio](crates/ironwmi-tokio/README.md). Semisynchronous calls and subscriptions do the same without a connection
+back to the client.
 
 ```rust,ignore
 let client = ironwmi::WmiClient::connect("server", ironwmi::Credentials::new("DOMAIN\\user", "password"), "root\\cimv2").await?;
@@ -62,7 +66,8 @@ let client = WinRmConnector::http("server.example.com", credentials).connect("ro
 ```
 
 The current user is that of the thread that makes the connector, also on the connections it opens later. Windows finds the KDC by
-itself, so it takes no KDC URL; outside of the domain, give the account as `user@dns.domain`. CredSSP has sspi-rs only. The
+itself, or asks the KDC proxy of `with_kdc_url`: only an `https://` URL with a path, whose certificate the machine trusts
+(`KdcProxyConfig` is for sspi-rs). Outside of the domain, give the account as `user@dns.domain`. CredSSP has sspi-rs only. The
 library is the same for a whole client: a failure of one is never tried with the other. `--sspi` of the tool has `auto` (the
 default: that of Windows for the current user only), `sspi-rs` and `system`.
 
@@ -91,11 +96,11 @@ dbatools does, also on the SQL Server host of `IRONWMI_SQLSERVER_TEST_HOST` if `
 firewall lets DCOM in; with `IRONWMI_SQLSERVER_TEST_WRITE=1`, it creates an alias there and deletes it. On
 `IRONWMI_SERVICE_TEST_HOST`, it starts and stops the service `RpcLocator`, which does nothing.
 
-## Planned scope
+## Scope
 
 - Objects: classes and instances in the [MS-WMIO] encoding, CIM types, qualifiers, embedded objects
 - Operations: connect to a namespace, WQL queries, get and enumerate objects, put and delete instances,
-  execute methods, follow associations, semisynchronous calls and enumerator paging
+  execute methods, follow associations, semisynchronous and asynchronous calls, enumerator paging
 - Methods that return a job: wait for it, with its progress and its error, or end it, over DCOM
 - Hyper-V: the state of virtual machines and their checkpoints, over DCOM (written from the classes of Windows, not tried
   on virtual machines yet); instances as CIM-XML text
@@ -112,7 +117,6 @@ firewall lets DCOM in; with `IRONWMI_SQLSERVER_TEST_WRITE=1`, it creates an alia
 
 Next:
 
-- Signing in as the current Windows user
 - Tests of out-of-band management (Intel AMT) on real computers
 - Live tests of the classes for inventory, Hyper-V, DNS, Remote Desktop Services, TPM, security products and clusters
 
@@ -128,7 +132,7 @@ Next:
 | `ironwmi-cli` | `ironwmi` command-line client: query, get, call and watch over DCOM, WinRM, HTTPS or CredSSP (implemented) |
 | `ironwmi-fuzzing` | fuzzing oracles (objects, DCOM and WS-Man responses, the test server), run on stable in CI; cargo-fuzz targets in `fuzz/` |
 | `ironwmi-server` | in-memory WMI server for tests, over WinRM (NTLM with message encryption, transfer, enumeration with WQL, methods, events) and, with `dcom`, over DCOM (implemented) |
-| `ironwmi-proxy` | WinRM proxy building blocks: terminate, inspect and filter each request (`Policy`), forward with injected credentials (implemented, NTLM on the client side) |
+| `ironwmi-proxy` | WinRM proxy building blocks: terminate, inspect and filter each request (`Policy`), forward with injected credentials (implemented; the client logs in with NTLM, Kerberos, CredSSP, Digest or, if allowed, Basic) |
 | `ironwmi-winrm` | runtime-agnostic WinRM client over any `futures` stream (no spawning, timers or blocking), a WebSocket transport as Devolutions Gateway's `/jet/fwd` routes carry it (implemented; builds for wasm32) |
 | `ironwmi-async` | runtime-agnostic WMI client over DCOM on `ironmsrpc-async` (JMUX through the gateway, or any `Connect`); the same API as `ironwmi-tokio`'s `WmiClient`, without rows, jobs, shutdown, registry and Hyper-V (implemented; builds for wasm32) |
 | `ironwmi-web` | WMI from the browser (wasm-bindgen) through the gateway: WinRM over `/jet/fwd/tcp` or `/jet/fwd/tls`, DCOM over `/jet/jmux`; Kerberos through a KDC proxy with `fetch` (implemented) |
