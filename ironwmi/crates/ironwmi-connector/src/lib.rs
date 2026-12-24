@@ -46,9 +46,11 @@ pub use replication::{
     VersionVector,
 };
 pub use resources::{
-    AutoQuota, CommandAccount, EventLevel, FileGroup, FileResources, FileScreen, FileScreenException,
-    FileScreenTemplate, Notification, NotificationAction, Quota, QuotaTemplate, QuotaThreshold, ReportFormat,
-    ReportKind, ReportSchedule, ReportState, StorageReport,
+    AutoQuota, CommandAccount, Derived, EventLevel, FileGroup, FileGroupSettings, FileResources, FileScreen,
+    FileScreenException, FileScreenExceptionSettings, FileScreenSettings, FileScreenTemplate,
+    FileScreenTemplateSettings, Notification, NotificationAction, Quota, QuotaSettings, QuotaTemplate,
+    QuotaTemplateSettings, QuotaThreshold, ReportFormat, ReportKind, ReportSchedule, ReportState, StorageReport,
+    StorageReportSettings,
 };
 pub use row::{Row, RowValue};
 pub use shares::{NewShare, Share, ShareAccess, ShareChanges, ShareOpenFile, ShareRight, ShareSession, Shares};

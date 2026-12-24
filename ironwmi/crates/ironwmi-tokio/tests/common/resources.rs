@@ -1,8 +1,15 @@
 //! The resources of a file server, against ironwmi-server, over DCOM and WinRM.
 
+use std::sync::Arc;
+
 use ironwmi_server::Repository;
 use ironwmi_server::wsman::{Instance, Value};
-use ironwmi_tokio::{EventLevel, NotificationAction, ReportFormat, ReportKind, ReportState};
+use ironwmi_tokio::wmio::CimValue;
+use ironwmi_tokio::{
+    CommandAccount, Derived, EventLevel, FileGroupSettings, FileScreenExceptionSettings, FileScreenSettings,
+    FileScreenTemplateSettings, Notification, NotificationAction, QuotaSettings, QuotaTemplateSettings, QuotaThreshold,
+    ReportFormat, ReportKind, ReportSchedule, ReportState, StorageReportSettings,
+};
 
 use super::classes::*;
 use super::transports::*;
@@ -129,6 +136,7 @@ const CLASSES: [(&str, &[&str]); 11] = [
             "Interactive:boolean",
             "ReportType:uint32[]",
             "ReportFormat:uint32[]",
+            "LargeFileMinimum:uint64",
             "MailTo:string",
             "Schedule:string<MSFT_FSRMScheduledTask>",
             "Status:uint32",
@@ -170,10 +178,34 @@ fn thresholds() -> Value {
     objects(vec![threshold("85"), threshold("100").with("Action", objects(actions))])
 }
 
-fn server() -> Repository {
+fn server(calls: &Calls) -> Repository {
     let mut repository = repository();
     for (class, properties) in CLASSES {
-        add_class(&mut repository, FSRM, class, properties, &[]);
+        let methods: &[(&str, &[&str])] = match class {
+            "MSFT_FSRMQuota" => &[("Reset", &["Template:string"]), ("Update", &[])],
+            "MSFT_FSRMFileScreen" => &[("Reset", &["Template:string"])],
+            "MSFT_FSRMStorageReport" => &[("Start", &["Queue:boolean", "RunDuration:sint32"]), ("Stop", &[])],
+            _ => &[],
+        };
+        let declared: Vec<_> = methods
+            .iter()
+            .map(|(name, inputs)| method(name, false, inputs, &[]))
+            .collect();
+        add_class(&mut repository, FSRM, class, properties, &declared);
+        for (method, _) in methods {
+            let calls = Arc::clone(calls);
+            repository.on_method(
+                FSRM,
+                class,
+                method,
+                Box::new(move |target, input| {
+                    let object = target.expect("the object");
+                    let name = object.text("Path").or_else(|| object.text("Name"));
+                    record(&calls, name.expect("a key"), method, input);
+                    Ok(vec![("ReturnValue".to_owned(), text("0"))])
+                }),
+            );
+        }
     }
     let schedule =
         object("MSFT_FSRMScheduledTask", &[("Time", TIME), ("RunDuration", "2")]).with("Weekly", list(&["0", "3"]));
@@ -233,7 +265,7 @@ fn server() -> Repository {
 #[tokio::test(flavor = "multi_thread")]
 async fn list_of_everything() {
     for transport in TRANSPORTS {
-        let (_server, mut client) = Server::start(transport, server()).await;
+        let (_server, mut client) = Server::start(transport, server(&Calls::default())).await;
         let mut resources = client.file_resources();
         let quota = resources.quotas().await.expect("quotas").remove(0);
         assert_eq!((quota.path.as_str(), quota.limit), ("D:\\Home\\eve", 10 << 30));
@@ -282,5 +314,252 @@ async fn list_of_everything() {
         assert_eq!((schedule.days_of_week, schedule.time_limit), (vec![0, 3], Some(2)));
         assert_eq!(schedule.time, report.last_run);
         assert!(schedule.time.is_some());
+    }
+}
+
+/// All kinds of notifications.
+fn notifications() -> Vec<Notification> {
+    let mut command = Notification::new(NotificationAction::Command {
+        program: "C:\\Tools\\tell.exe".to_owned(),
+        arguments: "[Quota Path]".to_owned(),
+        directory: "C:\\Tools".to_owned(),
+        account: CommandAccount::LocalService,
+        time_limit: Some(5),
+        logs_errors: true,
+    });
+    command.interval = Some(30);
+    vec![
+        Notification::new(NotificationAction::Event {
+            level: EventLevel::Warning,
+            text: "Full".to_owned(),
+        }),
+        Notification::new(NotificationAction::Mail {
+            to: "[Admin Email]".to_owned(),
+            copy: String::new(),
+            blind_copy: String::new(),
+            subject: "Full".to_owned(),
+            body: "[Quota Path]".to_owned(),
+        }),
+        command,
+        Notification::new(NotificationAction::Report {
+            kinds: vec![ReportKind::DuplicateFiles, ReportKind::QuotaUsage],
+            to: "eve@contoso.com".to_owned(),
+        }),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quota_changes() {
+    for transport in TRANSPORTS {
+        let calls = Calls::default();
+        let (_server, mut client) = Server::start(transport, server(&calls)).await;
+        let mut resources = client.file_resources();
+        let thresholds = vec![
+            QuotaThreshold {
+                percentage: 80,
+                notifications: Vec::new(),
+            },
+            QuotaThreshold {
+                percentage: 100,
+                notifications: notifications(),
+            },
+        ];
+        let settings = QuotaSettings {
+            description: Some("Bob".to_owned()),
+            limit: Some(5 << 30),
+            is_soft: Some(true),
+            thresholds: Some(thresholds.clone()),
+            ..QuotaSettings::default()
+        };
+        let path = "D:\\Home\\bob";
+        let quota = resources.create_quota(path, &settings).await.expect("create");
+        assert_eq!((quota.path.as_str(), quota.limit, quota.is_soft), (path, 5 << 30, true));
+        assert_eq!(quota.thresholds, thresholds);
+        assert!(resources.create_quota(path, &settings).await.is_err(), "a second one");
+        let changes = QuotaSettings {
+            limit: Some(6 << 30),
+            is_disabled: Some(true),
+            ..QuotaSettings::default()
+        };
+        resources.change_quota(&quota, &changes).await.expect("change");
+        let nothing = QuotaSettings::default();
+        resources.change_quota(&quota, &nothing).await.expect("nothing");
+        let quotas = resources.quotas().await.expect("quotas");
+        let changed = quotas.iter().find(|quota| quota.path == path).expect("the quota");
+        assert_eq!((changed.limit, changed.is_disabled), (6 << 30, true));
+        assert_eq!(
+            (changed.description.as_str(), &changed.thresholds),
+            ("Bob", &thresholds)
+        );
+        resources.reset_quota(&quota, "Home").await.expect("reset");
+        resources.recount_quota(&quota).await.expect("recount");
+        resources.delete_quota(&quota).await.expect("delete");
+        assert_eq!(resources.quotas().await.expect("quotas").len(), 1);
+
+        let settings = QuotaTemplateSettings {
+            limit: Some(1 << 20),
+            thresholds: Some(thresholds.clone()),
+            ..QuotaTemplateSettings::default()
+        };
+        let template = resources
+            .create_quota_template("Small", &settings)
+            .await
+            .expect("create");
+        assert_eq!((template.limit, &template.thresholds), (1 << 20, &thresholds));
+        let changes = QuotaTemplateSettings {
+            is_soft: Some(true),
+            ..QuotaTemplateSettings::default()
+        };
+        let changed = resources.change_quota_template(&template, &changes, Derived::UpdateMatching);
+        changed.await.expect("change");
+        let templates = resources.quota_templates().await.expect("templates");
+        let changed = templates.iter().find(|t| t.name == "Small").expect("the template");
+        assert!(changed.is_soft && changed.row.get("UpdateDerivedMatching") == Some(&CimValue::Boolean(true)));
+        resources.delete_quota_template(&template).await.expect("delete");
+        assert_eq!(resources.quota_templates().await.expect("templates").len(), 1);
+
+        let auto = resources.create_auto_quota("E:\\", "Home").await.expect("create");
+        assert_eq!(auto.template, "Home");
+        let changed = resources.change_auto_quota(&auto, "Small", Derived::UpdateAll);
+        changed.await.expect("change");
+        let autos = resources.auto_quotas().await.expect("auto quotas");
+        assert!(autos.iter().any(|auto| auto.path == "E:\\" && auto.template == "Small"));
+        resources.delete_auto_quota(&auto).await.expect("delete");
+        assert_eq!(resources.auto_quotas().await.expect("auto quotas").len(), 1);
+        let calls = calls.lock().expect("lock");
+        assert_eq!(*calls, ["D:\\Home\\bob Reset Template=Home", "D:\\Home\\bob Update"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn file_screen_changes() {
+    let list = |items: &[&str]| Some(items.iter().map(|&item| item.to_owned()).collect::<Vec<_>>());
+    for transport in TRANSPORTS {
+        let calls = Calls::default();
+        let (_server, mut client) = Server::start(transport, server(&calls)).await;
+        let mut resources = client.file_resources();
+        let settings = FileGroupSettings {
+            included: list(&["*.mp3", "*.ogg"]),
+            ..FileGroupSettings::default()
+        };
+        let group = resources.create_file_group("Sounds", &settings).await.expect("create");
+        assert_eq!(group.included, ["*.mp3", "*.ogg"]);
+        let changes = FileGroupSettings {
+            excluded: list(&["alarm*"]),
+            ..FileGroupSettings::default()
+        };
+        resources.change_file_group(&group, &changes).await.expect("change");
+        let groups = resources.file_groups().await.expect("groups");
+        let changed = groups.iter().find(|group| group.name == "Sounds").expect("the group");
+        assert_eq!((changed.included.len(), changed.excluded.len()), (2, 1));
+
+        let settings = FileScreenSettings {
+            template: Some("No images".to_owned()),
+            groups: list(&["Images", "Sounds"]),
+            is_active: Some(true),
+            notifications: Some(notifications()),
+            ..FileScreenSettings::default()
+        };
+        let screen = resources.create_file_screen("E:\\", &settings).await.expect("create");
+        assert_eq!((screen.template.as_str(), screen.groups.len()), ("No images", 2));
+        assert_eq!(screen.notifications, notifications());
+        let changes = FileScreenSettings {
+            is_active: Some(false),
+            ..FileScreenSettings::default()
+        };
+        resources.change_file_screen(&screen, &changes).await.expect("change");
+        let screens = resources.file_screens().await.expect("screens");
+        assert!(screens.iter().any(|screen| screen.path == "E:\\" && !screen.is_active));
+        resources.reset_file_screen(&screen, "No images").await.expect("reset");
+        resources.delete_file_screen(&screen).await.expect("delete");
+        assert_eq!(resources.file_screens().await.expect("screens").len(), 1);
+
+        let settings = FileScreenTemplateSettings {
+            groups: list(&["Sounds"]),
+            notifications: Some(notifications()),
+            ..FileScreenTemplateSettings::default()
+        };
+        let template = resources.create_file_screen_template("Quiet", &settings).await;
+        let template = template.expect("create");
+        assert_eq!(template.notifications, notifications());
+        let changes = FileScreenTemplateSettings {
+            is_active: Some(true),
+            ..FileScreenTemplateSettings::default()
+        };
+        let changed = resources.change_file_screen_template(&template, &changes, Derived::Keep);
+        changed.await.expect("change");
+        resources.delete_file_screen_template(&template).await.expect("delete");
+        assert_eq!(resources.file_screen_templates().await.expect("templates").len(), 1);
+
+        let settings = FileScreenExceptionSettings {
+            groups: list(&["Sounds"]),
+            ..FileScreenExceptionSettings::default()
+        };
+        let exception = resources.create_file_screen_exception("E:\\Music", &settings).await;
+        let exception = exception.expect("create");
+        assert_eq!(exception.groups, ["Sounds"]);
+        let changes = FileScreenExceptionSettings {
+            description: Some("Music".to_owned()),
+            ..FileScreenExceptionSettings::default()
+        };
+        let changed = resources.change_file_screen_exception(&exception, &changes).await;
+        changed.expect("change");
+        resources
+            .delete_file_screen_exception(&exception)
+            .await
+            .expect("delete");
+        assert_eq!(resources.file_screen_exceptions().await.expect("exceptions").len(), 1);
+        resources.delete_file_group(&group).await.expect("delete");
+        assert_eq!(resources.file_groups().await.expect("groups").len(), 1);
+        assert_eq!(*calls.lock().expect("lock"), ["E:\\ Reset Template=No images"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn report_changes() {
+    for transport in TRANSPORTS {
+        let calls = Calls::default();
+        let (_server, mut client) = Server::start(transport, server(&calls)).await;
+        let mut resources = client.file_resources();
+        let schedule = ReportSchedule {
+            time: ironwmi_tokio::wmio::CimDateTime::parse(TIME).and_then(|time| time.timestamp()),
+            days_of_week: Vec::new(),
+            days_of_month: vec![1, -1],
+            time_limit: Some(3),
+        };
+        let settings = StorageReportSettings {
+            folders: Some(vec!["D:\\Home".to_owned(), "E:\\".to_owned()]),
+            kinds: Some(vec![ReportKind::LargeFiles]),
+            formats: Some(vec![ReportFormat::Html, ReportFormat::Xml]),
+            schedule: Some(schedule.clone()),
+            others: vec![("LargeFileMinimum".to_owned(), CimValue::Uint64(1 << 30))],
+            ..StorageReportSettings::default()
+        };
+        let report = resources.create_report("Monthly", &settings).await.expect("create");
+        assert_eq!(
+            (report.folders.len(), report.kinds.len(), report.formats.len()),
+            (2, 1, 2)
+        );
+        assert_eq!(report.schedule, Some(schedule));
+        assert_eq!(report.row.get("LargeFileMinimum"), Some(&CimValue::Uint64(1 << 30)));
+        let changes = StorageReportSettings {
+            mail_to: Some("eve@contoso.com".to_owned()),
+            ..StorageReportSettings::default()
+        };
+        resources.change_report(&report, &changes).await.expect("change");
+        let reports = resources.reports().await.expect("reports");
+        assert!(
+            reports
+                .iter()
+                .any(|r| r.name == "Monthly" && r.mail_to == "eve@contoso.com")
+        );
+        resources.run_report(&report).await.expect("run");
+        resources.stop_report(&report).await.expect("stop");
+        resources.delete_report(&report).await.expect("delete");
+        assert_eq!(resources.reports().await.expect("reports").len(), 1);
+        assert_eq!(
+            *calls.lock().expect("lock"),
+            ["Monthly Start Queue=false", "Monthly Stop"]
+        );
     }
 }

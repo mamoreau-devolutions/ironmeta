@@ -6,10 +6,10 @@ use core::time::Duration;
 
 use ironmsrpc_async::dcom::Connect;
 use ironwmi_connector::arguments::{changed, cim_xml, set_all, within};
-use ironwmi_connector::row::Home;
+use ironwmi_connector::row::{Home, object_path};
 use ironwmi_connector::{
-    DfsNamespaces, Features, FileResources, HyperV, Jobs, NotificationQuery, PutInstance, Query, Replication, Row,
-    RowClient, RowError, ServerOverview, Shares, Storage,
+    DfsNamespaces, Features, FileResources, HyperV, Jobs, NotificationQuery, Poll, PutInstance, Query, Replication,
+    Row, RowClient, RowError, ServerOverview, Shares, Storage,
 };
 use ironwmi_pdu::flags;
 use ironwmi_wmio::{CimValue, InstanceType, ObjectBlock, path_class};
@@ -166,6 +166,30 @@ impl<C: Connect, T: Clock> RowClient for WithClock<'_, C, T> {
             &properties,
             self.client.namespace(),
         )?)
+    }
+
+    async fn create(&mut self, class: &str, properties: &[(&str, CimValue)]) -> Result<String> {
+        let namespace = self.client.namespace();
+        let class = within(class, namespace)?;
+        let mut instance = self.client.cached_class(class).await?.spawn_instance();
+        set_all(&mut instance, properties, namespace)?;
+        let types = instance.class.clone();
+        let mut request = PutInstance::new(instance);
+        request.flags = flags::CREATE_ONLY;
+        // The provider may make the keys itself: only the end of the call has the path.
+        let call = self.client.put_instance_semisync(&request).await?;
+        let path = loop {
+            match call.string(ironwmi_pdu::WBEM_INFINITE).await {
+                Ok(Poll::Ready(path)) => break Ok(path),
+                Ok(Poll::Pending) => {}
+                Err(e) => break Err(e),
+            }
+        };
+        // The object is there: that its call cannot be released changes nothing.
+        let _ = call.release().await;
+        let path = path?;
+        let type_of = |key: &str| types.property(key).map(|p| p.cim_type);
+        Ok(object_path(&path, namespace, type_of).unwrap_or(path))
     }
 
     async fn update(&mut self, path: &str, properties: &[(&str, CimValue)]) -> Result<()> {

@@ -111,6 +111,10 @@ impl RowClient for &WmiClient {
         self.row_cim_xml(row, changes).await
     }
 
+    async fn create(&mut self, class: &str, properties: &[(&str, CimValue)]) -> Result<String> {
+        self.create_row(class, properties).await
+    }
+
     async fn update(&mut self, path: &str, properties: &[(&str, CimValue)]) -> Result<()> {
         self.update_row(path, properties).await
     }
@@ -210,6 +214,10 @@ impl RowClient for &mut crate::WinRmClient {
         self.row_cim_xml(row, changes).await
     }
 
+    async fn create(&mut self, class: &str, properties: &[(&str, CimValue)]) -> Result<String> {
+        self.create_row(class, properties).await
+    }
+
     async fn update(&mut self, path: &str, properties: &[(&str, CimValue)]) -> Result<()> {
         self.update_row(path, properties).await
     }
@@ -278,6 +286,11 @@ impl RowClient for InNamespace<'_> {
 
     async fn text_of(&mut self, row: &Row, changes: &[(&str, CimValue)]) -> Result<String> {
         self.client.row_cim_xml(row, changes).await
+    }
+
+    async fn create(&mut self, class: &str, properties: &[(&str, CimValue)]) -> Result<String> {
+        let class = format!("{}:{class}", self.namespace);
+        self.client.create(&class, properties).await
     }
 
     async fn update(&mut self, path: &str, properties: &[(&str, CimValue)]) -> Result<()> {

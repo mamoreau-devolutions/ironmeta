@@ -44,6 +44,13 @@ pub trait RowClient {
     fn text_of(&mut self, row: &Row, changes: &[(&str, CimValue)])
     -> impl Future<Output = Result<String, Self::Error>>;
 
+    /// Creates an object of `class` with `properties`, typed as the arguments of [`RowClient::call`], and gives its path.
+    fn create(
+        &mut self,
+        class: &str,
+        properties: &[(&str, CimValue)],
+    ) -> impl Future<Output = Result<String, Self::Error>>;
+
     /// Gives `properties` new values in the object at `path`.
     fn update(&mut self, path: &str, properties: &[(&str, CimValue)]) -> impl Future<Output = Result<(), Self::Error>>;
 

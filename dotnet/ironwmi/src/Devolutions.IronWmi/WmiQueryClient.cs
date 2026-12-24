@@ -314,6 +314,10 @@ public sealed class WmiQueryClient : IAsyncDisposable
                 ?? dcom!.NewObjectAsync(className, properties, cancellationToken)).ConfigureAwait(false);
         }
 
+        public Task<string> CreateRowAsync(
+            string className, IReadOnlyList<(string Name, object? Value)> properties, CancellationToken cancellationToken) =>
+            client.CreateAsync(Full(className), properties, cancellationToken);
+
         public Task UpdateRowAsync(
             string path, IReadOnlyList<(string Name, object? Value)> properties, CancellationToken cancellationToken) =>
             client.UpdateAsync(Full(path), properties, cancellationToken);

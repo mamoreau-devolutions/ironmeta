@@ -1,8 +1,8 @@
 //! File server resources: quotas, file screens and storage reports.
 
-use ironwmi_wmio::{CimValue, Timestamp};
+use ironwmi_wmio::{CimDateTime, CimValue, Timestamp};
 
-use crate::access::RowClient;
+use crate::access::{RowClient, RowError};
 use crate::row::Row;
 
 /// What the server does when a threshold is reached or a file is refused: `MSFT_FSRMAction`.
@@ -33,14 +33,14 @@ pub enum NotificationAction {
         arguments: String,
         directory: String,
         account: CommandAccount,
-        /// How many minutes it may run. None for no limit.
+        /// How many minutes it may run, if there is a limit.
         time_limit: Option<u32>,
         /// Whether its errors are written to the log.
         logs_errors: bool,
     },
     /// Makes storage reports, and sends them to addresses, if any.
     Report { kinds: Vec<ReportKind>, to: String },
-    /// One of another type.
+    /// One of another type, which cannot be set.
     Other(u32),
 }
 
@@ -66,6 +66,72 @@ impl Notification {
     /// One with the interval of the server.
     pub const fn new(action: NotificationAction) -> Self {
         Self { action, interval: None }
+    }
+
+    fn properties(&self) -> Properties {
+        let mut properties = match &self.action {
+            NotificationAction::Event { level, text } => {
+                let level = match level {
+                    EventLevel::Information => 1,
+                    EventLevel::Warning => 2,
+                    EventLevel::Error => 3,
+                };
+                vec![
+                    ("Type", CimValue::Uint32(1)),
+                    ("EventType", CimValue::Uint32(level)),
+                    ("Body", string(text)),
+                ]
+            }
+            NotificationAction::Mail {
+                to,
+                copy,
+                blind_copy,
+                subject,
+                body,
+            } => vec![
+                ("Type", CimValue::Uint32(2)),
+                ("MailTo", string(to)),
+                ("MailCC", string(copy)),
+                ("MailBCC", string(blind_copy)),
+                ("Subject", string(subject)),
+                ("Body", string(body)),
+            ],
+            NotificationAction::Command {
+                program,
+                arguments,
+                directory,
+                account,
+                time_limit,
+                logs_errors,
+            } => {
+                let account = match account {
+                    CommandAccount::NetworkService => 1,
+                    CommandAccount::LocalService => 2,
+                    CommandAccount::LocalSystem => 3,
+                };
+                let mut properties = vec![
+                    ("Type", CimValue::Uint32(3)),
+                    ("Command", string(program)),
+                    ("CommandParameters", string(arguments)),
+                    ("WorkingDirectory", string(directory)),
+                    ("SecurityLevel", CimValue::Uint32(account)),
+                    ("ShouldLogError", CimValue::Boolean(*logs_errors)),
+                ];
+                properties.extend(time_limit.map(|minutes| ("KillTimeOut", CimValue::Uint32(minutes))));
+                properties
+            }
+            NotificationAction::Report { kinds, to } => vec![
+                ("Type", CimValue::Uint32(4)),
+                ("ReportTypes", codes(kinds.iter().map(|kind| kind.code()))),
+                ("MailTo", string(to)),
+            ],
+            NotificationAction::Other(other) => vec![("Type", CimValue::Uint32(*other))],
+        };
+        properties.extend(
+            self.interval
+                .map(|minutes| ("RunLimitInterval", CimValue::Uint32(minutes))),
+        );
+        properties
     }
 
     fn read(row: &Row) -> Self {
@@ -370,6 +436,21 @@ impl ReportKind {
             _ => return None,
         })
     }
+
+    const fn code(self) -> u32 {
+        match self {
+            Self::LargeFiles => 1,
+            Self::FilesByGroup => 2,
+            Self::LeastRecentlyUsed => 3,
+            Self::MostRecentlyUsed => 4,
+            Self::QuotaUsage => 5,
+            Self::FilesByOwner => 6,
+            Self::DuplicateFiles => 8,
+            Self::ScreenedFiles => 9,
+            Self::FilesByProperty => 10,
+            Self::FoldersByProperty => 13,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,6 +475,16 @@ impl ReportFormat {
             _ => return None,
         })
     }
+
+    const fn code(self) -> u32 {
+        match self {
+            Self::DynamicHtml => 1,
+            Self::Html => 2,
+            Self::Text => 3,
+            Self::Csv => 4,
+            Self::Xml => 5,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -414,7 +505,7 @@ pub struct ReportSchedule {
     pub days_of_week: Vec<u32>,
     /// The days of the month, -1 for the last. A schedule has these days or those of the week.
     pub days_of_month: Vec<i32>,
-    /// How many hours it may take. None for no limit.
+    /// How many hours it may take, if there is a limit.
     pub time_limit: Option<u32>,
 }
 
@@ -473,6 +564,147 @@ impl StorageReport {
     }
 }
 
+/// What to set in a quota, new or not. The rest stays, or comes from the template.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuotaSettings {
+    /// The name of a template to make the quota of. For one that is there, [`FileResources::reset_quota`] does it.
+    pub template: Option<String>,
+    pub description: Option<String>,
+    /// In octets.
+    pub limit: Option<u64>,
+    pub is_soft: Option<bool>,
+    pub is_disabled: Option<bool>,
+    pub thresholds: Option<Vec<QuotaThreshold>>,
+}
+
+/// What to set in a template of quotas, new or not. The rest stays.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuotaTemplateSettings {
+    pub description: Option<String>,
+    /// In octets.
+    pub limit: Option<u64>,
+    pub is_soft: Option<bool>,
+    pub thresholds: Option<Vec<QuotaThreshold>>,
+}
+
+/// What a change of a template does to what was made of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Derived {
+    /// It stays as it is.
+    #[default]
+    Keep,
+    /// What still matches the template changes with it.
+    UpdateMatching,
+    /// All changes with it: what was set there otherwise is lost.
+    UpdateAll,
+}
+
+impl Derived {
+    fn properties(self) -> Properties {
+        let property = match self {
+            Self::Keep => return Vec::new(),
+            Self::UpdateMatching => "UpdateDerivedMatching",
+            Self::UpdateAll => "UpdateDerived",
+        };
+        vec![(property, CimValue::Boolean(true))]
+    }
+}
+
+/// What to set in a file group, new or not. The rest stays.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileGroupSettings {
+    pub description: Option<String>,
+    /// Such as `*.jpg`.
+    pub included: Option<Vec<String>>,
+    pub excluded: Option<Vec<String>>,
+}
+
+impl FileGroupSettings {
+    fn properties(&self) -> Properties {
+        given([
+            ("Description", self.description.as_deref().map(string)),
+            ("IncludePattern", self.included.as_deref().map(strings)),
+            ("ExcludePattern", self.excluded.as_deref().map(strings)),
+        ])
+    }
+}
+
+/// What to set in a file screen, new or not. The rest stays, or comes from the template.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileScreenSettings {
+    /// The name of a template to make the screen of. For one that is there, [`FileResources::reset_file_screen`] does it.
+    pub template: Option<String>,
+    pub description: Option<String>,
+    /// The names of the file groups that it refuses.
+    pub groups: Option<Vec<String>>,
+    /// Whether it refuses files, instead of only telling about them.
+    pub is_active: Option<bool>,
+    pub notifications: Option<Vec<Notification>>,
+}
+
+/// What to set in a template of file screens, new or not. The rest stays.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileScreenTemplateSettings {
+    pub description: Option<String>,
+    /// The names of the file groups that it refuses.
+    pub groups: Option<Vec<String>>,
+    /// Whether it refuses files, instead of only telling about them.
+    pub is_active: Option<bool>,
+    pub notifications: Option<Vec<Notification>>,
+}
+
+/// What to set in an exception of file screens, new or not. The rest stays.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileScreenExceptionSettings {
+    pub description: Option<String>,
+    /// The names of the file groups that it takes.
+    pub groups: Option<Vec<String>>,
+}
+
+impl FileScreenExceptionSettings {
+    fn properties(&self) -> Properties {
+        given([
+            ("Description", self.description.as_deref().map(string)),
+            ("IncludeGroup", self.groups.as_deref().map(strings)),
+        ])
+    }
+}
+
+/// What to set in storage reports, new or not. The rest stays.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StorageReportSettings {
+    pub folders: Option<Vec<String>>,
+    pub kinds: Option<Vec<ReportKind>>,
+    pub formats: Option<Vec<ReportFormat>>,
+    /// Whether a person asks for it, instead of a schedule.
+    pub is_interactive: Option<bool>,
+    /// Whom it is sent to, separated by semicolons.
+    pub mail_to: Option<String>,
+    pub schedule: Option<ReportSchedule>,
+    /// Properties of `MSFT_FSRMStorageReport` for one kind of report, such as `LargeFileMinimum`.
+    pub others: Vec<(String, CimValue)>,
+}
+
+type Properties = Vec<(&'static str, CimValue)>;
+
+/// The properties that have a value.
+fn given<const N: usize>(properties: [(&'static str, Option<CimValue>); N]) -> Properties {
+    let properties = properties.into_iter();
+    properties.filter_map(|(name, value)| Some((name, value?))).collect()
+}
+
+fn string(text: &str) -> CimValue {
+    CimValue::String(text.to_owned())
+}
+
+fn strings(texts: &[String]) -> CimValue {
+    CimValue::Array(texts.iter().map(|text| string(text)).collect())
+}
+
+fn codes(codes: impl Iterator<Item = u32>) -> CimValue {
+    CimValue::Array(codes.map(CimValue::Uint32).collect())
+}
+
 /// The quotas, file screens and storage reports of a file server, over any [`RowClient`].
 #[derive(Debug)]
 pub struct FileResources<C> {
@@ -517,6 +749,355 @@ impl<C: RowClient> FileResources<C> {
         self.all(REPORT, StorageReport::read).await
     }
 
+    /// Limits a folder that has no quota yet.
+    pub async fn create_quota(&mut self, path: &str, settings: &QuotaSettings) -> Result<Quota, C::Error> {
+        let properties = self.quota_properties(settings).await?;
+        self.create(QUOTA, ("Path", path), properties).await.map(Quota::read)
+    }
+
+    pub async fn change_quota(&mut self, quota: &Quota, settings: &QuotaSettings) -> Result<(), C::Error> {
+        let properties = self.quota_properties(settings).await?;
+        self.change(&quota.row, &properties).await
+    }
+
+    /// Gives a quota all the settings of a template.
+    pub async fn reset_quota(&mut self, quota: &Quota, template: &str) -> Result<(), C::Error> {
+        self.call(&quota.row, "Reset", &[("Template", string(template))]).await
+    }
+
+    /// Counts again how much is in the folder of a quota.
+    pub async fn recount_quota(&mut self, quota: &Quota) -> Result<(), C::Error> {
+        self.call(&quota.row, "Update", &[]).await
+    }
+
+    /// Deletes a quota: the folder has no limit any more.
+    pub async fn delete_quota(&mut self, quota: &Quota) -> Result<(), C::Error> {
+        self.delete(&quota.row).await
+    }
+
+    pub async fn create_quota_template(
+        &mut self,
+        name: &str,
+        settings: &QuotaTemplateSettings,
+    ) -> Result<QuotaTemplate, C::Error> {
+        let properties = self.quota_template_properties(settings).await?;
+        let created = self.create(QUOTA_TEMPLATE, ("Name", name), properties).await;
+        created.map(QuotaTemplate::read)
+    }
+
+    pub async fn change_quota_template(
+        &mut self,
+        template: &QuotaTemplate,
+        settings: &QuotaTemplateSettings,
+        derived: Derived,
+    ) -> Result<(), C::Error> {
+        let mut properties = self.quota_template_properties(settings).await?;
+        properties.extend(derived.properties());
+        self.change(&template.row, &properties).await
+    }
+
+    /// Deletes a template. The quotas that were made of it stay.
+    pub async fn delete_quota_template(&mut self, template: &QuotaTemplate) -> Result<(), C::Error> {
+        self.delete(&template.row).await
+    }
+
+    /// Gives each folder in the folder at `path` a quota of a template, now and when it is made.
+    pub async fn create_auto_quota(&mut self, path: &str, template: &str) -> Result<AutoQuota, C::Error> {
+        let properties = vec![("Template", string(template))];
+        let created = self.create(AUTO_QUOTA, ("Path", path), properties).await;
+        created.map(AutoQuota::read)
+    }
+
+    /// Takes another template, or the same as it is now.
+    pub async fn change_auto_quota(
+        &mut self,
+        quota: &AutoQuota,
+        template: &str,
+        derived: Derived,
+    ) -> Result<(), C::Error> {
+        let mut properties = vec![("Template", string(template))];
+        properties.extend(derived.properties());
+        self.change(&quota.row, &properties).await
+    }
+
+    /// Stops giving quotas to the folders that are made. Those that were given stay.
+    pub async fn delete_auto_quota(&mut self, quota: &AutoQuota) -> Result<(), C::Error> {
+        self.delete(&quota.row).await
+    }
+
+    pub async fn create_file_group(&mut self, name: &str, settings: &FileGroupSettings) -> Result<FileGroup, C::Error> {
+        let created = self.create(FILE_GROUP, ("Name", name), settings.properties()).await;
+        created.map(FileGroup::read)
+    }
+
+    pub async fn change_file_group(&mut self, group: &FileGroup, settings: &FileGroupSettings) -> Result<(), C::Error> {
+        self.change(&group.row, &settings.properties()).await
+    }
+
+    pub async fn delete_file_group(&mut self, group: &FileGroup) -> Result<(), C::Error> {
+        self.delete(&group.row).await
+    }
+
+    /// Screens the files of a folder that has no screen yet. Those that are there stay.
+    pub async fn create_file_screen(
+        &mut self,
+        path: &str,
+        settings: &FileScreenSettings,
+    ) -> Result<FileScreen, C::Error> {
+        let properties = self.file_screen_properties(settings).await?;
+        let created = self.create(FILE_SCREEN, ("Path", path), properties).await;
+        created.map(FileScreen::read)
+    }
+
+    pub async fn change_file_screen(
+        &mut self,
+        screen: &FileScreen,
+        settings: &FileScreenSettings,
+    ) -> Result<(), C::Error> {
+        let properties = self.file_screen_properties(settings).await?;
+        self.change(&screen.row, &properties).await
+    }
+
+    /// Gives a file screen all the settings of a template.
+    pub async fn reset_file_screen(&mut self, screen: &FileScreen, template: &str) -> Result<(), C::Error> {
+        self.call(&screen.row, "Reset", &[("Template", string(template))]).await
+    }
+
+    /// Deletes a file screen: the folder takes all files.
+    pub async fn delete_file_screen(&mut self, screen: &FileScreen) -> Result<(), C::Error> {
+        self.delete(&screen.row).await
+    }
+
+    pub async fn create_file_screen_template(
+        &mut self,
+        name: &str,
+        settings: &FileScreenTemplateSettings,
+    ) -> Result<FileScreenTemplate, C::Error> {
+        let properties = self.file_screen_template_properties(settings).await?;
+        let created = self.create(FILE_SCREEN_TEMPLATE, ("Name", name), properties).await;
+        created.map(FileScreenTemplate::read)
+    }
+
+    pub async fn change_file_screen_template(
+        &mut self,
+        template: &FileScreenTemplate,
+        settings: &FileScreenTemplateSettings,
+        derived: Derived,
+    ) -> Result<(), C::Error> {
+        let mut properties = self.file_screen_template_properties(settings).await?;
+        properties.extend(derived.properties());
+        self.change(&template.row, &properties).await
+    }
+
+    /// Deletes a template. The file screens that were made of it stay.
+    pub async fn delete_file_screen_template(&mut self, template: &FileScreenTemplate) -> Result<(), C::Error> {
+        self.delete(&template.row).await
+    }
+
+    /// Lets a folder take files that the screen of a folder above refuses.
+    pub async fn create_file_screen_exception(
+        &mut self,
+        path: &str,
+        settings: &FileScreenExceptionSettings,
+    ) -> Result<FileScreenException, C::Error> {
+        let created = self
+            .create(FILE_SCREEN_EXCEPTION, ("Path", path), settings.properties())
+            .await;
+        created.map(FileScreenException::read)
+    }
+
+    pub async fn change_file_screen_exception(
+        &mut self,
+        exception: &FileScreenException,
+        settings: &FileScreenExceptionSettings,
+    ) -> Result<(), C::Error> {
+        self.change(&exception.row, &settings.properties()).await
+    }
+
+    pub async fn delete_file_screen_exception(&mut self, exception: &FileScreenException) -> Result<(), C::Error> {
+        self.delete(&exception.row).await
+    }
+
+    pub async fn create_report(
+        &mut self,
+        name: &str,
+        settings: &StorageReportSettings,
+    ) -> Result<StorageReport, C::Error> {
+        let mut properties = self.report_properties(settings).await?;
+        properties.push(("Name", string(name)));
+        let path = self.client.create(REPORT, &properties).await?;
+        Ok(StorageReport::read(self.client.row(&path).await?))
+    }
+
+    pub async fn change_report(
+        &mut self,
+        report: &StorageReport,
+        settings: &StorageReportSettings,
+    ) -> Result<(), C::Error> {
+        let properties = self.report_properties(settings).await?;
+        self.change(&report.row, &properties).await
+    }
+
+    /// Makes the reports now. [`StorageReport::state`] says when it is done, in a new list.
+    pub async fn run_report(&mut self, report: &StorageReport) -> Result<(), C::Error> {
+        self.call(&report.row, "Start", &[("Queue", CimValue::Boolean(false))])
+            .await
+    }
+
+    /// Stops what [`FileResources::run_report`] or the schedule started.
+    pub async fn stop_report(&mut self, report: &StorageReport) -> Result<(), C::Error> {
+        self.call(&report.row, "Stop", &[]).await
+    }
+
+    /// Deletes a report and its schedule. The files that it made stay.
+    pub async fn delete_report(&mut self, report: &StorageReport) -> Result<(), C::Error> {
+        self.delete(&report.row).await
+    }
+
+    async fn quota_properties(&mut self, settings: &QuotaSettings) -> Result<Properties, C::Error> {
+        let thresholds = self.thresholds(settings.thresholds.as_deref()).await?;
+        Ok(given([
+            ("Template", settings.template.as_deref().map(string)),
+            ("Description", settings.description.as_deref().map(string)),
+            ("Size", settings.limit.map(CimValue::Uint64)),
+            ("SoftLimit", settings.is_soft.map(CimValue::Boolean)),
+            ("Disabled", settings.is_disabled.map(CimValue::Boolean)),
+            ("Threshold", thresholds),
+        ]))
+    }
+
+    async fn quota_template_properties(&mut self, settings: &QuotaTemplateSettings) -> Result<Properties, C::Error> {
+        let thresholds = self.thresholds(settings.thresholds.as_deref()).await?;
+        Ok(given([
+            ("Description", settings.description.as_deref().map(string)),
+            ("Size", settings.limit.map(CimValue::Uint64)),
+            ("SoftLimit", settings.is_soft.map(CimValue::Boolean)),
+            ("Threshold", thresholds),
+        ]))
+    }
+
+    async fn file_screen_properties(&mut self, settings: &FileScreenSettings) -> Result<Properties, C::Error> {
+        let notifications = self.actions(settings.notifications.as_deref()).await?;
+        Ok(given([
+            ("Template", settings.template.as_deref().map(string)),
+            ("Description", settings.description.as_deref().map(string)),
+            ("IncludeGroup", settings.groups.as_deref().map(strings)),
+            ("Active", settings.is_active.map(CimValue::Boolean)),
+            ("Notification", notifications),
+        ]))
+    }
+
+    async fn file_screen_template_properties(
+        &mut self,
+        settings: &FileScreenTemplateSettings,
+    ) -> Result<Properties, C::Error> {
+        let notifications = self.actions(settings.notifications.as_deref()).await?;
+        Ok(given([
+            ("Description", settings.description.as_deref().map(string)),
+            ("IncludeGroup", settings.groups.as_deref().map(strings)),
+            ("Active", settings.is_active.map(CimValue::Boolean)),
+            ("Notification", notifications),
+        ]))
+    }
+
+    async fn report_properties<'a>(
+        &mut self,
+        settings: &'a StorageReportSettings,
+    ) -> Result<Vec<(&'a str, CimValue)>, C::Error> {
+        let schedule = match &settings.schedule {
+            Some(schedule) => {
+                let days = schedule.days_of_month.iter().map(|day| CimValue::Sint32(*day));
+                let time = schedule.time.and_then(|time| CimDateTime::Timestamp(time).to_dmtf());
+                let is_set = |days: &[u32]| !days.is_empty();
+                let properties = given([
+                    ("Time", time.map(CimValue::DateTime)),
+                    ("RunDuration", schedule.time_limit.map(CimValue::Uint32)),
+                    (
+                        "Weekly",
+                        is_set(&schedule.days_of_week).then(|| codes(schedule.days_of_week.iter().copied())),
+                    ),
+                    (
+                        "Monthly",
+                        (!schedule.days_of_month.is_empty()).then(|| CimValue::Array(days.collect())),
+                    ),
+                ]);
+                Some(self.client.new_object("MSFT_FSRMScheduledTask", &properties).await?)
+            }
+            None => None,
+        };
+        let kinds = settings.kinds.as_ref();
+        let formats = settings.formats.as_ref();
+        let mut properties: Vec<(&str, CimValue)> = given([
+            ("Namespace", settings.folders.as_deref().map(strings)),
+            ("ReportType", kinds.map(|kinds| codes(kinds.iter().map(|k| k.code())))),
+            (
+                "ReportFormat",
+                formats.map(|formats| codes(formats.iter().map(|f| f.code()))),
+            ),
+            ("Interactive", settings.is_interactive.map(CimValue::Boolean)),
+            ("MailTo", settings.mail_to.as_deref().map(string)),
+            ("Schedule", schedule),
+        ]);
+        let others = settings.others.iter();
+        properties.extend(others.map(|(name, value)| (name.as_str(), value.clone())));
+        Ok(properties)
+    }
+
+    async fn thresholds(&mut self, thresholds: Option<&[QuotaThreshold]>) -> Result<Option<CimValue>, C::Error> {
+        let Some(thresholds) = thresholds else {
+            return Ok(None);
+        };
+        let mut objects = Vec::new();
+        for threshold in thresholds {
+            let mut properties = vec![("Percentage", CimValue::Uint32(threshold.percentage))];
+            if !threshold.notifications.is_empty() {
+                let actions = self.actions(Some(&threshold.notifications)).await?;
+                properties.extend(actions.map(|actions| ("Action", actions)));
+            }
+            objects.push(self.client.new_object("MSFT_FSRMQuotaThreshold", &properties).await?);
+        }
+        Ok(Some(CimValue::Array(objects)))
+    }
+
+    async fn actions(&mut self, notifications: Option<&[Notification]>) -> Result<Option<CimValue>, C::Error> {
+        let Some(notifications) = notifications else {
+            return Ok(None);
+        };
+        let mut objects = Vec::new();
+        for notification in notifications {
+            let properties = notification.properties();
+            objects.push(self.client.new_object("MSFT_FSRMAction", &properties).await?);
+        }
+        Ok(Some(CimValue::Array(objects)))
+    }
+
+    async fn create(
+        &mut self,
+        class: &str,
+        (key, name): (&'static str, &str),
+        mut properties: Properties,
+    ) -> Result<Row, C::Error> {
+        properties.push((key, string(name)));
+        let path = self.client.create(class, &properties).await?;
+        self.client.row(&path).await
+    }
+
+    async fn change(&mut self, row: &Row, properties: &[(&str, CimValue)]) -> Result<(), C::Error> {
+        if properties.is_empty() {
+            return Ok(());
+        }
+        self.client.update(path_of(row)?, properties).await
+    }
+
+    async fn call(&mut self, row: &Row, method: &str, arguments: &[(&str, CimValue)]) -> Result<(), C::Error> {
+        let output = self.client.call(path_of(row)?, method, arguments).await?;
+        Ok(output.check(method)?)
+    }
+
+    async fn delete(&mut self, row: &Row) -> Result<(), C::Error> {
+        self.client.delete(path_of(row)?).await
+    }
+
     async fn all<T>(&mut self, class: &str, read: fn(Row) -> T) -> Result<Vec<T>, C::Error> {
         let rows = self.client.rows(&format!("SELECT * FROM {class}")).await?;
         Ok(rows.into_iter().map(read).collect())
@@ -531,6 +1112,11 @@ const FILE_SCREEN: &str = "MSFT_FSRMFileScreen";
 const FILE_SCREEN_TEMPLATE: &str = "MSFT_FSRMFileScreenTemplate";
 const FILE_SCREEN_EXCEPTION: &str = "MSFT_FSRMFileScreenException";
 const REPORT: &str = "MSFT_FSRMStorageReport";
+
+fn path_of(row: &Row) -> Result<&str, RowError> {
+    row.path()
+        .ok_or_else(|| crate::access::protocol("the object has no path"))
+}
 
 fn notifications(row: &Row, name: &str) -> Vec<Notification> {
     row.objects(name).iter().map(Notification::read).collect()

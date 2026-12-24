@@ -1,3 +1,6 @@
+using System.Globalization;
+using Devolutions.IronWmi.Wmio;
+
 namespace Devolutions.IronWmi;
 
 /// <summary>What a notification of the file server resource manager does.</summary>
@@ -74,7 +77,7 @@ public sealed record FileNotification
 
     public FileCommandAccount Account { get; init; } = FileCommandAccount.NetworkService;
 
-    /// <summary>How long the program may run, in minutes. Null for no limit.</summary>
+    /// <summary>How long the program may run, in minutes, if there is a limit.</summary>
     public TimeSpan? TimeLimit { get; init; }
 
     /// <summary>Whether the errors of the program are written to the log.</summary>
@@ -84,6 +87,42 @@ public sealed record FileNotification
 
     internal static IReadOnlyList<FileNotification> ReadAll(WmiRow row, string name) =>
         [.. row.GetArray<WmiRow>(name).Select(From)];
+
+    /// <summary>What its kind has.</summary>
+    internal IReadOnlyList<(string Name, object? Value)> Properties()
+    {
+        List<(string Name, object? Value)> properties = Kind switch
+        {
+            FileNotificationKind.Event => [("EventType", (uint)EventLevel), ("Body", Body)],
+            FileNotificationKind.Mail =>
+            [
+                ("MailTo", MailTo), ("MailCC", MailCopy), ("MailBCC", MailBlindCopy), ("Subject", Subject), ("Body", Body),
+            ],
+            FileNotificationKind.Command =>
+            [
+                ("Command", Command),
+                ("CommandParameters", Arguments),
+                ("WorkingDirectory", WorkingDirectory),
+                ("SecurityLevel", (uint)Account),
+                ("ShouldLogError", LogsErrors),
+            ],
+            FileNotificationKind.Report =>
+                [("ReportTypes", Reports.Select(r => (uint)r).ToArray()), ("MailTo", MailTo)],
+            _ => throw new ArgumentException("the kind of a notification cannot be set"),
+        };
+        properties.Add(("Type", (uint)Kind));
+        if (Kind == FileNotificationKind.Command && TimeLimit is { } limit)
+        {
+            properties.Add(("KillTimeOut", (int)limit.TotalMinutes));
+        }
+
+        if (Interval is { } interval)
+        {
+            properties.Add(("RunLimitInterval", (int)interval.TotalMinutes));
+        }
+
+        return properties;
+    }
 
     private static FileNotification From(WmiRow row) => new()
     {
@@ -96,7 +135,7 @@ public sealed record FileNotification
         Body = row.GetString("Body") ?? "",
         EventLevel = row.GetValue<int>("EventType") is { } level and >= 1 and <= 3
             ? (FileEventLevel)level
-            : FileEventLevel.Information,
+            : FileEventLevel.Warning,
         Command = row.GetString("Command") ?? "",
         Arguments = row.GetString("CommandParameters") ?? "",
         WorkingDirectory = row.GetString("WorkingDirectory") ?? "",
@@ -337,7 +376,7 @@ public sealed record StorageReportSchedule
     /// <summary>1 to 31, -1 for the last. A schedule has these days or those of the week.</summary>
     public IReadOnlyList<int> DaysOfMonth { get; init; } = [];
 
-    /// <summary>How long it may take, in hours. Null for no limit.</summary>
+    /// <summary>How long it may take, in hours, if there is a limit.</summary>
     public TimeSpan? TimeLimit { get; init; }
 
     internal static StorageReportSchedule From(WmiRow row) => new()
@@ -391,6 +430,128 @@ public sealed record StorageReport(
         row);
 }
 
+/// <summary>What to set in a quota, new or not. What is null stays, or comes from the template.</summary>
+public sealed record QuotaSettings
+{
+    /// <summary>
+    /// The name of a template to make the quota of. <see cref="FileResourceManager.ResetQuotaAsync"/> does it for one that is there.
+    /// </summary>
+    public string? Template { get; init; }
+
+    public string? Description { get; init; }
+
+    /// <summary>In octets.</summary>
+    public ulong? Limit { get; init; }
+
+    public bool? IsSoft { get; init; }
+
+    public bool? IsDisabled { get; init; }
+
+    public IReadOnlyList<QuotaThreshold>? Thresholds { get; init; }
+}
+
+/// <summary>What to set in a template of quotas, new or not. What is null stays.</summary>
+public sealed record QuotaTemplateSettings
+{
+    public string? Description { get; init; }
+
+    /// <summary>In octets.</summary>
+    public ulong? Limit { get; init; }
+
+    public bool? IsSoft { get; init; }
+
+    public IReadOnlyList<QuotaThreshold>? Thresholds { get; init; }
+}
+
+/// <summary>What a change of a template does to what was made of it.</summary>
+public enum TemplateUpdate
+{
+    /// <summary>It stays as it is.</summary>
+    Keep,
+
+    /// <summary>What still matches the template changes with it.</summary>
+    UpdateMatching,
+
+    /// <summary>All changes with it: what was set there otherwise is lost.</summary>
+    UpdateAll,
+}
+
+/// <summary>What to set in a file group, new or not. What is null stays.</summary>
+public sealed record FileGroupSettings
+{
+    public string? Description { get; init; }
+
+    /// <summary>Such as <c>*.jpg</c>.</summary>
+    public IReadOnlyList<string>? Included { get; init; }
+
+    public IReadOnlyList<string>? Excluded { get; init; }
+}
+
+/// <summary>What to set in a file screen, new or not. What is null stays, or comes from the template.</summary>
+public sealed record FileScreenSettings
+{
+    /// <summary>
+    /// The name of a template to make the screen of. <see cref="FileResourceManager.ResetFileScreenAsync"/> does it for one that is there.
+    /// </summary>
+    public string? Template { get; init; }
+
+    public string? Description { get; init; }
+
+    /// <summary>The names of the file groups that it refuses.</summary>
+    public IReadOnlyList<string>? Groups { get; init; }
+
+    /// <summary>Whether it refuses files, instead of only telling about them.</summary>
+    public bool? IsActive { get; init; }
+
+    public IReadOnlyList<FileNotification>? Notifications { get; init; }
+}
+
+/// <summary>What to set in a template of file screens, new or not. What is null stays.</summary>
+public sealed record FileScreenTemplateSettings
+{
+    public string? Description { get; init; }
+
+    /// <summary>The names of the file groups that it refuses.</summary>
+    public IReadOnlyList<string>? Groups { get; init; }
+
+    /// <summary>Whether it refuses files, instead of only telling about them.</summary>
+    public bool? IsActive { get; init; }
+
+    public IReadOnlyList<FileNotification>? Notifications { get; init; }
+}
+
+/// <summary>What to set in an exception of file screens, new or not. What is null stays.</summary>
+public sealed record FileScreenExceptionSettings
+{
+    public string? Description { get; init; }
+
+    /// <summary>The names of the file groups that it takes.</summary>
+    public IReadOnlyList<string>? Groups { get; init; }
+}
+
+/// <summary>What to set in storage reports, new or not. What is null stays.</summary>
+public sealed record StorageReportSettings
+{
+    public IReadOnlyList<string>? Folders { get; init; }
+
+    public IReadOnlyList<StorageReportKind>? Kinds { get; init; }
+
+    public IReadOnlyList<StorageReportFormat>? Formats { get; init; }
+
+    /// <summary>Whether a person asks for it, instead of a schedule.</summary>
+    public bool? IsInteractive { get; init; }
+
+    /// <summary>Whom it is sent to, separated by semicolons.</summary>
+    public string? MailTo { get; init; }
+
+    public StorageReportSchedule? Schedule { get; init; }
+
+    /// <summary>
+    /// Properties of <c>MSFT_FSRMStorageReport</c> for one kind of report, such as <c>LargeFileMinimum</c>.
+    /// </summary>
+    public IReadOnlyList<(string Name, object? Value)> Others { get; init; } = [];
+}
+
 /// <summary>The quotas, file screens and storage reports of a file server, over DCOM or WinRM.</summary>
 /// <remarks>The server has the role of the file server resource manager. Only its administrators may read them.</remarks>
 /// <param name="client">A client on the namespace <see cref="Namespace"/>.</param>
@@ -439,6 +600,240 @@ public sealed class FileResourceManager(IWmiRowClient client)
     public Task<IReadOnlyList<StorageReport>> GetReportsAsync(CancellationToken cancellationToken = default) =>
         AllAsync(ReportClass, StorageReport.From, cancellationToken);
 
+    /// <summary>Limits a folder that has no quota yet.</summary>
+    public async Task<FolderQuota> CreateQuotaAsync(
+        string path, QuotaSettings settings, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        var properties = await PropertiesAsync(settings, cancellationToken).ConfigureAwait(false);
+        return FolderQuota.From(await CreateAsync(QuotaClass, ("Path", path), properties, cancellationToken).ConfigureAwait(false));
+    }
+
+    public async Task ChangeQuotaAsync(
+        FolderQuota quota, QuotaSettings settings, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(quota);
+        ArgumentNullException.ThrowIfNull(settings);
+        var properties = await PropertiesAsync(settings, cancellationToken).ConfigureAwait(false);
+        await ChangeAsync(quota.Row, properties, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Deletes a quota: the folder has no limit any more.</summary>
+    public Task DeleteQuotaAsync(FolderQuota quota, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(quota);
+        return client.DeleteRowAsync(PathOf(quota.Row), cancellationToken);
+    }
+
+    /// <summary>Gives a quota all the settings of a template.</summary>
+    public Task ResetQuotaAsync(FolderQuota quota, string template, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(quota);
+        return CallAsync(quota.Row, "Reset", [("Template", template)], cancellationToken);
+    }
+
+    /// <summary>Counts again how much is in the folder of a quota.</summary>
+    public Task RecountQuotaAsync(FolderQuota quota, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(quota);
+        return CallAsync(quota.Row, "Update", [], cancellationToken);
+    }
+
+    /// <summary>Creates a template of quotas.</summary>
+    public async Task<QuotaTemplate> CreateQuotaTemplateAsync(
+        string name, QuotaTemplateSettings settings, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        var properties = await PropertiesAsync(settings, cancellationToken).ConfigureAwait(false);
+        return QuotaTemplate.From(await CreateAsync(QuotaTemplateClass, ("Name", name), properties, cancellationToken).ConfigureAwait(false));
+    }
+
+    public async Task ChangeQuotaTemplateAsync(
+        QuotaTemplate template, QuotaTemplateSettings settings, TemplateUpdate update = TemplateUpdate.Keep, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(template);
+        ArgumentNullException.ThrowIfNull(settings);
+        var properties = await PropertiesAsync(settings, cancellationToken).ConfigureAwait(false);
+        await ChangeAsync(template.Row, [.. properties, .. Update(update)], cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Deletes a template. The quotas that were made of it stay.</summary>
+    public Task DeleteQuotaTemplateAsync(QuotaTemplate template, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(template);
+        return client.DeleteRowAsync(PathOf(template.Row), cancellationToken);
+    }
+
+    /// <summary>Gives each folder in a folder a quota of a template, now and when it is made.</summary>
+    public async Task<AutoQuota> CreateAutoQuotaAsync(
+        string path, string template, CancellationToken cancellationToken = default) =>
+        AutoQuota.From(await CreateAsync(AutoQuotaClass, ("Path", path), [("Template", template)], cancellationToken)
+            .ConfigureAwait(false));
+
+    /// <summary>Takes another template, or the same as it is now.</summary>
+    public Task ChangeAutoQuotaAsync(
+        AutoQuota quota,
+        string template,
+        TemplateUpdate update = TemplateUpdate.Keep,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(quota);
+        return ChangeAsync(quota.Row, [("Template", template), .. Update(update)], cancellationToken);
+    }
+
+    /// <summary>Stops giving quotas to the folders that are made. Those that were given stay.</summary>
+    public Task DeleteAutoQuotaAsync(AutoQuota quota, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(quota);
+        return client.DeleteRowAsync(PathOf(quota.Row), cancellationToken);
+    }
+
+    /// <summary>Creates a file group.</summary>
+    public async Task<FileGroup> CreateFileGroupAsync(
+        string name, FileGroupSettings settings, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        var properties = await PropertiesAsync(settings, cancellationToken).ConfigureAwait(false);
+        return FileGroup.From(await CreateAsync(FileGroupClass, ("Name", name), properties, cancellationToken).ConfigureAwait(false));
+    }
+
+    public async Task ChangeFileGroupAsync(
+        FileGroup group, FileGroupSettings settings, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(group);
+        ArgumentNullException.ThrowIfNull(settings);
+        var properties = await PropertiesAsync(settings, cancellationToken).ConfigureAwait(false);
+        await ChangeAsync(group.Row, properties, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Deletes a file group.</summary>
+    public Task DeleteFileGroupAsync(FileGroup group, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(group);
+        return client.DeleteRowAsync(PathOf(group.Row), cancellationToken);
+    }
+
+    /// <summary>Screens the files of a folder that has no screen yet. Those that are there stay.</summary>
+    public async Task<FileScreen> CreateFileScreenAsync(
+        string path, FileScreenSettings settings, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        var properties = await PropertiesAsync(settings, cancellationToken).ConfigureAwait(false);
+        return FileScreen.From(await CreateAsync(FileScreenClass, ("Path", path), properties, cancellationToken).ConfigureAwait(false));
+    }
+
+    public async Task ChangeFileScreenAsync(
+        FileScreen screen, FileScreenSettings settings, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(screen);
+        ArgumentNullException.ThrowIfNull(settings);
+        var properties = await PropertiesAsync(settings, cancellationToken).ConfigureAwait(false);
+        await ChangeAsync(screen.Row, properties, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Deletes a file screen: the folder takes all files.</summary>
+    public Task DeleteFileScreenAsync(FileScreen screen, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(screen);
+        return client.DeleteRowAsync(PathOf(screen.Row), cancellationToken);
+    }
+
+    /// <summary>Gives a file screen all the settings of a template.</summary>
+    public Task ResetFileScreenAsync(FileScreen screen, string template, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(screen);
+        return CallAsync(screen.Row, "Reset", [("Template", template)], cancellationToken);
+    }
+
+    /// <summary>Creates a template of file screens.</summary>
+    public async Task<FileScreenTemplate> CreateFileScreenTemplateAsync(
+        string name, FileScreenTemplateSettings settings, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        var properties = await PropertiesAsync(settings, cancellationToken).ConfigureAwait(false);
+        return FileScreenTemplate.From(await CreateAsync(FileScreenTemplateClass, ("Name", name), properties, cancellationToken).ConfigureAwait(false));
+    }
+
+    public async Task ChangeFileScreenTemplateAsync(
+        FileScreenTemplate template, FileScreenTemplateSettings settings, TemplateUpdate update = TemplateUpdate.Keep, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(template);
+        ArgumentNullException.ThrowIfNull(settings);
+        var properties = await PropertiesAsync(settings, cancellationToken).ConfigureAwait(false);
+        await ChangeAsync(template.Row, [.. properties, .. Update(update)], cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Deletes a template. The file screens that were made of it stay.</summary>
+    public Task DeleteFileScreenTemplateAsync(FileScreenTemplate template, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(template);
+        return client.DeleteRowAsync(PathOf(template.Row), cancellationToken);
+    }
+
+    /// <summary>Lets a folder take files that the screen of a folder above refuses.</summary>
+    public async Task<FileScreenException> CreateFileScreenExceptionAsync(
+        string path, FileScreenExceptionSettings settings, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        var properties = await PropertiesAsync(settings, cancellationToken).ConfigureAwait(false);
+        return FileScreenException.From(await CreateAsync(FileScreenExceptionClass, ("Path", path), properties, cancellationToken).ConfigureAwait(false));
+    }
+
+    public async Task ChangeFileScreenExceptionAsync(
+        FileScreenException exception, FileScreenExceptionSettings settings, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        ArgumentNullException.ThrowIfNull(settings);
+        var properties = await PropertiesAsync(settings, cancellationToken).ConfigureAwait(false);
+        await ChangeAsync(exception.Row, properties, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Deletes an exception.</summary>
+    public Task DeleteFileScreenExceptionAsync(FileScreenException exception, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        return client.DeleteRowAsync(PathOf(exception.Row), cancellationToken);
+    }
+
+    /// <summary>Creates storage reports, which are made together.</summary>
+    public async Task<StorageReport> CreateReportAsync(
+        string name, StorageReportSettings settings, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        var properties = await PropertiesAsync(settings, cancellationToken).ConfigureAwait(false);
+        return StorageReport.From(await CreateAsync(ReportClass, ("Name", name), properties, cancellationToken).ConfigureAwait(false));
+    }
+
+    public async Task ChangeReportAsync(
+        StorageReport report, StorageReportSettings settings, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+        ArgumentNullException.ThrowIfNull(settings);
+        var properties = await PropertiesAsync(settings, cancellationToken).ConfigureAwait(false);
+        await ChangeAsync(report.Row, properties, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Deletes a report and its schedule. The files that it made stay.</summary>
+    public Task DeleteReportAsync(StorageReport report, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+        return client.DeleteRowAsync(PathOf(report.Row), cancellationToken);
+    }
+
+    /// <summary>Makes the reports now. <see cref="StorageReport.State"/> says when it is done, in a new list.</summary>
+    public Task RunReportAsync(StorageReport report, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+        return CallAsync(report.Row, "Start", [("Queue", false)], cancellationToken);
+    }
+
+    /// <summary>Stops what <see cref="RunReportAsync"/> or the schedule started.</summary>
+    public Task StopReportAsync(StorageReport report, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+        return CallAsync(report.Row, "Stop", [], cancellationToken);
+    }
+
     internal static DateTimeOffset? Date(WmiRow row, string name) =>
         row.TryGetValue(name, out var value) ? value as DateTimeOffset? : null;
 
@@ -446,6 +841,147 @@ public sealed class FileResourceManager(IWmiRowClient client)
     internal static IReadOnlyList<T> Enums<T>(WmiRow row, string name)
         where T : struct, Enum =>
         [.. row.GetArray<uint>(name).Select(n => (T)Enum.ToObject(typeof(T), n)).Where(Enum.IsDefined)];
+
+    private static List<(string Name, object? Value)> Given(params (string Name, object? Value)[] properties) =>
+        [.. properties.Where(p => p.Value is not null)];
+
+    private static (string Name, object? Value)[] Update(TemplateUpdate update) => update switch
+    {
+        TemplateUpdate.UpdateMatching => [("UpdateDerivedMatching", true)],
+        TemplateUpdate.UpdateAll => [("UpdateDerived", true)],
+        _ => [],
+    };
+
+    private static uint[]? Codes<T>(IReadOnlyList<T>? values)
+        where T : struct, Enum => values?.Select(v => Convert.ToUInt32(v, CultureInfo.InvariantCulture)).ToArray();
+
+    private static string PathOf(WmiRow row) => row.Path ?? throw new ArgumentException("the object has no path", nameof(row));
+
+    private async Task<List<(string Name, object? Value)>> PropertiesAsync(
+        QuotaSettings settings, CancellationToken cancellationToken) => Given(
+        ("Template", settings.Template),
+        ("Description", settings.Description),
+        ("Size", settings.Limit),
+        ("SoftLimit", settings.IsSoft),
+        ("Disabled", settings.IsDisabled),
+        ("Threshold", await ThresholdsAsync(settings.Thresholds, cancellationToken).ConfigureAwait(false)));
+
+    private async Task<List<(string Name, object? Value)>> PropertiesAsync(
+        QuotaTemplateSettings settings, CancellationToken cancellationToken) => Given(
+        ("Description", settings.Description),
+        ("Size", settings.Limit),
+        ("SoftLimit", settings.IsSoft),
+        ("Threshold", await ThresholdsAsync(settings.Thresholds, cancellationToken).ConfigureAwait(false)));
+
+    private static Task<List<(string Name, object? Value)>> PropertiesAsync(
+        FileGroupSettings settings, CancellationToken cancellationToken) => Task.FromResult(Given(
+        ("Description", settings.Description),
+        ("IncludePattern", settings.Included?.ToArray()),
+        ("ExcludePattern", settings.Excluded?.ToArray())));
+
+    private async Task<List<(string Name, object? Value)>> PropertiesAsync(
+        FileScreenSettings settings, CancellationToken cancellationToken) => Given(
+        ("Template", settings.Template),
+        ("Description", settings.Description),
+        ("IncludeGroup", settings.Groups?.ToArray()),
+        ("Active", settings.IsActive),
+        ("Notification", await ActionsAsync(settings.Notifications, cancellationToken).ConfigureAwait(false)));
+
+    private async Task<List<(string Name, object? Value)>> PropertiesAsync(
+        FileScreenTemplateSettings settings, CancellationToken cancellationToken) => Given(
+        ("Description", settings.Description),
+        ("IncludeGroup", settings.Groups?.ToArray()),
+        ("Active", settings.IsActive),
+        ("Notification", await ActionsAsync(settings.Notifications, cancellationToken).ConfigureAwait(false)));
+
+    private static Task<List<(string Name, object? Value)>> PropertiesAsync(
+        FileScreenExceptionSettings settings, CancellationToken cancellationToken) => Task.FromResult(Given(
+        ("Description", settings.Description), ("IncludeGroup", settings.Groups?.ToArray())));
+
+    private async Task<List<(string Name, object? Value)>> PropertiesAsync(
+        StorageReportSettings settings, CancellationToken cancellationToken)
+    {
+        var schedule = settings.Schedule is not { } wanted
+            ? null
+            : await client.NewObjectAsync(
+                "MSFT_FSRMScheduledTask",
+                Given(
+                    ("Time", wanted.Time),
+                    ("RunDuration", (int?)wanted.TimeLimit?.TotalHours),
+                    ("Weekly", wanted.DaysOfWeek.Count > 0 ? Codes(wanted.DaysOfWeek) : null),
+                    ("Monthly", wanted.DaysOfMonth.Count > 0 ? wanted.DaysOfMonth.ToArray() : null)),
+                cancellationToken).ConfigureAwait(false);
+        return
+        [
+            .. Given(
+                ("Namespace", settings.Folders?.ToArray()),
+                ("ReportType", Codes(settings.Kinds)),
+                ("ReportFormat", Codes(settings.Formats)),
+                ("Interactive", settings.IsInteractive),
+                ("MailTo", settings.MailTo),
+                ("Schedule", schedule)),
+            .. settings.Others,
+        ];
+    }
+
+    private async Task<List<CimValue>?> ThresholdsAsync(
+        IReadOnlyList<QuotaThreshold>? thresholds, CancellationToken cancellationToken)
+    {
+        if (thresholds is null)
+        {
+            return null;
+        }
+
+        var objects = new List<CimValue>(thresholds.Count);
+        foreach (var threshold in thresholds)
+        {
+            var actions = threshold.Notifications.Count > 0
+                ? await ActionsAsync(threshold.Notifications, cancellationToken).ConfigureAwait(false)
+                : null;
+            objects.Add(await client.NewObjectAsync(
+                "MSFT_FSRMQuotaThreshold", Given(("Percentage", threshold.Percentage), ("Action", actions)), cancellationToken)
+                .ConfigureAwait(false));
+        }
+
+        return objects;
+    }
+
+    private async Task<List<CimValue>?> ActionsAsync(
+        IReadOnlyList<FileNotification>? notifications, CancellationToken cancellationToken)
+    {
+        if (notifications is null)
+        {
+            return null;
+        }
+
+        var objects = new List<CimValue>(notifications.Count);
+        foreach (var notification in notifications)
+        {
+            objects.Add(await client.NewObjectAsync("MSFT_FSRMAction", notification.Properties(), cancellationToken)
+                .ConfigureAwait(false));
+        }
+
+        return objects;
+    }
+
+    private async Task<WmiRow> CreateAsync(
+        string className,
+        (string Name, object? Value) key,
+        IReadOnlyList<(string Name, object? Value)> properties,
+        CancellationToken cancellationToken)
+    {
+        var path = await client.CreateRowAsync(className, [key, .. properties], cancellationToken).ConfigureAwait(false);
+        return await client.GetRowAsync(path, cancellationToken).ConfigureAwait(false);
+    }
+
+    private Task ChangeAsync(
+        WmiRow row, IReadOnlyList<(string Name, object? Value)> properties, CancellationToken cancellationToken) =>
+        properties.Count > 0 ? client.UpdateRowAsync(PathOf(row), properties, cancellationToken) : Task.CompletedTask;
+
+    private async Task CallAsync(
+        WmiRow row, string method, IReadOnlyList<(string Name, object? Value)> arguments, CancellationToken cancellationToken) =>
+        WmiMethodException.CheckRow(
+            method, await client.InvokeRowAsync(PathOf(row), method, arguments, cancellationToken).ConfigureAwait(false));
 
     private async Task<IReadOnlyList<T>> AllAsync<T>(
         string className, Func<WmiRow, T> from, CancellationToken cancellationToken)

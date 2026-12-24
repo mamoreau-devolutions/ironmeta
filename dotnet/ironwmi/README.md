@@ -188,6 +188,8 @@ foreach (var disk in await new StorageManager(client).GetDisksAsync())
   changed and removed. `RemoveWithFoldersAsync` says what it takes along; no call touches the files.
 - `DfsReplicationManager`: the replication of a server, with its backlog; it can replicate now or pause. Its groups and folders
   are configured in the directory, and WMI only reads them. `DeleteConflictFilesAsync` destroys files.
+- `FileResourceManager`: quotas, file screens and storage reports, their templates and file groups; listed, created, changed and
+  deleted. It was written from the class definitions of Windows Server, and only ran against the test server.
 
 They were read on a Windows Server, and a share made there; the other changes only ran against the test server. For namespaces,
 the RPC protocol (MS-DFSNM) has a few things that WMI does not: see the README of the Rust crates. The features of a
@@ -274,7 +276,7 @@ Some tests need more, and are skipped without it:
   `IRONWMI_TEST_RUST_SERVER` set to the program, `target/debug/examples/wmi_test_server`; `cargo build -p ironwmi-cli`,
   and `IRONWMI_TEST_RUST_CLI` set to `target/debug/ironwmi`.
 - Live: `IRONWMI_TEST_SERVER` (the full name of a Windows host, for DCOM), `IRONWMI_WINRM_SERVER`,
-  `IRONWMI_WINRM_HTTPS_SERVER`, `IRONWMI_WINRM_CREDSSP` (a server that allows CredSSP), `IRONWMI_TEST_USER` (`DOMAIN\user`), `IRONWMI_TEST_PASSWORD`, `IRONWMI_TEST_KDC`
+  `IRONWMI_WINRM_HTTPS_SERVER`, `IRONWMI_WINRM_CREDSSP` (a server that allows CredSSP), `IRONWMI_TEST_DFS=1` (when the first has DFS, which is only read), `IRONWMI_TEST_USER` (`DOMAIN\user`), `IRONWMI_TEST_PASSWORD`, `IRONWMI_TEST_KDC`
   (`tcp://dc.example.com:88`, or the URL of a KDC proxy). `IRONWMI_SQLSERVER_TEST_HOST` is a server with SQL Server, which the tests of what dbatools uses also read if
   `IRONWMI_SQLSERVER_TEST_DCOM` says that its firewall lets DCOM in; with `IRONWMI_SQLSERVER_TEST_WRITE=1`, one creates an alias there
   and deletes it. On `IRONWMI_SERVICE_TEST_HOST`, one starts and stops the service `RpcLocator`, which does nothing. `IRONWMI_TEST_WINDOWS_CLIENT=1` also runs the CIM cmdlets of

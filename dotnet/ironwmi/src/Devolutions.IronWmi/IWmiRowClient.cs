@@ -32,6 +32,10 @@ public interface IWmiRowClient
     Task<CimValue> NewObjectAsync(
         string className, IReadOnlyList<(string Name, object? Value)> properties, CancellationToken cancellationToken = default);
 
+    /// <inheritdoc cref="WmiClient.CreateRowAsync"/>
+    Task<string> CreateRowAsync(
+        string className, IReadOnlyList<(string Name, object? Value)> properties, CancellationToken cancellationToken = default);
+
     /// <inheritdoc cref="WmiClient.UpdateRowAsync"/>
     Task UpdateRowAsync(
         string path, IReadOnlyList<(string Name, object? Value)> properties, CancellationToken cancellationToken = default);

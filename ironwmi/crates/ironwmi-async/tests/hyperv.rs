@@ -12,7 +12,9 @@ use ironwmi_async::ironmsrpc_async::connector::{
 use ironwmi_async::ironmsrpc_async::pdu::AuthLevel;
 use ironwmi_async::pdu::inspect::{MethodArgument, WmiCall};
 use ironwmi_async::wmio::{CimValue, ObjectPath, PathParts, path_class};
-use ironwmi_async::{Checkpoint, Clock, Connect, DcomClient, Error, MachineAction, MachineError, RowError, WmiClient};
+use ironwmi_async::{
+    Checkpoint, Clock, Connect, DcomClient, Error, FileGroupSettings, MachineAction, MachineError, RowError, WmiClient,
+};
 use ironwmi_proxy::dcom::{ACCESS_DENIED, WmiFilter, WmiPolicy};
 use ironwmi_server::compat::TokioIo;
 use ironwmi_server::{ServerConfig, WmiDcomServer};
@@ -121,6 +123,32 @@ async fn machines_and_checkpoints() {
         .await
         .expect_err("a job that fails");
     assert!(matches!(error, Error::Row(RowError::Job(_))), "{error}");
+    client.close().await.expect("close");
+}
+
+/// An object that is no argument, but one of the namespace.
+#[tokio::test]
+async fn a_file_group() {
+    const FSRM: &str = "root\\Microsoft\\Windows\\FSRM";
+    let mut repository = ironwmi_server::Repository::new();
+    let class = r#"<CLASS NAME="MSFT_FSRMFileGroup">
+        <PROPERTY NAME="Name" TYPE="string"><QUALIFIER NAME="key" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PROPERTY>
+        <PROPERTY.ARRAY NAME="IncludePattern" TYPE="string"></PROPERTY.ARRAY></CLASS>"#;
+    repository.add_class(FSRM, class).expect("class");
+    repository.set_keys(FSRM, "MSFT_FSRMFileGroup", &["Name"]);
+    let config = ServerConfig::with_user("alice", "s3cret!");
+    let server = WmiDcomServer::start(config, repository).await.expect("server");
+    let client = connect(LocalConnect(server), AuthLevel::PKT_PRIVACY, FSRM).await;
+    let client = client.expect("connect");
+    let mut resources = client.file_resources::<TokioClock>();
+    let settings = FileGroupSettings {
+        included: Some(vec!["*.jpg".to_owned()]),
+        ..FileGroupSettings::default()
+    };
+    let group = resources.create_file_group("Images", &settings).await.expect("create");
+    assert_eq!((group.name.as_str(), group.included.len()), ("Images", 1));
+    resources.delete_file_group(&group).await.expect("delete");
+    assert!(resources.file_groups().await.expect("groups").is_empty());
     client.close().await.expect("close");
 }
 

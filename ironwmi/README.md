@@ -117,6 +117,9 @@ firewall lets DCOM in; with `IRONWMI_SQLSERVER_TEST_WRITE=1`, it creates an alia
   only reads them. Read on a domain controller; the changes were tried with the test server only. Not covered is what only the RPC protocol of namespaces ([MS-DFSNM]) has: servers before Windows Server 2012, whose WMI lacks
   these classes; the size of the metadata, the GUID and the security descriptor of a namespace or folder; and letting a server read
   its namespaces again at once
+- The resources of a file server, over DCOM and WinRM: quotas with their thresholds, their templates and those that new folders
+  get; file groups, file screens, their templates and exceptions; storage reports with their schedule. Listed, created, changed
+  and deleted; written from the class definitions of Windows Server and tried with the test server only
 - Windows: restart and shutdown, and reading the registry in its 64-bit or 32-bit view, over DCOM
 - Transports: DCOM ([MS-DCOM] over MS-RPC, with `ironmsrpc-dcom` of [ironmsrpc]) and WS-Management ([MS-WSMV], `ironwmi-wsman`, over HTTP
   with WinRM message encryption)
