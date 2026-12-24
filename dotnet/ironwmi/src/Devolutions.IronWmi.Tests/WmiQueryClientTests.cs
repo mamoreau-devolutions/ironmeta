@@ -611,7 +611,7 @@ public partial class WmiQueryClientTests
         return new WmiClientOptions { ServerName = server, Credential = credential };
     }
 
-    private static async Task<(WmiQueryClient WinRm, WmiQueryClient Dcom)> ConnectToWindowsAsync(string? server = null)
+    internal static async Task<(WmiQueryClient WinRm, WmiQueryClient Dcom)> ConnectToWindowsAsync(string? server = null)
     {
         var dcom = LabOptions();
         dcom = dcom with { ServerName = server ?? dcom.ServerName };

@@ -14,8 +14,9 @@ namespace Devolutions.IronWmi.Tests.Proxy;
 /// <summary>
 /// A sample policy for those who may look at a server but not change it, over WinRM and DCOM, to start from. It is
 /// <see cref="ReadOnlyPolicy"/> with the methods that only read: those of <see cref="ServerFeatureManager"/>,
-/// <see cref="StorageManager"/>, <see cref="SmbShareManager"/> and <see cref="ServerOverview"/>. All other methods are refused,
-/// those too that add a feature or format a volume.
+/// <see cref="StorageManager"/>, <see cref="SmbShareManager"/>, <see cref="DfsNamespaceManager"/>,
+/// <see cref="DfsReplicationManager"/> and <see cref="ServerOverview"/>. All other methods are refused, those too that add a
+/// feature or format a volume. <see cref="FileResourceManager"/> reads without any.
 /// </summary>
 internal sealed class ViewerPolicy : IWinRmPolicy, IDcomPolicy
 {
@@ -30,6 +31,14 @@ internal sealed class ViewerPolicy : IWinRmPolicy, IDcomPolicy
         "MSFT_ServerManagerDeploymentTasks.GetAlterationRequestState",
         "MSFT_Partition.GetSupportedSize",
         "MSFT_SmbShare.GetAccessControlEntries",
+        "MSFT_DFSNamespace.GetNamespaces",
+        "MSFT_DfsNamespaceFolder.GetNamespaceFolder",
+        "MSFT_DfsNamespaceRootTarget.GetNamespaceRootTarget",
+        "MSFT_DfsNamespaceFolderTarget.GetNamespaceFolderTarget",
+        "MSFT_DfsNamespaceAccess.GetNamespaceAccessRights",
+        "DfsrReplicatedFolderInfo.GetVersionVector",
+        "DfsrReplicatedFolderInfo.GetOutboundBacklogFileCount",
+        "DfsrReplicatedFolderInfo.GetOutboundBacklogFileIdRecords",
     };
 
     private static readonly HashSet<string> KeysWithNames = new(StringComparer.OrdinalIgnoreCase)
@@ -114,6 +123,38 @@ public class ViewerPolicyTests
         (SmbShareManager.Namespace, "MSFT_SmbShare", "UnblockAccess", "", false),
         (SmbShareManager.Namespace, "MSFT_SmbSession", "ForceClose", "", false),
         (SmbShareManager.Namespace, "MSFT_SmbOpenFile", "ForceClose", "", false),
+        (DfsNamespaceManager.Namespace, "MSFT_DFSNamespace", "GetNamespaces", "", true),
+        (DfsNamespaceManager.Namespace, "MSFT_DfsNamespaceFolder", "GetNamespaceFolder", "", true),
+        (DfsNamespaceManager.Namespace, "MSFT_DfsNamespaceRootTarget", "GetNamespaceRootTarget", "", true),
+        (DfsNamespaceManager.Namespace, "MSFT_DfsNamespaceFolderTarget", "GetNamespaceFolderTarget", "", true),
+        (DfsNamespaceManager.Namespace, "MSFT_DfsNamespaceAccess", "GetNamespaceAccessRights", "", true),
+        (DfsNamespaceManager.Namespace, "MSFT_DFSNamespace", "NewNamespace", "", false),
+        (DfsNamespaceManager.Namespace, "MSFT_DFSNamespace", "SetNamespace", "", false),
+        (DfsNamespaceManager.Namespace, "MSFT_DFSNamespace", "RemoveNamespace", "", false),
+        (DfsNamespaceManager.Namespace, "MSFT_DfsNamespaceFolder", "NewNamespaceFolder", "", false),
+        (DfsNamespaceManager.Namespace, "MSFT_DfsNamespaceFolder", "SetNamespaceFolder", "", false),
+        (DfsNamespaceManager.Namespace, "MSFT_DfsNamespaceFolder", "MoveNamespaceFolder", "", false),
+        (DfsNamespaceManager.Namespace, "MSFT_DfsNamespaceFolder", "RemoveNamespaceFolder", "", false),
+        (DfsNamespaceManager.Namespace, "MSFT_DfsNamespaceRootTarget", "AddNamespaceRootTarget", "", false),
+        (DfsNamespaceManager.Namespace, "MSFT_DfsNamespaceRootTarget", "SetNamespaceRootTarget", "", false),
+        (DfsNamespaceManager.Namespace, "MSFT_DfsNamespaceRootTarget", "RemoveNamespaceRootTarget", "", false),
+        (DfsNamespaceManager.Namespace, "MSFT_DfsNamespaceFolderTarget", "AddNamespaceFolderTarget", "", false),
+        (DfsNamespaceManager.Namespace, "MSFT_DfsNamespaceFolderTarget", "SetNamespaceFolderTarget", "", false),
+        (DfsNamespaceManager.Namespace, "MSFT_DfsNamespaceFolderTarget", "RemoveNamespaceFolderTarget", "", false),
+        (DfsNamespaceManager.Namespace, "MSFT_DfsNamespaceAccess", "GrantNamespaceAccessRights", "", false),
+        (DfsNamespaceManager.Namespace, "MSFT_DfsNamespaceAccess", "RevokeNamespaceAccessRights", "", false),
+        (DfsNamespaceManager.Namespace, "MSFT_DfsNamespaceAccess", "RemoveNamespaceAccessRights", "", false),
+        (DfsReplicationManager.Namespace, "DfsrReplicatedFolderInfo", "GetVersionVector", "", true),
+        (DfsReplicationManager.Namespace, "DfsrReplicatedFolderInfo", "GetOutboundBacklogFileCount", "", true),
+        (DfsReplicationManager.Namespace, "DfsrReplicatedFolderInfo", "GetOutboundBacklogFileIdRecords", "", true),
+        (DfsReplicationManager.Namespace, "DfsrReplicatedFolderInfo", "CleanupConflictDirectory", "", false),
+        (DfsReplicationManager.Namespace, "DfsrConnectionInfo", "ForceReplication", "", false),
+        (DfsReplicationManager.Namespace, "DfsrConfig", "PollDsNow", "", false),
+        (FileResourceManager.Namespace, "MSFT_FSRMQuota", "Update", "", false),
+        (FileResourceManager.Namespace, "MSFT_FSRMQuota", "Reset", "", false),
+        (FileResourceManager.Namespace, "MSFT_FSRMFileScreen", "Reset", "", false),
+        (FileResourceManager.Namespace, "MSFT_FSRMStorageReport", "Start", "", false),
+        (FileResourceManager.Namespace, "MSFT_FSRMStorageReport", "Stop", "", false),
         (Cimv2, "Win32_OperatingSystem", "Reboot", "", false),
         (Cimv2, "StdRegProv", "EnumKey", @"SYSTEM\CurrentControlSet\Services\W32Time", true),
         (Cimv2, "StdRegProv", "GetMultiStringValue", @"SYSTEM\CurrentControlSet\Control\Session Manager", true),

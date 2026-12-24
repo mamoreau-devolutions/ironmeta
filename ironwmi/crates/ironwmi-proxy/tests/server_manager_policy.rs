@@ -1,6 +1,7 @@
 //! A sample policy for those who may look at a server but not change it, over WinRM and DCOM, to start from. It is
-//! [`ReadOnly`] with the methods that only read: those of the roles and features, the disks, the shares and the overview of
-//! `ironwmi-tokio`. All other methods are refused, those too that add a feature or format a volume.
+//! [`ReadOnly`] with the methods that only read: those of the roles and features, the disks, the shares, DFS and the overview of
+//! `ironwmi-tokio`. All other methods are refused, those too that add a feature or format a volume. What the resources of a file
+//! server have (quotas, file screens, reports) is read without any.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -16,12 +17,20 @@ struct Viewer;
 impl Viewer {
     /// Whether a method only reads, although WMI has it as a call. `keys` are the values of its argument `sSubKeyName`.
     fn is_reading(class: &str, method: &str, keys: &[&str]) -> bool {
-        const READING: [(&str, &str); 5] = [
+        const READING: [(&str, &str); 13] = [
             ("MSFT_ServerManagerDeploymentTasks", "GetServerComponentsAsync"),
             ("MSFT_ServerManagerDeploymentTasks", "GetEnumerationRequestState"),
             ("MSFT_ServerManagerDeploymentTasks", "GetAlterationRequestState"),
             ("MSFT_Partition", "GetSupportedSize"),
             ("MSFT_SmbShare", "GetAccessControlEntries"),
+            ("MSFT_DFSNamespace", "GetNamespaces"),
+            ("MSFT_DfsNamespaceFolder", "GetNamespaceFolder"),
+            ("MSFT_DfsNamespaceRootTarget", "GetNamespaceRootTarget"),
+            ("MSFT_DfsNamespaceFolderTarget", "GetNamespaceFolderTarget"),
+            ("MSFT_DfsNamespaceAccess", "GetNamespaceAccessRights"),
+            ("DfsrReplicatedFolderInfo", "GetVersionVector"),
+            ("DfsrReplicatedFolderInfo", "GetOutboundBacklogFileCount"),
+            ("DfsrReplicatedFolderInfo", "GetOutboundBacklogFileIdRecords"),
         ];
         let is = |one: &str, other: &str| one.eq_ignore_ascii_case(other);
         if is(class, "StdRegProv") {
@@ -90,11 +99,14 @@ impl ironwmi_proxy::dcom::WmiPolicy for Viewer {
 const SERVER_MANAGER: &str = "root\\Microsoft\\Windows\\ServerManager";
 const STORAGE: &str = "root\\Microsoft\\Windows\\Storage";
 const SMB: &str = "root\\Microsoft\\Windows\\SMB";
+const DFSN: &str = "root\\Microsoft\\Windows\\DFSN";
+const DFSR: &str = "root\\MicrosoftDFS";
+const FSRM: &str = "root\\Microsoft\\Windows\\FSRM";
 const CIMV2: &str = "root\\cimv2";
 const TASKS: &str = "MSFT_ServerManagerDeploymentTasks";
 
 /// The methods, the key of the registry that they are about, and whether they go through.
-const CALLS: [(&str, &str, &str, &str, bool); 30] = [
+const CALLS: [(&str, &str, &str, &str, bool); 62] = [
     (SERVER_MANAGER, TASKS, "GetServerComponentsAsync", "", true),
     (SERVER_MANAGER, TASKS, "GetEnumerationRequestState", "", true),
     (SERVER_MANAGER, TASKS, "GetAlterationRequestState", "", true),
@@ -118,6 +130,92 @@ const CALLS: [(&str, &str, &str, &str, bool); 30] = [
     (SMB, "MSFT_SmbShare", "UnblockAccess", "", false),
     (SMB, "MSFT_SmbSession", "ForceClose", "", false),
     (SMB, "MSFT_SmbOpenFile", "ForceClose", "", false),
+    (DFSN, "MSFT_DFSNamespace", "GetNamespaces", "", true),
+    (DFSN, "MSFT_DfsNamespaceFolder", "GetNamespaceFolder", "", true),
+    (DFSN, "MSFT_DfsNamespaceRootTarget", "GetNamespaceRootTarget", "", true),
+    (
+        DFSN,
+        "MSFT_DfsNamespaceFolderTarget",
+        "GetNamespaceFolderTarget",
+        "",
+        true,
+    ),
+    (DFSN, "MSFT_DfsNamespaceAccess", "GetNamespaceAccessRights", "", true),
+    (DFSN, "MSFT_DFSNamespace", "NewNamespace", "", false),
+    (DFSN, "MSFT_DFSNamespace", "SetNamespace", "", false),
+    (DFSN, "MSFT_DFSNamespace", "RemoveNamespace", "", false),
+    (DFSN, "MSFT_DfsNamespaceFolder", "NewNamespaceFolder", "", false),
+    (DFSN, "MSFT_DfsNamespaceFolder", "SetNamespaceFolder", "", false),
+    (DFSN, "MSFT_DfsNamespaceFolder", "MoveNamespaceFolder", "", false),
+    (DFSN, "MSFT_DfsNamespaceFolder", "RemoveNamespaceFolder", "", false),
+    (DFSN, "MSFT_DfsNamespaceRootTarget", "AddNamespaceRootTarget", "", false),
+    (DFSN, "MSFT_DfsNamespaceRootTarget", "SetNamespaceRootTarget", "", false),
+    (
+        DFSN,
+        "MSFT_DfsNamespaceRootTarget",
+        "RemoveNamespaceRootTarget",
+        "",
+        false,
+    ),
+    (
+        DFSN,
+        "MSFT_DfsNamespaceFolderTarget",
+        "AddNamespaceFolderTarget",
+        "",
+        false,
+    ),
+    (
+        DFSN,
+        "MSFT_DfsNamespaceFolderTarget",
+        "SetNamespaceFolderTarget",
+        "",
+        false,
+    ),
+    (
+        DFSN,
+        "MSFT_DfsNamespaceFolderTarget",
+        "RemoveNamespaceFolderTarget",
+        "",
+        false,
+    ),
+    (DFSN, "MSFT_DfsNamespaceAccess", "GrantNamespaceAccessRights", "", false),
+    (
+        DFSN,
+        "MSFT_DfsNamespaceAccess",
+        "RevokeNamespaceAccessRights",
+        "",
+        false,
+    ),
+    (
+        DFSN,
+        "MSFT_DfsNamespaceAccess",
+        "RemoveNamespaceAccessRights",
+        "",
+        false,
+    ),
+    (DFSR, "DfsrReplicatedFolderInfo", "GetVersionVector", "", true),
+    (
+        DFSR,
+        "DfsrReplicatedFolderInfo",
+        "GetOutboundBacklogFileCount",
+        "",
+        true,
+    ),
+    (
+        DFSR,
+        "DfsrReplicatedFolderInfo",
+        "GetOutboundBacklogFileIdRecords",
+        "",
+        true,
+    ),
+    (DFSR, "DfsrReplicatedFolderInfo", "CleanupConflictDirectory", "", false),
+    (DFSR, "DfsrConnectionInfo", "ForceReplication", "", false),
+    (DFSR, "DfsrConfig", "PollDsNow", "", false),
+    (FSRM, "MSFT_FSRMQuota", "Update", "", false),
+    (FSRM, "MSFT_FSRMQuota", "Reset", "", false),
+    (FSRM, "MSFT_FSRMFileScreen", "Reset", "", false),
+    (FSRM, "MSFT_FSRMStorageReport", "Start", "", false),
+    (FSRM, "MSFT_FSRMStorageReport", "Stop", "", false),
     (CIMV2, "Win32_OperatingSystem", "Reboot", "", false),
     (
         CIMV2,
@@ -196,7 +294,7 @@ async fn viewers_look_and_change_nothing() {
         .await
         .unwrap();
     let address = proxy.address().to_string();
-    for namespace in [SERVER_MANAGER, STORAGE, SMB, CIMV2] {
+    for namespace in [SERVER_MANAGER, STORAGE, SMB, DFSN, DFSR, FSRM, CIMV2] {
         let credentials = Credentials::new("alice", "proxy secret");
         let mut client = WinRmClient::connect_ntlm(&address, credentials, namespace)
             .await
@@ -213,6 +311,12 @@ async fn viewers_look_and_change_nothing() {
         if namespace == SMB {
             assert!(client.query("SELECT * FROM MSFT_SmbShare").await.is_ok());
             assert!(client.delete_row("MSFT_SmbShare.Name=\"a\"").await.is_err());
+        }
+        if namespace == FSRM {
+            let name = [("Name", CimValue::String("a".to_owned()))];
+            assert!(client.query("SELECT * FROM MSFT_FSRMQuota").await.is_ok());
+            assert!(client.create_row("MSFT_FSRMQuota", &name).await.is_err());
+            assert!(client.delete_row("MSFT_FSRMQuota.Name=\"a\"").await.is_err());
         }
     }
 }

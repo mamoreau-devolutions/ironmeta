@@ -255,6 +255,57 @@ public class DfsTests
             "NamespacePath:string AccountName:string[] AccessType:uint32"),
     ];
 
+    /// <summary>
+    /// Only reads. With the variables of the live tests, and <c>IRONWMI_TEST_DFS=1</c> for a server that has DFS.
+    /// </summary>
+    [SkippableFact]
+    public async Task ReadsWindows()
+    {
+        Skip.If(Environment.GetEnvironmentVariable("IRONWMI_TEST_DFS") != "1", "IRONWMI_TEST_DFS is not 1");
+        var (winRm, dcom) = await WmiQueryClientTests.ConnectToWindowsAsync();
+        await using var first = winRm;
+        await using var second = dcom;
+        var seen = new List<string>();
+        foreach (var client in new[] { winRm, dcom })
+        {
+            var dfs = new DfsNamespaceManager(client);
+            var found = new List<string>();
+            foreach (var root in await dfs.ListAsync())
+            {
+                Assert.Equal(root.Path, (await dfs.GetAsync(root.Path)).Path, ignoreCase: true);
+                Assert.NotEmpty(await dfs.GetTargetsAsync(root));
+                found.Add($"{root.Path} {root.Kind} {root.Settings} {root.TimeToLive}");
+                foreach (var folder in await dfs.GetFoldersAsync(root))
+                {
+                    var targets = (await dfs.GetTargetsAsync(folder)).Select(t => $"{t.Path} {t.Priority} {t.IsOnline}");
+                    var access = await dfs.GetAccessAsync(folder);
+                    found.Add($"{folder.Path} {folder.Settings} {string.Join(',', targets)} {access.Count}");
+                }
+            }
+
+            var replication = new DfsReplicationManager(client);
+            Assert.Equal(DfsReplicationServiceState.Running, (await replication.GetServiceAsync())?.State);
+            found.AddRange((await replication.GetGroupsAsync()).Select(g => g.Name));
+            found.AddRange((await replication.GetMembersAsync()).Select(m => m.Name));
+            found.AddRange((await replication.GetConnectionsAsync()).Select(c => c.Partner));
+            foreach (var folder in await replication.GetFoldersAsync())
+            {
+                found.Add($"{folder.Name} {folder.State}");
+                if (folder.Path is not null)
+                {
+                    // Nothing is missing on the server that it is asked about itself.
+                    var vector = await replication.GetVersionVectorAsync(folder);
+                    Assert.Equal(0u, await replication.GetBacklogAsync(folder, vector));
+                    Assert.Empty(await replication.GetBacklogFilesAsync(folder, vector));
+                }
+            }
+
+            Assert.NotEmpty(found);
+            Assert.True(seen.Count == 0 || seen.SequenceEqual(found), "the transports differ");
+            seen = found;
+        }
+    }
+
     private static Instance Target(string className, string path, string target, string priority) => New(
         className,
         ("NamespacePath", path),
