@@ -183,18 +183,38 @@ The C interface of sspi-rs (`ffi`) and its emulated smart card (`crates/winscard
 ## Speed
 
 Is the port lighter than sspi-rs at first? No: in a fresh process, the first login takes the same CPU time with NTLM, but twice
-as much with Kerberos, and more than three times as much with CredSSP. At least half of that is .NET's compiler, as the code of
-sspi-rs is compiled already. Later they are close, and the port seals as fast or faster.
+as much with Kerberos, and more than three times as much with CredSSP. About half of that or more is .NET's compiler, as the
+code of sspi-rs is compiled already. An application that is compiled ahead of time saves a sixth to almost half of the port's
+CPU time, but sspi-rs gains too, and stays ahead except with NTLM. Later they are close, and the port seals as fast or faster.
+
+First logins, where "compiled" is ahead of time with ReadyToRun, and "before" is the port until it was changed to give the
+compiler less to do:
+
+| | sspi-rs | sspi-rs, all compiled | the port, before | the port | the port, itself compiled | the port, all compiled | Windows |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **CPU time**: NTLM | 28 ms | 20 ms | 32 ms | 28 ms | 19 ms | 15 ms | 28 + 3 ms |
+| Kerberos | 54 ms | 47 ms | 131 ms | 112 ms | 91 ms | 89 ms | 37 + 7 ms |
+| Negotiate, with Kerberos | 59 ms | 50 ms | 142 ms | 121 ms | 95 ms | 91 ms | 37 + 8 ms |
+| CredSSP with NTLM, and its TLS | 45 ms | 43 ms | 178 ms | 161 ms | 135 ms | 133 ms | 64 + 10 ms |
+| **Of that, .NET's compiler**: NTLM | 17 ms | 1 ms | 28 ms | 23 ms | 11 ms | 4 ms | 20 ms |
+| Kerberos | 28 ms | 10 ms | 81 ms | 63 ms | 31 ms | 25 ms | 28 ms |
+| Negotiate, with Kerberos | 31 ms | 11 ms | 92 ms | 70 ms | 33 ms | 27 ms | 28 ms |
+| CredSSP with NTLM, and its TLS | 7 ms | 0 ms | 92 ms | 74 ms | 41 ms | 35 ms | 8 ms |
+| **Elapsed**: NTLM | 32 ms | 25 ms | 35 ms | 31 ms | 24 ms | 21 ms | 36 ms |
+| Kerberos | 80 ms | 70 ms | 168 ms | 144 ms | 118 ms | 122 ms | 75 ms |
+| Negotiate, with Kerberos | 85 ms | 78 ms | 167 ms | 153 ms | 125 ms | 118 ms | 74 ms |
+| CredSSP with NTLM, and its TLS | 52 ms | 51 ms | 192 ms | 176 ms | 152 ms | 144 ms | 81 ms |
+| **Memory** after it: NTLM / Kerberos | 1.5 / 1.6 MB | 1.6 / 1.7 MB | 0.9 / 2.6 MB | 0.7 / 2.0 MB | 0.5 / 2.1 MB | 0.6 / 2.2 MB | 0.8 / 1.1 MB |
+| Negotiate / CredSSP | 1.7 / 1.5 MB | 1.8 / 1.6 MB | 2.6 / 3.7 MB | 2.1 / 3.2 MB | 2.2 / 3.3 MB | 2.2 / 3.3 MB | 1.1 / 2.5 MB |
+
+To have all compiled, an application sets `PublishReadyToRun` to `true` and is published for one `RuntimeIdentifier`; the port
+alone is compiled if its package is built so. The files are then two and a half times as large: 795 KB instead of 315 KB for the
+two of the port, and 1,266 KB instead of 502 KB with the two of `dotnet/common` that it needs.
+
+Later logins, and sealing:
 
 | | sspi-rs | the port | Windows |
 | --- | --- | --- | --- |
-| **First login**, CPU time: NTLM | 23 ms | 23 ms | 24 + 2 ms |
-| Kerberos | 56 ms | 115 ms | 38 + 7 ms |
-| Negotiate, with Kerberos | 61 ms | 124 ms | 38 + 6 ms |
-| CredSSP with NTLM, and its TLS | 38 ms | 131 ms | 52 + 7 ms |
-| of that, .NET's compiler: NTLM / Kerberos / Negotiate / CredSSP | 14 / 29 / 31 / 6 ms | 20 / 64 / 72 / 66 ms | 17 / 29 / 29 / 6 ms |
-| First login, elapsed: NTLM / Kerberos / Negotiate / CredSSP | 25 / 85 / 93 / 42 ms | 24 / 147 / 156 / 138 ms | 26 / 84 / 78 / 61 ms |
-| Memory after it: NTLM / Kerberos / Negotiate / CredSSP | 1.5 / 1.7 / 1.7 / 1.5 MB | 0.7 / 1.9 / 1.9 / 3.2 MB | 0.7 / 1.1 / 1.1 / 2.4 MB |
 | **Hundredth login**, CPU time: NTLM | 0.40 ms | 0.26 ms | 0.64 + 0.8 ms |
 | Kerberos | 8.0 ms | 10.0 ms | 2.1 + 4.7 ms |
 | Negotiate, with Kerberos | 8.3 ms | 9.8 ms | 2.1 + 4.9 ms |
@@ -202,23 +222,26 @@ sspi-rs is compiled already. Later they are close, and the port seals as fast or
 | **Sealing** 100 bytes: NTLM / Kerberos | 1.8 / 28 µs | 1.4 / 3.5 µs | 1.5 / 3.7 µs |
 | Sealing 64 KiB: NTLM / Kerberos | 296 / 408 µs | 302 / 227 µs | 289 / 233 µs |
 
-- These are the medians of 35 to 40 fresh processes for each cell, in turn, on one fast core of a Core Ultra 9 285HX with
-  Windows 11 and .NET 10, in a Release build of 2026-12-23. Only the client is in the process, after .NET has started and
-  reached the server, which takes about 130 ms more in each. Kerberos is with a real domain controller. The memory is what the
-  private bytes grow by.
+- These are the medians of fresh processes, 40 for each cell of the first table and 35 to 39 of the second, in turn, on one fast
+  core of a Core Ultra 9 285HX with Windows 11 and .NET 10, in a Release build of 2026-12-23. Only the client is in the process,
+  after .NET has started and reached the server, which takes about 130 ms more in each. Kerberos is with a real domain
+  controller. The memory is what the private bytes grow by.
+- What is compiled was so with the Crossgen of .NET 10.0.16, one file at a time, as the SDK does it, but not by publishing an
+  application. .NET's own libraries are compiled in any case.
 - What Windows does in `lsass.exe` is behind the `+`. CredSSP makes it work for the others too: at the hundredth login, 2 ms
   with sspi-rs and 6 ms with the port, most of it for .NET's TLS.
-- The CPU time of the first login was within 17 % of the median in half of the runs. The first logins were measured on their
-  own, after the rest. The hundredth is the mean of twenty logins from there. It varies more: with the port, a quarter of the
-  runs took over 12 ms for Kerberos, and over 8 ms for CredSSP. At the thousandth, in four processes, Kerberos took 5.3 ms with
-  the port and 5.9 ms with sspi-rs. The computer was in use, which the elapsed times show most.
-- With CredSSP, TLS alone is 67 ms of the port's first login: that is .NET's `SslStream`, which a program may have loaded
+- The CPU time of the first login was within about 5 % of the median in half of the runs, but the same login takes up to a
+  quarter more or less at another time, so only figures of the same table compare. The hundredth is the mean of twenty logins
+  from there. It varies more: with the port, a quarter of the runs took over 12 ms for Kerberos, and over 8 ms for CredSSP. At
+  the thousandth, in four processes, Kerberos took 5.3 ms with the port and 5.9 ms with sspi-rs. The computer was in use, which
+  the elapsed times show most.
+- With CredSSP, TLS alone is about half of the port's first login: that is .NET's `SslStream`, which a program may have loaded
   already. sspi-rs and Windows bring their own TLS.
 - What the compiler has to do depends on how the code is written. Each `async` method costs it about 1 ms, and each new value
   type that such methods return a few more, so a login goes through few of them, which return references. Lists of value types,
   long tables that are not spans, and types of `System.Net.Http` where no HTTP is needed also add to it.
-- An application that is compiled ahead of time (ReadyToRun or NativeAOT) should save most of what the compiler takes. This was
-  not measured.
+- What the compiler still does when all is compiled is mostly .NET's generic code over types of others, for `async` methods
+  above all, and code of .NET that is not compiled ahead of time. NativeAOT has no compiler at run time; it was not measured.
 
 ## Differences from Rust
 
