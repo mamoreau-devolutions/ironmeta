@@ -14,7 +14,7 @@ is updated once for all of them, and the same patterns apply everywhere.
 | [ironssh](ironssh) | SSH-2 ([RFC 4251] to RFC 4254): client, SFTP, test server, proxy, web client |
 | [ironradius](ironradius) | RADIUS ([RFC 2865], accounting, RadSec): client, test server, proxy |
 | [ironrdweb](ironrdweb) | [MS-TSWP], RemoteApp and desktop feeds: client, `.rdp` files, test server, feed rewriting for a proxy |
-| [irongpo](irongpo) | [MS-GPOL], Group Policy: the files and attributes of policies, their versions, and the order that applies to a computer or user |
+| [irongpo](irongpo) | [MS-GPOL], Group Policy: reading, changing and restoring policies over LDAP and SMB, and the order that applies to a computer or user |
 | [ironposh](ironposh) | PowerShell remoting ([MS-PSRP] over WinRM) (git submodule, see below) |
 | [sspi-rs](sspi-rs) | Windows authentication: NTLM, Kerberos, Negotiate, smart cards, LAPS (git submodule, see below) |
 | [ironrdp](ironrdp) | [IronRDP], the Remote Desktop Protocol: client, server, codecs, web client (git submodule, see below) |
