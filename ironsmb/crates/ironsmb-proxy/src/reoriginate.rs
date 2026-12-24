@@ -403,6 +403,11 @@ where
                                 .iter()
                                 .find(|(id, f)| match async_id {
                                     _ if f.committed => false,
+                                    // The client gave up what these close: were they not made, it would stay open on
+                                    // the server.
+                                    _ if matches!(f.call.body, RequestBody::Close(_) | RequestBody::TreeDisconnect) => {
+                                        false
+                                    }
                                     Some(a) => *lock(&f.async_id) == Some(a),
                                     None => **id == message_id,
                                 })

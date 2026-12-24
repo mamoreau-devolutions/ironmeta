@@ -422,15 +422,11 @@ public sealed class SmbTree : IAsyncDisposable
             cancellationToken);
 
     /// <summary>Disconnects from the share.</summary>
-    public async Task DisconnectAsync(CancellationToken cancellationToken = default)
-    {
-        if (Interlocked.Exchange(ref _disconnected, 1) == 0)
-        {
-            var response = await SendAsync(new TreeDisconnectRequest(), cancellationToken: cancellationToken)
-                .ConfigureAwait(false);
-            response.Check(Command.TreeDisconnect);
-        }
-    }
+    /// <param name="cancellationToken">Stops waiting. The share is disconnected all the same.</param>
+    public Task DisconnectAsync(CancellationToken cancellationToken = default) =>
+        Interlocked.Exchange(ref _disconnected, 1) == 0
+            ? DisconnectOnceAsync().Observed().WaitAsync(cancellationToken)
+            : Task.CompletedTask;
 
     /// <summary>Disconnects from the share, unless its connection is lost.</summary>
     public async ValueTask DisposeAsync()
@@ -453,6 +449,9 @@ public sealed class SmbTree : IAsyncDisposable
         TaskCompletionSource? accepted = null,
         CancellationToken cancellationToken = default) => Session.SendAsync(
             body, TreeId, _encrypt, flags, _compress && body is WriteRequest, waits, accepted, cancellationToken);
+
+    private async Task DisconnectOnceAsync() =>
+        (await SendAsync(new TreeDisconnectRequest()).ConfigureAwait(false)).Check(Command.TreeDisconnect);
 
     /// <summary>Forgets a file that is closed.</summary>
     internal void Unregister(OpenHandle handle)

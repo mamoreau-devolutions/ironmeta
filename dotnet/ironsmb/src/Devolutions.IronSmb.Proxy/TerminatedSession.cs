@@ -366,7 +366,11 @@ internal sealed class TerminatedSession : IDisposable
                 && (cancel.AsyncId is { } asyncId
                     ? flight.AsyncId == asyncId
                     : flight.Call.Header.MessageId == cancel.MessageId));
-            if (flight is { IsCommitted: false } && _flights.Remove(flight.Call.Header.MessageId))
+
+            // The client gave up what a CLOSE closes: were that not made, it would stay open on the server.
+            if (flight is { IsCommitted: false }
+                && flight.Call.Body is not (CloseRequest or TreeDisconnectRequest)
+                && _flights.Remove(flight.Call.Header.MessageId))
             {
                 flight.Cancel();
                 Send(_terminator.RespondError(flight.Call, NtStatus.Cancelled, flight.AsyncId));

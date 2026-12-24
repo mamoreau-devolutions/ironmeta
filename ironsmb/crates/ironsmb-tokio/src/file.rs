@@ -18,6 +18,7 @@ use ironsmb_pdu::{
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
+use crate::client::to_the_end;
 use crate::oplock::{Caching, OpenRecord};
 use crate::tree::{DurableHandle, Tree};
 use crate::{Error, Result};
@@ -745,12 +746,15 @@ impl File {
     }
 
     /// Closes the handle.
+    ///
+    /// Dropped once it was polled, it goes on: the handle does not stay open on the server.
     pub async fn close(self) -> Result<()> {
         self.handle.0.closed.store(true, Ordering::SeqCst);
         if self.handle.0.lent {
             return Ok(());
         }
-        self.handle.close().await
+        let handle = self.handle.clone();
+        to_the_end(async move { handle.close().await }).await
     }
 }
 

@@ -216,6 +216,52 @@ public class ConcurrencyTests
         Assert.Equal(recovered, file.FileId);
     }
 
+    /// <summary>
+    /// A caller that leaves while its request waits for the connection does not leave the tree, or the session with
+    /// all that is open in it, on the server for as long as the connection lasts.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AClosingWhoseCallerLeavesIsMade(bool isLogoff)
+    {
+        await using var server = LocalServer.Start();
+        var network = new HeldConnector();
+        var tree = await server.ConnectTreeAsync(o => o with { Connector = network });
+        var alone = ReadWrite with { Share = ShareAccess.None };
+        await tree.OpenAsync("a.txt", alone);
+        var release = network.Streams[0].HoldWrites();
+        var echo = tree.Session.Client.EchoAsync();
+        await network.Streams[0].WriteStarted.WaitAsync(TestServer.Patience);
+        using var left = new CancellationTokenSource();
+        var closing = isLogoff ? tree.Session.LogoffAsync(left.Token) : tree.DisconnectAsync(left.Token);
+        await left.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => closing);
+        release();
+        await echo.WaitAsync(TestServer.Patience);
+
+        // The file was closed with it.
+        var other = await server.ConnectTreeAsync();
+        using var limit = new CancellationTokenSource(TestServer.Patience);
+        while (await IsOpenElsewhereAsync())
+        {
+            await Task.Delay(20, limit.Token);
+        }
+
+        async Task<bool> IsOpenElsewhereAsync()
+        {
+            try
+            {
+                await (await other.OpenAsync("a.txt", alone)).CloseAsync();
+                return false;
+            }
+            catch (SmbStatusException e) when (e.Status == NtStatus.SharingViolation)
+            {
+                return true;
+            }
+        }
+    }
+
     /// <summary>Starts something, leaves before the server answers it, then lets it answer.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static async Task LeaveAsync<T>(

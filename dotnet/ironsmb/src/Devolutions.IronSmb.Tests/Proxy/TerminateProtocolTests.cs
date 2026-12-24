@@ -86,6 +86,32 @@ public sealed class TerminateProtocolTests : IAsyncLifetime
         await FinishAsync(client);
     }
 
+    /// <summary>
+    /// A CANCEL that catches a CLOSE before its turn does not leave the handle open on the server: the client, which
+    /// has given it up, will not close it again.
+    /// </summary>
+    [Fact]
+    public async Task ACloseIsNotCancelled()
+    {
+        using var client = await ConnectAsync(_fixture);
+        var asyncId = await WatchAsync(client, await ConnectTreeAsync(client));
+        var cancelClose = new Header(Command.Cancel)
+        {
+            SessionId = client.SessionId,
+            MessageId = client.NextHeader().MessageId - 1,
+        };
+        var cancelWatch = new Header(Command.Cancel)
+        {
+            SessionId = client.SessionId,
+            Flags = HeaderFlags.AsyncCommand,
+            AsyncId = asyncId,
+        };
+        await client.SendEncryptedAsync((cancelClose, new CancelRequest()));
+        await client.SendEncryptedAsync((cancelWatch, new CancelRequest()));
+        Assert.Equal([NtStatus.Cancelled, NtStatus.Success], Statuses(await FinalsAsync(client, 2)));
+        await FinishAsync(client);
+    }
+
     /// <summary>The proxy ends, and leaves its session as it was, when the client goes with a call pending.</summary>
     [Fact]
     public async Task EndsCleanlyWithACallPending()

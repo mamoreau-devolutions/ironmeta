@@ -629,10 +629,8 @@ async fn requests_that_cannot_be_encoded_cost_no_credit() {
     tree.write_file("after.txt", b"after").await.expect("credits are left");
 }
 
-/// A request dropped while its frame is being written does not leave half a frame on the stream.
-#[tokio::test]
-async fn a_dropped_write_leaves_whole_frames() {
-    let fixture = Fixture::start().await;
+/// A client whose requests stop while the test holds the lock.
+async fn gated_client(fixture: &Fixture) -> (Client, std::sync::Arc<tokio::sync::Mutex<()>>) {
     let server = fixture.connect();
     let (client_end, relay_end) = tokio::io::duplex(4096);
     let (mut from_client, mut to_client) = tokio::io::split(relay_end);
@@ -651,6 +649,58 @@ async fn a_dropped_write_leaves_whole_frames() {
     let client = Client::connect_stream(client_end, "localhost", crate::common::patient(ClientConfig::default()))
         .await
         .expect("connect");
+    (client, gate)
+}
+
+/// What a caller closes is closed, also when the caller leaves while the request waits for the connection: nobody else
+/// would do it for as long as the session, or the connection, lasts.
+#[tokio::test]
+async fn a_closing_whose_caller_leaves_is_made() {
+    let fixture = Fixture::start().await;
+    let alone = OpenOptions::new().write(true).create(true).share(ShareAccess::empty());
+    for closing in ["file", "tree", "session"] {
+        let (client, gate) = gated_client(&fixture).await;
+        let session = client.authenticate(&credentials()).await.expect("authenticate");
+        let tree = session.tree_connect(SHARE).await.expect("tree connect");
+        let big = tree.open("big.bin", &alone).await.expect("open");
+        let mut file = Some(tree.open("alone.bin", &alone).await.expect("open"));
+
+        let held = gate.lock().await;
+        // It has the connection, and does not get through.
+        let mut write = Box::pin(big.write_at(0, &[7; 60_000]));
+        let blocked = tokio::time::timeout(Duration::from_millis(200), &mut write).await;
+        assert!(blocked.is_err(), "the frame cannot have left whole");
+        let leaving = async {
+            match closing {
+                "file" => file.take().expect("open").close().await,
+                "tree" => tree.clone().disconnect().await,
+                _ => session.clone().logoff().await,
+            }
+        };
+        let left = tokio::time::timeout(Duration::from_millis(200), leaving).await;
+        assert!(left.is_err(), "{closing}: the connection was free");
+        drop(held);
+        let _ = write.await;
+        client.echo().await.expect("the connection goes on");
+
+        let other = fixture.tree(ClientConfig::default()).await;
+        let limit = tokio::time::Instant::now() + Duration::from_secs(5);
+        while let Err(error) = other.open("alone.bin", &alone).await {
+            assert_eq!(error.status(), Some(NtStatus::SHARING_VIOLATION), "{closing}: {error}");
+            assert!(
+                tokio::time::Instant::now() < limit,
+                "{closing}: left open on the server"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// A request dropped while its frame is being written does not leave half a frame on the stream.
+#[tokio::test]
+async fn a_dropped_write_leaves_whole_frames() {
+    let fixture = Fixture::start().await;
+    let (client, gate) = gated_client(&fixture).await;
     let session = client.authenticate(&credentials()).await.expect("authenticate");
     let tree = session.tree_connect(SHARE).await.expect("tree connect");
     let file = tree

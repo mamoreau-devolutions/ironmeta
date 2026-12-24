@@ -941,6 +941,31 @@ async fn cancelling_one_call_of_a_compound_leaves_the_others() {
     backend.handle.shutdown().await;
 }
 
+/// A CANCEL that catches a CLOSE before its turn does not leave the handle open on the server: the client, which has
+/// given it up, will not close it again.
+#[tokio::test]
+async fn a_close_is_not_cancelled() {
+    let backend = backend(|c| c).await;
+    let policy = Policy::new().allow_any_share();
+    let (proxy, task) = terminating_proxy(backend.connect(), inbound(), policy);
+    let (mut client, tree) = raw_client(proxy).await;
+    let async_id = pending_watch(&mut client, tree).await;
+    let mut cancel_close = Header::new(Command::Cancel);
+    cancel_close.session_id = client.session_id;
+    cancel_close.message_id = client.header(Command::Echo).message_id - 1;
+    let mut cancel_watch = Header::new(Command::Cancel);
+    cancel_watch.session_id = client.session_id;
+    cancel_watch.flags |= HeaderFlags::ASYNC_COMMAND;
+    cancel_watch.async_id = async_id;
+    client.send_encrypted(vec![(cancel_close, RequestBody::Cancel)]).await;
+    client.send_encrypted(vec![(cancel_watch, RequestBody::Cancel)]).await;
+    let responses = finals(&mut client, 2).await;
+    assert_eq!(statuses(&responses), [NtStatus::CANCELLED, NtStatus::SUCCESS]);
+    drop(client);
+    finish(task).await;
+    backend.handle.shutdown().await;
+}
+
 /// The proxy gives its filter back when the client leaves with a call still pending.
 #[tokio::test]
 async fn reoriginate_ends_cleanly_with_a_call_pending() {

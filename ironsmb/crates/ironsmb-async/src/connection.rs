@@ -5,13 +5,13 @@
 use core::future::Future;
 use core::pin::{Pin, pin};
 use core::task::{Context, Poll};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use futures_channel::{mpsc, oneshot};
+use futures_util::StreamExt as _;
 use futures_util::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use futures_util::{FutureExt as _, StreamExt as _};
 use ironsmb_connector::codec::{SessionCrypto, message_header, open_frame_with, seal_request_with, verify_response};
 use ironsmb_pdu::compression::CompressionContext;
 use ironsmb_pdu::{
@@ -111,6 +111,14 @@ enum Outgoing {
     Close,
 }
 
+/// A request whose response nobody waits for: it ends something that nobody else would.
+struct Detached {
+    body: RequestBody,
+    session_id: u64,
+    tree_id: u32,
+    encrypt: bool,
+}
+
 struct State {
     next_message_id: u64,
     credits: u32,
@@ -126,6 +134,8 @@ struct State {
     closed: Option<String>,
     /// Requests waiting for credits.
     credit_waiters: Vec<oneshot::Sender<()>>,
+    /// Requests nobody waits for, which go before those with the next credits.
+    detached: VecDeque<Detached>,
     outgoing: mpsc::UnboundedSender<Outgoing>,
 }
 
@@ -136,6 +146,28 @@ impl State {
         session_id == 0
             || matches!(command, Command::SessionSetup | Command::Logoff)
             || (self.sessions.contains_key(&session_id) && !self.ending.contains(&session_id))
+    }
+
+    /// Sends the detached requests that the credits held allow.
+    fn send_detached(&mut self) {
+        while self.credits > 0
+            && self.closed.is_none()
+            && let Some(detached) = self.detached.pop_front()
+        {
+            // Nothing is left of a session that ended.
+            if !self.accepts(detached.session_id, detached.body.command()) {
+                continue;
+            }
+            let request = Request {
+                session_id: detached.session_id,
+                tree_id: detached.tree_id,
+                encrypt: detached.encrypt,
+                ..Request::new(&detached.body)
+            };
+            if let Err(error) = Connection::encode_locked(self, request, 1, |_| {}, false) {
+                tracing::debug!(%error, "detached request failed");
+            }
+        }
     }
 }
 
@@ -169,22 +201,19 @@ impl Shared {
             },
             _ => return,
         };
-        let mut state = self.lock();
-        // Nothing is left of a session that ended.
-        let ended = !state.accepts(session_id, body.command());
-        if state.closed.is_some() || state.credits == 0 || ended {
-            tracing::debug!("an abandoned request cannot be undone");
-            return;
-        }
-        let request = Request {
+        self.detach(Detached {
+            body,
             session_id,
             tree_id,
             encrypt,
-            ..Request::new(&body)
-        };
-        if let Err(error) = Connection::encode_locked(&mut state, request, 1, |_| {}, false) {
-            tracing::debug!(%error, "undoing an abandoned request failed");
-        }
+        });
+    }
+
+    /// Sends a request that nobody waits for, with the next credits when there are none.
+    fn detach(&self, request: Detached) {
+        let mut state = self.lock();
+        state.detached.push_back(request);
+        state.send_detached();
     }
 
     fn close(&self, reason: String) {
@@ -257,6 +286,7 @@ impl Shared {
             let mut state = self.lock();
             state.credits = state.credits.saturating_add(u32::from(header.credits));
             state.most_credits = state.most_credits.max(state.credits);
+            state.send_detached();
             let pending = if interim {
                 if let Some(pending) = state.pending.get_mut(&header.message_id) {
                     pending.async_id = Some(header.async_id);
@@ -469,6 +499,7 @@ impl Connection {
                 ending: HashSet::new(),
                 closed: None,
                 credit_waiters: Vec::new(),
+                detached: VecDeque::new(),
                 outgoing: tx,
             }),
         });
@@ -599,7 +630,19 @@ impl Connection {
         let session_id = request.session_id;
         let tree_id = request.tree_id;
         let unlock = unlock(request.body);
-        let (message_id, rx) = self.write_request(request, sent, true).await?;
+        // What the caller closes is closed, also when the caller leaves before the request does.
+        let mut closing = CloseAnyway {
+            connection: self,
+            request: is_closing(request.body.command()).then(|| Detached {
+                body: request.body.clone(),
+                session_id,
+                tree_id,
+                encrypt,
+            }),
+        };
+        let written = self.write_request(request, sent, true).await;
+        closing.request = None;
+        let (message_id, rx) = written?;
         let mut guard = CancelOnDrop {
             connection: self,
             message_id,
@@ -621,13 +664,12 @@ impl Connection {
 
     /// Sends a request whose response nobody waits for (the CLOSE of a dropped handle).
     pub(crate) fn send_detached(&self, request: Request<'_>) {
-        let future = self.write_request(request, |_| {}, false);
-        // With credits available this completes at once; otherwise the request is dropped.
-        match future.now_or_never() {
-            Some(Ok(_)) => {}
-            Some(Err(error)) => tracing::debug!(%error, "detached request failed"),
-            None => tracing::debug!("no credits for a detached request"),
-        }
+        self.shared.detach(Detached {
+            body: request.body.clone(),
+            session_id: request.session_id,
+            tree_id: request.tree_id,
+            encrypt: request.encrypt,
+        });
     }
 
     async fn write_request(
@@ -755,8 +797,8 @@ impl Connection {
         // Its response, if it comes, is no longer awaited.
         pending.tx = None;
         let (async_id, command) = (pending.async_id, pending.command);
-        if command == Command::Logoff || !state.accepts(session_id, command) {
-            // It ended with its session.
+        if is_closing(command) || !state.accepts(session_id, command) {
+            // It is to be done all the same, or it ended with its session.
             return;
         }
         let mut header = Header::new(Command::Cancel);
@@ -774,6 +816,25 @@ impl Connection {
                 let _ = state.outgoing.unbounded_send(Outgoing::Frame(sealed.into_frame()));
             }
             Err(error) => tracing::debug!(%error, "cancel failed"),
+        }
+    }
+}
+
+/// Whether a request gives up something that the server keeps otherwise.
+fn is_closing(command: Command) -> bool {
+    matches!(command, Command::Close | Command::TreeDisconnect | Command::Logoff)
+}
+
+/// Sends a request that closes something when its caller leaves before it is written.
+struct CloseAnyway<'a> {
+    connection: &'a Connection,
+    request: Option<Detached>,
+}
+
+impl Drop for CloseAnyway<'_> {
+    fn drop(&mut self) {
+        if let Some(request) = self.request.take() {
+            self.connection.shared.detach(request);
         }
     }
 }
@@ -814,6 +875,7 @@ impl Drop for CancelOnDrop<'_> {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt as _;
     use futures_util::io::Cursor;
     use ironsmb_pdu::{
         CreateRequest, CreateResponse, FileId, IoctlResponse, LockElement, LockFlags, LockRequest, Message,
@@ -864,6 +926,38 @@ mod tests {
         connection.shared.dispatch(echo).expect("dispatch");
         let result = sending.now_or_never().expect("answered");
         assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+    }
+
+    /// The CLOSE of a file dropped, or of a caller that leaves, while there are no credits goes with the next ones.
+    #[test]
+    fn a_closing_without_credits_is_sent_later() {
+        for dropped in [true, false] {
+            let (connection, _driver) = Connection::new(Cursor::new(Vec::new()));
+            let mut waiting = Box::pin(connection.send(Request::new(&RequestBody::Echo)));
+            assert!((&mut waiting).now_or_never().is_none());
+            assert_eq!(connection.shared.lock().credits, 0);
+            let body = RequestBody::Close(CloseRequest {
+                flags: CloseFlags::empty(),
+                file_id: FileId::default(),
+            });
+            let request = Request {
+                tree_id: 5,
+                ..Request::new(&body)
+            };
+            if dropped {
+                connection.send_detached(request);
+            } else {
+                assert!(connection.send(request).now_or_never().is_none());
+            }
+            let mut header = Header::new(Command::Echo);
+            header.flags |= HeaderFlags::SERVER_TO_REDIR;
+            header.credits = 10;
+            let echo = Message::response(header, ResponseBody::Echo).encode().expect("encode");
+            connection.shared.dispatch(echo).expect("dispatch");
+            let state = connection.shared.lock();
+            let sent: Vec<_> = state.pending.values().map(|p| (p.command, p.tree_id)).collect();
+            assert_eq!(sent, [(Command::Close, 5)], "dropped: {dropped}");
+        }
     }
 
     /// The same for a lock granted before its CANCEL came.

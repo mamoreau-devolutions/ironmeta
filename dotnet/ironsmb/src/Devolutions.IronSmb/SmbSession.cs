@@ -360,13 +360,14 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
     }
 
     /// <summary>Logs the session off. Its open files and shares are gone.</summary>
-    public async Task LogoffAsync(CancellationToken cancellationToken = default)
-    {
-        if (Interlocked.Exchange(ref _loggedOff, 1) != 0)
-        {
-            return;
-        }
+    /// <param name="cancellationToken">Stops waiting. The session is logged off all the same.</param>
+    public Task LogoffAsync(CancellationToken cancellationToken = default) =>
+        Interlocked.Exchange(ref _loggedOff, 1) == 0
+            ? LogoffOnceAsync().Observed().WaitAsync(cancellationToken)
+            : Task.CompletedTask;
 
+    private async Task LogoffOnceAsync()
+    {
         foreach (var channel in _channels)
         {
             channel.Client.Connection.BeginLogoff(SessionId);
@@ -377,7 +378,7 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
             var channel = NextChannel();
             var response = await channel.Client.Connection.SendAsync(
                 MakeRequest(channel, new LogoffRequest(), 0, false, HeaderFlags.None, false, false, null, null),
-                cancellationToken).ConfigureAwait(false);
+                CancellationToken.None).ConfigureAwait(false);
             response.Check(Command.Logoff);
         }
         finally

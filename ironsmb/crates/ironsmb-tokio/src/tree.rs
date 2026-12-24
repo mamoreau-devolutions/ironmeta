@@ -22,7 +22,7 @@ use ironsmb_pdu::{
     RequestBody, ResponseBody, ShareCapabilities, ShareFlags, ShareType, TreeConnectResponse, find_create_context,
 };
 
-use crate::client::Session;
+use crate::client::{Session, to_the_end};
 use crate::file::{DirectoryChanges, DirectoryEntry, File, HandleShared, Metadata};
 use crate::oplock::{Caching, OpenRecord};
 use crate::{Error, Result};
@@ -607,11 +607,60 @@ impl Tree {
     }
 
     /// Disconnects from the share.
+    ///
+    /// Dropped once it was polled, it goes on: the share does not stay connected.
     pub async fn disconnect(self) -> Result<()> {
-        self.send(RequestBody::TreeDisconnect, 0)
-            .await?
-            .check(Command::TreeDisconnect)?;
-        Ok(())
+        to_the_end(async move {
+            self.send(RequestBody::TreeDisconnect, 0)
+                .await?
+                .check(Command::TreeDisconnect)?;
+            Ok(())
+        })
+        .await
+    }
+}
+
+/// A share that this crate connected for a purpose of its own: disconnected also when the caller leaves in the middle.
+pub(crate) struct Visit {
+    tree: Tree,
+    is_over: bool,
+}
+
+impl Visit {
+    pub(crate) fn new(tree: Tree) -> Self {
+        Self { tree, is_over: false }
+    }
+
+    /// The share is the caller's from now on.
+    pub(crate) fn keep(mut self) -> Tree {
+        self.is_over = true;
+        self.tree.clone()
+    }
+
+    pub(crate) async fn leave(self) {
+        if let Err(error) = self.keep().disconnect().await {
+            tracing::debug!(%error, "tree disconnect failed");
+        }
+    }
+}
+
+impl std::ops::Deref for Visit {
+    type Target = Tree;
+
+    fn deref(&self) -> &Tree {
+        &self.tree
+    }
+}
+
+impl Drop for Visit {
+    fn drop(&mut self) {
+        if !self.is_over
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            // Not with a guard of its own: a runtime that ends drops what it is given, and that would go on for ever.
+            let tree = self.tree.clone();
+            runtime.spawn(async move { tree.disconnect().await });
+        }
     }
 }
 

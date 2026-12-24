@@ -26,7 +26,7 @@ use tokio::sync::Notify;
 
 use crate::connection::{Connection, Request, Response, SessionCrypto};
 use crate::file::limited_output;
-use crate::tree::Tree;
+use crate::tree::{Tree, Visit};
 use crate::{Error, Result};
 
 /// Largest read or write this client issues in one request.
@@ -1267,7 +1267,7 @@ impl Session {
     /// [`Session::add_channel`]. An interface the server reports without a port gets the port of this
     /// connection (445 if unknown).
     pub async fn network_interfaces(&self) -> Result<Vec<NetworkInterfaceInfo>> {
-        let ipc = self.tree_connect("IPC$").await?;
+        let ipc = Visit::new(self.tree_connect("IPC$").await?);
         let max_output = self.client.limits.max_transact.min(65536);
         let body = RequestBody::Ioctl(IoctlRequest {
             ctl_code: fsctl::QUERY_NETWORK_INTERFACE_INFO,
@@ -1281,9 +1281,7 @@ impl Session {
             .send(body, ipc.tree_id(), ipc.is_encrypted(), max_output as usize)
             .await
             .and_then(|r| r.check(Command::Ioctl));
-        if let Err(error) = ipc.disconnect().await {
-            tracing::debug!(%error, "IPC$ disconnect failed");
-        }
+        ipc.leave().await;
         let ResponseBody::Ioctl(body) = result?.body else {
             return Err(Error::protocol("unexpected IOCTL response"));
         };
@@ -1320,7 +1318,7 @@ impl Session {
     /// leading backslash), over `IPC$`.
     pub async fn dfs_referral(&self, path: &str) -> Result<DfsReferralResponse> {
         let request_file_name = format!("\\{}", path.trim_start_matches(['\\', '/']).replace('/', "\\"));
-        let ipc = self.tree_connect("IPC$").await?;
+        let ipc = Visit::new(self.tree_connect("IPC$").await?);
         let max_output = self.client.limits.max_transact.min(65535);
         let body = RequestBody::Ioctl(IoctlRequest {
             ctl_code: fsctl::DFS_GET_REFERRALS,
@@ -1334,9 +1332,7 @@ impl Session {
             .send(body, ipc.tree_id(), ipc.is_encrypted(), max_output as usize)
             .await
             .and_then(|r| r.check(Command::Ioctl));
-        if let Err(error) = ipc.disconnect().await {
-            tracing::debug!(%error, "IPC$ disconnect failed");
-        }
+        ipc.leave().await;
         match result?.body {
             ResponseBody::Ioctl(body) => {
                 let output = limited_output(Command::Ioctl, body.output, max_output)?;
@@ -1375,7 +1371,7 @@ impl Session {
             let _ = Tree::new(self.clone(), tree_id, false, body, path).disconnect().await;
             return Err(Error::protocol("the share requires encryption, which is not available"));
         }
-        let tree = Tree::new(self.clone(), tree_id, encrypt, body, path);
+        let tree = Visit::new(Tree::new(self.clone(), tree_id, encrypt, body, path));
 
         if self.client.info.needs_validation()
             && self.info.keys.is_some()
@@ -1388,7 +1384,7 @@ impl Session {
                 .end(format!("the negotiation could not be validated: {error}"));
             return Err(error);
         }
-        Ok(tree)
+        Ok(tree.keep())
     }
 
     /// FSCTL_VALIDATE_NEGOTIATE_INFO ([MS-SMB2] 3.2.5.5): checks that nobody tampered with the negotiation.
@@ -1458,15 +1454,27 @@ impl Session {
     }
 
     /// Logs the session off.
+    ///
+    /// Dropped once it was polled, it goes on: the session does not stay on the server.
     pub async fn logoff(self) -> Result<()> {
-        self.on_every_connection(|connection| connection.begin_logoff(self.info.session_id));
-        let channel = self.next_channel();
-        let request = self.request(&channel.crypto, Cow::Owned(RequestBody::Logoff), 0, false, 0);
-        let result = channel.client.connection.send(request).await;
-        self.unregister_everywhere();
-        result?.check(Command::Logoff)?;
-        Ok(())
+        to_the_end(async move {
+            self.on_every_connection(|connection| connection.begin_logoff(self.info.session_id));
+            let channel = self.next_channel();
+            let request = self.request(&channel.crypto, Cow::Owned(RequestBody::Logoff), 0, false, 0);
+            let result = channel.client.connection.send(request).await;
+            self.unregister_everywhere();
+            result?.check(Command::Logoff)?;
+            Ok(())
+        })
+        .await
     }
+}
+
+/// Closes something, to the end also when the caller leaves before: nobody else has what it closes any more.
+pub(crate) async fn to_the_end(closing: impl Future<Output = Result<()>> + Send + 'static) -> Result<()> {
+    tokio::spawn(closing)
+        .await
+        .unwrap_or_else(|error| Err(Error::Closed(format!("the closing did not end: {error}"))))
 }
 
 /// Whether what a request closes was closed already.

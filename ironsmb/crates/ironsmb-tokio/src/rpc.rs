@@ -7,7 +7,7 @@ use ironsmb_pdu::rpc::{
 
 use crate::client::Session;
 use crate::file::File;
-use crate::tree::OpenOptions;
+use crate::tree::{OpenOptions, Visit};
 use crate::{Error, Result};
 
 /// The longest reply accepted, over all its fragments: far more than any list of shares.
@@ -155,7 +155,7 @@ impl Session {
     /// [`Error::is_access_denied`] tells when the server does not let this one. [`ShareInfo1::is_disk`] and
     /// [`ShareInfo1::is_special`] tell the shares apart.
     pub async fn list_shares(&self) -> Result<Vec<ShareInfo1>> {
-        let ipc = self.tree_connect("IPC$").await?;
+        let ipc = Visit::new(self.tree_connect("IPC$").await?);
         let result = async {
             let pipe = ipc.open("srvsvc", &OpenOptions::new().read(true).write(true)).await?;
             let result = async {
@@ -180,9 +180,7 @@ impl Session {
             result
         }
         .await;
-        if let Err(error) = ipc.disconnect().await {
-            tracing::debug!(%error, "IPC$ disconnect failed");
-        }
+        ipc.leave().await;
         result
     }
 }
