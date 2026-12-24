@@ -194,7 +194,8 @@ internal sealed class Connection : IAsyncDisposable
         _security = user?.CreateClient(factory, security) ?? factory.CreateClient(security);
         if (_options.Authentication == WinRmAuthentication.CredSsp)
         {
-            await AuthenticateCredSspAsync(_security, credential!, cancellationToken).ConfigureAwait(false);
+            var allowsNtlm = AllowsNtlmDelegation(_options, connected.IsTlsTerminated);
+            await AuthenticateCredSspAsync(_security, credential!, allowsNtlm, cancellationToken).ConfigureAwait(false);
             _encryption = isTls ? null : Encryption.Protocol.CredSsp;
             return;
         }
@@ -251,13 +252,22 @@ internal sealed class Connection : IAsyncDisposable
         _encryption = isTls ? null : protocol;
     }
 
+    /// <summary>
+    /// Whether a server that authenticated with NTLM gets the password: when the user allowed it, or when this client verified
+    /// the certificate, which proves the name of the server as Kerberos does.
+    /// </summary>
+    internal static bool AllowsNtlmDelegation(WinRmOptions options, bool isTlsTerminated) =>
+        options.AllowNtlmDelegation
+        || (options.UseTls && !isTlsTerminated
+            && options.TlsOptions is { TrustServerCertificate: false, CertificateValidationCallback: null });
+
     private async ValueTask AuthenticateCredSspAsync(
-        ISecurityContext security, NetworkCredential credential, CancellationToken cancellationToken)
+        ISecurityContext security, NetworkCredential credential, bool allowsNtlm, CancellationToken cancellationToken)
     {
         const string Scheme = "CredSSP";
         _credSsp = new CredSspSession();
-        await _credSsp.AuthenticateAsync(_options.ServerName, security, credential, ExchangeAsync, cancellationToken)
-            .ConfigureAwait(false);
+        await _credSsp.AuthenticateAsync(
+            _options.ServerName, security, credential, allowsNtlm, ExchangeAsync, cancellationToken).ConfigureAwait(false);
 
         async ValueTask<byte[]?> ExchangeAsync(byte[] records, bool isLast, CancellationToken cancellation)
         {

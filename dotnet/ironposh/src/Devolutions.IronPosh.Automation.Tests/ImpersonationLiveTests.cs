@@ -50,7 +50,7 @@ public class ImpersonationLiveTests
         if (!byName)
         {
             var addresses = await Dns.GetHostAddressesAsync(options.Connection.ServerName, AddressFamily.InterNetwork);
-            options = options with { Connection = options.Connection with { ServerName = addresses[0].ToString() } };
+            options = options with { Connection = options.Connection with { ServerName = addresses[0].ToString(), AllowNtlmDelegation = true } };
         }
 
         var run = ImpersonationTests.As(kind, flows);

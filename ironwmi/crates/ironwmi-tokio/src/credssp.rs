@@ -3,7 +3,8 @@
 //! then message encryption with that TLS session.
 //!
 //! The server certificate is not checked against a CA: CredSSP binds the TLS session to the authenticated
-//! server through the public key echoed in `pubKeyAuth`, as for RDP.
+//! server through the public key echoed in `pubKeyAuth`, as for RDP. Only Kerberos also proves the name of that server,
+//! so that a server gets the credentials after NTLM only when the application allows it.
 //!
 //! TLS 1.2 only: Windows' CredSSP does not negotiate TLS 1.3, and the WinRM framing of sealed messages counts the
 //! 16-octet tag of a TLS 1.2 record as their signature. So CredSSP has no post-quantum key exchange; HTTPS does.
@@ -12,7 +13,9 @@ use std::io::{Read as _, Write as _};
 use std::sync::Arc;
 
 use ironmsrpc_tokio::connector::Credentials;
-use ironmsrpc_tokio::connector::sspi::credssp::{ClientMode, ClientState, CredSspClient, CredSspMode, TsRequest};
+use ironmsrpc_tokio::connector::sspi::credssp::{
+    ClientMode, ClientState, CredSspClient, CredSspMode, NtlmDelegation, TsRequest,
+};
 use ironmsrpc_tokio::connector::sspi::network_client::NetworkClient;
 use ironmsrpc_tokio::connector::sspi::ntlm::NtlmConfig;
 use ironmsrpc_tokio::connector::sspi::{self, AuthIdentity, KerberosConfig, NegotiateConfig, Username};
@@ -23,6 +26,7 @@ use rustls::{ClientConnection, DigitallySignedStruct, SignatureScheme};
 
 use ironwmi_wsman::encryption;
 
+use ironwmi_pdu::hresult;
 use ironwmi_winrm::HttpError;
 
 use crate::error::{Error, Result};
@@ -222,6 +226,7 @@ impl CredSspExchange {
         credentials: &Credentials,
         spn: String,
         public_key: Vec<u8>,
+        ntlm_delegation: NtlmDelegation,
         network: Arc<dyn NetworkClient + Send + Sync>,
     ) -> Result<Self> {
         let sspi_error = |e: sspi::Error| Error::Http(HttpError::security("CredSSP", &e));
@@ -247,7 +252,8 @@ impl CredSspExchange {
             ClientMode::Negotiate(negotiate),
             spn,
         )
-        .map_err(sspi_error)?;
+        .map_err(sspi_error)?
+        .with_ntlm_delegation(ntlm_delegation);
         Ok(Self { client, network })
     }
 
@@ -262,7 +268,13 @@ impl CredSspExchange {
             .client
             .process(request)
             .resolve_with_client(self.network.as_ref())
-            .map_err(|e| Error::Http(format!("CredSSP: {e}").into()))?;
+            .map_err(|e| match e.error_type {
+                sspi::ErrorKind::PolicyNtlmOnly => Error::Http(HttpError::with_hresult(
+                    "CredSSP: the server authenticated with NTLM, which does not prove its name, and NTLM is not allowed",
+                    hresult::ACCESS_DENIED,
+                )),
+                _ => Error::Http(format!("CredSSP: {e}").into()),
+            })?;
         let (reply, last) = match state {
             ClientState::ReplyNeeded(reply) => (reply, false),
             ClientState::FinalMessage(reply) => (reply, true),

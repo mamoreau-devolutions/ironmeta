@@ -50,6 +50,7 @@ public class ImpersonationLiveTests
         {
             Authentication = authentication,
             UseTls = useTls,
+            AllowNtlmDelegation = !byName,
             TlsOptions = new()
             {
                 CertificateValidationCallback = (_, _, _, _) =>

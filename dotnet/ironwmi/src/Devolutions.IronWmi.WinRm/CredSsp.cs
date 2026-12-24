@@ -16,7 +16,8 @@ namespace Devolutions.IronWmi.WinRm;
 /// </summary>
 /// <remarks>
 /// The certificate of the server is not checked: servers use a self-signed one. Instead, the server that the user authenticated
-/// to proves that it is the one at the other end of the TLS session, before the password is sent.
+/// to proves that it is the one at the other end of the TLS session, before the password is sent. Only Kerberos also proves the
+/// name of that server.
 /// </remarks>
 internal sealed class CredSspSession : IDisposable
 {
@@ -55,12 +56,14 @@ internal sealed class CredSspSession : IDisposable
     /// <param name="serverName">The name of the server, for TLS.</param>
     /// <param name="security">The authentication of the user, not started.</param>
     /// <param name="credential">The account that the server gets.</param>
+    /// <param name="allowsNtlm">Whether a server that authenticated with NTLM gets it too.</param>
     /// <param name="exchange">Talks to the server.</param>
     /// <param name="cancellationToken">Cancels it.</param>
     public async ValueTask AuthenticateAsync(
         string serverName,
         ISecurityContext security,
         NetworkCredential credential,
+        bool allowsNtlm,
         Exchange exchange,
         CancellationToken cancellationToken)
     {
@@ -81,6 +84,12 @@ internal sealed class CredSspSession : IDisposable
 
             if (security.IsComplete)
             {
+                if (!allowsNtlm && !security.PackageName.Equals("Kerberos", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new AuthenticationException(
+                        "CredSSP: the server authenticated with NTLM, which does not prove its name, and NTLM is not allowed");
+                }
+
                 request = request with
                 {
                     PublicKeyProof = security.Wrap(Proof(ClientProof, nonce, publicKey)),

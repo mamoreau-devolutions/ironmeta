@@ -79,11 +79,12 @@ async fn setup(config: ServerConfig) -> (WinRmServer, WinRmProxy, Arc<Mutex<Vec<
 }
 
 async fn connect(proxy: &WinRmProxy, user: &str, password: &str) -> ironwmi_tokio::Result<WinRmClient> {
-    WinRmClient::connect_credssp(
+    WinRmConnector::credssp(
         &proxy.address().to_string(),
         Credentials::new(user.to_owned(), password.to_owned()),
-        NAMESPACE,
     )
+    .allow_ntlm_delegation()
+    .connect(NAMESPACE)
     .await
 }
 

@@ -230,7 +230,7 @@ fn connector(way: Way, host: &Host, network: &Network) -> WinRmConnector {
     let connector = match way {
         Way::Ntlm => WinRmConnector::http("localhost", credentials),
         Way::Digest => WinRmConnector::http("localhost", credentials).with_digest(),
-        Way::CredSsp => WinRmConnector::credssp("localhost", credentials),
+        Way::CredSsp => WinRmConnector::credssp("localhost", credentials).allow_ntlm_delegation(),
         Way::Https => {
             let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
             let tls = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))

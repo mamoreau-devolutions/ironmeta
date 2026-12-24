@@ -47,6 +47,8 @@ internal sealed class Arguments
               --ca <file>               HTTPS: trust this CA certificate (PEM or DER)
               --insecure                HTTPS: accept any certificate
               --allow-cleartext         basic: send the password without TLS
+              --allow-ntlm-delegation   credssp: give the password after NTLM too, which does not prove the name of the
+                                        server; by default only after Kerberos, or over HTTPS with a verified certificate
               --connections <n>         the most connections (default 3)
               --robust                  go on when a connection is lost
               --secret <name>=<var>     a SecureString parameter with the value of an environment variable
@@ -81,6 +83,7 @@ internal sealed class Arguments
         var positional = new List<string>();
         string? computer = null, user = null, password = null, program = null, configuration = null, kdc = null, ca = null;
         var (isCurrentUser, isHttps, isInsecure, allowsCleartext, noProfile, isRobust) = (false, false, false, false, false, false);
+        var allowsNtlmDelegation = false;
         var connections = 3;
         var authentication = WinRmAuthentication.Negotiate;
         SecurityBackend? backend = null;
@@ -145,6 +148,9 @@ internal sealed class Arguments
                     break;
                 case "--allow-cleartext":
                     allowsCleartext = true;
+                    break;
+                case "--allow-ntlm-delegation":
+                    allowsNtlmDelegation = true;
                     break;
                 case "--connections":
                     connections = int.TryParse(Value(), NumberStyles.None, CultureInfo.InvariantCulture, out var n) && n > 0
@@ -256,6 +262,7 @@ internal sealed class Arguments
                     CertificateAuthorities = ca is null ? null : Certificates(ca),
                 },
                 AllowCleartextPassword = allowsCleartext,
+                AllowNtlmDelegation = allowsNtlmDelegation,
                 SecurityContextFactory = SspiSecurityContextFactory.Instance,
                 MaxConnections = connections,
                 UserAgent = "ironposh",

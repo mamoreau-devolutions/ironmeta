@@ -40,6 +40,8 @@ Options:
   -n, --namespace <ns>       WMI namespace (default: root\\cimv2)
   -t, --transport <t>        dcom (default), winrm (HTTP, port 5985, message encryption), https (port 5986)
                              or credssp (HTTP with CredSSP, which delegates the credentials)
+      --allow-ntlm-delegation  credssp: delegate the credentials after NTLM too, which does not prove the
+                             name of the server; by default only after Kerberos
       --auth <package>       negotiate (default), ntlm or kerberos
       --sspi <library>       the security library, auto (default), sspi-rs or system (that of Windows, which
                              finds the KDC itself); not system for credssp
@@ -84,6 +86,8 @@ struct Args {
     /// The CA of an `https://` KDC proxy.
     kdc_ca: Option<Vec<u8>>,
     insecure: bool,
+    /// credssp: the credentials go to the server after NTLM too.
+    allows_ntlm_delegation: bool,
     count: Option<usize>,
     /// WinRM operation timeout, in seconds.
     timeout: Option<u64>,
@@ -109,6 +113,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut kdc_ca = None;
     let mut ca = None;
     let mut insecure = false;
+    let mut allows_ntlm_delegation = false;
     let mut count = None;
     let mut timeout = None;
     let mut association = AssociationFilter::default();
@@ -161,6 +166,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 ca = Some(std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?);
             }
             "--insecure" => insecure = true,
+            "--allow-ntlm-delegation" => allows_ntlm_delegation = true,
             "--count" => count = Some(value(&arg)?.parse().map_err(|_| "--count needs a number".to_owned())?),
             "--assoc-class" => association.association_class = Some(value(&arg)?),
             "--result-class" => association.result_class = Some(value(&arg)?),
@@ -230,6 +236,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         ca,
         kdc_ca,
         insecure,
+        allows_ntlm_delegation,
         count,
         timeout,
         anonymous,
@@ -631,7 +638,14 @@ async fn connect(args: &Args) -> Result<Client, Box<dyn std::error::Error>> {
                 Transport::Https => {
                     WinRmConnector::https(&args.host, credentials, tls_config(args.ca.as_deref(), args.insecure)?)
                 }
-                Transport::CredSsp => WinRmConnector::credssp(&args.host, credentials),
+                Transport::CredSsp => {
+                    let connector = WinRmConnector::credssp(&args.host, credentials);
+                    if args.allows_ntlm_delegation {
+                        connector.allow_ntlm_delegation()
+                    } else {
+                        connector
+                    }
+                }
                 _ => WinRmConnector::http(&args.host, credentials),
             };
             Client::WinRm(Box::new(
@@ -1107,6 +1121,16 @@ mod tests {
         assert_eq!(error, "--user is empty");
         assert!(parse(&["--sspi", "windows"]).is_err());
         assert!(parse(&["--sspi", "system", "-t", "credssp"]).is_err());
+    }
+
+    #[test]
+    fn ntlm_delegation_is_off_by_default() {
+        let parse = |options: &[&str]| {
+            let args = ["query", "h", "-t", "credssp", "-u", "u", "-p", "p"];
+            parse_args(args.iter().chain(options).map(|&arg| arg.to_owned())).unwrap()
+        };
+        assert!(!parse(&[]).allows_ntlm_delegation);
+        assert!(parse(&["--allow-ntlm-delegation"]).allows_ntlm_delegation);
     }
 
     #[test]

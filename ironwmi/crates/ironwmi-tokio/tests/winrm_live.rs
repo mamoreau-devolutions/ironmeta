@@ -412,7 +412,10 @@ async fn credssp_over_winrm() {
     ) else {
         return;
     };
-    let mut client = WinRmClient::connect_credssp(&server, Credentials::new(user, password), "root\\cimv2")
+    // Without a KDC, or with an address as the server, this is NTLM.
+    let mut client = ironwmi_tokio::WinRmConnector::credssp(&server, Credentials::new(user, password))
+        .allow_ntlm_delegation()
+        .connect("root\\cimv2")
         .await
         .expect("connect with CredSSP");
     let os = client

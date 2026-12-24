@@ -69,7 +69,9 @@ let (objects, status) = client.exec_query_async("SELECT * FROM Win32_Service").a
 With the `winrm` feature, `WinRmClient` talks WS-Management on port 5985 with message encryption,
 authenticated with NTLM, Kerberos or Negotiate (the package of the `Credentials`; Kerberos needs the server's
 FQDN). `connect_https` (feature `winrm-tls`) uses port 5986 with a `rustls::ClientConfig` you supply, and
-`connect_credssp` (feature `winrm-credssp`) authenticates with CredSSP, delegating the credentials. Besides
+`connect_credssp` (feature `winrm-credssp`) authenticates with CredSSP, delegating the credentials to a server that
+authenticated with Kerberos; `WinRmConnector::allow_ntlm_delegation` allows NTLM too, which does not prove the name of the
+server. Besides
 `query`, the client does `get`, `put`, `create`, `delete` and `invoke`, `subscribe` / `next_events` / `unsubscribe` receive events, and `query_typed` / `invoke_typed`
 type values with the class definition (`class_schema`). `set_options` sends options with every request, such as
 the WMI context as `wmi:` options (`WsOption::wmi_int("__ProviderArchitecture", 32)` selects the 32-bit

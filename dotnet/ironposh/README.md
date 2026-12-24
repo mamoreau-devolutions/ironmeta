@@ -74,7 +74,8 @@ host key that is refused is a `RunspacePoolException` with the `SshException` in
   single connection: everything works, but sending may wait for up to a second. Otherwise allow two more than the number of
   pipelines that run at the same time.
 - `Authentication` is Negotiate by default. With `CredSsp` the server gets the password, so that scripts can sign in to
-  other computers as the user: only for servers that are trusted with it.
+  other computers as the user: only for servers that are trusted with it. A server that authenticated with NTLM (by address,
+  a local account, no KDC within reach) gets it only with `AllowNtlmDelegation`, or over HTTPS with a verified certificate.
 - `Connection.Backend` chooses the security library at run time, for the login and the encryption of messages on all
   connections of the session: `Portable` (sspi-rs, for an account with its password), `System` (that of Windows, for the
   current user or an account) or `Auto`, the default: Windows for the current user, portable for an account.

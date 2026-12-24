@@ -201,6 +201,12 @@ public sealed class InteropTests : IDisposable
     private string[] Options(string transport, string authentication, byte[]? authority)
     {
         string[] options = ["-t", transport, "--auth", authentication, "-u", @"TEST\alice"];
+        if (transport == "credssp")
+        {
+            // The server has no Kerberos.
+            return [.. options, "--allow-ntlm-delegation"];
+        }
+
         if (transport != "https")
         {
             return options;

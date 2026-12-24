@@ -76,6 +76,7 @@ internal static class Connections
                 SecurityPackage.Kerberos => WinRmAuthentication.Kerberos,
                 _ => WinRmAuthentication.Negotiate,
             },
+            AllowNtlmDelegation = args.AllowsNtlmDelegation,
             Credential = args.Credential,
             UseCurrentUser = args.IsCurrentUser,
             Backend = args.Backend,

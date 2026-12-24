@@ -178,7 +178,8 @@ memory buffers (rustls) whose records travel base64 in `CredSSP` authorization h
 of sspi-rs inside it (SPNEGO, `pubKeyAuth` with the server certificate's public key, then the delegated
 credentials), and then message encryption with that TLS session (`HTTP-CredSSP-session-encrypted`, parts of at
 most 16 KiB, `multipart/x-multi-encrypted` when there are several). The certificate is not checked against a CA:
-the `pubKeyAuth` binding authenticates it, as for RDP. Its key is 1024-bit RSA, which only PKCS #1 v1.5
+the `pubKeyAuth` binding ties it to the server that authenticated, as for RDP. With Kerberos, that server also proved its
+name; with NTLM it did not, so the credentials are delegated after NTLM only with `allow_ntlm_delegation`. Its key is 1024-bit RSA, which only PKCS #1 v1.5
 verifies, so the client offers PKCS #1 and ECDSA signature schemes only.
 
 CredSSP stays on TLS 1.2, so it has no post-quantum key exchange (TLS 1.2 has no ML-KEM groups). Windows'

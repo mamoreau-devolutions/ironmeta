@@ -1,6 +1,6 @@
 //! CredSSP over WinRM against ironwmi-server, with someone in between who alters the responses.
 
-#![expect(clippy::unwrap_used, reason = "test code")]
+#![expect(clippy::panic, clippy::unwrap_used, reason = "test code")]
 
 #[path = "common/loopback.rs"]
 mod loopback;
@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ironwmi_server::{CredSspService, Repository, ServerConfig, WinRmServer};
 use ironwmi_tokio::wsman::{Instance, Value};
-use ironwmi_tokio::{Credentials, WinRmClient};
+use ironwmi_tokio::{Credentials, WinRmClient, WinRmConnector};
 use picky::hash::HashAlgorithm;
 use picky::key::{EcCurve, PrivateKey};
 use picky::signature::SignatureAlgorithm;
@@ -67,6 +67,19 @@ async fn relay(server: std::net::SocketAddr, alters: Arc<AtomicBool>) -> std::ne
     address
 }
 
+/// NTLM does not prove the name of the server, and nobody verified its certificate: the password stays here.
+#[tokio::test(flavor = "multi_thread")]
+async fn ntlm_does_not_delegate_the_credentials_by_default() {
+    let _limit = loopback::TimeLimit::start();
+    let config = ServerConfig::with_user("alice", "s3cret!").with_credssp(certificate());
+    let server = WinRmServer::start(config, Repository::new()).await.unwrap();
+    let credentials = Credentials::new("alice".to_owned(), "s3cret!".to_owned());
+    let Err(error) = WinRmClient::connect_credssp(&server.address().to_string(), credentials, NAMESPACE).await else {
+        panic!("the server got the credentials after NTLM");
+    };
+    assert!(error.to_string().contains("NTLM is not allowed"), "{error}");
+}
+
 /// The length of a part is not protected: a response that does not have the one it says was altered.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_altered_length_is_refused() {
@@ -88,7 +101,9 @@ async fn an_altered_length_is_refused() {
     let alters = Arc::new(AtomicBool::new(false));
     let address = relay(server.address(), Arc::clone(&alters)).await;
     let credentials = Credentials::new("alice".to_owned(), "s3cret!".to_owned());
-    let mut client = WinRmClient::connect_credssp(&address.to_string(), credentials, NAMESPACE)
+    let mut client = WinRmConnector::credssp(&address.to_string(), credentials)
+        .allow_ntlm_delegation()
+        .connect(NAMESPACE)
         .await
         .unwrap();
     assert_eq!(client.query("SELECT * FROM Win32_Process").await.unwrap().len(), 2);

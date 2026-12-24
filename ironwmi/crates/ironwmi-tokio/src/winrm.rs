@@ -26,6 +26,8 @@ use crate::http_proxy::HttpProxy;
 use crate::kdc::{KdcNetwork, KdcProxyConfig};
 use crate::row::{self, Home, Row, RowValue};
 use crate::scope::WithContext;
+#[cfg(feature = "winrm-credssp")]
+use ironmsrpc_tokio::connector::sspi::credssp::NtlmDelegation;
 use ironmsrpc_tokio::connector::sspi::network_client::NetworkClient;
 use ironwmi_pdu::{CimStatus, WbemContext, hresult};
 pub use ironwmi_winrm::context_options;
@@ -192,7 +194,7 @@ enum Transport {
     #[cfg(feature = "winrm-tls")]
     Https(std::sync::Arc<rustls::ClientConfig>),
     #[cfg(feature = "winrm-credssp")]
-    CredSsp,
+    CredSsp(NtlmDelegation),
 }
 
 /// How to connect a [`WinRmClient`], for the settings the `connect` functions leave at their defaults:
@@ -243,7 +245,27 @@ impl WinRmConnector {
     /// CredSSP, as [`WinRmClient::connect_credssp`].
     #[cfg(feature = "winrm-credssp")]
     pub fn credssp(host: &str, credentials: Credentials) -> Self {
-        Self(Connector::new(host, HTTP_PORT, credentials, Transport::CredSsp))
+        Self(Connector::new(
+            host,
+            HTTP_PORT,
+            credentials,
+            Transport::CredSsp(NtlmDelegation::Refused),
+        ))
+    }
+
+    /// Lets a CredSSP server that authenticated with NTLM get the credentials; by default, only one that authenticated with
+    /// Kerberos does. It has no effect on the other transports.
+    ///
+    /// NTLM proves that the server can check the password, not what its name is, and the certificate of CredSSP is not
+    /// verified. So allow it only on a network where the connection reaches the right server. It is needed where Kerberos
+    /// is not possible: an address instead of the name of the server, a local account, or a KDC out of reach.
+    #[cfg(feature = "winrm-credssp")]
+    #[must_use]
+    pub fn allow_ntlm_delegation(mut self) -> Self {
+        if let Transport::CredSsp(delegation) = &mut self.0.transport {
+            *delegation = NtlmDelegation::Allowed;
+        }
+        self
     }
 
     /// Intel AMT (port 16992): [`WinRmConnector::with_digest`] over HTTP. The password does not go over the connection, but
@@ -522,7 +544,7 @@ impl WinRmClient {
         let UpstreamStream { stream, tls } = upstream;
         if let Some(certificate) = tls {
             #[cfg(feature = "winrm-credssp")]
-            if matches!(connector.transport, Transport::CredSsp) {
+            if matches!(connector.transport, Transport::CredSsp(_)) {
                 return Err(http_error("CredSSP runs its own TLS session: supply a plain stream"));
             }
             return Box::pin(Self::start(stream, "https", connector, namespace, true, certificate)).await;
@@ -562,7 +584,8 @@ impl WinRmClient {
                 .await
             }
             #[cfg(feature = "winrm-credssp")]
-            Transport::CredSsp => {
+            Transport::CredSsp(delegation) => {
+                let delegation = *delegation;
                 let server = connector.server.clone();
                 if connector.digest {
                     return Err(http_error("CredSSP and Digest cannot be used together"));
@@ -577,7 +600,7 @@ impl WinRmClient {
                 let mut client = Self::new(stream, "http", connector, namespace);
                 client.credssp = Some(Box::new(credssp));
                 let credentials = client.connector.credentials.clone();
-                Box::pin(client.authenticate_credssp(&credentials)).await?;
+                Box::pin(client.authenticate_credssp(&credentials, delegation)).await?;
                 Ok(client)
             }
         }
@@ -656,10 +679,18 @@ impl WinRmClient {
     /// delegates the credentials to the server (so that the WMI providers can reach other machines with
     /// them). CredSSP must be enabled on the server (`WSMan:\\localhost\\Service\\Auth\\CredSSP`). Messages
     /// are sealed with the TLS session of CredSSP.
+    ///
+    /// The server must authenticate with Kerberos, which needs its full name: see
+    /// [`WinRmConnector::allow_ntlm_delegation`].
     #[cfg(feature = "winrm-credssp")]
     pub async fn connect_credssp(host: &str, credentials: Credentials, namespace: &str) -> Result<Self> {
         Self::open(
-            Connector::new(host, HTTP_PORT, credentials, Transport::CredSsp),
+            Connector::new(
+                host,
+                HTTP_PORT,
+                credentials,
+                Transport::CredSsp(NtlmDelegation::Refused),
+            ),
             namespace,
         )
         .await
@@ -667,7 +698,7 @@ impl WinRmClient {
 
     /// The TLS handshake, then the CredSSP exchange, in `CredSSP` authorization headers.
     #[cfg(feature = "winrm-credssp")]
-    async fn authenticate_credssp(&mut self, credentials: &Credentials) -> Result<()> {
+    async fn authenticate_credssp(&mut self, credentials: &Credentials, delegation: NtlmDelegation) -> Result<()> {
         use crate::credssp::CredSspExchange;
 
         for _ in 0..8 {
@@ -695,8 +726,8 @@ impl WinRmClient {
             return Err(http_error("CredSSP TLS handshake did not complete"));
         }
         let network = self.connector.network();
-        let mut exchange =
-            CredSspExchange::new(credentials, self.connector.spn(), session.server_public_key()?, network)?;
+        let public_key = session.server_public_key()?;
+        let mut exchange = CredSspExchange::new(credentials, self.connector.spn(), public_key, delegation, network)?;
         let mut server_request: Option<Vec<u8>> = None;
         for _ in 0..8 {
             let (request, last);

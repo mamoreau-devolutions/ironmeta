@@ -48,6 +48,8 @@ internal sealed class Arguments
           -n, --namespace <ns>       WMI namespace (default: root\cimv2)
           -t, --transport <t>        dcom (default), winrm (HTTP, port 5985, message encryption), https (port 5986)
                                      or credssp (HTTP with CredSSP, which gives the password to the server)
+              --allow-ntlm-delegation  credssp: give the password after NTLM too, which does not prove the name
+                                     of the server; by default only after Kerberos
               --auth <package>       negotiate (default), ntlm or kerberos; not for credssp
               --sspi <library>       the security library, auto (default), sspi-rs or system (that of Windows,
                                      which finds the KDC itself); not system for credssp
@@ -114,6 +116,9 @@ internal sealed class Arguments
     public byte[]? Authority { get; private set; }
 
     public bool IsInsecure { get; private set; }
+
+    /// <summary>Whether a CredSSP server that authenticated with NTLM gets the password.</summary>
+    public bool AllowsNtlmDelegation { get; private set; }
 
     public ulong? Count { get; private set; }
 
@@ -242,6 +247,9 @@ internal sealed class Arguments
                 break;
             case "--insecure":
                 IsInsecure = true;
+                break;
+            case "--allow-ntlm-delegation":
+                AllowsNtlmDelegation = true;
                 break;
             case "--count":
                 Count = Number(value()) ?? throw new UsageException("--count needs a number");

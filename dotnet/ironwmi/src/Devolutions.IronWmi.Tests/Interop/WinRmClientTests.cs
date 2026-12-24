@@ -1,4 +1,5 @@
 using System.Net;
+using System.Security.Authentication;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronWmi.WinRm;
 using Devolutions.IronWmi.Wmio;
@@ -68,7 +69,7 @@ public class WinRmClientTests
     public async Task CredSsp()
     {
         using var server = await RustServer.StartAsync();
-        var options = Http(server) with { Authentication = WinRmAuthentication.CredSsp };
+        var options = Http(server) with { Authentication = WinRmAuthentication.CredSsp, AllowNtlmDelegation = true };
         await using (var client = new WinRmClient(options))
         {
             Assert.Equal(250, (await client.QueryAsync("SELECT * FROM Win32_Process").ToListAsync()).Count);
@@ -84,6 +85,10 @@ public class WinRmClientTests
         await using var refused = new WinRmClient(options with { Credential = new NetworkCredential("alice", "wrong", "TEST") });
         var error = await Assert.ThrowsAsync<WinRmException>(() => refused.ConnectAsync());
         Assert.Equal(WinRmError.AuthenticationFailed, error.Error);
+
+        // The server has no Kerberos.
+        await using var ntlm = new WinRmClient(options with { AllowNtlmDelegation = false });
+        await Assert.ThrowsAsync<AuthenticationException>(() => ntlm.ConnectAsync());
 
         await using var notOffered = new WinRmClient(Https(server) with { Authentication = WinRmAuthentication.CredSsp });
         error = await Assert.ThrowsAsync<WinRmException>(() => notOffered.ConnectAsync());

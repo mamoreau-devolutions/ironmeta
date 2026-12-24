@@ -40,6 +40,36 @@ public partial class CredSspTests
         Assert.Throws<ArgumentException>(() => session.Encrypt([]));
     }
 
+    /// <summary>NTLM does not prove the name of the server: it gets nothing, not even the proof of the client.</summary>
+    [Theory]
+    [InlineData(SecurityPackage.Ntlm)]
+    [InlineData(SecurityPackage.Negotiate)]
+    public async Task NtlmIsRefusedUnlessAllowed(SecurityPackage package)
+    {
+        using var server = new CredSspServer(package);
+        using var session = new CredSspSession();
+        await Assert.ThrowsAsync<AuthenticationException>(() => server.AuthenticateAsync(session, package, allowsNtlm: false));
+        Assert.False(server.HasClientProof);
+        Assert.Null(server.Delegated);
+    }
+
+    /// <summary>Only a certificate that the client itself verified proves the name of the server.</summary>
+    [Fact]
+    public void NtlmNeedsTheOptionOrAVerifiedCertificate()
+    {
+        var http = new WinRmOptions { ServerName = "server", Authentication = WinRmAuthentication.CredSsp };
+        var https = http with { UseTls = true };
+        Assert.False(Connection.AllowsNtlmDelegation(http, false));
+        Assert.True(Connection.AllowsNtlmDelegation(http with { AllowNtlmDelegation = true }, false));
+        Assert.True(Connection.AllowsNtlmDelegation(https, false));
+
+        // Someone else does TLS, or nobody checks the certificate, or the application does in its own way.
+        Assert.False(Connection.AllowsNtlmDelegation(https, true));
+        Assert.False(Connection.AllowsNtlmDelegation(https with { TlsOptions = new() { TrustServerCertificate = true } }, false));
+        Assert.False(Connection.AllowsNtlmDelegation(
+            https with { TlsOptions = new() { CertificateValidationCallback = (_, _, _, _) => true } }, false));
+    }
+
     /// <summary>What a server sends never gives another error, wherever it ends or is changed.</summary>
     [Fact]
     public async Task DamagedMessagesAreProtocolErrors()
@@ -142,6 +172,7 @@ public partial class CredSspTests
             "server",
             security,
             Account,
+            true,
             async (_, _, token) =>
             {
                 await stop.CancelAsync();
@@ -154,7 +185,7 @@ public partial class CredSspTests
         // The server ends it.
         using var other = new CredSspSession();
         await Assert.ThrowsAsync<WinRmException>(() => other.AuthenticateAsync(
-            "server", security, Account, (_, _, _) => new((byte[]?)null), default).AsTask().WaitAsync(TimeSpan.FromSeconds(30)));
+            "server", security, Account, true, (_, _, _) => new((byte[]?)null), default).AsTask().WaitAsync(TimeSpan.FromSeconds(30)));
     }
 
     [Fact]
@@ -277,10 +308,14 @@ public partial class CredSspTests
         /// <summary>What the client gave: the domain, the user and the password.</summary>
         public string[]? Delegated { get; private set; }
 
-        public async Task AuthenticateAsync(CredSspSession session, SecurityPackage package = SecurityPackage.Ntlm)
+        /// <summary>Whether the client sent its proof, or the password.</summary>
+        public bool HasClientProof => _isProven;
+
+        public async Task AuthenticateAsync(
+            CredSspSession session, SecurityPackage package = SecurityPackage.Ntlm, bool allowsNtlm = true)
         {
             using var client = SspiSecurityContextFactory.Instance.CreateClient(Client(package));
-            await session.AuthenticateAsync("server", client, Account, ExchangeAsync, default)
+            await session.AuthenticateAsync("server", client, Account, allowsNtlm, ExchangeAsync, default)
                 .AsTask().WaitAsync(TimeSpan.FromSeconds(30));
         }
 

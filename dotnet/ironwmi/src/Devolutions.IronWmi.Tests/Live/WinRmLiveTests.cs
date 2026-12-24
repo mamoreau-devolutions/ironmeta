@@ -175,6 +175,7 @@ public class WinRmLiveTests
                 ? options.ServerName
                 : (await Dns.GetHostAddressesAsync(options.ServerName, AddressFamily.InterNetwork))[0].ToString(),
             KdcUrl = isKerberos ? new Uri(Variable("IRONWMI_TEST_KDC")) : null,
+            AllowNtlmDelegation = !isKerberos,
             UseTls = isTls,
             TlsOptions = new WinRmTlsOptions { TrustServerCertificate = true },
         },

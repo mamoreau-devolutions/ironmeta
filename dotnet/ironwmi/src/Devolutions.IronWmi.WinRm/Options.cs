@@ -31,7 +31,9 @@ public enum WinRmAuthentication
     /// </summary>
     /// <remarks>
     /// The server gets the password only once it proved that it is the one of the encrypted session. With NTLM, any server
-    /// that can check the user's password can do that; Kerberos also proves its name.
+    /// that can check the user's password can do that; Kerberos also proves its name. So by default, a server that
+    /// authenticated with NTLM gets the password only over HTTPS with a certificate that the client verified: see
+    /// <see cref="WinRmOptions.AllowNtlmDelegation"/>.
     /// </remarks>
     CredSsp,
 
@@ -165,6 +167,18 @@ public sealed record WinRmOptions
 
     /// <summary>Allows <see cref="WinRmAuthentication.Basic"/> on a connection on which the client does no TLS.</summary>
     public bool AllowCleartextPassword { get; init; }
+
+    /// <summary>
+    /// With <see cref="WinRmAuthentication.CredSsp"/>, gives the password to a server that authenticated with NTLM even if nothing
+    /// proved its name.
+    /// </summary>
+    /// <remarks>
+    /// Allow it only on a network where the connection reaches the right server. It is needed where Kerberos is not possible: an
+    /// address instead of the name of the server, a local account, or a KDC out of reach. It is not needed over HTTPS when the
+    /// client itself verified the certificate: without <see cref="WinRmTlsOptions.TrustServerCertificate"/>, and without a
+    /// <see cref="WinRmTlsOptions.CertificateValidationCallback"/>, which may accept any.
+    /// </remarks>
+    public bool AllowNtlmDelegation { get; init; }
 
     /// <summary>
     /// The most connections at the same time; more requests wait. One by default: Devolutions Gateway's tokens open one
