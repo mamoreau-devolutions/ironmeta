@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace Devolutions.IronLdap.Pdu;
@@ -153,8 +154,32 @@ public sealed class ManagedPassword
     /// <summary>After how long to read the password again.</summary>
     public TimeSpan QueryInterval { get; }
 
-    /// <summary>For how long the password stays the same.</summary>
+    /// <summary>
+    /// For how long the password stays the same. Longer than <see cref="QueryInterval"/> in the last minutes of a password,
+    /// when <see cref="Current"/> is already the next one.
+    /// </summary>
     public TimeSpan UnchangedInterval { get; }
+
+    /// <summary>
+    /// The passwords, in the order to try them: in its last minutes, the one in use is <see cref="Previous"/> (MS-ADTS
+    /// 3.1.1.4.5.39).
+    /// </summary>
+    public IEnumerable<byte[]> InOrder()
+    {
+        if (Previous is null)
+        {
+            return [Current];
+        }
+
+        return UnchangedInterval > QueryInterval ? [Previous, Current] : [Current, Previous];
+    }
+
+    /// <summary>Clears the passwords.</summary>
+    public void Clear()
+    {
+        CryptographicOperations.ZeroMemory(Current);
+        CryptographicOperations.ZeroMemory(Previous);
+    }
 
     /// <exception cref="LdapFormatException">The value is malformed.</exception>
     public static ManagedPassword Decode(ReadOnlySpan<byte> value)

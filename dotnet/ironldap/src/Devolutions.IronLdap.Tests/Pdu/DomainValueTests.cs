@@ -309,8 +309,19 @@ public class DomainValueTests
         Assert.Equal([0x42, 0], decoded.Previous);
         Assert.Equal((TimeSpan.FromDays(1), TimeSpan.FromHours(1)), (decoded.QueryInterval, decoded.UnchangedInterval));
 
+        Assert.Equal([current, [0x42, 0]], decoded.InOrder());
+
+        // The last minutes of a password: the next one is there, and not in use.
+        BinaryPrimitives.WriteInt64LittleEndian(value.AsSpan(40), TimeSpan.TicksPerDay + 1);
+        decoded = ManagedPassword.Decode(value);
+        Assert.Equal([[0x42, 0], current], decoded.InOrder());
+        decoded.Clear();
+        Assert.Equal([[0, 0], [0, 0, 0, 0]], decoded.InOrder());
+
         value[10] = 0;
-        Assert.Null(ManagedPassword.Decode(value).Previous);
+        decoded = ManagedPassword.Decode(value);
+        Assert.Null(decoded.Previous);
+        Assert.Equal([current], decoded.InOrder());
         foreach (var (index, wrong) in new[] { (0, 2), (4, 47), (8, 0), (8, 47), (12, 41), (14, 8) })
         {
             var bad = (byte[])value.Clone();

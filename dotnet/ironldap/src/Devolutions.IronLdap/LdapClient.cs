@@ -332,6 +332,43 @@ public sealed class LdapClient : IAsyncDisposable
     }
 
     /// <summary>
+    /// The password of a group managed service account. Null when the entry has none, or does not show it to this account.
+    /// </summary>
+    /// <param name="accountName">The distinguished name of the account.</param>
+    /// <param name="cancellationToken">Cancels the operation.</param>
+    /// <remarks>
+    /// The connection must be encrypted, with TLS or a bind that encrypts, or Active Directory does not give it.
+    /// <see cref="ManagedAccount"/> logs in with it, and reads it again when it changes.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">The connection is not encrypted.</exception>
+    /// <exception cref="LdapFormatException">The value is malformed.</exception>
+    public async Task<ManagedPassword?> ReadManagedPasswordAsync(
+        string accountName, CancellationToken cancellationToken = default)
+    {
+        if (!IsTls && !HasSaslLayer)
+        {
+            throw new InvalidOperationException("a managed password is read on an encrypted connection only");
+        }
+
+        var request = new SearchRequest(
+            accountName, SearchScope.BaseObject, new Filter.Present("objectClass"), ManagedPassword.AttributeName);
+        var results = await SearchAsync(request, null, cancellationToken).ConfigureAwait(false);
+        if (results.Entries.FirstOrDefault()?.Attribute(ManagedPassword.AttributeName)?.FirstValue is not { } value)
+        {
+            return null;
+        }
+
+        try
+        {
+            return ManagedPassword.Decode(value);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(value);
+        }
+    }
+
+    /// <summary>
     /// The domains of the forest, which every domain controller knows. Empty when the server has no configuration of a
     /// forest.
     /// </summary>

@@ -155,9 +155,41 @@ certificates trusted by thumbprint. `AdapterTests` has a test for each need of t
 - `LdapClient.FindPrincipalsAsync` finds the users, computers and groups that a typed name may mean, for a window to select
   one, in a domain or, on a global catalog, in the forest. The accounts local to a computer are not in the directory: for
   them, use MS-SAMR.
-- `ManagedPassword` reads `msDS-ManagedPassword`, the password of a group managed service account.
+- `LdapClient.ReadManagedPasswordAsync` reads the password of a group managed service account over an encrypted connection,
+  and `ManagedAccount` logs in with it: see below.
 - `ActiveDirectory` converts security identifiers, dates and passwords, and finds the Win32 error in a diagnostic message;
   `UserAccountControl` names the flags; `DistinguishedName` splits, escapes and compares names.
+
+### Group managed service accounts
+
+`ManagedAccount` gives the credential to anything that logs in. Here, to SQL Server with `Devolutions.IronSql`:
+
+```csharp
+// An account that may read the password, over TLS or with a bind that encrypts.
+using var account = new ManagedAccount(
+    "CN=app,CN=Managed Service Accounts,DC=example,DC=com", "app$", "EXAMPLE.COM",
+    token => LdapClient.ConnectAsync(ldapOptions, token));
+await using var client = await account.LogOnAsync(
+    (credential, token) => Client.ConnectAsync(
+        config with
+        {
+            Credentials = new SqlCredentials.Integrated(new SspiCredentials
+            {
+                Package = SspiPackage.Kerberos,
+                UserName = $"{credential.UserName}@{credential.Domain}",
+                Password = credential.Password,
+                KdcUrl = "tcp://dc.example.com:88",
+            }),
+        },
+        cancellationToken: token),
+    exception => exception.GetBaseException() is SecurityContextException { Error: SecurityError.LogonDenied },
+    cancellationToken);
+```
+
+- It keeps the password until Active Directory says to read it again, and clears it. When a login is refused, it tries the
+  password before, then reads again. A string made from a credential, as here, stays in memory until .NET collects it.
+- The password is random UTF-16, nearly never valid text: do not convert it to UTF-8 and back, which NTLM would notice.
+- Tested with invented passwords, not with an account of Active Directory.
 
 ## Test server
 
