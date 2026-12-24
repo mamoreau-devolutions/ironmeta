@@ -37,7 +37,7 @@ service for servers and proxies.
 ## Testing
 
 ```sh
-cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom -p ironmsrpc-tokio -p ironmsrpc-scmr -p ironmsrpc-samr -p ironmsrpc-lsa -p ironmsrpc-srvs -p ironmsrpc-wkst -p ironmsrpc-rrp -p ironmsrpc-nrpc -p ironmsrpc-even -p ironmsrpc-even6 -p ironmsrpc-tsch -p ironmsrpc-drsr -p ironmsrpc-dssp -p ironmsrpc-tsts -p ironmsrpc-rprn -p ironmsrpc-rsp -p ironmsrpc-dnsp -p ironmsrpc-dhcpm -p ironmsrpc-gkdi -p ironmsrpc-iisa
+cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom -p ironmsrpc-tokio -p ironmsrpc-scmr -p ironmsrpc-samr -p ironmsrpc-lsa -p ironmsrpc-srvs -p ironmsrpc-wkst -p ironmsrpc-rrp -p ironmsrpc-nrpc -p ironmsrpc-even -p ironmsrpc-even6 -p ironmsrpc-tsch -p ironmsrpc-drsr -p ironmsrpc-dssp -p ironmsrpc-tsts -p ironmsrpc-rprn -p ironmsrpc-rsp -p ironmsrpc-dnsp -p ironmsrpc-dhcpm -p ironmsrpc-fasp -p ironmsrpc-gkdi -p ironmsrpc-iisa
 ```
 
 The tests check round trips and known byte layouts: the examples of [MS-RPCE] section 4 (`RPC_UNICODE_STRING`,
@@ -176,6 +176,7 @@ anything unless configured:
 | `ironmsrpc-rsp` | [MS-RSP] remote shutdown: shut a computer down, restart it, abort it, over TCP or a named pipe |
 | `ironmsrpc-dnsp` | [MS-DNSP] `DnsServer`: zones (list, create, delete, pause, reload), their records page by page, typed by record type, add, replace and delete records, settings of zones and the server, trust points and anchors |
 | `ironmsrpc-dhcpm` | [MS-DHCPM] `dhcpsrv` and `dhcpsrv2`: scopes with their ranges, exclusions, reservations and superscopes, leases page by page, options, filters, policies, the settings and statistics of the server, IPv4 and IPv6; failover relationships read only |
+| `ironmsrpc-fasp` | [MS-FASP] Windows firewall: whether it is on, the settings of its profiles, its rules with all their conditions in the structure of each version (list, add, change, enable, delete), networks, adapters and other firewalls; no IPsec rules |
 | `ironmsrpc-iisa` | [MC-IISA] over DCOM: the application pools, sites and virtual directories of IIS, the accounts that they use and their passwords, start, stop and recycle, any configuration section; a test server |
 | `ironmsrpc-icpr` | [MS-ICPR] and [MS-WCCE]: certificates from a Windows CA over RPC or DCOM, waiting requests, requests on behalf of someone, the properties and templates of the CA; the CAs and templates of a domain from entries of its directory; a test CA |
 | `ironmsrpc-gkdi` | [MS-GKDI] `ISDKey`: the messages of `GetKey`, for servers and proxies (the client is in [sspi-rs]) |
@@ -210,6 +211,7 @@ option.
 [MS-TSTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tsts/
 [MS-DNSP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dnsp/
 [MS-DHCPM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dhcpm/
+[MS-FASP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fasp/
 [MC-IISA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-iisa/
 [MS-ICPR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-icpr/
 [MS-WCCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wcce/
