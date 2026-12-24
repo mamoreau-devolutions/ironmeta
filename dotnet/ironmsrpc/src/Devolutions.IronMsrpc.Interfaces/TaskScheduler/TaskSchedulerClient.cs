@@ -197,6 +197,47 @@ public sealed class TaskSchedulerClient(RpcClient rpc)
     {
         ArgumentNullException.ThrowIfNull(path);
         var tasks = new List<TaskOverview>();
+        var failures = await WalkAsync(path, includeHidden, VisitAsync, cancellationToken).ConfigureAwait(false);
+        return (tasks, failures);
+
+        async Task VisitAsync(string task, List<TaskFailure> refused)
+        {
+            if (await TryAsync(task, () => GetOverviewAsync(task, now, cancellationToken), refused)
+                    .ConfigureAwait(false) is { } overview)
+            {
+                tasks.Add(overview);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The paths of all the tasks in the folder <paramref name="path"/> and the folders under it, and the folders that the
+    /// server did not show.
+    /// </summary>
+    public async Task<(IReadOnlyList<string> Paths, IReadOnlyList<TaskFailure> Failures)> GetAllTaskPathsAsync(
+        string path = @"\", bool includeHidden = false, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        var paths = new List<string>();
+        var failures = await WalkAsync(path, includeHidden, Add, cancellationToken).ConfigureAwait(false);
+        return (paths, failures);
+
+        Task Add(string task, List<TaskFailure> refused)
+        {
+            paths.Add(task);
+            return Task.CompletedTask;
+        }
+    }
+
+    /// <summary>
+    /// Visits every task in a folder and the folders under it, and returns what the server did not show.
+    /// </summary>
+    private async Task<List<TaskFailure>> WalkAsync(
+        string path,
+        bool includeHidden,
+        Func<string, List<TaskFailure>, Task> visit,
+        CancellationToken cancellationToken)
+    {
         var failures = new List<TaskFailure>();
         var folders = new Stack<(string Path, int Depth)>([(path, 0)]);
         var count = 0;
@@ -204,7 +245,7 @@ public sealed class TaskSchedulerClient(RpcClient rpc)
         {
             var (folder, depth) = next;
             var prefix = folder.TrimEnd('\\');
-            var children = await TryAsync(folder, () => GetFoldersAsync(folder, cancellationToken))
+            var children = await TryAsync(folder, () => GetFoldersAsync(folder, cancellationToken), failures)
                 .ConfigureAwait(false);
             foreach (var child in (children ?? []).Reverse())
             {
@@ -216,20 +257,15 @@ public sealed class TaskSchedulerClient(RpcClient rpc)
                 folders.Push((PathOf(prefix, child), depth + 1));
             }
 
-            var names = await TryAsync(folder, () => GetTasksAsync(folder, includeHidden, cancellationToken))
+            var names = await TryAsync(folder, () => GetTasksAsync(folder, includeHidden, cancellationToken), failures)
                 .ConfigureAwait(false);
             foreach (var name in names ?? [])
             {
-                var task = PathOf(prefix, name);
-                if (await TryAsync(task, () => GetOverviewAsync(task, now, cancellationToken))
-                        .ConfigureAwait(false) is { } overview)
-                {
-                    tasks.Add(overview);
-                }
+                await visit(PathOf(prefix, name), failures).ConfigureAwait(false);
             }
         }
 
-        return (tasks, failures);
+        return failures;
 
         string PathOf(string folder, string name)
         {
@@ -243,20 +279,23 @@ public sealed class TaskSchedulerClient(RpcClient rpc)
                 ? $@"{folder}\{name}"
                 : throw new WireFormatException($"more than {MaxEntries} tasks and folders");
         }
+    }
 
-        // Only a refusal by the server: a connection that ended is an error of all of it.
-        async Task<T?> TryAsync<T>(string about, Func<Task<T>> call)
-            where T : class
+    /// <summary>
+    /// Null for a refusal by the server, which goes to <paramref name="failures"/>: a connection that ended is an error of all
+    /// of it.
+    /// </summary>
+    private static async Task<T?> TryAsync<T>(string about, Func<Task<T>> call, List<TaskFailure> failures)
+        where T : class
+    {
+        try
         {
-            try
-            {
-                return await call().ConfigureAwait(false);
-            }
-            catch (RpcException e) when (e.Error is RpcError.Status or RpcError.Fault)
-            {
-                failures.Add(new TaskFailure(about, e));
-                return null;
-            }
+            return await call().ConfigureAwait(false);
+        }
+        catch (RpcException e) when (e.Error is RpcError.Status or RpcError.Fault)
+        {
+            failures.Add(new TaskFailure(about, e));
+            return null;
         }
     }
 
