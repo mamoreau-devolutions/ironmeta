@@ -155,15 +155,18 @@ internal sealed class Arguments
                     isRobust = true;
                     break;
                 case "--secret":
-                    var (name, from) = Split(Value());
-                    var secret = variable(from) ?? throw new UsageException($"the environment has no {from}");
+                    var (name, from) = Split(Value(), "--secret takes a <name>=<var>");
+                    var secret = variable(from)
+                        ?? throw new UsageException($"the environment has no variable for --secret {name}");
                     result._parameters.Add(new(name, PsSecureString.From(secret)));
                     break;
                 case "--raw":
                     result.IsRaw = true;
                     break;
-                case ['-', _, ..] unknown when positional.Count != 1:
-                    throw new UsageException($"unknown option {unknown}");
+
+                // A script may begin with an operator, such as -join, but not with two dashes and a name.
+                case ['-', _, ..] unknown when positional is not ["run"] || unknown is ['-', '-', >= 'a' and <= 'z', ..]:
+                    throw new UsageException($"unknown option {NameOf(unknown)}");
                 default:
                     positional.Add(args[i]);
                     break;
@@ -179,13 +182,15 @@ internal sealed class Arguments
                 throw new UsageException($"{result.Command} needs {(result.Command == "run" ? "a script" : "a path")}");
             case "run" or "file":
                 result.Script = positional[1];
-                result._parameters.AddRange(positional.Skip(2).Select(Split).Select(
+                result._parameters.AddRange(positional.Skip(2).Select(p => Split(p, "a parameter of the script is not a name=value")).Select(
                     p => new KeyValuePair<string, object?>(p.Name, ParseValue(p.Value))));
                 break;
             case "shell" when positional.Count == 1:
                 break;
+            case "shell":
+                throw new UsageException("shell takes no arguments");
             default:
-                throw new UsageException($"unknown command {string.Join(' ', positional)}");
+                throw new UsageException("the command is not run, file or shell");
         }
 
         if (computer is null)
@@ -258,9 +263,19 @@ internal sealed class Arguments
         }
     }
 
-    private static (string Name, string Value) Split(string text) => text.IndexOf('=') is > 0 and var index
+    /// <summary>
+    /// An unknown option as an error shows it: without a value that was put to it, as in <c>--password=secret</c> or
+    /// <c>-psecret</c>. The other errors do not repeat what may be a password in the wrong place either.
+    /// </summary>
+    private static string NameOf(string option)
+    {
+        var end = option.StartsWith("--", StringComparison.Ordinal) ? option.IndexOf('=', StringComparison.Ordinal) : 2;
+        return end >= 0 && end < option.Length ? $"{option[..end]}..." : option;
+    }
+
+    private static (string Name, string Value) Split(string text, string error) => text.IndexOf('=') is > 0 and var index
         ? (text[..index], text[(index + 1)..])
-        : throw new UsageException($"{text} is not a name=value");
+        : throw new UsageException(error);
 
     private static object? ParseValue(string text) => text switch
     {
@@ -279,7 +294,7 @@ internal sealed class Arguments
         if (text.StartsWith('['))
         {
             var end = text.IndexOf(']');
-            return end < 0 ? throw new UsageException($"{text} is not a host")
+            return end < 0 ? throw new UsageException("the value of --computer is not a host")
                 : end == text.Length - 1 ? (text[1..end], null)
                 : (text[1..end], Port(text[(end + 2)..]));
         }
@@ -290,7 +305,7 @@ internal sealed class Arguments
         static int Port(string port) =>
             ushort.TryParse(port, NumberStyles.None, CultureInfo.InvariantCulture, out var number) && number > 0
                 ? number
-                : throw new UsageException($"{port} is not a port");
+                : throw new UsageException("the port of --computer is not one");
     }
 
     private static NetworkCredential Credential(string user, string password) => user.IndexOf('\\') is >= 0 and var index
