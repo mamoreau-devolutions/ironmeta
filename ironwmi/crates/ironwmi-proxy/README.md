@@ -84,7 +84,8 @@ dialed. `WinRmConnector::connect_over` and `with_dialer` do the same for a clien
 plain and TLS streams, TLS run by either side, a lost stream, and a dialer that replaces one.
 
 [tests/hyperv_policy.rs](tests/hyperv_policy.rs) is a sample policy for Hyper-V over WinRM: users see the virtual machines, and
-some of them may start and stop them.
+some of them may start and stop them. [tests/server_manager_policy.rs](tests/server_manager_policy.rs) is one, over WinRM and
+DCOM, for those who may look at a server but not change it: `ReadOnly` with the methods that only read.
 
 With the `dcom` feature, `dcom::WmiFilter` is an `ironmsrpc_proxy::Filter` for DCOM relays: it reads each WMI
 call (`ironwmi_pdu::inspect::WmiCall`: login namespace, WQL, object path, method and its arguments, class) and asks a

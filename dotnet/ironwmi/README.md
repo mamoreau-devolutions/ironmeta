@@ -167,6 +167,28 @@ written from the classes of Windows and their documentation, and not tried on vi
 `ToCimXmlAsync`, of the clients over both transports, gives a row with changes or a new instance as CIM-XML text, which some
 methods take; `InstanceType.ToCimXml` does for an instance of DCOM.
 
+What Server Manager shows and does has its own types, for a `WmiQueryClient` over either transport:
+
+```csharp
+var overview = await ServerOverview.ReadAsync(client);
+var features = await new ServerFeatureManager(client).ListAsync();
+foreach (var disk in await new StorageManager(client).GetDisksAsync())
+{
+    Console.WriteLine($"{disk.Number} {disk.Name} {disk.Size}");
+}
+```
+
+- `ServerOverview`: the version and uptime, why a restart is pending, the services that should run but do not, the updates.
+- `ServerFeatureManager`: the roles and features with their tree, and their addition and removal with progress. It says
+  whether a restart is needed, and never restarts.
+- `StorageManager`: disks, partitions and volumes. Nothing in it deletes a partition or clears a disk;
+  `FormatAndEraseVolumeAsync` is the only call that destroys data.
+- `SmbShareManager`: shares, their permissions, sessions and open files.
+
+They were read on a Windows Server, and a share made there; the other changes only ran against the test server. The features of a
+Windows Server are more than the 500 KB that its WinRM gives by default: list them over DCOM, or raise `MaxEnvelopeSizekb` on
+the server and `MaxEnvelopeSize` of the client.
+
 `WinRmOptions.Backend` and `WmiClientOptions.Backend` choose the security library at run time, for the login and for the encryption of the messages:
 `Portable` (sspi-rs, with an account and its password), `System` (that of Windows, for the current user or an account) or
 `Auto` (the default), which is Windows for the current user and portable for an account; `--sspi` of the tool has `sspi-rs`,
@@ -212,7 +234,8 @@ await server.ServeAsync(stream, tls, channelBinding, cancellationToken);
 ```
 
 `HyperVPolicy` in [the tests](src/Devolutions.IronWmi.Tests/Proxy/HyperVPolicyTests.cs) is a sample policy: users see the virtual
-machines, and some of them may start and stop them.
+machines, and some of them may start and stop them. `ViewerPolicy` in
+[the tests](src/Devolutions.IronWmi.Tests/Proxy/ViewerPolicyTests.cs) is one for those who may look at a server but not change it.
 
 `WmiDcomProxy` does the same for DCOM. Its clients open several connections, to port 135 and to the ports that the server
 announces, so `ServeAsync` takes the port that each was for. Its policy, an `IDcomPolicy`, gets a `WmiCall`, which for a method
