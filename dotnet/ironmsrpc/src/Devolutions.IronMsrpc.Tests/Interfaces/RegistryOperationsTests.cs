@@ -269,7 +269,23 @@ public class RegistryOperationsTests
         _server.RefusesToDelete = null;
         _server.RefusesToSet = "OLD";
         await FailsAsync(RegistryStatus.AccessDenied, "", () => client.RenameValueAsync(machine, "Old", "OLD"));
-        Assert.Equal(7u, Assert.Single(values).Value.Value.AsUInt32());
+        var (kept, value) = Assert.Single(values).Value;
+        Assert.Equal(("Old", 7u), (kept, value.AsUInt32()));
+
+        // Nor one that is canceled once the old value is deleted, and the copy goes.
+        _server.RefusesToSet = null;
+        using var canceled = new CancellationTokenSource();
+        _server.Setting = name =>
+        {
+            if (name == "OLD")
+            {
+                canceled.Cancel();
+            }
+        };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => client.RenameValueAsync(machine, "Old", "OLD", canceled.Token));
+        Assert.Equal(["Old"], values.Keys, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(7u, values["Old"].Value.AsUInt32());
     }
 
     [Fact]

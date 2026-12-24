@@ -309,12 +309,12 @@ impl<T: Transport> TaskSchedulerClient<T> {
         // SCHED_S_SOME_TRIGGERS_FAILED and SCHED_S_BATCH_LOGON_PROBLEM are successes ([MS-TSCH] 2.3.14).
         let failed = status & 0x8000_0000 != 0;
         if let (Some(e), true) = (xml_error, failed) {
+            // Without the value: a command line may hold a secret.
             return Err(Error::Protocol(format!(
-                "SchRpcRegisterTask: {status:#010x} at line {} column {} ({:?} = {:?})",
+                "SchRpcRegisterTask: {status:#010x} at line {} column {} ({:?})",
                 e.line,
                 e.column,
-                e.node.map(|n| n.0),
-                e.value.map(|v| v.0)
+                e.node.map(|n| n.0)
             )));
         }
         if failed {

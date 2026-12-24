@@ -352,7 +352,8 @@ impl<T: Transport> EventServiceClient<T> {
         let (handle, _, status) = open_log_response(syntax, &stub)?;
         check("EvtRpcOpenLogHandle", status)?;
         let information = self.read_log_information(&handle).await;
-        self.close(&handle).await?;
+        // As for `controlled`.
+        let _ = self.close(&handle).await;
         information
     }
 

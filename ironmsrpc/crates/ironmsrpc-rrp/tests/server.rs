@@ -72,6 +72,8 @@ struct Winreg {
     protected_value: Mutex<Option<String>>,
     /// Deleting a value fails.
     keeps_values: AtomicBool,
+    /// Deletes a value, and then fails the call with a fault.
+    faults_after_deletion: AtomicBool,
 }
 
 fn granted(access: u32, wanted: u32) -> bool {
@@ -94,6 +96,7 @@ impl Winreg {
             protected_key: Mutex::default(),
             protected_value: Mutex::default(),
             keeps_values: AtomicBool::new(false),
+            faults_after_deletion: AtomicBool::new(false),
         };
         {
             let mut keys = registry.keys.lock().unwrap();
@@ -556,6 +559,9 @@ impl Service for Winreg {
         self.calls.fetch_add(1, Ordering::Relaxed);
         match self.dispatch(call.syntax, opnum, stub) {
             Ok(response) if response.is_empty() => Err(status::NCA_S_OP_RNG_ERROR),
+            Ok(_) if opnum == OPNUM_BASE_REG_DELETE_VALUE && self.faults_after_deletion.load(Ordering::SeqCst) => {
+                Err(status::RPC_X_BAD_STUB_DATA)
+            }
             Ok(response) => Ok(response),
             Err(_) => Err(status::RPC_X_BAD_STUB_DATA),
         }
@@ -1024,5 +1030,24 @@ async fn rename_a_value() {
         assert_eq!(copy, RegValue::Dword(42));
         reg.close_key(&app).await.unwrap();
         assert_eq!(winreg.open_handles(), 2);
+    }
+}
+
+/// Without the server's word that the old value is still there, the copy of it is not deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_with_a_fault_loses_nothing() {
+    for to in ["Number", "COUNT"] {
+        let winreg = Arc::new(Winreg::new());
+        let (reg, _, software) = software(&winreg, false).await;
+        let app = reg
+            .open_key(&software, "Contoso\\App", access::MAXIMUM_ALLOWED)
+            .await
+            .unwrap();
+        winreg.faults_after_deletion.store(true, Ordering::SeqCst);
+        let failed = reg.rename_value(&app, "Count", to).await;
+        assert!(matches!(failed, Err(Error::Fault { .. })), "{failed:?}");
+        let keys = winreg.keys.lock().unwrap();
+        let mut values = keys["hklm\\software\\contoso\\app"].values.iter();
+        assert!(values.any(|v| v.1 == value_type::DWORD && v.2 == [42, 0, 0, 0]), "{to}");
     }
 }

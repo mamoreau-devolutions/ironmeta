@@ -92,10 +92,9 @@ impl<T: Transport> TerminalServicesClient<T> {
     pub async fn sessions(&self) -> Result<Vec<Session>> {
         let enumeration = self.open_enumeration().await?;
         let result = self.enumeration_result(&enumeration, 1).await;
-        let closed = self.close_enumeration(&enumeration).await;
-        let sessions = result?;
-        closed?;
-        Ok(sessions.iter().map(SessionInfo::session).collect())
+        // The result matters more than that of closing the enumeration.
+        let _closed = self.close_enumeration(&enumeration).await;
+        Ok(result?.iter().map(SessionInfo::session).collect())
     }
 
     /// The sessions that pass all the filters, at a level of `RpcGetEnumResultEx`: 1 to 3. The enumeration is
@@ -109,10 +108,8 @@ impl<T: Transport> TerminalServicesClient<T> {
             self.enumeration_result_ex(&enumeration, level).await
         }
         .await;
-        let closed = self.close_enumeration(&enumeration).await;
-        let sessions = result?;
-        closed?;
-        Ok(sessions)
+        let _closed = self.close_enumeration(&enumeration).await;
+        result
     }
 
     /// `RpcOpenEnum`: an enumeration, to filter and to close with

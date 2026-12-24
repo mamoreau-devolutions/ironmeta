@@ -74,6 +74,7 @@ public sealed class ServerServiceClient(RpcClient rpc)
         ArgumentException.ThrowIfNullOrEmpty(name);
         ArgumentException.ThrowIfNullOrEmpty(path);
         ArgumentNullException.ThrowIfNull(remark);
+        CheckDescriptor(securityDescriptor);
         var share = new ShareInformation
         {
             Name = name,
@@ -114,6 +115,7 @@ public sealed class ServerServiceClient(RpcClient rpc)
         string name, byte[] securityDescriptor, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(securityDescriptor);
+        CheckDescriptor(securityDescriptor);
         return SetShareAsync(
             name, 1501, new ShareInformation { SecurityDescriptor = securityDescriptor }, cancellationToken);
     }
@@ -223,6 +225,15 @@ public sealed class ServerServiceClient(RpcClient rpc)
         string.IsNullOrEmpty(client) ? null
         : client.StartsWith(@"\\", StringComparison.Ordinal) ? client
         : @"\\" + client;
+
+    /// <summary>A server could take an empty security descriptor for none, which allows everybody.</summary>
+    private static void CheckDescriptor(byte[]? securityDescriptor)
+    {
+        if (securityDescriptor is { Length: 0 })
+        {
+            throw new ArgumentException("the security descriptor is empty", nameof(securityDescriptor));
+        }
+    }
 
     private static string? NullIfEmpty(string? value) => string.IsNullOrEmpty(value) ? null : value;
 

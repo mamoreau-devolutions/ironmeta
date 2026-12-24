@@ -71,6 +71,11 @@ fn same_name(a: &str, b: &str) -> bool {
     upper(a).eq(upper(b))
 }
 
+/// Whether the server says that it did not do it. After another error, such as a fault, it may have.
+fn is_refused(result: &Result<()>) -> bool {
+    matches!(result, Err(Error::Status { .. }))
+}
+
 impl<T: Transport> RegistryClient<T> {
     /// Deletes the key at `path` under `key` with all its subkeys, from the bottom up.
     ///
@@ -227,7 +232,7 @@ impl<T: Transport> RegistryClient<T> {
         self.check_free(key, to).await?;
         self.set_value(key, to, &value).await?;
         let deleted = self.delete_value(key, from).await;
-        if deleted.is_err() {
+        if is_refused(&deleted) {
             let _ = self.delete_value(key, to).await;
         }
         deleted
@@ -257,10 +262,11 @@ impl<T: Transport> RegistryClient<T> {
             }
         };
         self.set_value(key, &copy, value).await?;
-        if let Err(e) = self.delete_value(key, from).await {
+        let deleted = self.delete_value(key, from).await;
+        if is_refused(&deleted) {
             let _ = self.delete_value(key, &copy).await;
-            return Err(e);
         }
+        deleted?;
         // A server whose table of cases is not ours may have a value `to` beside `from`.
         let written = match self.check_free(key, to).await {
             Ok(()) => self.set_value(key, to, value).await,

@@ -43,6 +43,8 @@ struct Case {
     disconnected: bool,
     /// The remote session shows the logon screen.
     at_logon: bool,
+    /// The enumeration and the policy cannot be closed.
+    refuses_to_close: bool,
 }
 
 struct Fake(SyntaxId, Case);
@@ -125,7 +127,8 @@ impl Service for Fake {
                 both(&mut e, &HANDLE, 0);
             }
             (TERMSRV_ENUMERATION, OPNUM_CLOSE_ENUM) | (ironmsrpc_lsa::LSARPC, ironmsrpc_lsa::OPNUM_CLOSE) => {
-                both(&mut e, &ContextHandle::default(), 0);
+                let status = if self.1.refuses_to_close { E_ACCESSDENIED } else { 0 };
+                both(&mut e, &ContextHandle::default(), status);
             }
             (TERMSRV_ENUMERATION, OPNUM_GET_ENUM_RESULT) => {
                 let sessions = self.sessions().map(|(session_id, state, text, _)| {
@@ -286,6 +289,23 @@ async fn reads_everything() {
     assert_eq!(remote.client.as_ref().unwrap().computer_name, "LAPTOP");
     assert_eq!(remote.remote_address, Some(address()));
     assert_eq!(remote.processes, Some(Vec::new()));
+}
+
+/// What was read is there, whatever closing the handles gives.
+#[tokio::test]
+async fn reads_everything_when_closing_fails() {
+    let case = Case {
+        refuses_to_close: true,
+        ..Case::default()
+    };
+    let interfaces = vec![TERMSRV_ENUMERATION, TERMSRV_SESSION];
+    let client = TerminalServicesClient::new(connect(case, PIPE, interfaces).await.unwrap());
+    assert_eq!(client.sessions().await.unwrap().len(), 5);
+
+    let read = read(case).await;
+    assert_eq!(failures(&read), []);
+    let process = &read.sessions[1].processes.as_ref().unwrap()[0];
+    assert_eq!(process.owner.as_deref(), Some(r"BUILTIN\Administrators"));
 }
 
 #[tokio::test]

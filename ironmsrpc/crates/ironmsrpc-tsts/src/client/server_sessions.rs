@@ -273,7 +273,7 @@ async fn read_names<T: Transport>(
             .open_policy(POLICY_VIEW_LOCAL_INFORMATION | POLICY_LOOKUP_NAMES)
             .await?;
         let names = client.lookup_sids2(&policy, sids, lookup_level::WKSTA).await;
-        client.close(&policy).await?;
+        let _closed = client.close(&policy).await;
         names
     };
     let names = names.await;

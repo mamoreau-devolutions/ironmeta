@@ -15,6 +15,9 @@ public sealed class RegistryClient(RpcClient rpc)
     /// <summary>How many names are tried for the copy of a value that is renamed.</summary>
     private const int MaxCopyNames = 16;
 
+    /// <summary>How long a rename that failed may take to leave the value as it was.</summary>
+    private static readonly TimeSpan UndoTimeout = TimeSpan.FromSeconds(10);
+
     /// <summary>Room for a class.</summary>
     private const int ClassCapacity = 256;
 
@@ -312,17 +315,44 @@ public sealed class RegistryClient(RpcClient rpc)
         catch (RpcException e) when (e.Error == RpcError.Status)
         {
             // The server refused: the old value is there.
-            await Rpc.CallAsync(RemoteRegistry.DeleteValue, (key.Value, new RrpString(copy)), cancellationToken)
-                .ConfigureAwait(false);
+            await UndoAsync(false).ConfigureAwait(false);
             throw;
         }
 
         if (isSameValue)
         {
-            // The server may not agree that the two names are the same. The copy stays if this fails.
-            await CheckIsFreeAsync(newName).ConfigureAwait(false);
-            await SetValueAsync(key, newName, value, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                // The server may not agree that the two names are the same.
+                await CheckIsFreeAsync(newName).ConfigureAwait(false);
+                await SetValueAsync(key, newName, value, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                await UndoAsync(true).ConfigureAwait(false);
+                throw;
+            }
+
             await DeleteValueAsync(key, copy, cancellationToken).ConfigureAwait(false);
+        }
+
+        // Also after a cancellation, so with a time of its own. The copy stays if the value cannot be put back.
+        async Task UndoAsync(bool isDeleted)
+        {
+            using var timeout = new CancellationTokenSource(UndoTimeout);
+            try
+            {
+                if (isDeleted)
+                {
+                    await SetValueAsync(key, name, value, timeout.Token).ConfigureAwait(false);
+                }
+
+                await DeleteValueAsync(key, copy, timeout.Token).ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is RpcException or OperationCanceledException or WireFormatException)
+            {
+                // The first error is the one to tell.
+            }
         }
 
         async Task CheckIsFreeAsync(string free)

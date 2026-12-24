@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ironmsrpc_connector::{BindConfig, Binder};
@@ -26,6 +27,8 @@ struct EventLog {
     /// The channels cleared, and the files made.
     cleared: Mutex<Vec<String>>,
     files: Mutex<Vec<String>>,
+    /// Closing a handle fails.
+    refuses_to_close: AtomicBool,
 }
 
 impl EventLog {
@@ -189,7 +192,8 @@ impl Service for EventLog {
                 let index = find(d.read_value().map_err(malformed)?)?;
                 self.open.lock().unwrap().remove(index);
                 e.write_value(&ContextHandle::default()).unwrap();
-                e.write_value(&0u32).unwrap();
+                let refuses = self.refuses_to_close.load(Ordering::SeqCst);
+                e.write_value(&if refuses { 5u32 } else { 0 }).unwrap();
             }
             17 => {
                 e.write_value(&self.open()).unwrap();
@@ -302,6 +306,11 @@ async fn read_events() {
             (6, Some(7))
         );
         assert!(information.is_full);
+        // What was read is there, whatever closing the log gives.
+        log.refuses_to_close.store(true, Ordering::SeqCst);
+        let again = client.log_information("System", query_flags::CHANNEL_PATH).await;
+        assert_eq!(again.unwrap(), information);
+        log.refuses_to_close.store(false, Ordering::SeqCst);
 
         let publisher = client.open_publisher("Test", 0).await.unwrap();
         assert_eq!(publisher.guid, None);

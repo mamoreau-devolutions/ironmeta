@@ -333,6 +333,11 @@ public class SharesTests
         share = await client.GetShareWithSecurityAsync("Data");
         Assert.Equal(ShareInformation.Unlimited, share.MaxUses);
         Assert.Equal(everyone, share.SecurityDescriptor);
+
+        // An empty descriptor could be taken for one that allows everybody: nothing is sent.
+        await Assert.ThrowsAsync<ArgumentException>(() => client.SetShareSecurityAsync("Data", []));
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => client.AddShareAsync("Other", @"C:\other", securityDescriptor: []));
         Assert.Equal([502, 1006, 1501], levels);
 
         // The administrative shares are there, and say so.

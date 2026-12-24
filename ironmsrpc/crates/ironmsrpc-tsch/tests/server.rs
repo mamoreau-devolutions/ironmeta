@@ -220,7 +220,7 @@ impl Scheduler {
                 line: 1,
                 column: 1,
                 node: Some(WideString::from("Task")),
-                value: Some(WideString::from("missing")),
+                value: Some(WideString::from("tool.exe /password:S3cret!")),
             };
             (None, Some(error), MALFORMED_XML)
         } else if flags & register_flags::VALIDATE_ONLY != 0 {
@@ -622,7 +622,11 @@ async fn task_scheduler_against_the_test_server() {
             .await
             .unwrap_err();
         match malformed {
-            Error::Protocol(message) => assert!(message.contains("line 1 column 1"), "{message}"),
+            Error::Protocol(message) => {
+                assert!(message.contains("line 1 column 1"), "{message}");
+                // A command line may hold a secret.
+                assert!(!message.contains("S3cret!"), "{message}");
+            }
             other => panic!("malformed XML: {other:?}"),
         }
         let updated = task_xml("C:\\iron\\job2.exe", false);

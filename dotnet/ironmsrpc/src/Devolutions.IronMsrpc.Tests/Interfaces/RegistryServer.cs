@@ -49,6 +49,7 @@ internal sealed class RegistryServer
         {
             var (key, name) = (Handles[r.Key.Uuid], r.Name.ToString());
             Changes.Add($"set {key.Name}");
+            Setting?.Invoke(name);
             if (key.IsDeleted || (key.Target is not null && name != LinkValue) || RefusesToSet == name)
             {
                 return key.IsDeleted ? RegistryStatus.KeyDeleted : RegistryStatus.AccessDenied;
@@ -104,6 +105,9 @@ internal sealed class RegistryServer
     public Action<Key, uint>? Enumerated { get; set; }
 
     public Action<Key?>? Deleting { get; set; }
+
+    /// <summary>Called before a value of that name is written.</summary>
+    public Action<string>? Setting { get; set; }
 
     private ContextHandle Open(Key key)
     {

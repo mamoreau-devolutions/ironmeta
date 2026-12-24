@@ -16,6 +16,8 @@ const PAUSES: (Duration, Duration) = (Duration::from_millis(50), Duration::from_
 const RECOVERY_TIME: Duration = Duration::from_secs(30);
 /// The pause between two looks at the services that are still stopping after a failure.
 const RECOVERY_PAUSE: Duration = Duration::from_millis(250);
+/// How long closing the services may take, all together.
+const CLOSE_TIME: Duration = Duration::from_secs(10);
 /// `SERVICE_ACCEPT_STOP` of `dwControlsAccepted`.
 const ACCEPT_STOP: u32 = 0x0000_0001;
 
@@ -117,6 +119,7 @@ impl<T: Transport> ScmClient<T> {
     /// After a later error, those that ran are started again as well as that goes, the service itself too, and the first
     /// error is returned. This takes up to 30 seconds more: a service that did not stop in time may still do so, and is
     /// waited for. When the future is dropped, they stay stopped: use `timeout` rather than a timeout around this.
+    /// Closing the services takes up to 10 seconds more, with a server that no longer answers.
     ///
     /// The caller needs the rights `SERVICE_STOP`, `SERVICE_START` and `SERVICE_QUERY_STATUS` to each service, and
     /// `SERVICE_ENUMERATE_DEPENDENTS` to this one.
@@ -165,9 +168,13 @@ impl<T: Transport> ScmClient<T> {
         if result.is_err() {
             let _ = timeout(RECOVERY_TIME, self.recover(transition)).await;
         }
-        for opened in transition.dependents.iter().chain([&transition.service]) {
-            let _ = self.close(&opened.handle).await;
-        }
+        // The server closes them too, when the connection ends.
+        let _ = timeout(CLOSE_TIME, async {
+            for opened in transition.dependents.iter().chain([&transition.service]) {
+                let _ = self.close(&opened.handle).await;
+            }
+        })
+        .await;
         result
     }
 
