@@ -159,7 +159,8 @@ await client.ShutDownAsync(WmiShutdown.Restart);
 
 `new WmiJobs(client).RunAsync` calls a method and waits for the job that it may give, with its progress; cancelling the call
 ends the job. The client is one of either transport, on the namespace of the object, or `WmiQueryClient.InNamespace`.
-`HyperVManager` uses it, on the namespace `root\virtualization\v2`, to start and stop virtual machines, to ask
+`HyperVManager` uses it, on the namespace `root\virtualization\v2`, to list virtual machines with their use of
+the host (`GetSummariesAsync`), their IP addresses and their screen, to start and stop them, to ask
 their systems to shut down or restart, and to make, apply, rename and delete their checkpoints. It is written from the classes of
 Windows and not tried on virtual machines yet.
 `ToCimXmlAsync`, of the clients over both transports, gives a row with changes or a new instance as CIM-XML text, which some

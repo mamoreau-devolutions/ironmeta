@@ -9,8 +9,8 @@ use ironwmi_server::{Repository, ServerConfig, WinRmServer, WmiDcomServer};
 use ironwmi_tokio::connector::Login;
 use ironwmi_tokio::wmio::CimValue;
 use ironwmi_tokio::{
-    AuthPackage, Credentials, DcomClient, Error, JobStatus, MachineAction, MachineError, OFF, RUNNING, WinRmConnector,
-    WmiClient, WmiQueryClient, WmiTransport,
+    AuthPackage, Checkpoint, CheckpointKind, Credentials, DcomClient, Error, JobStatus, MachineAction, MachineError,
+    OFF, RUNNING, Thumbnail, WinRmConnector, WmiClient, WmiQueryClient, WmiTransport,
 };
 
 const NAMESPACE: &str = "root\\virtualization\\v2";
@@ -57,8 +57,37 @@ const SUMMARY_METHOD: &str = r#"<METHOD NAME="GetSummaryInformation" TYPE="uint3
 <PARAMETER.ARRAY NAME="SummaryInformation" TYPE="string"><QUALIFIER NAME="Out" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER><QUALIFIER NAME="EmbeddedInstance" TYPE="string"><VALUE>Msvm_SummaryInformation</VALUE></QUALIFIER></PARAMETER.ARRAY>
 </METHOD>"#;
 
+const THUMBNAIL_METHOD: &str = r#"<METHOD NAME="GetVirtualSystemThumbnailImage" TYPE="uint32">
+<PARAMETER.REFERENCE NAME="TargetSystem"><QUALIFIER NAME="In" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER.REFERENCE>
+<PARAMETER NAME="WidthPixels" TYPE="uint16"><QUALIFIER NAME="In" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER>
+<PARAMETER NAME="HeightPixels" TYPE="uint16"><QUALIFIER NAME="In" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER>
+<PARAMETER.ARRAY NAME="ImageData" TYPE="uint8"><QUALIFIER NAME="Out" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER.ARRAY>
+</METHOD>"#;
+
 fn array(values: &[&str]) -> Value {
     Value::Array(values.iter().map(|value| text(value)).collect())
+}
+
+const REALIZED: &str = "Microsoft:Hyper-V:System:Realized";
+const SNAPSHOT: &str = "Microsoft:Hyper-V:Snapshot:Realized";
+
+/// The settings of the machine or of a checkpoint of it.
+fn settings(id: &str, label: &str, kind: &str, parent: Option<&str>) -> Instance {
+    let settings = Instance::new("Msvm_VirtualSystemSettingData", "")
+        .with("InstanceID", text(id))
+        .with("ElementName", text(label))
+        .with("VirtualSystemIdentifier", text(ID))
+        .with("VirtualSystemType", text(kind))
+        .with("UserSnapshotType", text("3"));
+    match parent {
+        Some(id) => settings.with(
+            "Parent",
+            text(&format!(
+                "\\\\SRV\\{NAMESPACE}:Msvm_VirtualSystemSettingData.InstanceID=\"{id}\""
+            )),
+        ),
+        None => settings,
+    }
 }
 
 fn job(state: &str, percent: &str) -> Instance {
@@ -126,6 +155,7 @@ fn repository(calls: &Calls) -> Repository {
                 property("VirtualSystemIdentifier", "string"),
                 property("VirtualSystemType", "string"),
                 property("Parent", "string"),
+                property("UserSnapshotType", "uint16"),
             ],
         ),
         (
@@ -151,6 +181,7 @@ fn repository(calls: &Calls) -> Repository {
                 key("Name"),
                 method("ModifySystemSettings", &[("SystemSettings", "string")]),
                 SUMMARY_METHOD.to_owned(),
+                THUMBNAIL_METHOD.to_owned(),
             ],
         ),
         (
@@ -203,31 +234,14 @@ fn repository(calls: &Calls) -> Repository {
         .expect("class");
     repository.add(NAMESPACE, system("HOST", "HOST", "2"));
     repository.add(NAMESPACE, system(ID, "web <1>", "3"));
-    let settings = |id: &str, label: &str, kind: &str, parent: Option<&str>| {
-        let settings = Instance::new("Msvm_VirtualSystemSettingData", "")
-            .with("InstanceID", text(id))
-            .with("ElementName", text(label))
-            .with("VirtualSystemIdentifier", text(ID))
-            .with("VirtualSystemType", text(kind));
-        match parent {
-            Some(id) => settings.with(
-                "Parent",
-                text(&format!(
-                    "\\\\SRV\\{NAMESPACE}:Msvm_VirtualSystemSettingData.InstanceID=\"{id}\""
-                )),
-            ),
-            None => settings,
-        }
-    };
-    let snapshot = "Microsoft:Hyper-V:Snapshot:Realized";
     repository.add(
         NAMESPACE,
-        settings("Microsoft:0", "web <1>", "Microsoft:Hyper-V:System:Realized", None),
+        settings("Microsoft:0", "web <1>", REALIZED, Some("Microsoft:1")),
     );
-    repository.add(NAMESPACE, settings("Microsoft:1", "before", snapshot, None));
+    repository.add(NAMESPACE, settings("Microsoft:1", "before", SNAPSHOT, None));
     repository.add(
         NAMESPACE,
-        settings("Microsoft:2", "after", snapshot, Some("Microsoft:1")),
+        settings("Microsoft:2", "after", SNAPSHOT, Some("Microsoft:1")),
     );
     for service in [
         "Msvm_VirtualSystemSnapshotService",
@@ -342,6 +356,24 @@ fn repository(calls: &Calls) -> Repository {
                     "SummaryInformation".to_owned(),
                     Value::Array(vec![Value::Instance(running), Value::Instance(off)]),
                 ),
+            ])
+        }),
+    );
+    // Red, green, blue and grey in turn, with 4 octets more than the picture has.
+    repository.on_method(
+        NAMESPACE,
+        "Msvm_VirtualSystemManagementService",
+        "GetVirtualSystemThumbnailImage",
+        Box::new(|_, input| {
+            assert!(
+                matches!(input.get("TargetSystem"), Some(Value::Reference(settings)) if settings.to_path().ends_with("\"Microsoft:0\""))
+            );
+            let size = |name| input.text(name).and_then(|t| t.parse::<usize>().ok()).expect("a size");
+            let length = size("WidthPixels") * size("HeightPixels") * 2 + 4;
+            let octets = ["0", "248", "224", "7", "31", "0", "16", "132"].into_iter().cycle();
+            Ok(vec![
+                ("ReturnValue".to_owned(), text("0")),
+                ("ImageData".to_owned(), array(&octets.take(length).collect::<Vec<_>>())),
             ])
         }),
     );
@@ -682,11 +714,27 @@ async fn checkpoints() {
                 ("Microsoft:2", "after", Some("Microsoft:1")),
             ]
         );
+        assert_eq!((checkpoints[0].is_current, checkpoints[1].is_current), (true, false));
+        assert_eq!(
+            (checkpoints[0].kind.as_str(), checkpoints[0].is_automatic),
+            ("Realized", false)
+        );
 
-        hyperv
-            .create_checkpoint(&machine, server.play(vec![job("7", "100")]))
+        let created = hyperv
+            .create_checkpoint(
+                &machine,
+                Some("new"),
+                server.play(vec![
+                    settings("Microsoft:3", "by Hyper-V", SNAPSHOT, Some("Microsoft:1")),
+                    settings("Microsoft:0", "web <1>", REALIZED, Some("Microsoft:3")),
+                    job("7", "100"),
+                ]),
+            )
             .await
             .expect("create");
+        assert_eq!((created.id.as_str(), created.name.as_str()), ("Microsoft:3", "new"));
+        assert!(created.is_current);
+        assert_eq!(created.parent.as_deref(), Some("Microsoft:1"));
         let error = hyperv
             .apply_checkpoint(&checkpoints[0], |_| {})
             .await
@@ -707,7 +755,7 @@ async fn checkpoints() {
         let reference = |id| format!("Msvm_VirtualSystemSettingData.InstanceID=\"Microsoft:{id}\"");
         let calls = calls.lock().expect("lock");
         assert_eq!(
-            calls[..4],
+            [&calls[..1], &calls[2..5]].concat(),
             [
                 format!(
                     "CreateSnapshot(Msvm_ComputerSystem.CreationClassName=\"Msvm_ComputerSystem\",Name=\"{ID}\", , 2)"
@@ -717,10 +765,77 @@ async fn checkpoints() {
                 format!("DestroySnapshotTree({})", reference(1)),
             ]
         );
-        assert!(calls[4].starts_with("ModifySystemSettings(<INSTANCE CLASSNAME=\"Msvm_VirtualSystemSettingData\">"));
+        assert!(calls[1].contains("<VALUE>new</VALUE>") && calls[1].contains("<VALUE>Microsoft:3</VALUE>"));
+        assert!(calls[5].starts_with("ModifySystemSettings(<INSTANCE CLASSNAME=\"Msvm_VirtualSystemSettingData\">"));
         assert!(
-            calls[4].contains("<PROPERTY NAME=\"ElementName\" TYPE=\"string\"><VALUE>a &amp; b</VALUE></PROPERTY>")
+            calls[5].contains("<PROPERTY NAME=\"ElementName\" TYPE=\"string\"><VALUE>a &amp; b</VALUE></PROPERTY>")
         );
-        assert!(calls[4].contains("<VALUE>Microsoft:2</VALUE>"));
+        assert!(calls[5].contains("<VALUE>Microsoft:2</VALUE>"));
+    }
+}
+
+#[tokio::test]
+async fn kinds_and_tree_of_checkpoints() {
+    for transport in TRANSPORTS {
+        let calls = Calls::default();
+        let (server, mut client) = Server::start(transport, repository(&calls)).await;
+        for (id, name, parent) in [
+            ("Microsoft:3", "of after", Some("Microsoft:2")),
+            ("Microsoft:4", "of before", Some("Microsoft:1")),
+            ("Microsoft:5", "of a deleted one", Some("Microsoft:9")),
+        ] {
+            server.replace(settings(id, name, SNAPSHOT, parent));
+        }
+        let mut hyperv = client.hyperv();
+        let machine = hyperv.machines().await.expect("machines").remove(0);
+        let checkpoints = hyperv.checkpoints(&machine).await.expect("checkpoints");
+        let tree: Vec<_> = Checkpoint::tree(&checkpoints)
+            .into_iter()
+            .map(|(depth, checkpoint)| (depth, checkpoint.name.as_str()))
+            .collect();
+        let expected = [
+            (0, "before"),
+            (1, "after"),
+            (2, "of after"),
+            (1, "of before"),
+            (0, "of a deleted one"),
+        ];
+        assert_eq!(tree, expected);
+
+        let kind = hyperv.checkpoint_kind(&machine).await.expect("kind");
+        assert_eq!(kind, Some(CheckpointKind::ProductionOrStandard));
+        hyperv
+            .set_checkpoint_kind(&machine, CheckpointKind::Standard, |_| {})
+            .await
+            .expect("a change");
+        let calls = calls.lock().expect("lock");
+        assert!(calls[0].contains("<VALUE>Microsoft:0</VALUE>"), "{calls:?}");
+        assert!(calls[0].contains("<PROPERTY NAME=\"UserSnapshotType\" TYPE=\"uint16\"><VALUE>5</VALUE></PROPERTY>"));
+    }
+}
+
+#[tokio::test]
+async fn thumbnails() {
+    assert_eq!(Thumbnail::size_for_envelope(512_000), (104, 78));
+    assert_eq!(Thumbnail::size_for_envelope(0), (0, 0));
+    for transport in TRANSPORTS {
+        let (_server, mut client) = Server::start(transport, repository(&Calls::default())).await;
+        let mut hyperv = client.hyperv();
+        let machine = hyperv.machines().await.expect("machines").remove(0);
+        let picture = hyperv.thumbnail(&machine, 104, 78).await.expect("thumbnail");
+        let picture = picture.expect("a picture");
+        assert_eq!(picture.pixels.len(), 104 * 78 * 2);
+        assert_eq!(
+            picture.to_rgba()[..16],
+            [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 131, 129, 131, 255]
+        );
+        let large = hyperv.thumbnail(&machine, 160, 120).await;
+        match transport {
+            WmiTransport::WinRm => assert!(
+                matches!(large, Err(Error::Machine(MachineError::PictureTooLarge))),
+                "{large:?}"
+            ),
+            WmiTransport::Dcom => assert_eq!(large.expect("thumbnail").expect("a picture").pixels.len(), 38400),
+        }
     }
 }

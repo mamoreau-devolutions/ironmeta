@@ -9,6 +9,12 @@ public enum VirtualMachineProblem
     NotRunning = 32775,
 
     /// <summary>
+    /// The answer with the picture is larger than an envelope of WinRM: see
+    /// <see cref="VirtualMachineThumbnail.SizeForEnvelope"/>.
+    /// </summary>
+    PictureTooLarge = 122,
+
+    /// <summary>
     /// Its system has no integration services, has not started them yet, or the shutdown is not among those allowed.
     /// </summary>
     NoIntegrationServices = 32770,
@@ -26,7 +32,7 @@ public enum VirtualMachineProblem
     NoRestart = 1,
 }
 
-/// <summary>The system of a virtual machine cannot be shut down or restarted.</summary>
+/// <summary>Something cannot be done with a virtual machine.</summary>
 public sealed class VirtualMachineException : Exception
 {
     public VirtualMachineException(VirtualMachineProblem problem, int state = VirtualMachine.Running)
@@ -52,6 +58,7 @@ public sealed class VirtualMachineException : Exception
         VirtualMachineProblem.NotReady => "the system of the virtual machine is not ready",
         VirtualMachineProblem.Locked => "the virtual machine is locked: only a forced shutdown works",
         VirtualMachineProblem.ShuttingDown => "the system of the virtual machine shuts down already",
+        VirtualMachineProblem.PictureTooLarge => "the picture is too large for an answer of WinRM: ask for a smaller one",
         _ => "the Hyper-V of the server cannot ask a system to restart",
     };
 }

@@ -104,6 +104,23 @@ impl core::fmt::Debug for Responder {
     }
 }
 
+fn too_large() -> Fault {
+    fault(
+        "s:Sender",
+        "w:EncodingLimit",
+        "The response that the WS-Management service computed exceeds the maximum envelope size in the request.",
+        None,
+    )
+}
+
+/// The output of a method, which has to fit in an envelope whole.
+fn fitting(output: String, max_envelope_size: Option<usize>) -> Result<String, Fault> {
+    match max_envelope_size {
+        Some(max) if output.len() > max => Err(too_large()),
+        _ => Ok(output),
+    }
+}
+
 /// The header fields of a request.
 struct Header {
     action: String,
@@ -554,7 +571,7 @@ impl Responder {
                 }
             }
             other => match &header.method {
-                Some(method) => self.invoke(header, method, body),
+                Some(method) => fitting(self.invoke(header, method, body)?, header.max_envelope_size),
                 None => Err(fault(
                     "s:Sender",
                     "a:ActionNotSupported",
@@ -743,13 +760,7 @@ impl Responder {
                 })
                 .count();
             if fitting == 0 && count > 0 {
-                return Err(fault(
-                    "s:Sender",
-                    "w:EncodingLimit",
-                    "The response that the WS-Management service computed exceeds the maximum envelope size in \
-                     the request.",
-                    None,
-                ));
+                return Err(too_large());
             }
             count = fitting;
         }

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Net.Sockets;
 using Devolutions.IronWmi.Server;
 using Devolutions.IronWmi.Tests.Server;
@@ -42,7 +43,8 @@ public class HyperVTests
             Property("ElementName", "string"),
             Property("VirtualSystemIdentifier", "string"),
             Property("VirtualSystemType", "string"),
-            Property("Parent", "string"));
+            Property("Parent", "string"),
+            Property("UserSnapshotType", "uint16"));
         AddClass(
             "Msvm_VirtualSystemSnapshotService",
             Key("Name"),
@@ -50,7 +52,23 @@ public class HyperVTests
             Method("ApplySnapshot", ("Snapshot", "")),
             Method("DestroySnapshot", ("AffectedSnapshot", "")),
             Method("DestroySnapshotTree", ("SnapshotSettingData", "")));
-        AddClass("Msvm_VirtualSystemManagementService", Key("Name"), Method("ModifySystemSettings", ("SystemSettings", "string")), SummaryMethod);
+        AddClass("Msvm_VirtualSystemManagementService", Key("Name"), Method("ModifySystemSettings", ("SystemSettings", "string")), SummaryMethod, ThumbnailMethod);
+
+        // Red, green, blue and grey in turn, with 4 octets more than the picture has.
+        _repository.OnMethod(Namespace, "Msvm_VirtualSystemManagementService", "GetVirtualSystemThumbnailImage", call =>
+        {
+            var settings = Assert.IsType<Value.ReferenceValue>(call.Input.Get("TargetSystem"));
+            Assert.EndsWith("\"Microsoft:0\"", settings.Reference.ToPath(), StringComparison.Ordinal);
+            string[] pixels = ["0", "248", "224", "7", "31", "0", "16", "132"];
+            var length = (Size("WidthPixels") * Size("HeightPixels") * 2) + 4;
+            return
+            [
+                ("ReturnValue", Value.Text("0")),
+                ("ImageData", Texts([.. Enumerable.Range(0, length).Select(i => pixels[i % pixels.Length])])),
+            ];
+
+            int Size(string name) => int.Parse(call.Input.Text(name)!, CultureInfo.InvariantCulture);
+        });
         AddClass(
             "Msvm_SummaryInformation",
             Property("Name", "string"),
@@ -101,7 +119,7 @@ public class HyperVTests
         _repository.AddClass(@"root\cimv2", """<CLASS NAME="Other"></CLASS>""");
         AddSystem("HOST", "HOST", "2");
         AddSystem(Id, "web <1>", "3");
-        AddSettings("Microsoft:0", "web <1>", "System", null);
+        AddSettings("Microsoft:0", "web <1>", "System", "Microsoft:1");
         AddSettings("Microsoft:1", "before", "Snapshot", null);
         AddSettings("Microsoft:2", "after", "Snapshot", "Microsoft:1");
         foreach (var service in new[] { "Msvm_VirtualSystemSnapshotService", "Msvm_VirtualSystemManagementService" })
@@ -134,6 +152,15 @@ public class HyperVTests
         <PARAMETER.REFARRAY NAME="SettingData"><QUALIFIER NAME="In" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER.REFARRAY>
         <PARAMETER.ARRAY NAME="RequestedInformation" TYPE="uint32"><QUALIFIER NAME="In" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER.ARRAY>
         <PARAMETER.ARRAY NAME="SummaryInformation" TYPE="string"><QUALIFIER NAME="Out" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER><QUALIFIER NAME="EmbeddedInstance" TYPE="string"><VALUE>Msvm_SummaryInformation</VALUE></QUALIFIER></PARAMETER.ARRAY>
+        </METHOD>
+        """;
+
+    private const string ThumbnailMethod = """
+        <METHOD NAME="GetVirtualSystemThumbnailImage" TYPE="uint32">
+        <PARAMETER.REFERENCE NAME="TargetSystem"><QUALIFIER NAME="In" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER.REFERENCE>
+        <PARAMETER NAME="WidthPixels" TYPE="uint16"><QUALIFIER NAME="In" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER>
+        <PARAMETER NAME="HeightPixels" TYPE="uint16"><QUALIFIER NAME="In" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER>
+        <PARAMETER.ARRAY NAME="ImageData" TYPE="uint8"><QUALIFIER NAME="Out" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER.ARRAY>
         </METHOD>
         """;
 
@@ -192,14 +219,20 @@ public class HyperVTests
         .With("SystemName", Value.Text(Id))
         .With("OperationalStatus", new Value.ArrayValue([Value.Text(status)]));
 
-    private void AddSettings(string id, string name, string kind, string? parent)
+    private void AddSettings(string id, string name, string kind, string? parent) =>
+        _repository.Add(Namespace, SettingsIn(id, name, kind, parent));
+
+    private static Instance SettingsIn(string id, string name, string kind, string? parent)
     {
         var settings = Instance.New("Msvm_VirtualSystemSettingData", "")
             .With("InstanceID", Value.Text(id))
             .With("ElementName", Value.Text(name))
             .With("VirtualSystemIdentifier", Value.Text(Id))
-            .With("VirtualSystemType", Value.Text($"Microsoft:Hyper-V:{kind}:Realized"));
-        _repository.Add(Namespace, parent is null ? settings : settings.With("Parent", Value.Text($@"\\SRV\{Namespace}:{SettingsPath(parent)}")));
+            .With("VirtualSystemType", Value.Text($"Microsoft:Hyper-V:{kind}:Realized"))
+            .With("UserSnapshotType", Value.Text("3"));
+        return parent is null
+            ? settings
+            : settings.With("Parent", Value.Text($@"\\SRV\{Namespace}:{SettingsPath(parent)}"));
     }
 
     private static string SettingsPath(string id) => $"Msvm_VirtualSystemSettingData.InstanceID=\"{id}\"";
@@ -387,8 +420,15 @@ public class HyperVTests
         Assert.Equal(
             [("Microsoft:1", "before", null), ("Microsoft:2", "after", "Microsoft:1")],
             checkpoints.Select(c => (c.Id, c.Name, c.ParentId)));
+        Assert.Equal([true, false], checkpoints.Select(c => c.IsCurrent));
+        Assert.Equal(("Realized", false), (checkpoints[0].Kind, checkpoints[0].IsAutomatic));
 
-        await hyperV.CreateCheckpointAsync(machine, Play(JobIn("7", "100")));
+        var progress = Play(
+            SettingsIn("Microsoft:3", "by Hyper-V", "Snapshot", "Microsoft:1"),
+            SettingsIn("Microsoft:0", "web <1>", "System", "Microsoft:3"),
+            JobIn("7", "100"));
+        var created = await hyperV.CreateCheckpointAsync(machine, "new", progress);
+        Assert.Equal(("Microsoft:3", "new", "Microsoft:1", true), (created.Id, created.Name, created.ParentId, created.IsCurrent));
         var error = await Assert.ThrowsAsync<WmiMethodException>(() => hyperV.ApplyCheckpointAsync(checkpoints[0]));
         Assert.Equal(32775u, error.Code);
         await hyperV.DeleteCheckpointAsync(checkpoints[1]);
@@ -402,10 +442,62 @@ public class HyperVTests
                 $"DestroySnapshot({SettingsPath("Microsoft:2")})",
                 $"DestroySnapshotTree({SettingsPath("Microsoft:1")})",
             ],
-            calls[..4]);
-        Assert.StartsWith("ModifySystemSettings(<INSTANCE CLASSNAME=\"Msvm_VirtualSystemSettingData\">", calls[4]);
-        Assert.Contains("<PROPERTY NAME=\"ElementName\" TYPE=\"string\"><VALUE>a &amp; b</VALUE></PROPERTY>", calls[4]);
-        Assert.Contains("<VALUE>Microsoft:2</VALUE>", calls[4]);
+            [calls[0], .. calls[2..5]]);
+        Assert.Contains("<VALUE>new</VALUE>", calls[1]);
+        Assert.Contains("<VALUE>Microsoft:3</VALUE>", calls[1]);
+        Assert.StartsWith("ModifySystemSettings(<INSTANCE CLASSNAME=\"Msvm_VirtualSystemSettingData\">", calls[5]);
+        Assert.Contains("<PROPERTY NAME=\"ElementName\" TYPE=\"string\"><VALUE>a &amp; b</VALUE></PROPERTY>", calls[5]);
+        Assert.Contains("<VALUE>Microsoft:2</VALUE>", calls[5]);
+    }
+
+    [Theory]
+    [InlineData(WmiTransport.WinRm)]
+    [InlineData(WmiTransport.Dcom)]
+    public async Task KindsAndTreeOfCheckpoints(WmiTransport transport)
+    {
+        AddSettings("Microsoft:3", "of after", "Snapshot", "Microsoft:2");
+        AddSettings("Microsoft:4", "of before", "Snapshot", "Microsoft:1");
+        AddSettings("Microsoft:5", "of a deleted one", "Snapshot", "Microsoft:9");
+        await using var host = await StartAsync(transport);
+        var hyperV = host.HyperV;
+        var machine = Assert.Single(await hyperV.GetMachinesAsync());
+        var tree = VirtualMachineCheckpoint.Tree(await hyperV.GetCheckpointsAsync(machine));
+        Assert.Equal(
+            [(0, "before"), (1, "after"), (2, "of after"), (1, "of before"), (0, "of a deleted one")],
+            tree.Select(c => (c.Depth, c.Checkpoint.Name)));
+
+        Assert.Equal(VirtualMachineCheckpointKind.ProductionOrStandard, await hyperV.GetCheckpointKindAsync(machine));
+        await hyperV.SetCheckpointKindAsync(machine, VirtualMachineCheckpointKind.Standard);
+        var change = Assert.Single(_calls);
+        Assert.Contains("<VALUE>Microsoft:0</VALUE>", change);
+        Assert.Contains("<PROPERTY NAME=\"UserSnapshotType\" TYPE=\"uint16\"><VALUE>5</VALUE></PROPERTY>", change);
+    }
+
+    [Theory]
+    [InlineData(WmiTransport.WinRm)]
+    [InlineData(WmiTransport.Dcom)]
+    public async Task Thumbnails(WmiTransport transport)
+    {
+        Assert.Equal((104, 78), VirtualMachineThumbnail.SizeForEnvelope(512_000));
+        Assert.Equal((0, 0), VirtualMachineThumbnail.SizeForEnvelope(0));
+        await using var host = await StartAsync(transport);
+        var hyperV = host.HyperV;
+        var machine = Assert.Single(await hyperV.GetMachinesAsync());
+        var picture = await hyperV.GetThumbnailAsync(machine, 104, 78);
+        Assert.NotNull(picture);
+        Assert.Equal(104 * 78 * 2, picture.Pixels.Length);
+        Assert.Equal<byte>(
+            [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 131, 129, 131, 255], picture.ToRgba()[..16]);
+
+        if (transport == WmiTransport.WinRm)
+        {
+            var error = await Assert.ThrowsAsync<VirtualMachineException>(() => hyperV.GetThumbnailAsync(machine, 160, 120));
+            Assert.Equal(VirtualMachineProblem.PictureTooLarge, error.Problem);
+        }
+        else
+        {
+            Assert.Equal(38400, (await hyperV.GetThumbnailAsync(machine, 160, 120))?.Pixels.Length);
+        }
     }
 
     [Theory]

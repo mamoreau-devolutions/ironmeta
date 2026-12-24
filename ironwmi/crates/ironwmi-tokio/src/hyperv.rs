@@ -119,7 +119,7 @@ pub const RUNNING: u16 = 2;
 /// The [`VirtualMachine::state`] of a machine that is off.
 pub const OFF: u16 = 3;
 
-/// Why the system of a virtual machine cannot be shut down or restarted.
+/// Why something cannot be done with a virtual machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MachineError {
@@ -135,6 +135,8 @@ pub enum MachineError {
     ShuttingDown,
     /// The Hyper-V of the server cannot ask for a restart.
     NoRestart,
+    /// The answer with the picture is larger than an envelope of WinRM: see [`Thumbnail::size_for_envelope`].
+    PictureTooLarge,
 }
 
 impl MachineError {
@@ -146,6 +148,8 @@ impl MachineError {
             Self::NotReady => 32780,
             Self::Locked => 32781,
             Self::ShuttingDown => 32782,
+            // ERROR_INSUFFICIENT_BUFFER.
+            Self::PictureTooLarge => 122,
         }
     }
 }
@@ -161,6 +165,9 @@ impl std::fmt::Display for MachineError {
             Self::Locked => f.write_str("the virtual machine is locked: only a forced shutdown works"),
             Self::ShuttingDown => f.write_str("the system of the virtual machine shuts down already"),
             Self::NoRestart => f.write_str("the Hyper-V of the server cannot ask a system to restart"),
+            Self::PictureTooLarge => {
+                f.write_str("the picture is too large for an answer of WinRM: ask for a smaller one")
+            }
         }
     }
 }
@@ -173,10 +180,107 @@ pub struct Checkpoint {
     pub name: String,
     /// The [`Checkpoint::id`] of the checkpoint it was made from.
     pub parent: Option<String>,
+    /// Whether the machine goes on from it: the last one made or applied.
+    pub is_current: bool,
+    /// Whether Hyper-V made it by itself, when the machine started.
+    pub is_automatic: bool,
+    /// The end of its `VirtualSystemType`: `Realized` for one that a user made, `Recovery` for that of a backup, `Replica` and
+    /// others.
+    pub kind: String,
     /// All the properties.
     pub row: Row,
     /// Its path, for other calls.
     pub path: String,
+}
+
+impl Checkpoint {
+    fn read(row: Row, current: Option<&str>) -> Result<Self> {
+        let id = row.text("InstanceID").to_owned();
+        let kind = row.text("VirtualSystemType").rsplit(':').next();
+        Ok(Self {
+            name: row.text("ElementName").to_owned(),
+            parent: parent(&row),
+            is_current: current == Some(id.as_str()),
+            is_automatic: row.get("IsAutomaticSnapshot") == Some(&CimValue::Boolean(true)),
+            kind: kind.unwrap_or_default().to_owned(),
+            path: path(&row)?,
+            id,
+            row,
+        })
+    }
+
+    /// The checkpoints as a tree is shown: each after the one it was made from, with how deep it is.
+    pub fn tree(checkpoints: &[Self]) -> Vec<(usize, &Self)> {
+        let mut children = BTreeMap::<Option<&str>, Vec<&Self>>::new();
+        for checkpoint in checkpoints {
+            let parent = checkpoint.parent.as_deref();
+            let parent = parent.filter(|id| checkpoints.iter().any(|c| c.id == *id));
+            children.entry(parent).or_default().push(checkpoint);
+        }
+        let mut tree = Vec::with_capacity(checkpoints.len());
+        let roots = children.remove(&None).unwrap_or_default();
+        let mut left: Vec<_> = roots.into_iter().rev().map(|root| (0, root)).collect();
+        while let Some((depth, checkpoint)) = left.pop() {
+            tree.push((depth, checkpoint));
+            let next = children.remove(&Some(checkpoint.id.as_str())).unwrap_or_default();
+            left.extend(next.into_iter().rev().map(|child| (depth + 1, child)));
+        }
+        tree
+    }
+}
+
+/// What a machine makes for a user who asks for a checkpoint: its `UserSnapshotType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum CheckpointKind {
+    /// Nothing: an error.
+    Disabled = 2,
+    /// Its disks as a backup would have them, or [`CheckpointKind::Standard`] when its system cannot do it.
+    ProductionOrStandard = 3,
+    /// Its disks as a backup would have them, without its memory; an error when its system cannot do it.
+    Production = 4,
+    /// Its disks and its memory as they are.
+    Standard = 5,
+}
+
+/// The screen of a virtual machine, small.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thumbnail {
+    pub width: u16,
+    pub height: u16,
+    /// The pixels in rows from the top, of 16 bits, least significant octet first: 5 of red, 6 of green and 5 of blue.
+    pub pixels: Vec<u8>,
+}
+
+impl Thumbnail {
+    /// The largest width and height, 4 to 3, whose picture fits in an answer of WinRM of `octets`, such as 512 000 by default.
+    /// Each octet of the picture takes 30 there.
+    pub fn size_for_envelope(octets: u32) -> (u16, u16) {
+        const OTHERS: u32 = 4096;
+        const OCTETS_PER_PIXEL: u32 = 60;
+        let unit = (octets.saturating_sub(OTHERS) / OCTETS_PER_PIXEL / 12).isqrt();
+        // 2442 at most.
+        let unit = u16::try_from(unit).unwrap_or(2442);
+        (unit * 4, unit * 3)
+    }
+
+    /// The pixels as red, green, blue and opacity, of 8 bits each.
+    pub fn to_rgba(&self) -> Vec<u8> {
+        let (pixels, _) = self.pixels.as_chunks::<2>();
+        let wide = |bits: u16, max: u16| u8::try_from(bits * 255 / max).unwrap_or(u8::MAX);
+        pixels
+            .iter()
+            .flat_map(|pixel| {
+                let pixel = u16::from_le_bytes(*pixel);
+                [
+                    wide(pixel >> 11, 31),
+                    wide(pixel >> 5 & 63, 63),
+                    wide(pixel & 31, 31),
+                    255,
+                ]
+            })
+            .collect()
+    }
 }
 
 /// The virtual machines of a server, over DCOM or WinRM: `client.hyperv()`. The calls wait for the jobs that Hyper-V
@@ -380,41 +484,123 @@ impl<C: RowClient> HyperV<C> {
             machine.id
         );
         let settings = self.jobs.client.rows(&query).await?;
+        let own = settings.iter().find(|row| row.text("VirtualSystemType") == REALIZED);
+        let current = own.and_then(parent);
         // The others are the settings that the machine has, or will have.
         let checkpoints = settings.into_iter().filter(|settings| {
             let kind = settings.text("VirtualSystemType");
             kind.starts_with("Microsoft:Hyper-V:Snapshot:")
         });
         checkpoints
-            .map(|row| {
-                // A path as text, whose only key is the identifier.
-                let parent = PathParts::parse(row.text("Parent")).and_then(|mut path| path.keys.pop());
-                Ok(Checkpoint {
-                    id: row.text("InstanceID").to_owned(),
-                    name: row.text("ElementName").to_owned(),
-                    parent: parent.map(|(_, id)| id),
-                    path: path(&row)?,
-                    row,
-                })
-            })
+            .map(|row| Checkpoint::read(row, current.as_deref()))
             .collect()
     }
 
-    /// Makes a checkpoint, with the memory of a machine that runs. Hyper-V names it: [`HyperV::rename_checkpoint`].
+    /// The settings that a machine has.
+    async fn settings(&mut self, machine: &VirtualMachine) -> Result<Row> {
+        let query = format!(
+            "SELECT * FROM Msvm_VirtualSystemSettingData WHERE VirtualSystemIdentifier='{}' AND VirtualSystemType='{REALIZED}'",
+            machine.id
+        );
+        let settings = self.jobs.client.rows(&query).await?.into_iter().next();
+        settings.ok_or_else(|| protocol("a virtual machine without settings"))
+    }
+
+    /// The screen of a machine that runs, in the size asked for; None when it has none.
+    ///
+    /// # Errors
+    ///
+    /// [`MachineError::PictureTooLarge`] when it does not fit in an answer of WinRM, which 160 by 120 does not by default:
+    /// see [`Thumbnail::size_for_envelope`]. DCOM has no such limit.
+    pub async fn thumbnail(&mut self, machine: &VirtualMachine, width: u16, height: u16) -> Result<Option<Thumbnail>> {
+        const METHOD: &str = "GetVirtualSystemThumbnailImage";
+        let settings = path(&self.settings(machine).await?)?;
+        let service = self.service(MANAGEMENT).await?;
+        let arguments = [
+            ("TargetSystem", CimValue::Reference(settings)),
+            ("WidthPixels", CimValue::Uint16(width)),
+            ("HeightPixels", CimValue::Uint16(height)),
+        ];
+        let output = self.jobs.client.call(&service, METHOD, &arguments).await;
+        let output = output.map_err(|error| match error {
+            #[cfg(feature = "winrm")]
+            Error::WsMan(ironwmi_wsman::Error::Fault(fault)) if is_encoding_limit(&fault) => {
+                Error::Machine(MachineError::PictureTooLarge)
+            }
+            error => error,
+        })?;
+        output.check(METHOD)?;
+        let Some(CimValue::Array(octets)) = output.get("ImageData") else {
+            return Ok(None);
+        };
+        // There can be some more.
+        let length = usize::from(width) * usize::from(height) * 2;
+        let octets = octets.iter().take(length);
+        let pixels: Vec<_> = octets.filter_map(|octet| octet.as_u64()?.try_into().ok()).collect();
+        if pixels.len() < length {
+            return Err(protocol("a picture of another size"));
+        }
+        Ok(Some(Thumbnail { width, height, pixels }))
+    }
+
+    /// What [`HyperV::create_checkpoint`] makes of a machine; None for a kind that this version does not know.
+    pub async fn checkpoint_kind(&mut self, machine: &VirtualMachine) -> Result<Option<CheckpointKind>> {
+        let kinds = [
+            CheckpointKind::Disabled,
+            CheckpointKind::ProductionOrStandard,
+            CheckpointKind::Production,
+            CheckpointKind::Standard,
+        ];
+        let kind: u16 = self.settings(machine).await?.number("UserSnapshotType");
+        Ok(kinds.into_iter().find(|k| *k as u16 == kind))
+    }
+
+    /// Changes what [`HyperV::create_checkpoint`] makes of a machine, now and later: it is one of its settings.
+    pub async fn set_checkpoint_kind(
+        &mut self,
+        machine: &VirtualMachine,
+        kind: CheckpointKind,
+        on_progress: impl FnMut(&JobStatus),
+    ) -> Result<()> {
+        let settings = self.settings(machine).await?;
+        let changes = [("UserSnapshotType", CimValue::Uint16(kind as u16))];
+        self.modify(&settings, &changes, on_progress).await
+    }
+
+    /// Makes a checkpoint of the kind that the machine has, [`HyperV::checkpoint_kind`], and returns it. Without `name`,
+    /// Hyper-V names it.
     pub async fn create_checkpoint(
         &mut self,
         machine: &VirtualMachine,
-        on_progress: impl FnMut(&JobStatus),
-    ) -> Result<()> {
+        name: Option<&str>,
+        mut on_progress: impl FnMut(&JobStatus),
+    ) -> Result<Checkpoint> {
+        let before = self.checkpoints(machine).await?;
         const FULL: u16 = 2;
         let arguments = [
             ("AffectedSystem", CimValue::Reference(machine.path.clone())),
             ("SnapshotSettings", CimValue::String(String::new())),
             ("SnapshotType", CimValue::Uint16(FULL)),
         ];
-        self.call_service(SNAPSHOTS, "CreateSnapshot", &arguments, on_progress)
-            .await
-            .map(drop)
+        let output = self
+            .call_service(SNAPSHOTS, "CreateSnapshot", &arguments, &mut on_progress)
+            .await?;
+        // The output has it when there was no job.
+        let id = output.reference("ResultingSnapshot").and_then(|path| only_key(&path));
+        let is_new = |checkpoint: &Checkpoint| match &id {
+            Some(id) => checkpoint.id == *id,
+            None => before.iter().all(|other| other.id != checkpoint.id),
+        };
+        let after = self.checkpoints(machine).await?;
+        let mut checkpoint = after
+            .into_iter()
+            .find(is_new)
+            .ok_or_else(|| protocol("the new checkpoint is not among those of the machine"))?;
+        if let Some(name) = name {
+            self.rename_checkpoint(&checkpoint, name, on_progress).await?;
+            name.clone_into(&mut checkpoint.name);
+        }
+        Ok(checkpoint)
     }
 
     /// Takes a machine back to a checkpoint: what it did since is lost. The machine has to be off or saved.
@@ -454,7 +640,17 @@ impl<C: RowClient> HyperV<C> {
         on_progress: impl FnMut(&JobStatus),
     ) -> Result<()> {
         let changes = [("ElementName", CimValue::String(name.to_owned()))];
-        let settings = self.jobs.client.text_of(&checkpoint.row, &changes).await?;
+        self.modify(&checkpoint.row, &changes, on_progress).await
+    }
+
+    /// Changes the settings of a machine or of a checkpoint.
+    async fn modify(
+        &mut self,
+        settings: &Row,
+        changes: &[(&str, CimValue)],
+        on_progress: impl FnMut(&JobStatus),
+    ) -> Result<()> {
+        let settings = self.jobs.client.text_of(settings, changes).await?;
         let arguments = [("SystemSettings", CimValue::String(settings))];
         self.call_service(MANAGEMENT, "ModifySystemSettings", &arguments, on_progress)
             .await
@@ -481,11 +677,33 @@ impl<C: RowClient> HyperV<C> {
 }
 
 const SNAPSHOTS: &str = "Msvm_VirtualSystemSnapshotService";
+#[cfg(feature = "winrm")]
+fn is_encoding_limit(fault: &ironwmi_wsman::Fault) -> bool {
+    let subcode = fault.subcode.as_deref().and_then(|code| code.rsplit(':').next());
+    subcode == Some("EncodingLimit")
+}
+
+/// The `VirtualSystemType` of the settings that a machine has.
+const REALIZED: &str = "Microsoft:Hyper-V:System:Realized";
 const MANAGEMENT: &str = "Msvm_VirtualSystemManagementService";
 
 fn path(row: &Row) -> Result<String> {
     let path = row.path().map(str::to_owned);
     path.ok_or_else(|| protocol("an instance without key"))
+}
+
+/// The identifier of the checkpoint that settings come from.
+fn parent(settings: &Row) -> Option<String> {
+    // A path, as text.
+    only_key(settings.text("Parent"))
+}
+
+/// The value of the only key of a path.
+fn only_key(path: &str) -> Option<String> {
+    match PathParts::parse(path)?.keys.as_slice() {
+        [(_, value)] => Some(value.clone()),
+        _ => None,
+    }
 }
 
 fn state(machine: &Row) -> u16 {

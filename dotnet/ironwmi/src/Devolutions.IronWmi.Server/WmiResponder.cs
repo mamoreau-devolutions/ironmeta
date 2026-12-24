@@ -208,7 +208,10 @@ public sealed class WmiResponder : IWinRmSession
             request.BodyInstance() ?? new Instance(),
             WmiInspect.WmiContext(request.Options));
         var output = await handler(call, cancellationToken).ConfigureAwait(false);
-        return CimXml.PropertiesXml($"{method}_OUTPUT", request.ResourceUri, output);
+        var body = CimXml.PropertiesXml($"{method}_OUTPUT", request.ResourceUri, output);
+
+        // It has to fit in an envelope whole.
+        return body.Length > request.MaxEnvelopeSize ? throw TooLarge() : body;
     }
 
     private string Enumerate(WmiMessage request)
@@ -383,10 +386,12 @@ public sealed class WmiResponder : IWinRmSession
 
         return count > 0
             ? $"<n:EnumerationContext>{context}</n:EnumerationContext>{page}"
-            : throw Faults.Sender(
-                "w:EncodingLimit",
-                "The response that the WS-Management service computed exceeds the maximum envelope size in the request.");
+            : throw TooLarge();
     }
+
+    private static WsManFaultException TooLarge() => Faults.Sender(
+        "w:EncodingLimit",
+        "The response that the WS-Management service computed exceeds the maximum envelope size in the request.");
 
     private async ValueTask<string> PullAsync(WmiMessage request, CancellationToken cancellationToken)
     {

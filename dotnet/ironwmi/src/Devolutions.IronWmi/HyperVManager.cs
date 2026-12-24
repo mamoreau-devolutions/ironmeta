@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronWmi.Wmio;
+using Devolutions.IronWmi.WsMan;
 
 namespace Devolutions.IronWmi;
 
@@ -77,9 +78,61 @@ public sealed record VirtualMachineSummary(
 /// <param name="Id">It does not change.</param>
 /// <param name="Name">Its name.</param>
 /// <param name="ParentId">The <see cref="Id"/> of the checkpoint it was made from.</param>
+/// <param name="IsCurrent">Whether the machine goes on from it: the last one made or applied.</param>
+/// <param name="IsAutomatic">Whether Hyper-V made it by itself, when the machine started.</param>
+/// <param name="Kind">
+/// The end of its <c>VirtualSystemType</c>: <c>Realized</c> for one that a user made, <c>Recovery</c> for that of a backup,
+/// <c>Replica</c> and others.
+/// </param>
 /// <param name="Row">All the properties.</param>
 /// <param name="Path">Its path, for other calls.</param>
-public sealed record VirtualMachineCheckpoint(string Id, string Name, string? ParentId, WmiRow Row, string Path);
+public sealed record VirtualMachineCheckpoint(
+    string Id, string Name, string? ParentId, bool IsCurrent, bool IsAutomatic, string Kind, WmiRow Row, string Path)
+{
+    /// <summary>
+    /// The checkpoints as a tree is shown: each after the one it was made from, with how deep it is.
+    /// </summary>
+    public static IReadOnlyList<(int Depth, VirtualMachineCheckpoint Checkpoint)> Tree(
+        IReadOnlyCollection<VirtualMachineCheckpoint> checkpoints)
+    {
+        var ids = checkpoints.Select(c => c.Id).ToHashSet(StringComparer.Ordinal);
+        var children = checkpoints.ToLookup(c => c.ParentId is { } id && ids.Contains(id) ? id : null, StringComparer.Ordinal);
+        var tree = new List<(int, VirtualMachineCheckpoint)>(checkpoints.Count);
+        var left = new Stack<(int Depth, VirtualMachineCheckpoint Checkpoint)>(children[null].Reverse().Select(c => (0, c)));
+        while (left.TryPop(out var next))
+        {
+            tree.Add(next);
+            foreach (var child in children[next.Checkpoint.Id].Reverse())
+            {
+                left.Push((next.Depth + 1, child));
+            }
+        }
+
+        return tree;
+    }
+}
+
+/// <summary>
+/// What a machine makes for a user who asks for a checkpoint: its <c>UserSnapshotType</c>.
+/// </summary>
+public enum VirtualMachineCheckpointKind
+{
+    /// <summary>Nothing: an error.</summary>
+    Disabled = 2,
+
+    /// <summary>
+    /// Its disks as a backup would have them, or <see cref="Standard"/> when its system cannot do it.
+    /// </summary>
+    ProductionOrStandard = 3,
+
+    /// <summary>
+    /// Its disks as a backup would have them, without its memory; an error when its system cannot do it.
+    /// </summary>
+    Production = 4,
+
+    /// <summary>Its disks and its memory as they are.</summary>
+    Standard = 5,
+}
 
 /// <summary>
 /// What to do with a virtual machine: the <c>RequestedState</c> of <c>RequestStateChange</c>.
@@ -108,6 +161,8 @@ public sealed class HyperVManager(IWmiRowClient client)
     /// <summary>The namespace of Hyper-V.</summary>
     public const string Namespace = @"root\virtualization\v2";
 
+    /// <summary>The <c>VirtualSystemType</c> of the settings that a machine has.</summary>
+    private const string Realized = "Microsoft:Hyper-V:System:Realized";
     private const string Snapshots = "Msvm_VirtualSystemSnapshotService";
     private const string Management = "Msvm_VirtualSystemManagementService";
 
@@ -289,34 +344,111 @@ public sealed class HyperVManager(IWmiRowClient client)
         VirtualMachine machine, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(machine);
-        var checkpoints = new List<VirtualMachineCheckpoint>();
+        var rows = new List<WmiRow>();
+        string? current = null;
         var query = $"SELECT * FROM Msvm_VirtualSystemSettingData WHERE VirtualSystemIdentifier='{NameOf(machine)}'";
         await foreach (var row in client.QueryRowsAsync(query, cancellationToken).ConfigureAwait(false))
         {
-            // The others are the settings that the machine has, or will have.
-            if (row.GetString("VirtualSystemType")?.StartsWith("Microsoft:Hyper-V:Snapshot:", StringComparison.Ordinal) == true)
+            var type = row.GetString("VirtualSystemType") ?? "";
+            if (type == Realized)
             {
-                checkpoints.Add(new(
-                    row.GetString("InstanceID") ?? "",
-                    row.GetString("ElementName") ?? "",
-                    IdOf(row.GetString("Parent")),
-                    row,
-                    PathOf(row)));
+                current = IdOf(row.GetString("Parent"));
+            }
+            else if (type.StartsWith("Microsoft:Hyper-V:Snapshot:", StringComparison.Ordinal))
+            {
+                rows.Add(row);
             }
         }
 
-        return checkpoints;
+        return
+        [
+            .. rows.Select(row =>
+            {
+                var id = row.GetString("InstanceID") ?? "";
+                return new VirtualMachineCheckpoint(
+                    id,
+                    row.GetString("ElementName") ?? "",
+                    IdOf(row.GetString("Parent")),
+                    id == current,
+                    row.GetValue<bool>("IsAutomaticSnapshot") == true,
+                    row.GetString("VirtualSystemType")!.Split(':')[^1],
+                    row,
+                    PathOf(row));
+            }),
+        ];
     }
 
     /// <summary>
-    /// Makes a checkpoint, with the memory of a machine that runs. Hyper-V names it: see <see cref="RenameCheckpointAsync"/>.
+    /// The screen of a machine that runs, in the size asked for; null when it has none.
     /// </summary>
-    public Task CreateCheckpointAsync(
-        VirtualMachine machine, IProgress<WmiJobStatus>? progress = null, CancellationToken cancellationToken = default)
+    /// <exception cref="VirtualMachineException">
+    /// <see cref="VirtualMachineProblem.PictureTooLarge"/>: it does not fit in an answer of WinRM, which 160 by 120 does not by
+    /// default. See <see cref="VirtualMachineThumbnail.SizeForEnvelope"/>. DCOM has no such limit.
+    /// </exception>
+    public async Task<VirtualMachineThumbnail?> GetThumbnailAsync(
+        VirtualMachine machine, ushort width, ushort height, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(machine);
+        const string Method = "GetVirtualSystemThumbnailImage";
+        var settings = PathOf(await SettingsAsync(machine, cancellationToken).ConfigureAwait(false));
+        var service = await ServiceAsync(Management, cancellationToken).ConfigureAwait(false);
+        (string, object?)[] parameters = [("TargetSystem", settings), ("WidthPixels", width), ("HeightPixels", height)];
+        WmiRow output;
+        try
+        {
+            output = await client.InvokeRowAsync(service, Method, parameters, cancellationToken).ConfigureAwait(false);
+        }
+        catch (WsManFaultException e) when (e.Fault.Subcode?.Split(':')[^1] == "EncodingLimit")
+        {
+            throw new VirtualMachineException(VirtualMachineProblem.PictureTooLarge);
+        }
+
+        WmiMethodException.CheckRow(Method, output);
+        var octets = output.GetArray<byte>("ImageData").ToArray();
+
+        // There can be some more.
+        var length = width * height * 2;
+        return octets.Length == 0 ? null
+            : octets.Length < length ? throw new WireFormatException("a picture of another size")
+            : new(width, height, octets.AsMemory(0, length));
+    }
+
+    /// <summary>
+    /// What <see cref="CreateCheckpointAsync"/> makes of a machine; null for a kind that this version does not know.
+    /// </summary>
+    public async Task<VirtualMachineCheckpointKind?> GetCheckpointKindAsync(
+        VirtualMachine machine, CancellationToken cancellationToken = default)
+    {
+        var settings = await SettingsAsync(machine, cancellationToken).ConfigureAwait(false);
+        var kind = (VirtualMachineCheckpointKind)(settings.GetValue<ushort>("UserSnapshotType") ?? 0);
+        return Enum.IsDefined(kind) ? kind : null;
+    }
+
+    /// <summary>
+    /// Changes what <see cref="CreateCheckpointAsync"/> makes of a machine, now and later: it is one of its settings.
+    /// </summary>
+    public async Task SetCheckpointKindAsync(
+        VirtualMachine machine,
+        VirtualMachineCheckpointKind kind,
+        IProgress<WmiJobStatus>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        var settings = await SettingsAsync(machine, cancellationToken).ConfigureAwait(false);
+        await ModifyAsync(settings, [("UserSnapshotType", (ushort)kind)], progress, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Makes a checkpoint of the kind that the machine has, <see cref="GetCheckpointKindAsync"/>, and returns it. Without
+    /// <paramref name="name"/>, Hyper-V names it.
+    /// </summary>
+    public async Task<VirtualMachineCheckpoint> CreateCheckpointAsync(
+        VirtualMachine machine,
+        string? name = null,
+        IProgress<WmiJobStatus>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
         const ushort Full = 2;
-        return CallAsync(
+        var before = (await GetCheckpointsAsync(machine, cancellationToken).ConfigureAwait(false)).Select(c => c.Id).ToHashSet();
+        var output = await CallAsync(
             Snapshots,
             "CreateSnapshot",
             [
@@ -325,7 +457,20 @@ public sealed class HyperVManager(IWmiRowClient client)
                 ("SnapshotType", Full),
             ],
             progress,
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
+
+        // The output has it when there was no job.
+        var id = IdOf(output.GetReference("ResultingSnapshot"));
+        var after = await GetCheckpointsAsync(machine, cancellationToken).ConfigureAwait(false);
+        var checkpoint = after.FirstOrDefault(c => id is null ? !before.Contains(c.Id) : c.Id == id)
+            ?? throw new WireFormatException("the new checkpoint is not among those of the machine");
+        if (name is null)
+        {
+            return checkpoint;
+        }
+
+        await RenameCheckpointAsync(checkpoint, name, progress, cancellationToken).ConfigureAwait(false);
+        return checkpoint with { Name = name };
     }
 
     /// <summary>
@@ -365,10 +510,33 @@ public sealed class HyperVManager(IWmiRowClient client)
     {
         ArgumentNullException.ThrowIfNull(checkpoint);
         ArgumentNullException.ThrowIfNull(name);
-        var settings = await client.ToCimXmlAsync(checkpoint.Row, [("ElementName", name)], cancellationToken)
-            .ConfigureAwait(false);
-        await CallAsync(
-            Management, "ModifySystemSettings", [("SystemSettings", settings)], progress, cancellationToken)
+        await ModifyAsync(checkpoint.Row, [("ElementName", name)], progress, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>The settings that a machine has.</summary>
+    private async Task<WmiRow> SettingsAsync(VirtualMachine machine, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(machine);
+        var query = "SELECT * FROM Msvm_VirtualSystemSettingData "
+            + $"WHERE VirtualSystemIdentifier='{NameOf(machine)}' AND VirtualSystemType='{Realized}'";
+        WmiRow? settings = null;
+        await foreach (var row in client.QueryRowsAsync(query, cancellationToken).ConfigureAwait(false))
+        {
+            settings ??= row;
+        }
+
+        return settings ?? throw new WireFormatException("a virtual machine without settings");
+    }
+
+    /// <summary>Changes the settings of a machine or of a checkpoint.</summary>
+    private async Task ModifyAsync(
+        WmiRow settings,
+        IReadOnlyList<(string Name, object? Value)> changes,
+        IProgress<WmiJobStatus>? progress,
+        CancellationToken cancellationToken)
+    {
+        var text = await client.ToCimXmlAsync(settings, changes, cancellationToken).ConfigureAwait(false);
+        await CallAsync(Management, "ModifySystemSettings", [("SystemSettings", text)], progress, cancellationToken)
             .ConfigureAwait(false);
     }
 
