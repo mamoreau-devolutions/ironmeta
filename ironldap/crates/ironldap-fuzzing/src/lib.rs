@@ -69,6 +69,16 @@ pub fn adws(data: &[u8]) {
         let copy = decode_message(&bytes, &mut again, &Limits::default())
             .unwrap_or_else(|error| panic!("a document that was written cannot be read: {error}"));
         assert_eq!(copy.to_xml(), document.to_xml(), "the document changed in a round trip");
+        // What the client reads of an answer.
+        if let Ok(message) = ironldap_adws::soap::Message::from_element(&document) {
+            let _ = ironldap_adws::requests::directory_port(&message);
+            let _ = ironldap_adws::requests::Request::read(&message);
+            let _ = ironldap_adws::operations::read_context(&message);
+            let _ = ironldap_adws::operations::read_page(&message);
+            if let Err(error) = ironldap_adws::operations::read_object(&message) {
+                let _ = error.to_string();
+            }
+        }
     }
 }
 

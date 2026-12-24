@@ -2,9 +2,15 @@
 
 pub mod binary;
 mod dictionary;
+mod error;
 pub mod framing;
 pub mod negotiate;
+pub mod operations;
+pub mod requests;
+pub mod session;
+pub mod soap;
 mod value;
 pub mod xml;
 
+pub use error::{AdwsError, AdwsResult};
 pub use ironldap_core::{DecodeError, DecodeErrorKind, DecodeResult, EncodeError, EncodeResult};

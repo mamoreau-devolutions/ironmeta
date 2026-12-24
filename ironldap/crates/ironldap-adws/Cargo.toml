@@ -2,7 +2,7 @@
 name = "ironldap-adws"
 version = "0.1.0"
 readme = "README.md"
-description = "Active Directory Web Services: message framing and binary XML"
+description = "Active Directory Web Services without I/O: sessions, binary XML, SOAP and searches"
 edition.workspace = true
 rust-version = "1.88"
 license.workspace = true
@@ -16,7 +16,9 @@ doctest = false
 
 [dependencies]
 base64 = "0.23"
+ironldap-connector = { workspace = true } # public
 ironldap-core = { workspace = true } # public
+ironldap-pdu = { workspace = true } # public
 
 [lints]
 workspace = true

@@ -7,6 +7,7 @@ mod config;
 mod error;
 mod limits;
 mod logon;
+mod negotiation;
 mod network;
 mod policy;
 mod relay;
@@ -23,6 +24,7 @@ pub use config::{
 pub use error::{ConnectorError, ConnectorResult};
 pub use limits::{LimitExceeded, ResultLimits, ResultTally};
 pub use logon::CurrentLogon;
+pub use negotiation::Negotiation;
 pub use network::{AsyncNetworkClient, LocalBoxFuture};
 pub use policy::{LINKED_ATTRIBUTES, Operation, Policy, normalize_dn};
 pub use relay::{

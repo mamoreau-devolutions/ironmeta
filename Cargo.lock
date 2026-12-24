@@ -1235,7 +1235,9 @@ name = "ironldap-adws"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "ironldap-connector",
  "ironldap-core",
+ "ironldap-pdu",
 ]
 
 [[package]]
