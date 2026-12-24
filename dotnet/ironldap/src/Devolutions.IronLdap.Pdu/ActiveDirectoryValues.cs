@@ -183,6 +183,37 @@ public static partial class ActiveDirectory
                 : null;
     }
 
+    /// <summary>
+    /// Why Active Directory refused a bind, from its diagnostic message, <c>80090308: LdapErr: …, data 52e, …</c>: a Win32
+    /// error. Null when it does not say.
+    /// </summary>
+    /// <remarks>
+    /// <list type="bullet">
+    /// <item>0x525: no such account, and 0x52e: a wrong password, or an unknown name too, as the server does not tell them
+    /// apart for every bind. Show the user the same text for both.</item>
+    /// <item>0x530 and 0x531: not at this hour, or not from this computer; 0x569: this kind of logon is not granted.</item>
+    /// <item>0x532 and 0x773: the password is right and has expired, or must be changed before the first logon.</item>
+    /// <item>0x533: the account is disabled; 0x701: it has expired; 0x775: it is locked, for some time or by too many
+    /// attempts.</item>
+    /// </list>
+    /// </remarks>
+    public static uint? LogonError(string diagnosticMessage)
+    {
+        ArgumentNullException.ThrowIfNull(diagnosticMessage);
+        const string Data = ", data ";
+        var start = diagnosticMessage.IndexOf(Data, StringComparison.Ordinal) + Data.Length;
+        var end = start < Data.Length ? -1 : diagnosticMessage.IndexOf(',', start);
+        return end >= 0
+            && uint.TryParse(
+                diagnosticMessage.AsSpan(start..end),
+                NumberStyles.AllowHexSpecifier,
+                CultureInfo.InvariantCulture,
+                out var error)
+            && error != 0
+                ? error
+                : null;
+    }
+
     internal static DateTimeOffset? FromFileTime(long ticks) =>
         ticks > 0 && ticks <= MaxFileTime
             ? DateTimeOffset.FromFileTime(ticks).ToUniversalTime()

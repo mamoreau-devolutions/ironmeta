@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.Globalization;
 using System.Text;
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
@@ -450,6 +452,49 @@ internal sealed partial class ServerConnection
 
     private static IEnumerable<string> NamingContexts(LdapDirectory directory) =>
         directory.NamingContexts.Select(DistinguishedName.Normalize).OfType<string>();
+
+    /// <summary>
+    /// <c>tokenGroups</c> of the rootDSE (MS-ADTS 3.1.1.3.2.41): the <c>objectSid</c> of the bound user, then those of its
+    /// primary group and of the groups that have it as a member, directly or not. Null for a user without <c>objectSid</c>.
+    /// </summary>
+    private PartialAttribute? TokenGroups(LdapDirectory directory)
+    {
+        if (_user is null)
+        {
+            return new PartialAttribute("tokenGroups", [ActiveDirectory.SidFromString("S-1-5-7")!]);
+        }
+
+        if (directory[_user] is not { } user || user.Values("objectSid") is not [var userSid, ..])
+        {
+            return null;
+        }
+
+        List<byte[]> sids = [userSid];
+        if (user.Values("primaryGroupID") is [var group, ..]
+            && uint.TryParse(group, NumberStyles.None, CultureInfo.InvariantCulture, out var id))
+        {
+            var primary = userSid.ToArray();
+            BinaryPrimitives.WriteUInt32LittleEndian(primary.AsSpan(^4), id);
+            sids.Add(primary);
+        }
+
+        List<string> members = [DistinguishedName.Normalize(user.Dn)!];
+        for (var next = 0; next < members.Count; next++)
+        {
+            foreach (var (key, entry) in directory.Subtree(""))
+            {
+                if (!members.Contains(key)
+                    && entry.Values("member").Any(
+                        dn => DistinguishedName.Normalize(Encoding.UTF8.GetString(dn)) == members[next]))
+                {
+                    members.Add(key);
+                    sids.AddRange(entry.Values("objectSid").Take(1));
+                }
+            }
+        }
+
+        return new PartialAttribute("tokenGroups", sids);
+    }
 
     private LdapEntry RootDse(LdapDirectory directory)
     {

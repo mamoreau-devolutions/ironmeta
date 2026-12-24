@@ -54,6 +54,19 @@ impl Error {
             _ => None,
         }
     }
+
+    /// Why Active Directory refused the bind, as a Win32 error: see [`ad::logon_error`](ironldap_pdu::ad::logon_error).
+    /// `None` for another failure, and for Kerberos, whose errors come from the KDC before the bind.
+    pub fn logon_error(&self) -> Option<u32> {
+        match self {
+            Self::Connector(ConnectorError::Refused { result, .. })
+                if result.result_code == ResultCode::INVALID_CREDENTIALS =>
+            {
+                ironldap_pdu::ad::logon_error(&result.diagnostic_message)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for Error {

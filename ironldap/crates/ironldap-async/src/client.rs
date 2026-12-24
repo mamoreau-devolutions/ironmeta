@@ -10,7 +10,7 @@ use ironldap_connector::{
     request_refusal,
 };
 use ironldap_pdu::ad::{
-    DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, LDAP_SERVER_RANGE_OPTION_OID,
+    DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, LDAP_SERVER_RANGE_OPTION_OID, LogonIdentity,
 };
 use ironldap_pdu::controls::PagedResults;
 use ironldap_pdu::extended::{BatchResponse, TtlRefreshResponse};
@@ -623,6 +623,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
             .first()
             .ok_or_else(|| Error::Protocol(String::from("no rootDSE entry")))?;
         Ok(RootDse::from_entry(entry))
+    }
+
+    /// The account this connection is bound as and all its groups: with a new connection, that checks a name and a
+    /// password. `None` when it is bound as nobody, which is a refused login ([`LogonIdentity::from_entry`]).
+    pub async fn logon_identity(&mut self) -> Result<Option<LogonIdentity>> {
+        let result = self.search(LogonIdentity::request(), Vec::new()).await?;
+        let [entry] = result.entries.as_slice() else {
+            return Err(Error::Protocol(String::from("not one rootDSE entry")));
+        };
+        Ok(LogonIdentity::from_entry(entry)?)
     }
 
     /// Sends an unbind request and closes the stream; returns it, closed, for a caller that must wait for the

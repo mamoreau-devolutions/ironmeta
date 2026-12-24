@@ -87,6 +87,37 @@ public partial class LiveTests
     }
 
     /// <summary>
+    /// The groups of a login are those of the entry of the account, and a wrong password has a reason.
+    /// </summary>
+    [SkippableFact]
+    public async Task ChecksALogin()
+    {
+        foreach (var options in (LdapClientOptions[])
+            [Options with { Authentication = Ntlm() }, Ldaps with { Authentication = Simple }])
+        {
+            await using var client = await LdapClient.ConnectAsync(options);
+            var identity = await client.GetLogonIdentityAsync();
+            Assert.Equal(User, identity?.Name, ignoreCase: true);
+            var groups = (await client.ReadAllValuesAsync($"<SID={identity!.UserSid}>", "tokenGroups"))
+                .Select(sid => ActiveDirectory.SidString(sid)!)
+                .Where(sid => sid.StartsWith("S-1-5-21-", StringComparison.Ordinal))
+                .ToHashSet();
+            Assert.NotEmpty(groups);
+            Assert.True(groups.SetEquals(identity.GroupSids));
+            Assert.Contains("S-1-5-11", identity.ServerSids);
+        }
+
+        await using var anonymous = await LdapClient.ConnectAsync(Options);
+        Assert.Null(await anonymous.GetLogonIdentityAsync());
+
+        // An account that does not exist: nothing is locked.
+        var nobody = LdapAuthentication.Sasl(Credentials($@"{Domain}\no-such-user-1", "x"));
+        var error = await Assert.ThrowsAsync<LdapResultException>(
+            () => LdapClient.ConnectAsync(Options with { Authentication = nobody }));
+        Assert.True(error.LogonError is 0x525 or 0x52E);
+    }
+
+    /// <summary>
     /// The limits on what a call gathers stop a paged search of a real directory, and the connection goes on. The domain
     /// controller refuses a control that is there twice, as <c>LdapServer</c> does.
     /// </summary>

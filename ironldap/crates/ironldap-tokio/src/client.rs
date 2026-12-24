@@ -7,7 +7,8 @@ use std::time::Duration;
 use ironldap_connector::{Bind, BindStep, ResultLimits, ResultTally, RootDse, request_refusal};
 use ironldap_pdu::ad::{
     AccountName, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, DomainTrust, ForestDomain,
-    LDAP_SERVER_RANGE_OPTION_OID, LapsEncryptedPassword, LapsPassword, NetlogonResponse, Principal, PrincipalKind,
+    LDAP_SERVER_RANGE_OPTION_OID, LapsEncryptedPassword, LapsPassword, LogonIdentity, NetlogonResponse, Principal,
+    PrincipalKind,
 };
 use ironldap_pdu::controls::PagedResults;
 use ironldap_pdu::extended::{BatchResponse, TtlRefreshResponse};
@@ -622,6 +623,17 @@ impl Client {
             }
         }
         root.ok_or_else(|| Error::Protocol(String::from("no rootDSE entry")))
+    }
+
+    /// The account this connection is bound as and all its groups: with a new connection, that checks a name and a
+    /// password. `None` when it is bound as nobody, which is a refused login ([`LogonIdentity::from_entry`]).
+    pub async fn logon_identity(&self) -> Result<Option<LogonIdentity>> {
+        let search = self.search(LogonIdentity::request(), Vec::new()).await?;
+        let (entries, _) = search.collect().await?;
+        let [entry] = entries.as_slice() else {
+            return Err(Error::Protocol(String::from("not one rootDSE entry")));
+        };
+        Ok(LogonIdentity::from_entry(entry)?)
     }
 
     /// Asks a domain controller what it is, with an LDAP ping ([MS-ADTS] 6.3.3), for which it needs no bind: the

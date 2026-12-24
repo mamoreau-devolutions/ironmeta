@@ -417,6 +417,20 @@ public sealed class LdapClient : IAsyncDisposable
     }
 
     /// <summary>
+    /// The account this connection is bound as and all its groups: with a new connection, that checks a name and a password.
+    /// </summary>
+    /// <returns>
+    /// Null when it is bound as nobody, which is a refused login: see <see cref="LogonIdentity.FromEntry"/>.
+    /// </returns>
+    public async Task<LogonIdentity?> GetLogonIdentityAsync(CancellationToken cancellationToken = default)
+    {
+        var results = await SearchAsync(LogonIdentity.Request(), null, cancellationToken).ConfigureAwait(false);
+        return results.Entries is [var entry]
+            ? LogonIdentity.FromEntry(entry)
+            : throw new LdapProtocolException("not one rootDSE entry");
+    }
+
+    /// <summary>
     /// Asks a domain controller what it is, with an LDAP ping (MS-ADTS 6.3.3), for which it needs no bind: the names of
     /// its domain, its site and that of the client. Null when the server does not serve this domain, or is no domain
     /// controller.

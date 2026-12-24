@@ -44,6 +44,10 @@ The Tokio LDAP client on top of `ironldap-connector`:
   (`DsGetDcName`). Elsewhere, or on a computer outside of the domain, give `known_domains`: their controllers know their
   own short name, and, for an account that may read it, the domains of their forest and those they trust.
   `ShortNameResolver` is the trait for another source.
+- `Client::logon_identity`: the SID of the account that the connection is bound as and those of all its groups, nested
+  ones too, as Active Directory itself sees them. After a connection with a name and a password over TLS, that is the
+  login check of an application; `Error::logon_error` tells why one was refused, such as an expired password. The local
+  groups of a computer are not among them, nor are its local accounts.
 - `Client::find_principals_by_name`: the account of an exact name, `DOMAIN\user`, `user@domain` or `user`;
   `Client::forest_domains`: the domains of the forest with both of their names; `Client::domain_trusts`: the trusts of a
   domain, inside the forest and outside. `ForestDomain::of_entry` tells the domain of an account found on a global

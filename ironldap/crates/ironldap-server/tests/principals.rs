@@ -264,3 +264,58 @@ async fn laps_password() {
     let none = client.read_laps_password(&format!("CN=None,{BASE}"), unused).await;
     assert_eq!(none.unwrap(), None);
 }
+
+/// The groups of a login: nested ones, in a circle too, and the primary one.
+#[tokio::test]
+async fn logon_identity() {
+    use ironldap_pdu::ad::sid_from_string;
+
+    let sid = |rid: u32| sid_from_string(&format!("S-1-5-21-1-2-3-{rid}")).unwrap();
+    let group = |name: &str, sid: Vec<u8>, member: String| {
+        let mut members = vec![member.into_bytes()];
+        if name == "Inner" {
+            members.push(format!("CN=Circle,{BASE}").into_bytes());
+        }
+        (
+            format!("CN={name},{BASE}"),
+            [("objectSid", vec![sid]), ("member", members)],
+        )
+    };
+    let mut directory = Directory::new()
+        .with_naming_context(BASE, [("objectClass", vec!["domain"])])
+        .with_entry(
+            ADMIN,
+            [
+                ("userPassword", vec![PASSWORD.as_bytes().to_vec()]),
+                ("objectSid", vec![sid(1105)]),
+                ("primaryGroupID", vec![b"513".to_vec()]),
+            ],
+        );
+    for (dn, attributes) in [
+        group("Inner", sid(1201), String::from("cn=admin, dc=example, dc=com")),
+        group("Outer", sid(1202), format!("CN=Inner,{BASE}")),
+        group("Circle", sid(1203), format!("CN=Outer,{BASE}")),
+        group("Other", sid(1204), format!("CN=Somebody,{BASE}")),
+        group(
+            "Administrators",
+            sid_from_string("S-1-5-32-544").unwrap(),
+            format!("CN=Circle,{BASE}"),
+        ),
+    ] {
+        directory = directory.with_entry(dn, attributes);
+    }
+    let client = connect(directory).await;
+
+    let mut identity = client.logon_identity().await.unwrap().unwrap();
+    identity.group_sids.sort();
+    assert_eq!(identity.user_sid, "S-1-5-21-1-2-3-1105");
+    let groups = ["1201", "1202", "1203", "513"].map(|rid| format!("S-1-5-21-1-2-3-{rid}"));
+    assert_eq!(identity.group_sids, groups);
+    assert_eq!(identity.server_sids, ["S-1-5-32-544"]);
+
+    // Bound as nobody, and a user without a SID.
+    client.rebind(Auth::Anonymous).await.unwrap();
+    assert_eq!(client.logon_identity().await.unwrap(), None);
+    let client = connect(self::directory()).await;
+    assert!(matches!(client.logon_identity().await, Err(Error::Decode(_))));
+}

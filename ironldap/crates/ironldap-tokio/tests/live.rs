@@ -3374,6 +3374,55 @@ async fn domain_controller_discovery() {
     assert_identity(&client.who_am_i().await.unwrap(), &lab);
 }
 
+/// The groups of a login are those of the entry of the account, and a wrong password has a reason.
+#[tokio::test]
+async fn logon_identity() {
+    use ironldap_pdu::ad::sid_string;
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port);
+    let mut ldaps = ClientConfig::new(&lab.host)
+        .with_port(ldaps_port())
+        .with_tls(TlsMode::Ldaps)
+        .trust_server_certificate();
+    ldaps = ldaps.with_auth(Auth::Simple {
+        name: lab.user.clone(),
+        password: lab.password.clone(),
+    });
+    for config in [config.clone().with_auth(ntlm(&lab)), ldaps] {
+        let client = Client::connect(&config).await.unwrap();
+        let identity = client.logon_identity().await.unwrap().unwrap();
+        assert!(identity.name.unwrap().eq_ignore_ascii_case(&lab.user));
+
+        let account = format!("<SID={}>", identity.user_sid);
+        let mut groups: Vec<String> = client
+            .read_all_values(&account, "tokenGroups", None)
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|sid| sid_string(sid))
+            .collect();
+        groups.retain(|sid| sid.starts_with("S-1-5-21-"));
+        assert!(!groups.is_empty());
+        let missing = groups.iter().filter(|sid| !identity.group_sids.contains(sid)).count();
+        assert_eq!((missing, groups.len()), (0, identity.group_sids.len()));
+        assert!(identity.server_sids.iter().any(|sid| sid == "S-1-5-11"));
+    }
+
+    let anonymous = Client::connect(&config).await.unwrap();
+    assert_eq!(anonymous.logon_identity().await.unwrap(), None);
+
+    // An account that does not exist: nothing is locked.
+    let (domain, _) = lab.user.split_once('\\').unwrap();
+    let nobody = Credentials::new(format!("{domain}\\no-such-user-1"), "x").with_package(SspiPackage::Ntlm);
+    let error = Client::connect(&config.with_auth(Auth::Sasl(nobody)))
+        .await
+        .unwrap_err();
+    assert!(matches!(error.logon_error(), Some(0x525 | 0x52E)));
+}
+
 /// A window to select a user, in one domain and in the forest.
 #[tokio::test]
 async fn principals() {

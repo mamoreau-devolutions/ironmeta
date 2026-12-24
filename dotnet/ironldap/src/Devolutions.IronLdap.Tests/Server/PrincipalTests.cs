@@ -61,6 +61,41 @@ public class PrincipalTests
             () => client.FindPrincipalsAsync(Base, "a", PrincipalKinds.None));
     }
 
+    /// <summary>The groups of a login: nested ones, in a circle too, and the primary one.</summary>
+    [Fact]
+    public async Task Identity()
+    {
+        static string Sid(int id) => $"S-1-5-21-1-2-3-{id}";
+        static PartialAttribute SidOf(string sid) => new("objectSid", [ActiveDirectory.SidFromString(sid)!]);
+        var directory = TestServer.Directory().Put(
+            Admin, SidOf(Sid(1105)), new("userPassword", Password), new("primaryGroupID", "513"));
+        void PutGroup(string name, string sid, string member) =>
+            directory.Put($"CN={name},{Base}", SidOf(sid), new("member", member));
+        PutGroup("Inner", Sid(1201), Admin.ToUpperInvariant());
+        PutGroup("Outer", Sid(1202), $"CN=Inner,{Base}");
+        PutGroup("Circle", Sid(1203), $"CN=Outer,{Base}");
+        PutGroup("Other", Sid(1204), $"CN=Somebody,{Base}");
+        PutGroup("Administrators", "S-1-5-32-544", $"CN=Circle,{Base}");
+        directory.Modify(
+            $"CN=Inner,{Base}",
+            [new Change(ModifyOperation.Add, new PartialAttribute("member", $"CN=Circle,{Base}"))]);
+        await using var server = Start(null, directory);
+        await using var client = await server.ConnectAsync(Simple);
+
+        var identity = await client.GetLogonIdentityAsync();
+        Assert.Equal(Sid(1105), identity?.UserSid);
+        Assert.Equal([Sid(1201), Sid(1202), Sid(1203), Sid(513)], identity!.GroupSids.Order(StringComparer.Ordinal));
+        Assert.Equal(["S-1-5-32-544"], identity.ServerSids);
+
+        await client.BindAsync(LdapAuthentication.Anonymous);
+        Assert.Null(await client.GetLogonIdentityAsync());
+
+        // A user without a SID.
+        await using var other = Start();
+        await using var withoutSid = await other.ConnectAsync(Simple);
+        await Assert.ThrowsAsync<LdapFormatException>(() => withoutSid.GetLogonIdentityAsync());
+    }
+
     /// <summary>The domains of a forest, its trusts, and names with a domain.</summary>
     [Fact]
     public async Task NamesWithADomain()

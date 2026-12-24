@@ -178,6 +178,48 @@ public class DomainValueTests
     }
 
     [Theory]
+    [InlineData("52e", 0x52Eu)]
+    [InlineData("773", 0x773u)]
+    [InlineData("0", null)]
+    [InlineData("", null)]
+    [InlineData("+52e", null)]
+    [InlineData("123456789", null)]
+    public void LogonErrors(string code, uint? error)
+    {
+        Assert.Equal(
+            error,
+            ActiveDirectory.LogonError($"80090308: LdapErr: DSID-0C09058A, comment: error, data {code}, v4f7c"));
+        Assert.Null(ActiveDirectory.LogonError($"invalid credentials {code}"));
+    }
+
+    /// <summary>The groups of the domain controller are not mistaken for those of the application.</summary>
+    [Fact]
+    public void LogonIdentities()
+    {
+        static LogonIdentity? Read(params string[] sids) => LogonIdentity.FromEntry(new SearchResultEntry(
+            "",
+            [
+                new PartialAttribute("msDS-PrincipalName", @"EXAMPLE\alice"),
+                new PartialAttribute("tokenGroups", Array.ConvertAll(sids, sid => ActiveDirectory.SidFromString(sid) ?? [])),
+            ]));
+
+        const string Account = "S-1-5-21-1-2-3-1105";
+        var identity = Read(Account, "S-1-5-21-1-2-3-513", "S-1-5-32-544", "S-1-5-11", "S-1-5-21-7-8-9-1200")!;
+        Assert.Equal((Account, @"EXAMPLE\alice"), (identity.UserSid, identity.Name));
+        Assert.Equal(["S-1-5-21-1-2-3-513", "S-1-5-21-7-8-9-1200"], identity.GroupSids);
+        Assert.Equal(["S-1-5-32-544", "S-1-5-11"], identity.ServerSids);
+
+        // Nobody: anonymous, and the guest account.
+        Assert.Null(Read("S-1-5-7"));
+        Assert.Null(Read("S-1-5-21-1-2-3-501", "S-1-5-21-1-2-3-514"));
+
+        // No answer is an error.
+        Assert.Throws<LdapFormatException>(() => Read());
+        Assert.Throws<LdapFormatException>(() => Read(Account, "not a SID"));
+        Assert.Throws<LdapFormatException>(() => LogonIdentity.FromEntry(new SearchResultEntry("", [])));
+    }
+
+    [Theory]
     [InlineData("alice", "alice", null, false)]
     [InlineData(@"CORP\alice", "alice", "CORP", false)]
     [InlineData(@"corp.example.com\a@b", "a@b", "corp.example.com", false)]

@@ -41,6 +41,13 @@ public class LdapResultException : Exception
     public IReadOnlyList<string>? Referrals =>
         ResultCode == ResultCode.Referral && Result.Referral is { Count: > 0 } urls ? urls : null;
 
+    /// <summary>
+    /// Why Active Directory refused the bind, as a Win32 error: see <see cref="ActiveDirectory.LogonError"/>. Null for another
+    /// operation. A bind with Kerberos often fails earlier, with an error of the KDC.
+    /// </summary>
+    public uint? LogonError =>
+        ResultCode == ResultCode.InvalidCredentials ? ActiveDirectory.LogonError(Result.DiagnosticMessage) : null;
+
     private static string Describe(string operation, LdapResult result)
     {
         ArgumentNullException.ThrowIfNull(result);

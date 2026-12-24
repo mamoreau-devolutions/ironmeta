@@ -280,6 +280,12 @@ internal sealed partial class ServerConnection
             }
 
             var root = RootDse(directory);
+            if (request.Attributes.Contains("tokenGroups", StringComparer.OrdinalIgnoreCase)
+                && TokenGroups(directory) is { } groups)
+            {
+                root = root with { Attributes = [.. root.Attributes, groups] };
+            }
+
             return new Selection(root.Matches(request.Filter) ? [Project(root, request)] : [], [], null, null);
         }
 

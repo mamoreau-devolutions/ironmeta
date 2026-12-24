@@ -143,6 +143,10 @@ certificates trusted by thumbprint. `AdapterTests` has a test for each need of t
   This is tested with blobs that the tests encrypt themselves, for a real domain in the live one, which asks for the key
   directly, with a KDC proxy, and through a tunnel like that of Devolutions Gateway: no value that Windows LAPS stored has
   been read.
+- `LdapClient.GetLogonIdentityAsync` gives the SID of the account that the connection is bound as and those of all its
+  groups, nested ones too, as Active Directory itself sees them. After a connection with a name and a password over TLS, that
+  is the login check of an application; `LdapResultException.LogonError` tells why one was refused, such as an expired
+  password. The local groups of a computer are not among them, nor are its local accounts.
 - `LdapClient.FindPrincipalsByNameAsync` finds the account of an exact name, `DOMAIN\user`, `user@domain` or `user`;
   `GetForestDomainsAsync` lists the domains of the forest with both of their names, and `GetDomainTrustsAsync` the trusts
   of a domain, inside the forest and outside. `ForestDomain.OfEntry` tells the domain of an account found on a global

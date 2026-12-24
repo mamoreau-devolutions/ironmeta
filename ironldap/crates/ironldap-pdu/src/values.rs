@@ -189,6 +189,21 @@ pub fn win32_error(diagnostic_message: &str) -> Option<u32> {
     u32::from_str_radix(code, 16).ok().filter(|_| is_code)
 }
 
+/// Why Active Directory refused a bind, from its diagnostic message, `80090308: LdapErr: …, data 52e, …`: a Win32
+/// error. `None` when it does not say.
+///
+/// - 0x525: no such account, and 0x52e: a wrong password, or an unknown name too, as the server does not tell them apart
+///   for every bind. Show the user the same text for both.
+/// - 0x530 and 0x531: not at this hour, or not from this computer; 0x569: this kind of logon is not granted.
+/// - 0x532 and 0x773: the password is right and has expired, or must be changed before the first logon.
+/// - 0x533: the account is disabled; 0x701: it has expired; 0x775: it is locked, for some time or by too many attempts.
+pub fn logon_error(diagnostic_message: &str) -> Option<u32> {
+    let (_, data) = diagnostic_message.split_once(", data ")?;
+    let (code, _) = data.split_once(',')?;
+    let is_code = (1..=8).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_hexdigit());
+    u32::from_str_radix(code, 16).ok().filter(|code| is_code && *code != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,6 +282,17 @@ mod tests {
             format_generalized_time(file_time(MAX_FILE_TIME).unwrap()),
             "99991231235959.0Z"
         );
+    }
+
+    #[test]
+    fn logon_errors() {
+        let message = |code: &str| format!("80090308: LdapErr: DSID-0C09058A, comment: error, data {code}, v4f7c");
+        assert_eq!(logon_error(&message("52e")), Some(0x52E));
+        assert_eq!(logon_error(&message("773")), Some(0x773));
+        for none in ["0", "", "+52e", "x", "123456789"] {
+            assert_eq!(logon_error(&message(none)), None, "{none}");
+        }
+        assert_eq!(logon_error("invalid credentials"), None);
     }
 
     #[test]

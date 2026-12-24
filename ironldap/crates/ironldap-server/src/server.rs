@@ -2121,7 +2121,14 @@ impl Connection<'_> {
                     asq: None,
                 });
             }
-            let root = root_dse(directory, self.server.config.netlogon.as_ref());
+            let mut root = root_dse(directory, self.server.config.netlogon.as_ref());
+            if request
+                .attributes
+                .iter()
+                .any(|asked| asked.eq_ignore_ascii_case("tokenGroups"))
+            {
+                root.attributes.extend(token_groups(directory, self.bound.as_deref()));
+            }
             let entries = matching::matches(&request.filter, &root)
                 .then(|| self.project(&root, request))
                 .into_iter()
@@ -2894,7 +2901,46 @@ fn ntlm_users(directory: &Directory) -> Vec<NtlmUser> {
         .collect()
 }
 
-/// The rootDSE, built from the directory.
+/// `tokenGroups` of the rootDSE ([MS-ADTS] 3.1.1.3.2.41): the `objectSid` of the bound user, then those of its primary
+/// group and of the groups that have it as a member, directly or not. `None` for a user without `objectSid`.
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+fn token_groups(directory: &Directory, bound: Option<&str>) -> Option<PartialAttribute> {
+    const ANONYMOUS: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 7, 0, 0, 0];
+    let Some(bound) = bound else {
+        return Some(PartialAttribute::new("tokenGroups", [ANONYMOUS.to_vec()]));
+    };
+    let key = dn::normalize(bound)?;
+    let user = directory.entry_by_key(&key)?;
+    let user_sid = user.values("objectSid").first()?;
+    let mut sids = vec![user_sid.clone()];
+    if let Some(rid) = user
+        .values("primaryGroupID")
+        .first()
+        .and_then(|rid| core::str::from_utf8(rid).ok()?.parse::<u32>().ok())
+        && let Some((domain, _)) = user_sid.split_last_chunk::<4>()
+    {
+        sids.push([domain, &rid.to_le_bytes()].concat());
+    }
+    let mut members = vec![key];
+    let mut next = 0;
+    while let Some(member) = members.get(next).cloned() {
+        next += 1;
+        for (group_key, group) in directory.subtree("") {
+            let has_member = group
+                .values("member")
+                .iter()
+                .filter_map(|dn| dn::normalize(core::str::from_utf8(dn).ok()?))
+                .any(|dn| dn == member);
+            if has_member && !members.iter().any(|known| known == group_key) {
+                members.push(group_key.to_owned());
+                sids.extend(group.values("objectSid").first().cloned());
+            }
+        }
+    }
+    Some(PartialAttribute::new("tokenGroups", sids))
+}
+
 /// The answer to an LDAP ping ([MS-ADTS] 6.3.3.2). The filter is no filter here: its items are the arguments. Without
 /// the attribute, when they do not suit the server (section 6.3.3.3).
 ///
@@ -2932,6 +2978,7 @@ fn ping(netlogon: &NetlogonResponse, filter: &Filter) -> Result<SearchResultEntr
     })
 }
 
+/// The rootDSE, built from the directory.
 fn root_dse(directory: &Directory, netlogon: Option<&NetlogonResponse>) -> Entry {
     let mut attributes = vec![
         PartialAttribute::new("objectClass", ["top"]),

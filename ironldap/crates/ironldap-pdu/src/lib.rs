@@ -7,6 +7,7 @@ pub mod dns;
 mod domains;
 pub mod extended;
 mod filter;
+mod logon;
 mod managed_password;
 mod message;
 mod netlogon;
