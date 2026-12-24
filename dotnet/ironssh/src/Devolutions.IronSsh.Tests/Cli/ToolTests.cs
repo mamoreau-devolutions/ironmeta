@@ -438,20 +438,43 @@ public sealed class ToolTests : IDisposable
     [Theory]
     [InlineData("exec", "exec needs a host")]
     [InlineData("exec host", "exec needs a command")]
-    [InlineData("nothing host", "unknown command nothing")]
+    [InlineData("nothing host", "unknown command")]
     [InlineData("shell host -x", "unknown option -x")]
-    [InlineData("shell host:0", "is not a number between 1 and 65535")]
+    [InlineData("shell host:0", "not a number between 1 and 65535")]
     [InlineData("shell -p", "-p needs a value")]
     [InlineData("forward host", "forward needs -L, -R or -D")]
     [InlineData("forward host -L 1:2", "not a forwarding")]
     [InlineData("sftp host get", "wrong number of arguments")]
-    [InlineData("sftp host what", "unknown command sftp what")]
+    [InlineData("sftp host what", "unknown command of sftp")]
     public async Task Mistakes(string line, string message)
     {
         var run = new Run();
         Assert.Equal(255, await run.StartAsync(line.Split(' ')));
         Assert.Contains(message, run.Errors);
         Assert.Contains("usage: ironssh", run.Errors);
+    }
+
+    /// <summary>What may be a password stays out of the error, which a script may log, and out of the command of the server.</summary>
+    [Theory]
+    [InlineData("exec --password=secret host id", "unknown option --password...")]
+    [InlineData("exec -Psecret host id", "unknown option -P...")]
+    [InlineData("exec -psecret host id", "unknown option -p...")]
+    [InlineData("exec -p secret host id", "-p: not a number")]
+    [InlineData("exec host -Psecret id", "the options come before the host")]
+    [InlineData("exec host -p secret id", "the options come before the host")]
+    [InlineData("sftp host -Psecret ls", "unknown command of sftp")]
+    [InlineData("shell me:secret@host:secret", "the port: not a number")]
+    [InlineData("shell ssh://me:secret@host", "the host is not a URL")]
+    [InlineData("shell host --sspi secret", "--sspi is one of")]
+    [InlineData("forward host -L secret", "-L: not a forwarding")]
+    [InlineData("secret host", "unknown command")]
+    public async Task ErrorsDoNotShowWhatMayBeAPassword(string line, string message)
+    {
+        var run = new Run();
+        Assert.Equal(255, await run.StartAsync(line.Split(' ')));
+        var error = run.Errors.Split('\n')[0];
+        Assert.StartsWith($"error: {message}", error);
+        Assert.DoesNotContain("secret", error);
     }
 
     [Fact]

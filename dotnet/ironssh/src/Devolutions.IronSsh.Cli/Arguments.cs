@@ -73,7 +73,7 @@ internal sealed class Arguments
             var count = hasDestination ? 3 : 1;
             if (parts.Count != count && parts.Count != count + 1)
             {
-                throw new UsageException($"{option} {text}: not a forwarding");
+                throw new UsageException($"{option}: not a forwarding");
             }
 
             var address = parts.Count > count ? parts[0] : "127.0.0.1";
@@ -269,7 +269,7 @@ internal sealed class Arguments
                     result.RefusesForwardings = true;
                     break;
                 default:
-                    throw new UsageException($"unknown option {option}");
+                    throw new UsageException($"unknown option {NameOf(option)}");
             }
 
             string Next() => ++i < args.Count ? args[i] : throw new UsageException($"{option} needs a value");
@@ -286,9 +286,25 @@ internal sealed class Arguments
             throw new UsageException($"{result.Command} needs a host");
         }
 
+        if (result.Command == "exec" && operands.Count > 2 && operands[2].StartsWith('-'))
+        {
+            // The server would get it as a command, and it may hold a password.
+            throw new UsageException("the options come before the host");
+        }
+
         result.ParseHost(operands[1]);
         result.Operands = operands[2..];
         return result;
+    }
+
+    /// <summary>
+    /// An unknown option as an error shows it: without a value that was put to it, as in <c>--password=secret</c> or
+    /// <c>-psecret</c>.
+    /// </summary>
+    private static string NameOf(string option)
+    {
+        var end = option.StartsWith("--", StringComparison.Ordinal) ? option.IndexOf('=', StringComparison.Ordinal) : 2;
+        return end >= 0 && end < option.Length ? $"{option[..end]}..." : option;
     }
 
     private static SecurityBackend ParseBackend(string option, string value) => value.ToLowerInvariant() switch
@@ -296,12 +312,17 @@ internal sealed class Arguments
         "auto" => SecurityBackend.Auto,
         "sspi-rs" => SecurityBackend.Portable,
         "system" => SecurityBackend.System,
-        _ => throw new UsageException($"{option} is one of auto, sspi-rs, system, not {value}"),
+        _ => throw new UsageException($"{option} is one of auto, sspi-rs, system"),
     };
 
     /// <summary>Reads <c>user@host:port</c>. A user name may hold an <c>@</c>, and an IPv6 address is in brackets.</summary>
     private void ParseHost(string text)
     {
+        if (text.Contains("://", StringComparison.Ordinal))
+        {
+            throw new UsageException("the host is not a URL");
+        }
+
         var at = text.LastIndexOf('@');
         if (at >= 0)
         {
@@ -313,7 +334,7 @@ internal sealed class Arguments
         var colon = text.IndexOf(':', Math.Max(close, 0));
         if (colon >= 0 && (close > 0 || colon == text.LastIndexOf(':')))
         {
-            var port = ParsePort(text, text[(colon + 1)..], 1);
+            var port = ParsePort("the port", text[(colon + 1)..], 1);
             Port ??= port;
             text = text[..colon];
         }
@@ -327,9 +348,10 @@ internal sealed class Arguments
 
     private static int ParsePort(string option, string text, int minimum) => ParseNumber(option, text, minimum, 65535);
 
+    /// <summary>The error does not show the text: it may be a password, in the wrong place.</summary>
     private static int ParseNumber(string option, string text, int minimum, int maximum) =>
         int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var number)
             && number >= minimum && number <= maximum
             ? number
-            : throw new UsageException($"{option}: `{text}` is not a number between {minimum} and {maximum}");
+            : throw new UsageException($"{option}: not a number between {minimum} and {maximum}");
 }

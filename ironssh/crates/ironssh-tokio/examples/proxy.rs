@@ -20,7 +20,6 @@
 //! then be its full name.
 
 use std::collections::HashMap;
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,6 +35,8 @@ use ironssh_tokio::{ChannelId, Config, Credentials, HostKeyPolicy, UserKey};
 mod accept;
 #[path = "common/login.rs"]
 mod login;
+#[path = "common/text.rs"]
+mod text;
 
 /// What every connection shares.
 struct Settings {
@@ -56,8 +57,9 @@ struct Filter {
     recorders: HashMap<ChannelId, (usize, AsciicastRecorder<Vec<u8>>)>,
 }
 
+/// Everything goes through here: the peers choose parts of most messages.
 fn log(connection: usize, message: std::fmt::Arguments<'_>) {
-    let _ = writeln!(std::io::stderr(), "[{connection}] {message}");
+    text::report(&format!("[{connection}] {message}"));
 }
 
 impl ProxyFilter for Filter {
@@ -153,7 +155,7 @@ async fn main() -> std::process::ExitCode {
     match run().await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(message) => {
-            let _ = writeln!(std::io::stderr(), "error: {message}");
+            text::report(&format!("error: {message}"));
             std::process::ExitCode::FAILURE
         }
     }
@@ -163,8 +165,9 @@ async fn run() -> Result<(), String> {
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let required = |name: &str| var(name).ok_or_else(|| format!("{name} is not set"));
     let (login, rest) = login::LoginOptions::parse(std::env::args().skip(1))?;
-    if let Some(argument) = rest.first() {
-        return Err(format!("unexpected argument {argument}"));
+    if !rest.is_empty() {
+        // It may be a part of a password.
+        return Err("it takes no arguments besides the options".to_owned());
     }
     let server = required("IRONSSH_SERVER")?;
     let credentials = Credentials {
@@ -192,7 +195,7 @@ async fn run() -> Result<(), String> {
         .map_err(|e| format!("{listen}: {e}"))?;
     let host_key = picky::ssh::SshPrivateKey::generate_ed25519(None, None).map_err(|e| e.to_string())?;
     let host_key = UserKey::from_picky(host_key).map_err(|e| e.to_string())?;
-    let _ = writeln!(std::io::stderr(), "listening on {listen}");
+    text::report(&format!("listening on {listen}"));
     let login_slots = LoginSlots::default();
     for connection in 0.. {
         let (socket, peer) = accept::next(|| listener.accept()).await.map_err(|e| e.to_string())?;

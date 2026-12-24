@@ -12,6 +12,19 @@ pub(crate) fn missing_delegation(config: &Config, is_delegated: bool) -> Option<
     (asked && !is_delegated).then_some(NOT_DELEGATED)
 }
 
+/// An unknown option as an error shows it: without a value that was put to it, as in `--password=secret` or `-psecret`.
+fn name_of(option: &str) -> String {
+    let end = if option.starts_with("--") {
+        option.find('=')
+    } else {
+        option.char_indices().nth(2).map(|(end, _)| end)
+    };
+    match end.and_then(|end| option.get(..end)) {
+        Some(name) => format!("{name}..."),
+        None => option.to_owned(),
+    }
+}
+
 /// How to log in to the server with `gssapi-with-mic`.
 #[derive(Debug, Default)]
 pub(crate) struct LoginOptions {
@@ -33,7 +46,7 @@ impl LoginOptions {
     pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<(Self, Vec<String>), String> {
         let mut options = Self::default();
         let mut args = args.into_iter().peekable();
-        while let Some(option) = args.next_if(|arg| arg.starts_with("--")) {
+        while let Some(option) = args.next_if(|arg| arg.len() > 1 && arg.starts_with('-')) {
             let mut value = || args.next().ok_or_else(|| format!("{option} needs a value"));
             match option.as_str() {
                 "--" => break,
@@ -45,9 +58,9 @@ impl LoginOptions {
                     let name = value()?;
                     options.sspi = name
                         .parse()
-                        .map_err(|_| format!("--sspi is one of auto, sspi-rs, system, not {name}"))?;
+                        .map_err(|_| "--sspi is one of auto, sspi-rs, system".to_owned())?;
                 }
-                _ => return Err(format!("unknown option {option}")),
+                _ => return Err(format!("unknown option {}", name_of(&option))),
             }
         }
         Ok((options, args.collect()))

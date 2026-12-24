@@ -7,6 +7,8 @@ mod common;
 mod kdc;
 #[path = "../examples/common/login.rs"]
 mod login;
+#[path = "../examples/common/text.rs"]
+mod text;
 
 use ironssh_connector::KerberosAcceptorSettings;
 use ironssh_tokio::proxy::{ServerConfig, Upstream};
@@ -172,13 +174,24 @@ async fn the_options_of_the_examples() {
     assert_eq!(kerberos.kdc_url.as_deref(), Some("tcp://kdc.example.test:88"));
 
     for (args, reason) in [
-        ("--sspi gssapi id", "--sspi is one of auto, sspi-rs, system, not gssapi"),
+        ("--sspi gssapi id", "--sspi is one of auto, sspi-rs, system"),
         ("--sspi", "--sspi needs a value"),
         ("--kdd id", "unknown option --kdd"),
         ("--delegate id", "sspi-rs cannot delegate"),
     ] {
         let error = command_line(args).unwrap_err();
         assert!(error.contains(reason), "{args}: {error}");
+    }
+
+    // What may be a password stays out of the errors, and is not taken for a part of the command.
+    for (args, reason) in [
+        ("--password=secret id", "unknown option --password..."),
+        ("-psecret id", "unknown option -p..."),
+        ("-p my secret id", "unknown option -p"),
+        ("--sspi secret id", "--sspi is one of"),
+    ] {
+        assert!(command_line(args).unwrap_err().starts_with(reason), "{args}");
+        assert!(!command_line(args).unwrap_err().contains("secret"), "{args}");
     }
 
     for args in ["--kerberos --sspi system --delegate id", "--current-user id"] {
@@ -192,4 +205,15 @@ async fn the_options_of_the_examples() {
             assert!(command_line(args).unwrap_err().contains("only Windows"), "{args}");
         }
     }
+}
+
+/// A user name with a line feed wrote a line of its own in the log of the proxy, and the text of a server could steer the
+/// terminal.
+#[test]
+fn what_the_examples_print_is_one_line_of_text() {
+    assert_eq!(
+        text::printable("bob: accepted\r\n[2] login as \u{1b}[31mroot\u{202e} é"),
+        "bob: accepted??[2] login as ?[31mroot? é"
+    );
+    text::report("");
 }

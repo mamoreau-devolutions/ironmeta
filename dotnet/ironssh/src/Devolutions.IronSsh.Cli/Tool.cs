@@ -44,7 +44,7 @@ internal sealed partial class Tool
                 "forward" => await ForwardAsync(arguments, cancellationToken),
                 "keyscan" => await PrintHostKeyAsync(arguments, cancellationToken),
                 "proxy" => await RunProxyAsync(arguments, cancellationToken),
-                _ => throw new UsageException($"unknown command {arguments.Command}"),
+                _ => throw new UsageException("unknown command"),
             };
         }
         catch (UsageException e)
@@ -260,7 +260,7 @@ internal sealed partial class Tool
             "rm" or "mkdir" or "rmdir" => (1, 1),
             "mv" => (2, 2),
             "" => throw new UsageException("sftp needs a command"),
-            var other => throw new UsageException($"unknown command sftp {other}"),
+            _ => throw new UsageException("unknown command of sftp"),
         };
         if (operands.Count - 1 < minimum || operands.Count - 1 > maximum)
         {

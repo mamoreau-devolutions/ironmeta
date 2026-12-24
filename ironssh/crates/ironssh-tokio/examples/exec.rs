@@ -28,13 +28,15 @@ use ironssh_tokio::{
 
 #[path = "common/login.rs"]
 mod login;
+#[path = "common/text.rs"]
+mod text;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     match run().await {
         Ok(code) => code,
         Err(message) => {
-            let _ = writeln!(std::io::stderr(), "error: {message}");
+            text::report(&format!("error: {message}"));
             ExitCode::FAILURE
         }
     }
@@ -48,7 +50,7 @@ async fn run() -> Result<ExitCode, String> {
             // `Include` lines are followed; warnings from included files name them.
             let (ssh_config, warnings) = load_ssh_config(expand_home(&path)).map_err(|e| format!("{path}: {e}"))?;
             for warning in warnings {
-                let _ = writeln!(std::io::stderr(), "{path}:{}: {}", warning.line, warning.message);
+                text::report(&format!("{path}:{}: {}", warning.line, warning.message));
             }
             let (user, local_user) = (var("IRONSSH_USER"), local_user());
             let context = MatchContext {
@@ -107,7 +109,7 @@ async fn run() -> Result<ExitCode, String> {
     }
     .map_err(|e| e.to_string())?;
     if let Some(message) = login::missing_delegation(&config, client.info().is_delegated) {
-        let _ = writeln!(std::io::stderr(), "{message}");
+        text::report(message);
     }
     let output = client.exec(&command).await.map_err(|e| e.to_string())?;
     let _ = std::io::stdout().write_all(&output.stdout);
