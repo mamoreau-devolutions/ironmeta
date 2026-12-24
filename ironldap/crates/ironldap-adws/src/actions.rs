@@ -1,10 +1,11 @@
 //! The custom actions of Active Directory Web Services ([MS-ADCAP]): members of a group, groups of an account, names, and
-//! what the domain, the forest and their domain controllers are.
+//! what the domain, the forest and their domain controllers are; passwords, operation master roles and optional features.
 //!
 //! Each action is a type, whose [`Action`] says its service and its answer. The same types write and read both sides.
 //!
 //! [MS-ADCAP]: https://learn.microsoft.com/openspecs/windows_protocols/ms-adcap/
 
+use core::fmt;
 use core::time::Duration;
 
 use base64::Engine as _;
@@ -36,6 +37,8 @@ fn invalid(reason: impl Into<String>) -> DecodeError {
 pub trait Contract: Sized {
     /// The name of the element, alone or in an array.
     const NAME: &'static str;
+    /// Whether it has no field.
+    const IS_EMPTY: bool = false;
 
     fn read(element: &Element) -> DecodeResult<Self>;
 
@@ -91,6 +94,11 @@ pub trait Action: Contract {
 
     /// Reads the answer.
     fn read_response(message: &Message) -> AdwsResult<Self::Response> {
+        if Self::Response::IS_EMPTY {
+            // The change was made, whatever the name of the element that says so.
+            message.check()?;
+            return Ok(Self::Response::read(&ca(Self::Response::NAME))?);
+        }
         Ok(Self::Response::read(
             message.result(CUSTOM_ACTIONS, Self::Response::NAME)?,
         )?)
@@ -403,6 +411,7 @@ macro_rules! contract {
 
         impl Contract for $type {
             const NAME: &'static str = $element;
+            const IS_EMPTY: bool = { let fields: &[&str] = &[$($name),*]; fields.is_empty() };
 
             fn read(element: &Element) -> DecodeResult<Self> {
                 let _find = |name| element.child(CUSTOM_ACTIONS, name).filter(|child| !is_nil(child));
@@ -496,7 +505,9 @@ names! {
 
 names! {
     /// What one domain controller only does, of a domain or of the forest.
+    #[derive(Default)]
     pub enum OperationMasterRole: "ActiveDirectoryOperationMasterRole" {
+        #[default]
         PdcEmulator = "PDCEmulator",
         RidMaster = "RIDMaster",
         InfrastructureMaster = "InfrastructureMaster",
@@ -809,7 +820,93 @@ contract! {
     }
 }
 
+contract! {
+    /// Gives an account another password, without the old one.
+    pub struct SetPassword: "SetPasswordRequest" {
+        /// The DN of the account.
+        account: String = "AccountDN",
+        new_password: String = "NewPassword",
+        /// The DN of the naming context that it is in.
+        partition: String = "PartitionDN",
+    }
+}
+
+impl fmt::Debug for SetPassword {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_struct("SetPassword");
+        debug.field("account", &self.account).finish_non_exhaustive()
+    }
+}
+
+contract! {
+    #[derive(Debug)]
+    pub struct SetPasswordResponse: "SetPasswordResponse" {}
+}
+
+contract! {
+    /// Changes the password of an account, with the old one.
+    pub struct ChangePassword: "ChangePasswordRequest" {
+        /// The DN of the account.
+        account: String = "AccountDN",
+        new_password: String = "NewPassword",
+        old_password: String = "OldPassword",
+        /// The DN of the naming context that it is in.
+        partition: String = "PartitionDN",
+    }
+}
+
+impl fmt::Debug for ChangePassword {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_struct("ChangePassword");
+        debug.field("account", &self.account).finish_non_exhaustive()
+    }
+}
+
+contract! {
+    #[derive(Debug)]
+    pub struct ChangePasswordResponse: "ChangePasswordResponse" {}
+}
+
+contract! {
+    /// Moves a role to the domain controller that gets the request. It cannot be taken back lightly.
+    #[derive(Debug)]
+    pub struct MoveOperationMasterRole: "MoveADOperationMasterRoleRequest" {
+        role: OperationMasterRole = "OperationMasterRole" or_default,
+        /// Take the role when its holder does not give it. That one must never come back: there would be two.
+        seize: bool = "Seize",
+    }
+}
+
+contract! {
+    #[derive(Debug)]
+    pub struct MovedOperationMasterRole: "MoveADOperationMasterRoleResponse" {
+        /// The holder did not give the role.
+        was_seized: bool = "WasSeized",
+    }
+}
+
+contract! {
+    /// Enables an optional feature, or disables it. Most cannot be disabled again.
+    #[derive(Debug)]
+    pub struct ChangeOptionalFeature: "ChangeOptionalFeatureRequest" {
+        /// The DN of what it is for: `CN=Partitions` of the configuration for a forest.
+        scope: String = "DistinguishedName",
+        enable: bool = "Enable",
+        /// Its GUID, as text.
+        feature: String = "FeatureId",
+    }
+}
+
+contract! {
+    #[derive(Debug)]
+    pub struct ChangeOptionalFeatureResponse: "ChangeOptionalFeatureResponse" {}
+}
+
 actions! {
+    SetPassword => SetPasswordResponse: AccountManagement "SetPassword";
+    ChangePassword => ChangePasswordResponse: AccountManagement "ChangePassword";
+    MoveOperationMasterRole => MovedOperationMasterRole: TopologyManagement "MoveADOperationMasterRole";
+    ChangeOptionalFeature => ChangeOptionalFeatureResponse: TopologyManagement "ChangeOptionalFeature";
     GetGroupMembers => GroupMembers: AccountManagement "GetADGroupMember";
     GetDirectGroups => DirectGroups: AccountManagement "GetADPrincipalGroupMembership";
     GetAuthorizationGroups => AuthorizationGroups: AccountManagement "GetADPrincipalAuthorizationGroup";

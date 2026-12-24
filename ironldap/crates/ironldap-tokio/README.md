@@ -99,7 +99,8 @@ The Tokio LDAP client on top of `ironldap-connector`:
   objects and searches with the same filters and entries as LDAP, with NTLM or Kerberos, and it
   creates, changes, renames and deletes objects with the requests of LDAP. Changes were tried on the test server only.
   It also gives what takes many searches in LDAP: the nested members of a group, the groups of an account, names in another
-  form, the domain, the forest and its domain controllers (`group_members`, `domain`, ...).
+  form, the domain, the forest and its domain controllers (`group_members`, `domain`, ...). It sets and changes passwords, and moves operation master roles
+  and enables optional features: the names of those that cannot be taken back lightly end with `_for_good`.
 - `Client::send`: any request, with its responses as they come (`Exchange`), for proxies and operations
   without a method of their own.
 

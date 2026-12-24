@@ -6,8 +6,10 @@ use std::collections::HashMap;
 use std::io;
 
 use ironldap_adws::actions::{
-    self as custom, Action, ActionError, CUSTOM_ACTIONS, GetAuthorizationGroups, GetDirectGroups, GetDomain,
-    GetDomainControllers, GetDomainResponse, GetForest, GetForestResponse, GetGroupMembers, GetVersion, TranslateNames,
+    self as custom, Action, ActionError, CUSTOM_ACTIONS, ChangeOptionalFeature, ChangeOptionalFeatureResponse,
+    ChangePassword, ChangePasswordResponse, GetAuthorizationGroups, GetDirectGroups, GetDomain, GetDomainControllers,
+    GetDomainResponse, GetForest, GetForestResponse, GetGroupMembers, GetVersion, MoveOperationMasterRole,
+    MovedOperationMasterRole, SetPassword, SetPasswordResponse, TranslateNames,
 };
 use ironldap_adws::operations::{
     AD_DATA_FAULT, ADDRESSING_FAULT, DIRECTORY_ACCESS, ENUMERATION, Object, Page, Service, Syntax, TRANSFER,
@@ -22,8 +24,9 @@ use ironldap_connector::acceptor::Acceptor;
 use ironldap_pdu::ad::guid_string;
 use ironldap_pdu::controls::{PagedResults, SortKey, SortRequest};
 use ironldap_pdu::{
-    AddRequest, Control, DelRequest, Filter, LdapMessage, LdapResult, ModifyDnRequest, ModifyRequest, PartialAttribute,
-    ProtocolOp, ResultCode, SearchRequest, SearchResultEntry, SearchScope, find_control,
+    AddRequest, Change, Control, DelRequest, Filter, LdapMessage, LdapResult, ModifyDnRequest, ModifyOperation,
+    ModifyRequest, PartialAttribute, ProtocolOp, ResultCode, SearchRequest, SearchResultEntry, SearchScope,
+    find_control,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpListener;
@@ -91,19 +94,22 @@ impl From<LdapResult> for Refusal {
             _ => (ADDRESSING, ADDRESSING_FAULT, "EndpointUnavailable"),
         };
         let mut refusal = Self::new(namespace, action, subcode, "The directory refused the operation.");
-        let error = DirectoryError {
-            result_code: Some(result.result_code.0),
-            win32_error: result
-                .diagnostic_message
-                .get(..8)
-                .and_then(|code| u32::from_str_radix(code, 16).ok()),
-            message: result.result_code.to_string(),
-            diagnostic_message: result.diagnostic_message,
-            matched_dn: result.matched_dn,
-            referrals: result.referral.unwrap_or_default(),
-        };
-        refusal.fault.detail = Some(error.to_detail());
+        refusal.fault.detail = Some(directory_error(result).to_detail());
         refusal
+    }
+}
+
+fn directory_error(result: LdapResult) -> DirectoryError {
+    DirectoryError {
+        result_code: Some(result.result_code.0),
+        win32_error: result
+            .diagnostic_message
+            .get(..8)
+            .and_then(|code| u32::from_str_radix(code, 16).ok()),
+        message: result.result_code.to_string(),
+        diagnostic_message: result.diagnostic_message,
+        matched_dn: result.matched_dn,
+        referrals: result.referral.unwrap_or_default(),
     }
 }
 
@@ -125,7 +131,8 @@ struct Session<'a> {
 
 impl Server {
     /// Accepts connections of Active Directory Web Services until the listener fails. It has Get, Put,
-    /// Create, Delete, Enumerate, Pull and Release, and the custom actions that read, for the users of the directory with NTLM or Kerberos.
+    /// Create, Delete, Enumerate, Pull and Release, and the custom actions, for the users of the directory with
+    /// NTLM or Kerberos.
     pub async fn listen_adws(&self, listener: TcpListener) -> io::Result<()> {
         loop {
             let (stream, peer) = accept(&listener).await?;
@@ -183,6 +190,8 @@ impl Server {
             stream.write_all(&bytes.map_err(invalid_data)?).await?;
             return stream.shutdown().await;
         };
+        // Every message of the session is.
+        connection.tls = true;
         let session = Session {
             connection,
             service,
@@ -231,35 +240,7 @@ impl Session<'_> {
     }
 
     /// Runs a custom action.
-    fn act(&self, message: &Message) -> Result<Message, Refusal> {
-        /// Answers `message` when it is an `A`.
-        fn run<A: Action>(
-            message: &Message,
-            action: impl FnOnce(A) -> Result<A::Response, ActionError>,
-        ) -> Option<Result<Message, Refusal>> {
-            let request = A::from_message(message).transpose()?;
-            let response = request
-                .and_then(|request| custom::directory_port(message).map(|port| (request, port)))
-                .map_err(|error| ActionError::Other(error.to_string()))
-                .and_then(|(request, port)| {
-                    if port != PORT {
-                        return Err(ActionError::Argument {
-                            name: "Server".to_owned(),
-                            message: "The server has no such directory.".to_owned(),
-                        });
-                    }
-                    action(request)
-                });
-            Some(match response {
-                Ok(response) => Ok(A::respond(message, &response)),
-                Err(error) => Err(Refusal {
-                    fault: Box::new(A::fault(&error)),
-                    namespace: CUSTOM_ACTIONS,
-                    action: AD_DATA_FAULT,
-                }),
-            })
-        }
-
+    fn act(&mut self, message: &Message) -> Result<Message, Refusal> {
         let answer = self.connection.server.read(|directory| {
             let topology = Topology { directory };
             if self.service == Service::AccountManagement {
@@ -298,7 +279,105 @@ impl Session<'_> {
                 })
             }
         });
-        answer.unwrap_or_else(|| Err(no_action()))
+        answer
+            .or_else(|| {
+                if self.service == Service::AccountManagement {
+                    run(message, |request: SetPassword| self.set_password(request))
+                        .or_else(|| run(message, |request: ChangePassword| self.change_password(request)))
+                } else {
+                    run(message, |request: MoveOperationMasterRole| self.move_role(&request))
+                        .or_else(|| run(message, |request: ChangeOptionalFeature| self.change_feature(&request)))
+                }
+            })
+            .unwrap_or_else(|| Err(no_action()))
+    }
+
+    fn set_password(&mut self, request: SetPassword) -> Result<SetPasswordResponse, ActionError> {
+        self.check_account(&request.partition, &request.account)?;
+        self.modify(ModifyRequest::reset_password(request.account, &request.new_password))?;
+        Ok(SetPasswordResponse {})
+    }
+
+    fn change_password(&mut self, request: ChangePassword) -> Result<ChangePasswordResponse, ActionError> {
+        self.check_account(&request.partition, &request.account)?;
+        self.modify(ModifyRequest::change_password(
+            request.account,
+            &request.old_password,
+            &request.new_password,
+        ))?;
+        Ok(ChangePasswordResponse {})
+    }
+
+    fn check_account(&self, partition: &str, account: &str) -> Result<(), ActionError> {
+        let server = self.connection.server;
+        server.read(|directory| Topology { directory }.principal(partition, account).map(|_| ()))
+    }
+
+    /// Gives a role to the server. Its holder gives it when the directory knows that one.
+    fn move_role(&mut self, request: &MoveOperationMasterRole) -> Result<MovedOperationMasterRole, ActionError> {
+        let server = self.connection.server;
+        let host = server
+            .config
+            .netlogon
+            .as_ref()
+            .map(|netlogon| netlogon.dns_host_name.as_str());
+        let host = host.filter(|host| !host.is_empty());
+        let (object, settings, has_holder) = server.read(|directory| {
+            let topology = Topology { directory };
+            let object = topology
+                .role_object(request.role)
+                .ok_or_else(|| ActionError::Other("The server has no forest.".to_owned()))?;
+            Ok::<_, ActionError>((object, topology.settings_of(host)?, topology.has_holder(request.role)))
+        })?;
+        if !has_holder && !request.seize {
+            let refusal = LdapResult::new(
+                ResultCode::UNWILLING_TO_PERFORM,
+                "the holder of the role cannot be reached",
+            );
+            return Err(ActionError::Directory(directory_error(refusal)));
+        }
+        self.modify(ModifyRequest {
+            object,
+            changes: vec![Change::new(
+                ModifyOperation::Replace,
+                PartialAttribute::new("fSMORoleOwner", [settings]),
+            )],
+        })?;
+        Ok(MovedOperationMasterRole {
+            was_seized: !has_holder,
+        })
+    }
+
+    fn change_feature(
+        &mut self,
+        request: &ChangeOptionalFeature,
+    ) -> Result<ChangeOptionalFeatureResponse, ActionError> {
+        let server = self.connection.server;
+        let feature = server.read(|directory| Topology { directory }.feature(request))?;
+        let operation = if request.enable {
+            ModifyOperation::Add
+        } else {
+            ModifyOperation::Delete
+        };
+        // The directory does not make the back link by itself. The first change fails when there is nothing to change.
+        for (object, attribute, value) in [
+            (&request.scope, "msDS-EnabledFeature", &feature),
+            (&feature, "msDS-EnabledFeatureBL", &request.scope),
+        ] {
+            self.modify(ModifyRequest {
+                object: object.clone(),
+                changes: vec![Change::new(
+                    operation,
+                    PartialAttribute::new(attribute, [value.as_str()]),
+                )],
+            })?;
+        }
+        Ok(ChangeOptionalFeatureResponse {})
+    }
+
+    fn modify(&mut self, request: ModifyRequest) -> Result<(), ActionError> {
+        self.apply(ProtocolOp::ModifyRequest(request), Vec::new())
+            .map_err(|result| ActionError::Directory(directory_error(result)))
     }
 
     fn answer(&mut self, message: &Message) -> Result<Message, Refusal> {
@@ -477,6 +556,10 @@ impl Session<'_> {
 
     /// Runs an operation that changes the directory.
     fn change(&mut self, protocol_op: ProtocolOp, controls: Vec<Control>) -> Result<(), Refusal> {
+        Ok(self.apply(protocol_op, controls)?)
+    }
+
+    fn apply(&mut self, protocol_op: ProtocolOp, controls: Vec<Control>) -> Result<(), LdapResult> {
         let message = LdapMessage {
             message_id: 1,
             protocol_op,
@@ -495,8 +578,8 @@ impl Session<'_> {
             });
         match result {
             Some(result) if result.result_code == ResultCode::SUCCESS => Ok(()),
-            Some(result) => Err(result.into()),
-            None => Err(Refusal::invalid("the operation has no result")),
+            Some(result) => Err(result),
+            None => Err(LdapResult::new(ResultCode::OTHER, "the operation has no result")),
         }
     }
 
@@ -573,6 +656,34 @@ impl Session<'_> {
         }
         pull_response(message, &page, syntax_of(&page.objects)).map_err(Refusal::invalid)
     }
+}
+
+/// Answers `message` when it is an `A`.
+fn run<A: Action>(
+    message: &Message,
+    action: impl FnOnce(A) -> Result<A::Response, ActionError>,
+) -> Option<Result<Message, Refusal>> {
+    let request = A::from_message(message).transpose()?;
+    let response = request
+        .and_then(|request| custom::directory_port(message).map(|port| (request, port)))
+        .map_err(|error| ActionError::Other(error.to_string()))
+        .and_then(|(request, port)| {
+            if port != PORT {
+                return Err(ActionError::Argument {
+                    name: "Server".to_owned(),
+                    message: "The server has no such directory.".to_owned(),
+                });
+            }
+            action(request)
+        });
+    Some(match response {
+        Ok(response) => Ok(A::respond(message, &response)),
+        Err(error) => Err(Refusal {
+            fault: Box::new(A::fault(&error)),
+            namespace: CUSTOM_ACTIONS,
+            action: AD_DATA_FAULT,
+        }),
+    })
 }
 
 fn no_action() -> Refusal {

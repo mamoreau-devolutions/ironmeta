@@ -541,10 +541,6 @@ fn forest() -> Directory {
             ("objectClass", &["msDS-OptionalFeature"]),
             ("cn", &["Recycle Bin Feature"]),
             ("msDS-OptionalFeatureFlags", &["1"]),
-            (
-                "msDS-EnabledFeatureBL",
-                &["CN=Partitions,CN=Configuration,DC=example,DC=com"],
-            ),
         ],
     );
     let feature = feature.into_iter().chain([(
@@ -685,7 +681,7 @@ async fn tells_the_topology() {
     let features = client.optional_features().await.unwrap();
     assert_eq!(features.len(), 1);
     assert_eq!(features[0].guid, ironldap_pdu::ad::OptionalFeature::RECYCLE_BIN);
-    assert_eq!(features[0].enabled_scopes.len(), 1);
+    assert!(features[0].enabled_scopes.is_empty());
 }
 
 #[tokio::test]
@@ -716,4 +712,89 @@ async fn translates_names() {
         .unwrap();
     assert_eq!(found[0].name.as_deref(), Some("CN=Admin,DC=example,DC=com"));
     assert_eq!((&found[1].name, found[1].result), (&None, 2));
+}
+
+#[tokio::test]
+async fn sets_and_changes_passwords() {
+    let config = config_of(forest(), PASSWORD);
+    let mut client = AdwsClient::new(config.clone()).unwrap();
+    let admin = format!("CN=Admin,{BASE}");
+    client.set_password(BASE, &admin, "Second-1").await.unwrap();
+    client
+        .change_password(BASE, &admin, "Second-1", "Third-\u{e9}<1")
+        .await
+        .unwrap();
+
+    let error = client
+        .change_password(BASE, &admin, "Second-1", "Fourth-1")
+        .await
+        .unwrap_err();
+    assert!(!error.to_string().contains("Fourth"));
+    let Error::Adws(AdwsError::Fault(fault)) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(fault.subcode, "ChangePasswordFault");
+    let error = fault.directory_error().unwrap();
+    assert_eq!((error.result_code, error.win32_error), (Some(19), Some(0x56)));
+    client
+        .set_password(BASE, &format!("CN=Gone,{BASE}"), "Second-1")
+        .await
+        .unwrap_err();
+
+    // The next session needs the new one.
+    let mut config = config;
+    assert!(AdwsClient::new(config.clone()).unwrap().domain().await.is_err());
+    config.credentials.password = "Third-\u{e9}<1".to_owned();
+    AdwsClient::new(config).unwrap().domain().await.unwrap();
+}
+
+#[tokio::test]
+async fn moves_roles_and_enables_features() {
+    let mut directory = forest();
+    let partitions = format!("CN=Partitions,CN=Configuration,{BASE}");
+    let schema = format!("CN=Schema,CN=Configuration,{BASE}");
+    directory = directory.with_entry(schema, attributes(130, &[("objectClass", &["dMD"])]));
+    let mut client = AdwsClient::new(config_of(directory, PASSWORD)).unwrap();
+
+    client
+        .transfer_operation_master_role_for_good(OperationMasterRole::PdcEmulator)
+        .await
+        .unwrap();
+    // No one has this role: it can only be taken.
+    let role = OperationMasterRole::SchemaMaster;
+    let error = client.transfer_operation_master_role_for_good(role).await.unwrap_err();
+    let Error::Adws(AdwsError::Fault(fault)) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(fault.subcode, "MoveADOperationMasterRoleFault");
+    assert_eq!(fault.directory_error().unwrap().result_code, Some(53));
+    assert!(client.seize_operation_master_role_for_good(role).await.unwrap());
+    assert_eq!(
+        client.forest().await.unwrap().schema_master.as_deref(),
+        Some("dc1.example.com")
+    );
+    assert!(!client.seize_operation_master_role_for_good(role).await.unwrap());
+
+    let feature = ironldap_pdu::ad::OptionalFeature::RECYCLE_BIN;
+    client
+        .enable_optional_feature_for_good(BASE, feature)
+        .await
+        .unwrap_err();
+    client
+        .enable_optional_feature_for_good(&partitions, GUID)
+        .await
+        .unwrap_err();
+    client.disable_optional_feature(&partitions, feature).await.unwrap_err();
+    assert_eq!(
+        client.optional_features().await.unwrap()[0].enabled_scopes,
+        Vec::<String>::new()
+    );
+    client
+        .enable_optional_feature_for_good(&partitions, feature)
+        .await
+        .unwrap();
+    assert_eq!(
+        client.optional_features().await.unwrap()[0].enabled_scopes,
+        [partitions]
+    );
 }

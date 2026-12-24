@@ -11,8 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ironldap_adws::actions::{
-    Action, AuthorizationGroups, DirectGroups, GetAuthorizationGroups, GetDirectGroups, GetDomain,
-    GetDomainControllers, GetForest, GetGroupMembers, GroupMembers, TranslateNames,
+    Action, AuthorizationGroups, ChangeOptionalFeature, ChangePassword, DirectGroups, GetAuthorizationGroups,
+    GetDirectGroups, GetDomain, GetDomainControllers, GetForest, GetGroupMembers, GroupMembers,
+    MoveOperationMasterRole, SetPassword, TranslateNames,
 };
 pub use ironldap_adws::actions::{
     ActionError, DomainControllerInfo, DomainInfo, ForestInfo, GroupInfo, GroupKind, GroupScope, NameFormat,
@@ -276,6 +277,74 @@ impl AdwsClient {
         let found = self.search(&search, None, Vec::new()).await?.collect().await?;
         let settings = found.into_iter().map(|object| object.entry.object_name).collect();
         Ok(self.run(&GetDomainControllers { settings }).await?.controllers)
+    }
+
+    /// Gives an account another password, without the old one. `partition` is the DN of its naming context. The session is
+    /// always encrypted.
+    pub async fn set_password(&mut self, partition: &str, account: &str, new_password: &str) -> Result<()> {
+        let action = SetPassword {
+            account: account.to_owned(),
+            new_password: new_password.to_owned(),
+            partition: partition.to_owned(),
+        };
+        self.run(&action).await.map(|_| ())
+    }
+
+    /// Changes the password of an account, with the old one. `partition` is the DN of its naming context.
+    pub async fn change_password(
+        &mut self,
+        partition: &str,
+        account: &str,
+        old_password: &str,
+        new_password: &str,
+    ) -> Result<()> {
+        let action = ChangePassword {
+            account: account.to_owned(),
+            new_password: new_password.to_owned(),
+            old_password: old_password.to_owned(),
+            partition: partition.to_owned(),
+        };
+        self.run(&action).await.map(|_| ())
+    }
+
+    /// Moves a role to the domain controller that this client is connected to. Its holder gives it, or the call fails.
+    ///
+    /// The whole domain, or forest, then depends on this domain controller for it. Nothing moves the role back but another
+    /// transfer.
+    pub async fn transfer_operation_master_role_for_good(&mut self, role: OperationMasterRole) -> Result<()> {
+        let action = MoveOperationMasterRole { role, seize: false };
+        self.run(&action).await.map(|_| ())
+    }
+
+    /// Moves a role to the domain controller that this client is connected to, also when its holder does not answer: gives
+    /// whether it was taken without the holder.
+    ///
+    /// This cannot be undone. A holder whose role was taken must never come back on the network.
+    pub async fn seize_operation_master_role_for_good(&mut self, role: OperationMasterRole) -> Result<bool> {
+        let action = MoveOperationMasterRole { role, seize: true };
+        Ok(self.run(&action).await?.was_seized)
+    }
+
+    /// Enables an optional feature. Most, such as the recycle bin, can never be disabled again
+    /// ([`OptionalFeatureFlags::DISABLABLE`](ironldap_pdu::ad::OptionalFeatureFlags::DISABLABLE)).
+    ///
+    /// `scope` is the DN of what it is for (`CN=Partitions` of the configuration for a forest), `feature` its GUID.
+    pub async fn enable_optional_feature_for_good(&mut self, scope: &str, feature: &str) -> Result<()> {
+        self.change_optional_feature(scope, feature, true).await
+    }
+
+    /// Disables an optional feature, when it is one that can be.
+    pub async fn disable_optional_feature(&mut self, scope: &str, feature: &str) -> Result<()> {
+        self.change_optional_feature(scope, feature, false).await
+    }
+
+    async fn change_optional_feature(&mut self, scope: &str, feature: &str, enable: bool) -> Result<()> {
+        let action = ChangeOptionalFeature {
+            scope: scope.to_owned(),
+            enable,
+            feature: feature.to_owned(),
+        };
+        self.run(&action).await.map(|_| ())
     }
 
     /// The optional features of the forest, and where they are enabled.

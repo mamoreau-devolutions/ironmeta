@@ -13,14 +13,14 @@ Active Directory Web Services (TCP port 9389), without I/O. The client is `ironl
 - `soap`: SOAP 1.2 messages with WS-Addressing, and their faults.
 - `operations`: Get, Put, Create, Delete, Enumerate, Pull and Release, with the requests and the entries of LDAP ([MS-ADDM], [MS-WSDS],
   [MS-WSPELD], [MS-WSTIM]).
-- `actions`: the custom actions that read ([MS-ADCAP]): members of a group, groups of an account, names in another form,
-  the domain, the forest, domain controllers. `Action` is for a client, and for a server too.
+- `actions`: the custom actions ([MS-ADCAP]): members of a group, groups of an account, names in another form,
+  the domain, the forest, domain controllers, passwords, operation master roles, optional features. `Action` is for a client, and for a server too.
 - `requests`: Get, Put and the others for a server or a proxy: what a request asks for, and the answers.
 
 What comes from the network is bounded: the size of a message, the depth and the number of nodes of a document, the
 text that references expand to, and the strings that a session keeps (`Limits`, `ReceivedStrings::new`, `SessionLimits`).
 
-Not supported: the custom actions that change ([MS-ADCAP]); unsized envelopes (a duplex session has none). Comments are skipped.
+Not supported: unsized envelopes (a duplex session has none). Comments are skipped.
 
 [MS-ADDM]: https://learn.microsoft.com/openspecs/windows_protocols/ms-addm/
 [MS-WSDS]: https://learn.microsoft.com/openspecs/windows_protocols/ms-wsds/

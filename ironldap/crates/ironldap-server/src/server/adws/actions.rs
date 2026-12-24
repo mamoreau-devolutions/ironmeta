@@ -1,4 +1,4 @@
-//! The custom actions that read ([MS-ADCAP]), from what the entries of the directory say.
+//! The custom actions ([MS-ADCAP]): the answers of those that read, and what the others need, from what the entries of the directory say.
 //!
 //! [MS-ADCAP]: https://learn.microsoft.com/openspecs/windows_protocols/ms-adcap/
 
@@ -6,12 +6,12 @@ use core::time::Duration;
 use std::collections::{HashMap, HashSet};
 
 use ironldap_adws::actions::{
-    ActionError, AuthorizationGroups, DirectGroups, DomainControllerInfo, DomainInfo, ForestInfo,
-    GetAuthorizationGroups, GetDirectGroups, GetDomainControllers, GetDomainControllersResponse, GetGroupMembers,
-    GroupInfo, GroupKind, GroupMembers, GroupScope, NameFormat, OperationMasterRole, PrincipalInfo, TranslateNames,
-    TranslatedName, TranslatedNames, Version,
+    ActionError, AuthorizationGroups, ChangeOptionalFeature, DirectGroups, DomainControllerInfo, DomainInfo,
+    ForestInfo, GetAuthorizationGroups, GetDirectGroups, GetDomainControllers, GetDomainControllersResponse,
+    GetGroupMembers, GroupInfo, GroupKind, GroupMembers, GroupScope, NameFormat, OperationMasterRole, PrincipalInfo,
+    TranslateNames, TranslatedName, TranslatedNames, Version,
 };
-use ironldap_pdu::ad::guid_string;
+use ironldap_pdu::ad::{OptionalFeatureFlags, guid_string};
 
 use crate::directory::{Directory, Entry};
 use crate::dn;
@@ -103,7 +103,7 @@ impl<'a> Topology<'a> {
     }
 
     /// The entry of `dn`, which is in the naming context `partition`.
-    fn principal(&self, partition: &str, dn: &str) -> Answer<&'a Entry> {
+    pub(super) fn principal(&self, partition: &str, dn: &str) -> Answer<&'a Entry> {
         let partition = self.partition(partition)?;
         let key = dn::normalize(dn).filter(|key| dn::is_under(key, &partition));
         key.and_then(|key| self.directory.entry_by_key(&key))
@@ -372,6 +372,62 @@ impl<'a> Topology<'a> {
             OperationMasterRole::SchemaMaster => format!("CN=Schema,{}", self.configuration()?),
             OperationMasterRole::DomainNamingMaster => format!("CN=Partitions,{}", self.configuration()?),
         })
+    }
+
+    /// Whether the holder of a role is there to give it.
+    pub(super) fn has_holder(&self, role: OperationMasterRole) -> bool {
+        self.master(role).is_some()
+    }
+
+    /// The `nTDSDSA` object of the domain controller with this name in DNS; without a name, of the first one.
+    pub(super) fn settings_of(&self, host: Option<&str>) -> Answer<String> {
+        let mut settings = self.of_class(self.configuration(), "nTDSDSA").into_iter();
+        let is_it = |settings: &&Entry| {
+            let name = self.host_of(&settings.dn);
+            host.is_none_or(|host| name.is_some_and(|name| name.eq_ignore_ascii_case(host)))
+        };
+        settings
+            .find(is_it)
+            .map(|settings| settings.dn.clone())
+            .ok_or_else(|| ActionError::Other("The server is no domain controller of the directory.".to_owned()))
+    }
+
+    /// The optional feature with this GUID, for a change of where it is enabled.
+    pub(super) fn feature(&self, request: &ChangeOptionalFeature) -> Answer<String> {
+        let features = self.of_class(self.configuration(), "msDS-OptionalFeature");
+        let is_it = |entry: &&Entry| {
+            let guid = entry.values("msDS-OptionalFeatureGUID").first();
+            guid.and_then(|guid| guid_string(guid))
+                .is_some_and(|guid| guid.eq_ignore_ascii_case(&request.feature))
+        };
+        let feature = features
+            .into_iter()
+            .find(is_it)
+            .ok_or_else(|| ActionError::Other("There is no such optional feature.".to_owned()))?;
+        let flags = OptionalFeatureFlags::from_bits_retain(number(feature, "msDS-OptionalFeatureFlags").unwrap_or(0));
+        let scope = dn::normalize(&request.scope).filter(|scope| !scope.is_empty());
+        let is_partitions = self
+            .role_object(OperationMasterRole::DomainNamingMaster)
+            .is_some_and(|partitions| dn::normalize(&partitions) == scope);
+        let is_domain = self
+            .directory
+            .naming_contexts()
+            .iter()
+            .any(|context| dn::normalize(context) == scope);
+        let is_server = self
+            .entry(&request.scope)
+            .is_some_and(|entry| has_class(entry, "nTDSDSA"));
+        let refusal = if !(is_partitions && flags.contains(OptionalFeatureFlags::FOREST)
+            || is_domain && flags.contains(OptionalFeatureFlags::DOMAIN)
+            || is_server && flags.contains(OptionalFeatureFlags::SERVER))
+        {
+            "The optional feature is not for this scope."
+        } else if !request.enable && !flags.contains(OptionalFeatureFlags::DISABLABLE) {
+            "The optional feature cannot be disabled."
+        } else {
+            return Ok(feature.dn.clone());
+        };
+        Err(ActionError::Other(refusal.to_owned()))
     }
 
     fn master(&self, role: OperationMasterRole) -> Option<String> {

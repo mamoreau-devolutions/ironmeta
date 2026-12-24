@@ -83,6 +83,9 @@ pub fn adws(data: &[u8]) {
             custom_action::<ironldap_adws::actions::GetForest>(&message);
             custom_action::<ironldap_adws::actions::GetDomainControllers>(&message);
             custom_action::<ironldap_adws::actions::GetVersion>(&message);
+            custom_action::<ironldap_adws::actions::ChangePassword>(&message);
+            custom_action::<ironldap_adws::actions::MoveOperationMasterRole>(&message);
+            custom_action::<ironldap_adws::actions::ChangeOptionalFeature>(&message);
             if let Err(error) = ironldap_adws::operations::read_object(&message) {
                 let _ = error.to_string();
             }
