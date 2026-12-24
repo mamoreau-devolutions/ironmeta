@@ -775,11 +775,11 @@ mod tests {
         check("C_GetFunctionList", unsafe { load(library).unwrap()(&mut list) }).unwrap();
         // SAFETY: as above.
         let functions = unsafe { Functions::read(list) }.unwrap();
-        // SAFETY: the list has these functions there.
-        let function = |index: usize| unsafe {
-            list.add((index + 1) * size_of::<usize>())
-                .cast::<*const c_void>()
-                .read()
+        let function = |index: usize| {
+            // SAFETY: the list has these functions there.
+            let function = unsafe { list.add((index + 1) * size_of::<usize>()) };
+            // SAFETY: as above.
+            unsafe { function.cast::<*const c_void>().read() }
         };
         // SAFETY: the type of `C_InitPIN`.
         let init_pin: SetPin = unsafe { core::mem::transmute(function(10)) };
