@@ -24,27 +24,54 @@ public sealed partial class InstanceType
     }
 }
 
-internal static class CimXmlText
+/// <summary>Instances as CIM-XML text, for those that are no <see cref="InstanceType"/>.</summary>
+public static class CimXmlText
 {
     private const string Context = "CimXml";
 
-    public static void Write(StringBuilder text, InstanceType instance, int depth)
+    /// <summary>
+    /// An <c>INSTANCE</c> element, as <see cref="InstanceType.ToCimXml"/>, with some properties of a class. WMI gives the others
+    /// the values that the class has for them.
+    /// </summary>
+    /// <param name="className">The class.</param>
+    /// <param name="properties">The name, the type and the value of each, or null for none.</param>
+    /// <exception cref="EncodeException">As <see cref="InstanceType.ToCimXml"/>.</exception>
+    public static string Instance(string className, IEnumerable<(string Name, CimType Type, CimValue? Value)> properties)
+    {
+        ArgumentNullException.ThrowIfNull(className);
+        ArgumentNullException.ThrowIfNull(properties);
+        var text = new StringBuilder();
+        Write(text, className, properties, 0);
+        return text.ToString();
+    }
+
+    internal static void Write(StringBuilder text, InstanceType instance, int depth) => Write(
+        text,
+        instance.ClassName,
+        instance.Class.Properties.Zip(instance.Properties(), (p, v) => (p.Name, p.CimType, v.Value)),
+        depth);
+
+    private static void Write(
+        StringBuilder text,
+        string className,
+        IEnumerable<(string Name, CimType Type, CimValue? Value)> properties,
+        int depth)
     {
         if (depth > ObjectBlock.MaxDepth)
         {
             throw new EncodeException(Context, "Object", "too many levels");
         }
 
-        Open(text, "INSTANCE", ("CLASSNAME", instance.ClassName));
-        foreach (var (property, (_, value)) in instance.Class.Properties.Zip(instance.Properties()))
+        Open(text, "INSTANCE", ("CLASSNAME", className));
+        foreach (var (name, type, value) in properties)
         {
-            var kind = property.CimType.Base switch
+            var kind = type.Base switch
             {
                 CimBaseType.Reference => "REF",
                 CimBaseType.Object => "OBJECT",
                 _ => "",
             };
-            var element = (kind, property.CimType.IsArray) switch
+            var element = (kind, type.IsArray) switch
             {
                 ("", false) => "PROPERTY",
                 ("REF", false) => "PROPERTY.REFERENCE",
@@ -53,11 +80,11 @@ internal static class CimXmlText
             };
             if (kind.Length == 0)
             {
-                Open(text, element, ("NAME", property.Name), ("TYPE", TypeName(property.CimType.Base)));
+                Open(text, element, ("NAME", name), ("TYPE", TypeName(type.Base)));
             }
             else
             {
-                Open(text, element, ("NAME", property.Name));
+                Open(text, element, ("NAME", name));
             }
 
             if (value is CimValue.Array array)

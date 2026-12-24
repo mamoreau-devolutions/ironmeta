@@ -134,6 +134,50 @@ public partial class WmiQueryClientTests
         }
     }
 
+    [Fact]
+    public async Task BothTransportsGiveTheSameText()
+    {
+        var repository = CreateRepository();
+        await using var winRm = new TestServer(new WmiService(repository));
+        await using var dcom = new DcomHost(repository);
+        var unreachable = winRm.Client() with { Connector = new Failing(new SocketException((int)SocketError.ConnectionRefused)) };
+        await using var first = await WmiQueryClient.ConnectAsync(winRm.Client(), dcom.Client);
+        await using var second = await WmiQueryClient.ConnectAsync(unreachable, dcom.Client);
+        foreach (var client in new[] { first, second })
+        {
+            var member = Assert.Single(await client.QueryAsync("SELECT * FROM Test_Member").ToListAsync());
+            var text = await client.ToCimXmlAsync(member, [("Note", "a & b")]);
+            foreach (var part in new[] { TextOf("Whole", "1001"), TextOf("Part", "1002") })
+            {
+                Assert.Contains(part, text, StringComparison.Ordinal);
+            }
+
+            Assert.StartsWith("<INSTANCE CLASSNAME=\"Test_Member\"><PROPERTY.REFERENCE NAME=", text, StringComparison.Ordinal);
+            Assert.EndsWith(
+                "<PROPERTY NAME=\"Note\" TYPE=\"string\"><VALUE>a &amp; b</VALUE></PROPERTY></INSTANCE>",
+                text,
+                StringComparison.Ordinal);
+
+            var since = new DateTimeOffset(2026, 12, 20, 8, 45, 29, 500, TimeSpan.FromHours(-5));
+            Assert.Equal(
+                "<INSTANCE CLASSNAME=\"Win32_Process\"><PROPERTY NAME=\"ProcessId\" TYPE=\"uint32\"><VALUE>5</VALUE></PROPERTY>"
+                    + "<PROPERTY NAME=\"CreationDate\" TYPE=\"datetime\"><VALUE>20261220084529.500000-300</VALUE></PROPERTY>"
+                    + "<PROPERTY NAME=\"Name\" TYPE=\"string\"></PROPERTY></INSTANCE>",
+                await client.ToCimXmlAsync("Win32_Process", [("ProcessId", 5), ("CreationDate", since), ("Name", null)]));
+            await Assert.ThrowsAsync<UnknownPropertyException>(() => client.ToCimXmlAsync("Win32_Process", [("Nope", 1)]));
+            var links = await client.QueryAsync("SELECT * FROM Test_Link").ToListAsync();
+            var error = await Assert.ThrowsAsync<ArgumentException>(() => client.ToCimXmlAsync(links[0]));
+            Assert.Contains("Snapshot", error.Message, StringComparison.Ordinal);
+        }
+
+        static string TextOf(string name, string handle) =>
+            $"<PROPERTY.REFERENCE NAME=\"{name}\"><VALUE.REFERENCE><INSTANCEPATH><NAMESPACEPATH><HOST>.</HOST>"
+            + "<LOCALNAMESPACEPATH><NAMESPACE NAME=\"root\"></NAMESPACE><NAMESPACE NAME=\"cimv2\"></NAMESPACE></LOCALNAMESPACEPATH>"
+            + "</NAMESPACEPATH><INSTANCENAME CLASSNAME=\"Win32_Process\"><KEYBINDING NAME=\"Handle\">"
+            + $"<KEYVALUE VALUETYPE=\"string\">{handle}</KEYVALUE></KEYBINDING></INSTANCENAME></INSTANCEPATH></VALUE.REFERENCE>"
+            + "</PROPERTY.REFERENCE>";
+    }
+
     /// <summary>Methods, associations, one object, create, change and delete, with the same results by both transports.</summary>
     [Fact]
     public async Task BothTransportsDoTheSame()

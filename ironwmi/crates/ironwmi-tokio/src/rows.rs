@@ -2,13 +2,13 @@
 
 use ironwmi_connector::PutInstance;
 use ironwmi_pdu::{WbemStatus, flags};
-use ironwmi_wmio::{CimBaseType, CimValue, ClassPart, InstanceType, PathParts};
-#[cfg(feature = "winrm")]
-use ironwmi_wmio::{CimType, PropertyError};
+use ironwmi_wmio::{
+    CimBaseType, CimType, CimValue, ClassPart, InstanceType, PathParts, PropertyError, instance_cim_xml,
+};
 
 use crate::client::WmiClient;
 use crate::error::{Error, Result};
-use crate::row::{Row, instance_path, object_path};
+use crate::row::{Row, RowValue, instance_path, object_path};
 
 /// The class that WMI gives the parameters of a method.
 #[cfg(feature = "winrm")]
@@ -38,7 +38,6 @@ fn within<'p>(path: &'p str, namespace: &str) -> Result<&'p str> {
 }
 
 /// `value` as the type that the class declares; [`CimValue::Null`] for no value.
-#[cfg(feature = "winrm")]
 fn declared(name: &str, value: CimValue, ty: CimType) -> Result<CimValue> {
     if value == CimValue::Null {
         return Ok(value);
@@ -87,7 +86,77 @@ fn set_all(instance: &mut InstanceType, values: &[(&str, CimValue)], namespace: 
     Ok(())
 }
 
+/// The text of an instance of a class of `namespace`, whose properties have the types that `type_of` gives.
+fn cim_xml(
+    class: &str,
+    type_of: impl Fn(&str) -> Option<CimType>,
+    properties: &[(&str, CimValue)],
+    namespace: &str,
+) -> Result<String> {
+    let full = |value| match value {
+        CimValue::Reference(path) => CimValue::Reference(full_reference(&path, namespace)),
+        value => value,
+    };
+    let mut typed = Vec::with_capacity(properties.len());
+    for (name, value) in properties {
+        let ty = type_of(name).ok_or_else(|| PropertyError::Unknown {
+            class: class.to_owned(),
+            property: (*name).to_owned(),
+        })?;
+        let value = match declared(name, value.clone(), ty)? {
+            CimValue::Null => None,
+            CimValue::Array(items) => Some(CimValue::Array(items.into_iter().map(full).collect())),
+            value => Some(full(value)),
+        };
+        typed.push((*name, ty, value));
+    }
+    let typed = typed.iter().map(|(name, ty, value)| (*name, *ty, value.as_ref()));
+    instance_cim_xml(class, typed).map_err(|error| crate::admin::protocol(&error.to_string()))
+}
+
+/// The properties of `row` with those of `changes` in their place.
+fn changed<'a>(row: &'a Row, changes: &[(&'a str, CimValue)]) -> Result<Vec<(&'a str, CimValue)>> {
+    let mut properties = Vec::new();
+    for (name, value) in row.properties() {
+        if changes.iter().any(|(changed, _)| changed.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        let value = match value {
+            None => CimValue::Null,
+            Some(RowValue::Value(value)) => value.clone(),
+            Some(_) => return Err(crate::admin::protocol(&format!("{name} is an embedded object"))),
+        };
+        properties.push((name, value));
+    }
+    properties.extend_from_slice(changes);
+    Ok(properties)
+}
+
 impl WmiClient {
+    /// The text of a new instance of `class`, an `INSTANCE` element of the DMTF's CIM DTD 2.0, which some methods take: the
+    /// settings of a virtual machine, for instance. The `properties` get their types from the class, as those of
+    /// [`WmiClient::invoke_row`]; WMI gives the others the values that the class has for them.
+    pub async fn cim_xml(&self, class: &str, properties: &[(&str, CimValue)]) -> Result<String> {
+        let class = within(class, self.namespace())?;
+        let part = self.cached_class(class).await?.current.class;
+        let type_of = |name: &str| part.property(name).map(|p| p.cim_type);
+        cim_xml(
+            part.name.as_deref().unwrap_or(class),
+            type_of,
+            properties,
+            self.namespace(),
+        )
+    }
+
+    /// The text of an object, as [`WmiClient::cim_xml`], with `changes` to its properties. The object itself does not change.
+    ///
+    /// # Errors
+    ///
+    /// Also for a row that has an embedded object.
+    pub async fn row_cim_xml(&self, row: &Row, changes: &[(&str, CimValue)]) -> Result<String> {
+        self.cim_xml(row.class_name(), &changed(row, changes)?).await
+    }
+
     /// `path` as WMI finds the object by it. The references among its keys are as those that WinRM makes or, for an object
     /// that has them so, without a namespace.
     async fn found_by(&self, path: &str) -> Result<String> {
@@ -189,8 +258,8 @@ mod winrm {
     use ironwmi_wsman::{Reference, Value, response};
 
     use super::{
-        CimBaseType, CimValue, Error, PARAMETERS, PathParts, PropertyError, Result, Row, check_instance, declared,
-        invalid_path, within,
+        CimBaseType, CimValue, Error, PARAMETERS, PathParts, PropertyError, Result, Row, changed, check_instance,
+        declared, invalid_path, within,
     };
     use crate::WinRmClient;
     use crate::row::{path_of, write_path};
@@ -298,6 +367,18 @@ mod winrm {
                     Ok((*name, sent))
                 })
                 .collect()
+        }
+
+        /// The text of a new instance of `class`: see [`WmiClient::cim_xml`].
+        pub async fn cim_xml(&mut self, class: &str, properties: &[(&str, CimValue)]) -> Result<String> {
+            let schema = self.class_schema(within(class, self.namespace())?).await?;
+            let type_of = |name: &str| schema.property(name).map(|p| p.ty);
+            super::cim_xml(&schema.name, type_of, properties, self.namespace())
+        }
+
+        /// The text of an object with `changes` to its properties: see [`WmiClient::row_cim_xml`].
+        pub async fn row_cim_xml(&mut self, row: &Row, changes: &[(&str, CimValue)]) -> Result<String> {
+            self.cim_xml(row.class_name(), &changed(row, changes)?).await
         }
 
         /// The object at `path`, as [`WmiClient`] gives it too.

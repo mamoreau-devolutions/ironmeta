@@ -234,6 +234,29 @@ public sealed class WmiQueryClient : IAsyncDisposable
             ?? dcom!.UpdateRowAsync(path, properties, cancellationToken)).ConfigureAwait(false);
     }
 
+    /// <inheritdoc cref="WmiClient.ToCimXmlAsync(string, IReadOnlyList{ValueTuple{string, object}}, CancellationToken)"/>
+    public async Task<string> ToCimXmlAsync(
+        string className,
+        IReadOnlyList<(string Name, object? Value)> properties,
+        CancellationToken cancellationToken = default)
+    {
+        var (winRm, dcom) = await ClientOfAsync(className, cancellationToken).ConfigureAwait(false);
+        return await (winRm?.ToCimXmlAsync(className, properties, cancellationToken)
+            ?? dcom!.ToCimXmlAsync(className, properties, cancellationToken)).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc cref="WmiClient.ToCimXmlAsync(WmiRow, IReadOnlyList{ValueTuple{string, object}}, CancellationToken)"/>
+    public async Task<string> ToCimXmlAsync(
+        WmiRow row,
+        IReadOnlyList<(string Name, object? Value)>? changes = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(row);
+        var (winRm, dcom) = await ClientAsync(row.Namespace, cancellationToken).ConfigureAwait(false);
+        return await (winRm?.ToCimXmlAsync(row, changes, cancellationToken)
+            ?? dcom!.ToCimXmlAsync(row, changes, cancellationToken)).ConfigureAwait(false);
+    }
+
     /// <summary>Deletes the object at a path.</summary>
     /// <exception cref="ArgumentException">The path is that of a class, or not valid.</exception>
     public async Task DeleteAsync(string path, CancellationToken cancellationToken = default)

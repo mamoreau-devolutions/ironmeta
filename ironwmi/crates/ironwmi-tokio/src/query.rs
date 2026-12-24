@@ -172,6 +172,25 @@ impl WmiQueryClient {
         }
     }
 
+    /// The text of a new instance of `class`, an `INSTANCE` element of the DMTF's CIM DTD 2.0, which some methods take: the
+    /// settings of a virtual machine, for instance. The `properties` are typed as the arguments of
+    /// [`WmiQueryClient::invoke`]; WMI gives the others the values that the class has for them.
+    pub async fn cim_xml(&mut self, class: &str, properties: &[(&str, CimValue)]) -> Result<String> {
+        match self.client_of(class).await? {
+            Client::WinRm(mut client) => client.cim_xml(class, properties).await,
+            Client::Dcom(client) => client.cim_xml(class, properties).await,
+        }
+    }
+
+    /// The text of an object, as [`WmiQueryClient::cim_xml`], with `changes` to its properties. The object itself does not
+    /// change.
+    pub async fn row_cim_xml(&mut self, row: &Row, changes: &[(&str, CimValue)]) -> Result<String> {
+        match self.client(Some(row.namespace())).await? {
+            Client::WinRm(mut client) => client.row_cim_xml(row, changes).await,
+            Client::Dcom(client) => client.row_cim_xml(row, changes).await,
+        }
+    }
+
     /// The objects associated with another, or the associations that refer to it.
     pub async fn query_associations(&mut self, query: &AssociationQuery) -> Result<Vec<Row>> {
         let relative = query.clone().with_path(PathParts::relative(query.path()));

@@ -252,6 +252,52 @@ async fn both_transports_do_the_same() {
         }
         assert!(client.invoke(process, "Nope", &[]).await.is_err());
 
+        // The text of an object, whose types come from its class.
+        let member = client
+            .query("SELECT * FROM Test_Member")
+            .await
+            .expect("query")
+            .remove(0);
+        let text = client
+            .row_cim_xml(&member, &[("note", string("a & b"))])
+            .await
+            .expect("text");
+        let reference = |name: &str, id: &str| {
+            format!(
+                "<PROPERTY.REFERENCE NAME=\"{name}\"><VALUE.REFERENCE><INSTANCEPATH><NAMESPACEPATH><HOST>.</HOST>\
+                 <LOCALNAMESPACEPATH><NAMESPACE NAME=\"root\"></NAMESPACE><NAMESPACE NAME=\"cimv2\"></NAMESPACE>\
+                 </LOCALNAMESPACEPATH></NAMESPACEPATH><INSTANCENAME CLASSNAME=\"Win32_Process\"><KEYBINDING NAME=\"Handle\">\
+                 <KEYVALUE VALUETYPE=\"string\">{id}</KEYVALUE></KEYBINDING></INSTANCENAME></INSTANCEPATH></VALUE.REFERENCE>\
+                 </PROPERTY.REFERENCE>"
+            )
+        };
+        let expected = format!(
+            "<INSTANCE CLASSNAME=\"Test_Member\">{}{}<PROPERTY NAME=\"note\" TYPE=\"string\"><VALUE>a &amp; b</VALUE></PROPERTY>\
+             </INSTANCE>",
+            reference("Part", "1002"),
+            reference("Whole", "1001"),
+        );
+        assert_eq!(text, expected);
+        let properties = [
+            ("ProcessId", CimValue::Uint8(5)),
+            ("CreationDate", string("20261220084529.500000-300")),
+            ("Name", CimValue::Null),
+        ];
+        assert_eq!(
+            client.cim_xml("Win32_Process", &properties).await.expect("text"),
+            "<INSTANCE CLASSNAME=\"Win32_Process\"><PROPERTY NAME=\"ProcessId\" TYPE=\"uint32\"><VALUE>5</VALUE></PROPERTY>\
+             <PROPERTY NAME=\"CreationDate\" TYPE=\"datetime\"><VALUE>20261220084529.500000-300</VALUE></PROPERTY>\
+             <PROPERTY NAME=\"Name\" TYPE=\"string\"></PROPERTY></INSTANCE>"
+        );
+        let error = client.cim_xml("Win32_Process", &[("Nope", string("x"))]).await;
+        assert!(matches!(error, Err(Error::Property(_))), "{error:?}");
+        let links = client.query("SELECT * FROM Test_Link").await.expect("query");
+        let error = client
+            .row_cim_xml(&links[0], &[])
+            .await
+            .expect_err("an embedded object");
+        assert!(error.to_string().contains("Snapshot"), "{error}");
+
         let query = AssociationQuery::references(r#"root\cimv2:Win32_Process.Handle="1001""#).result_class("Test_Link");
         let links = client.query_associations(&query).await.expect("references");
         assert_eq!(links.len(), 1);

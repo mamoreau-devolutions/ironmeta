@@ -161,7 +161,8 @@ await client.ShutDownAsync(WmiShutdown.Restart);
 job. `HyperVManager` uses it, on the namespace `root\virtualization\v2`, to start and stop virtual machines, to ask
 their systems to shut down or restart, and to make, apply, rename and delete their checkpoints. It is written from the classes of
 Windows and not tried on virtual machines yet.
-`InstanceType.ToCimXml` gives an instance as text, which some methods take.
+`ToCimXmlAsync`, of the clients over both transports, gives a row with changes or a new instance as CIM-XML text, which some
+methods take; `InstanceType.ToCimXml` does for an instance of DCOM.
 
 `WinRmOptions.Backend` and `WmiClientOptions.Backend` choose the security library at run time, for the login and for the encryption of the messages:
 `Portable` (sspi-rs, with an account and its password), `System` (that of Windows, for the current user or an account) or

@@ -4,6 +4,7 @@ mod association;
 mod budget;
 mod cim;
 mod cim_xml;
+pub use cim_xml::instance_cim_xml;
 mod class;
 mod datetime;
 mod heap;

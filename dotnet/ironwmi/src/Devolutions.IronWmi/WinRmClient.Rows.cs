@@ -69,6 +69,27 @@ public sealed partial class WinRmClient
         WmiResponse.Instance(await SendToAsync(target, request, cancellationToken).ConfigureAwait(false));
     }
 
+    /// <inheritdoc cref="WmiClient.ToCimXmlAsync(string, IReadOnlyList{ValueTuple{string, object}}, CancellationToken)"/>
+    public async Task<string> ToCimXmlAsync(
+        string className,
+        IReadOnlyList<(string Name, object? Value)> properties,
+        CancellationToken cancellationToken = default)
+    {
+        var schema = await GetClassAsync(Home.Within(className), cancellationToken).ConfigureAwait(false);
+        return WmiClient.ToCimXml(
+            schema.Name,
+            name => schema.Properties.Find(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase))?.Type,
+            properties,
+            Home);
+    }
+
+    /// <inheritdoc cref="WmiClient.ToCimXmlAsync(WmiRow, IReadOnlyList{ValueTuple{string, object}}, CancellationToken)"/>
+    public Task<string> ToCimXmlAsync(
+        WmiRow row,
+        IReadOnlyList<(string Name, object? Value)>? changes = null,
+        CancellationToken cancellationToken = default) =>
+        ToCimXmlAsync(WmiClient.ClassOf(row), WmiClient.Changed(row, changes), cancellationToken);
+
     /// <summary>Deletes the object at a path.</summary>
     /// <exception cref="ArgumentException">The path is that of a class, or not valid.</exception>
     public async Task DeleteRowAsync(string path, CancellationToken cancellationToken = default)

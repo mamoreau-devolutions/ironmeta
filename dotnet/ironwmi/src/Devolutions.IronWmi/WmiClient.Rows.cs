@@ -96,6 +96,69 @@ public sealed partial class WmiClient
         await PutAsync(instance, PutMode.UpdateOnly, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// The text of a new instance of a class, an <c>INSTANCE</c> element of the DMTF's CIM DTD 2.0, which some methods take:
+    /// the settings of a virtual machine, for instance. WMI gives the properties that are not in it the values that the class
+    /// has for them.
+    /// </summary>
+    /// <param name="className">The class.</param>
+    /// <param name="properties">Its properties, of the types that <see cref="InvokeRowAsync"/> takes.</param>
+    /// <param name="cancellationToken">Cancels the wait for the definition of the class.</param>
+    /// <exception cref="ArgumentException">The class has no such property, or it has another type.</exception>
+    public async Task<string> ToCimXmlAsync(
+        string className,
+        IReadOnlyList<(string Name, object? Value)> properties,
+        CancellationToken cancellationToken = default)
+    {
+        className = Home.Within(className);
+        var part = (await CachedClassAsync(className, cancellationToken).ConfigureAwait(false)).Current.Class;
+        return ToCimXml(part.Name ?? className, name => part.Property(name)?.CimType, properties, Home);
+    }
+
+    /// <summary>
+    /// The text of an object got earlier, as the other overload gives it, with changes to its properties. The object itself does
+    /// not change.
+    /// </summary>
+    /// <exception cref="ArgumentException">Also for a row that has an embedded object.</exception>
+    public Task<string> ToCimXmlAsync(
+        WmiRow row,
+        IReadOnlyList<(string Name, object? Value)>? changes = null,
+        CancellationToken cancellationToken = default) =>
+        ToCimXmlAsync(ClassOf(row), Changed(row, changes), cancellationToken);
+
+    internal static string ClassOf(WmiRow row)
+    {
+        ArgumentNullException.ThrowIfNull(row);
+        return row.ClassName;
+    }
+
+    /// <summary>The properties of a row, with the changes in their place.</summary>
+    internal static List<(string Name, object? Value)> Changed(WmiRow row, IReadOnlyList<(string Name, object? Value)>? changes)
+    {
+        changes ??= [];
+        var names = changes.Select(c => c.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return [.. row.Where(p => !names.Contains(p.Key)).Select(p => (p.Key, p.Value)), .. changes];
+    }
+
+    /// <summary>The text of an instance of a class whose properties have the types that <paramref name="typeOf"/> gives.</summary>
+    internal static string ToCimXml(
+        string className, Func<string, CimType?> typeOf, IReadOnlyList<(string Name, object? Value)> properties, WmiHome home)
+    {
+        ArgumentNullException.ThrowIfNull(properties);
+        return CimXmlText.Instance(className, properties.Select(property =>
+        {
+            var (name, value) = property;
+            if (value is WmiRow { Path: null } or WmiRow[])
+            {
+                throw new ArgumentException($"{name} is an embedded object", nameof(properties));
+            }
+
+            var type = typeOf(name) ?? throw new UnknownPropertyException(className, name);
+            var converted = WmiArgument.Convert(name, value, type);
+            return (name, type, converted is null ? null : FullReference(converted, home));
+        }));
+    }
+
     /// <summary>Deletes the object at a path: not a class, which <see cref="DeleteClassAsync"/> does.</summary>
     /// <exception cref="ArgumentException">The path is that of a class, or not valid.</exception>
     public async Task DeleteRowAsync(string path, CancellationToken cancellationToken = default)
@@ -125,7 +188,7 @@ public sealed partial class WmiClient
 
         var full = WmiRow.InstancePath(
             parts.Class,
-            [.. parts.Keys.Select(k => (k.Name, WmiRow.IsReference(part, k.Name) ? FullReference(k.Value) : k.Value))]);
+            [.. parts.Keys.Select(k => (k.Name, WmiRow.IsReference(part, k.Name) ? FullReference(k.Value, Home) : k.Value))]);
         try
         {
             await GetAsync(full, cancellationToken).ConfigureAwait(false);
@@ -141,15 +204,16 @@ public sealed partial class WmiClient
     /// A reference as WinRM gives it to WMI: with the namespace, on the local server. WMI finds the associations that it keeps
     /// itself by the text of their references.
     /// </summary>
-    private string FullReference(string path) =>
+    private static string FullReference(string path, WmiHome home) =>
         path is ['\\' or '/', ..] || !path.Contains('=', StringComparison.Ordinal)
             ? path
-            : $@"\\.\{PathParts.Parse(path)?.Namespace ?? Home.Namespace}:{PathParts.Relative(path)}";
+            : $@"\\.\{PathParts.Parse(path)?.Namespace ?? home.Namespace}:{PathParts.Relative(path)}";
 
-    private CimValue FullReference(CimValue value) => value switch
+    private static CimValue FullReference(CimValue value, WmiHome home) => value switch
     {
-        CimValue.Reference reference => new CimValue.Reference(FullReference(reference.Value)),
-        CimValue.Array array => new CimValue.Array([.. array.Items.Select(FullReference)]) { ElementType = array.ElementType },
+        CimValue.Reference reference => new CimValue.Reference(FullReference(reference.Value, home)),
+        CimValue.Array array =>
+            new CimValue.Array([.. array.Items.Select(i => FullReference(i, home))]) { ElementType = array.ElementType },
         _ => value,
     };
 
@@ -170,7 +234,7 @@ public sealed partial class WmiClient
                 ?? throw new UnknownPropertyException(instance.ClassName, name);
             if (WmiArgument.Convert(name, value, property.CimType) is { } converted)
             {
-                instance.Set(name, FullReference(converted));
+                instance.Set(name, FullReference(converted, Home));
             }
             else
             {

@@ -4,10 +4,25 @@ use core::fmt::Write as _;
 
 use ironwmi_core::{EncodeError, EncodeResult};
 
-use crate::cim::{CimBaseType, CimValue};
+use crate::cim::{CimBaseType, CimType, CimValue};
 use crate::object::{Encoding, InstanceType, MAX_DEPTH};
 
 const CTX: &str = "CimXml";
+
+/// An `INSTANCE` element of `class`, as [`InstanceType::to_cim_xml`], with the name, the type and the value of each property.
+/// WMI gives the others the values that the class has for them.
+///
+/// # Errors
+///
+/// As [`InstanceType::to_cim_xml`].
+pub fn instance_cim_xml<'a>(
+    class: &str,
+    properties: impl IntoIterator<Item = (&'a str, CimType, Option<&'a CimValue>)>,
+) -> EncodeResult<String> {
+    let mut text = String::new();
+    write_instance(&mut text, class, properties, 0)?;
+    Ok(text)
+}
 
 impl InstanceType {
     /// The instance as an `INSTANCE` element of the DMTF's CIM DTD 2.0, which some providers take as a parameter:
@@ -25,44 +40,55 @@ impl InstanceType {
     }
 
     fn write(&self, out: &mut String, depth: usize) -> EncodeResult<()> {
-        if depth > MAX_DEPTH {
-            return Err(EncodeError::invalid_field(CTX, "Object", "too many levels"));
-        }
-        open(out, "INSTANCE", &[("CLASSNAME", self.class_name())])?;
-        for (property, (_, value)) in self.class.properties.iter().zip(self.properties()) {
-            let base = property.cim_type.base;
-            let (kind, ty) = match base {
-                CimBaseType::Reference => ("REF", None),
-                CimBaseType::Object => ("OBJECT", None),
-                _ => ("", Some(format!("{base:?}").to_ascii_lowercase())),
-            };
-            let element = match (kind, property.cim_type.array) {
-                ("", false) => "PROPERTY".to_owned(),
-                ("", true) => "PROPERTY.ARRAY".to_owned(),
-                ("REF", false) => "PROPERTY.REFERENCE".to_owned(),
-                (kind, false) => format!("PROPERTY.{kind}"),
-                (kind, true) => format!("PROPERTY.{kind}ARRAY"),
-            };
-            let mut attributes = vec![("NAME", property.name.as_str())];
-            attributes.extend(ty.as_deref().map(|ty| ("TYPE", ty)));
-            open(out, &element, &attributes)?;
-            match value {
-                Some(CimValue::Array(items)) => {
-                    let list = format!("VALUE.{kind}ARRAY");
-                    open(out, &list, &[])?;
-                    for item in items {
-                        write_value(out, item, depth)?;
-                    }
-                    close(out, &list);
-                }
-                Some(value) => write_value(out, value, depth)?,
-                None => {}
-            }
-            close(out, &element);
-        }
-        close(out, "INSTANCE");
-        Ok(())
+        let properties = self.class.properties.iter().zip(self.properties());
+        let properties = properties.map(|(property, (name, value))| (name, property.cim_type, value));
+        write_instance(out, self.class_name(), properties, depth)
     }
+}
+
+fn write_instance<'a>(
+    out: &mut String,
+    class: &str,
+    properties: impl IntoIterator<Item = (&'a str, CimType, Option<&'a CimValue>)>,
+    depth: usize,
+) -> EncodeResult<()> {
+    if depth > MAX_DEPTH {
+        return Err(EncodeError::invalid_field(CTX, "Object", "too many levels"));
+    }
+    open(out, "INSTANCE", &[("CLASSNAME", class)])?;
+    for (name, cim_type, value) in properties {
+        let base = cim_type.base;
+        let (kind, ty) = match base {
+            CimBaseType::Reference => ("REF", None),
+            CimBaseType::Object => ("OBJECT", None),
+            _ => ("", Some(format!("{base:?}").to_ascii_lowercase())),
+        };
+        let element = match (kind, cim_type.array) {
+            ("", false) => "PROPERTY".to_owned(),
+            ("", true) => "PROPERTY.ARRAY".to_owned(),
+            ("REF", false) => "PROPERTY.REFERENCE".to_owned(),
+            (kind, false) => format!("PROPERTY.{kind}"),
+            (kind, true) => format!("PROPERTY.{kind}ARRAY"),
+        };
+        let mut attributes = vec![("NAME", name)];
+        attributes.extend(ty.as_deref().map(|ty| ("TYPE", ty)));
+        open(out, &element, &attributes)?;
+        match value {
+            Some(CimValue::Array(items)) => {
+                let list = format!("VALUE.{kind}ARRAY");
+                open(out, &list, &[])?;
+                for item in items {
+                    write_value(out, item, depth)?;
+                }
+                close(out, &list);
+            }
+            Some(value) => write_value(out, value, depth)?,
+            None => {}
+        }
+        close(out, &element);
+    }
+    close(out, "INSTANCE");
+    Ok(())
 }
 
 fn write_value(out: &mut String, value: &CimValue, depth: usize) -> EncodeResult<()> {
