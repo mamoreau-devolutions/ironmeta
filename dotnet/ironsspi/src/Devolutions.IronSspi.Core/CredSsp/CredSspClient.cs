@@ -12,9 +12,14 @@ namespace Devolutions.IronSspi.CredSsp;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The exchange takes the place of the check of the server's certificate, which is often a self-signed one. What it
-/// proves is that the server is the one of the target name with Kerberos, but only that it knows the user's password,
-/// or asks someone who does, with NTLM.
+/// With Kerberos, the exchange takes the place of the check of the server's certificate, which is often a self-signed
+/// one: it proves that the server is the one of the target name. With NTLM, it only proves that the server knows the
+/// user's password, or can ask a domain controller, as every computer of the domain can. Negotiate ends with NTLM when
+/// it finds no KDC, or when anyone on the way says so.
+/// </para>
+/// <para>
+/// So the server gets no credentials after NTLM: the exchange fails when the authentication ends, unless
+/// <see cref="AllowsNtlm"/> is set.
 /// </para>
 /// <para>Not thread-safe. Once a step has failed, this is of no more use: close the connection.</para>
 /// </remarks>
@@ -68,11 +73,18 @@ public sealed class CredSspClient
     /// <summary>Whether the server has proved who it is, and the last message was made.</summary>
     public bool IsComplete => _state == State.Complete;
 
+    /// <summary>
+    /// Gives the server the account also when only NTLM authenticated it. For a caller that knows the server in another
+    /// way, such as by its certificate, which the TLS handshake has checked for the name of the server.
+    /// </summary>
+    public bool AllowsNtlm { get; init; }
+
     /// <summary>A random number, which only a test chooses.</summary>
     internal byte[] Nonce { get; init; } = RandomNumberGenerator.GetBytes(TsRequest.NonceLength);
 
     /// <summary>
-    /// Creates one that gives the server a smart card and its PIN, instead of an account with its password.
+    /// Creates one that gives the server a smart card and its PIN, instead of an account with its password. It has them
+    /// only after Kerberos, which a certificate takes in any case.
     /// </summary>
     /// <param name="security">
     /// As for an account. Its options have the certificate of the card
@@ -125,6 +137,7 @@ public sealed class CredSspClient
         var request = new TsRequest { Token = step.Token.IsEmpty ? null : step.Token.ToArray() };
         if (step.IsComplete)
         {
+            ThrowIfUnproven();
             request = request with { PublicKeyProof = _binding.Prove(isClient: true, Nonce), Nonce = Nonce };
         }
 
@@ -150,6 +163,16 @@ public sealed class CredSspClient
         return publicKey.IsEmpty
             ? throw new ArgumentException("there is no public key", nameof(publicKey))
             : new TlsBinding(security, publicKey.ToArray());
+    }
+
+    /// <summary>Whatever is not Kerberos counts as NTLM.</summary>
+    private void ThrowIfUnproven()
+    {
+        if (!AllowsNtlm && (_delegated is not null || _card is not null)
+            && !_binding.Security.PackageName.Equals("Kerberos", StringComparison.OrdinalIgnoreCase))
+        {
+            throw SspiError.NoDelegationOverNtlm();
+        }
     }
 
     private TsRequest Read(ReadOnlyMemory<byte> message)

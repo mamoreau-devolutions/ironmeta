@@ -27,20 +27,30 @@ public static class CredSspStream
 {
     /// <summary>Runs <see cref="CredSspClient"/> to its end.</summary>
     /// <param name="tls">
-    /// After its handshake. Its check of the certificate may accept any: see <see cref="CredSspClient"/>.
+    /// After its handshake. Its check of the certificate may accept any, unless <paramref name="allowsNtlm"/> is set:
+    /// see <see cref="CredSspClient"/>.
     /// </param>
     /// <param name="security">The client side of the authentication, not started. The caller disposes it.</param>
     /// <param name="delegated">The account that the server gets; null for none.</param>
+    /// <param name="allowsNtlm">
+    /// <see cref="CredSspClient.AllowsNtlm"/>: only for a server whose certificate was checked, or that is known in
+    /// another way.
+    /// </param>
     /// <param name="cancellationToken">Cancels it. The connection is of no more use then.</param>
     /// <exception cref="SecurityContextException">
-    /// The authentication failed, the server refused it, or it is not the server of the TLS session.
+    /// The authentication failed, the server refused it, it is not the server of the TLS session, or only NTLM
+    /// authenticated it.
     /// </exception>
     /// <exception cref="IOException">The connection has ended.</exception>
     public static Task AuthenticateAsClientAsync(
-        SslStream tls, ISecurityContext security, NetworkCredential? delegated, CancellationToken cancellationToken = default)
+        SslStream tls,
+        ISecurityContext security,
+        NetworkCredential? delegated,
+        bool allowsNtlm = false,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(tls);
-        var client = new CredSspClient(security, GetPublicKey(tls, isServer: false), delegated);
+        var client = new CredSspClient(security, GetPublicKey(tls, isServer: false), delegated) { AllowsNtlm = allowsNtlm };
         return RunAsync(tls, client, cancellationToken);
     }
 
@@ -48,8 +58,12 @@ public static class CredSspStream
     /// The same with <see cref="CredSspClient.ForSmartCard"/>, which gives the server a smart card instead of an
     /// account.
     /// </summary>
-    /// <inheritdoc cref="AuthenticateAsClientAsync"/>
+    /// <param name="tls">After its handshake, whose check of the certificate may accept any.</param>
+    /// <param name="security">The client side of the authentication, not started. The caller disposes it.</param>
     /// <param name="card">Where the server finds the key of the user.</param>
+    /// <param name="cancellationToken">Cancels it. The connection is of no more use then.</param>
+    /// <exception cref="SecurityContextException">As for an account.</exception>
+    /// <exception cref="IOException">The connection has ended.</exception>
     public static Task AuthenticateAsClientWithSmartCardAsync(
         SslStream tls, ISecurityContext security, SmartCardCredential card, CancellationToken cancellationToken = default)
     {

@@ -24,6 +24,7 @@ internal static class SspiError
     private const uint CertificateNameMismatchStatus = 0x8009033D;
     private const uint UntrustedKdcStatus = 0x80090359;
     private const uint DowngradeDetectedStatus = 0x80090350;
+    private const uint NtlmOnlyStatus = 0x8009035F;
 
     internal static SecurityContextException InvalidToken(string message, Exception? innerException = null) =>
         new(SecurityError.InvalidToken, message, InvalidTokenStatus, innerException);
@@ -48,6 +49,12 @@ internal static class SspiError
         SecurityError.InvalidToken,
         "the server changed the mechanism without protecting the negotiation",
         DowngradeDetectedStatus);
+
+    /// <summary>What Windows says when its policy keeps credentials from a server that Kerberos did not prove.</summary>
+    internal static SecurityContextException NoDelegationOverNtlm() => new(
+        SecurityError.Other,
+        "the server gets no credentials, as Kerberos did not prove that it is the one of the target name",
+        NtlmOnlyStatus);
 
     internal static SecurityContextException NoAuthority(string message, Exception? innerException = null) =>
         new(SecurityError.NoAuthority, message, NoAuthorityStatus, innerException);

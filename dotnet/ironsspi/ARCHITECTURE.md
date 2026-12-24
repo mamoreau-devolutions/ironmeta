@@ -116,6 +116,8 @@ CredSspClient, CredSspServer    the order of the messages                   Devo
 
 - The client sends the account only once the server has proved, with the keys of the authentication, that the public key in the
   TLS session is its own. The proofs of the two sides differ, so that none can be sent back.
+- Before its own proof, the client looks at which package authenticated the server. After NTLM it goes on only without
+  credentials to give, or with `AllowsNtlm`.
 - Whatever fails ends the exchange for good. `CredSspServer.Refusal` is then the message for the client.
 - The version must stay the one of the first message, or somebody has changed it.
 - A message has at most 128 KiB, which `CredSspMessage` checks before anything is read for it.

@@ -62,7 +62,7 @@ public sealed class CredSspTlsTests
         await TlsPair.AuthenticateAsClientAsync(tls).WaitAsync(s_limit);
         Assert.Equal(isTls13 ? SslProtocols.Tls13 : SslProtocols.Tls12, tls.SslProtocol);
 
-        await CredSspStream.AuthenticateAsClientAsync(tls, initiator, Peers.Account).WaitAsync(s_limit);
+        await CredSspStream.AuthenticateAsClientAsync(tls, initiator, Peers.Account, allowsNtlm: true).WaitAsync(s_limit);
 
         await serving.WaitAsync(s_limit);
         Assert.Equal(Peers.Password, credSsp.Credential!.Password);
@@ -93,7 +93,7 @@ public sealed class CredSspTlsTests
         await TlsPair.AuthenticateAsClientAsync(tls).WaitAsync(s_limit);
 
         await Assert.ThrowsAnyAsync<IOException>(
-            () => CredSspStream.AuthenticateAsClientAsync(tls, initiator, Peers.Account).WaitAsync(s_limit));
+            () => CredSspStream.AuthenticateAsClientAsync(tls, initiator, Peers.Account, allowsNtlm: true).WaitAsync(s_limit));
 
         await serving.WaitAsync(s_limit);
 

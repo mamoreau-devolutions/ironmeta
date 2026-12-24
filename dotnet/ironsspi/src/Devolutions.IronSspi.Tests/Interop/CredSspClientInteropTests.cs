@@ -27,7 +27,8 @@ public sealed class CredSspClientInteropTests
         await TlsPair.AuthenticateAsClientAsync(tls).WaitAsync(s_limit);
         using var security = Create(package, RustWinRmServer.Account, "HTTP/server.example.com");
 
-        await CredSspStream.AuthenticateAsClientAsync(tls, security, RustWinRmServer.Account).WaitAsync(s_limit);
+        await CredSspStream.AuthenticateAsClientAsync(tls, security, RustWinRmServer.Account, allowsNtlm: true)
+            .WaitAsync(s_limit);
 
         // It takes the account, and looks at the request then, which has no body.
         Assert.NotEqual(HttpStatusCode.Unauthorized, await carrier.WaitAsync(s_limit));
@@ -46,7 +47,7 @@ public sealed class CredSspClientInteropTests
         using var security = Create(SecurityPackage.Negotiate, account, "HTTP/server.example.com");
 
         await Assert.ThrowsAnyAsync<IOException>(
-            () => CredSspStream.AuthenticateAsClientAsync(tls, security, account).WaitAsync(s_limit));
+            () => CredSspStream.AuthenticateAsClientAsync(tls, security, account, allowsNtlm: true).WaitAsync(s_limit));
 
         Assert.Equal(HttpStatusCode.Unauthorized, await carrier.WaitAsync(s_limit));
     }
@@ -66,7 +67,7 @@ public sealed class CredSspClientInteropTests
         using var tls = await ConnectAsync(host);
         using var security = Create(package, account, $"TERMSRV/{host}", isUserToUser, isKerberos ? live.KdcUrl : null);
 
-        await CredSspStream.AuthenticateAsClientAsync(tls, security, account).WaitAsync(s_limit);
+        await CredSspStream.AuthenticateAsClientAsync(tls, security, account, allowsNtlm: !isKerberos).WaitAsync(s_limit);
 
         Assert.Equal(EarlyUserAuthorization.Success, await CredSspStream.ReadAuthorizationAsync(tls).WaitAsync(s_limit));
     }
@@ -82,7 +83,7 @@ public sealed class CredSspClientInteropTests
         using var security = Create(SecurityPackage.Ntlm, account, $"TERMSRV/{host}");
 
         var refused = await Assert.ThrowsAsync<SecurityContextException>(
-            () => CredSspStream.AuthenticateAsClientAsync(tls, security, account).WaitAsync(s_limit));
+            () => CredSspStream.AuthenticateAsClientAsync(tls, security, account, allowsNtlm: true).WaitAsync(s_limit));
 
         Assert.Equal((SecurityError.LogonDenied, 0xC000006D), (refused.Error, refused.Status));
     }

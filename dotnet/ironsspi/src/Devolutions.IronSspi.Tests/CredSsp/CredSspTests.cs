@@ -3,6 +3,8 @@ using System.Security.Cryptography;
 using System.Text;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSspi.CredSsp;
+using Devolutions.IronSspi.Kerberos;
+using Devolutions.IronSspi.Tests.Kerberos;
 using Xunit;
 
 namespace Devolutions.IronSspi.Tests.CredSsp;
@@ -55,6 +57,50 @@ public sealed class CredSspTests
         Assert.Equal(TsCredentials.EncodeSmartCard(card), TsRequest.Decode(last.Token).AuthInfo);
     }
 
+    /// <summary>NTLM does not tell which server it is, and the errors of a KDC are not signed.</summary>
+    [Theory]
+    [InlineData(SecurityPackage.Ntlm, null)]
+    [InlineData(SecurityPackage.Negotiate, KerberosErrorCode.ServiceUnknown)]
+    [InlineData(SecurityPackage.Negotiate, KerberosErrorCode.TimeSkew)]
+    public async Task GivesNoPasswordAfterNtlm(SecurityPackage package, int? refusal)
+    {
+        var kdc = new TestKdc { Refuse = type => type == KdcRequest.TicketGranting ? refusal : null };
+        using var initiator = ManagedSecurityContext.CreateClient(
+            new ClientSecurityOptions
+            {
+                Package = package,
+                Credential = Peers.Account,
+                TargetName = TestKdc.ServiceName,
+                Sign = true,
+                Encrypt = true,
+            },
+            () => kdc);
+        using var acceptor = Peers.Server(package);
+        var client = new CredSspClient(initiator, s_publicKey, Peers.Account);
+        var server = new CredSspServer(acceptor, s_publicKey);
+
+        var refused = await Assert.ThrowsAsync<SecurityContextException>(() => RunAsync(client, server));
+
+        Assert.Equal((SecurityError.Other, 0x8009035F), (refused.Error, refused.Status));
+        Assert.Equal("NTLM", initiator.PackageName);
+        Assert.False(client.IsComplete || server.IsComplete);
+        Assert.Null(server.Credential);
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await client.StepAsync(default));
+    }
+
+    /// <summary>Nor the PIN of a card. Without anything to give, NTLM is enough.</summary>
+    [Fact]
+    public async Task LooksAtThePackage()
+    {
+        var card = CredSspClient.ForSmartCard(
+            new OpenContext { PackageName = "NTLM" }, s_publicKey, new SmartCardCredential { Pin = "1234" });
+        var refused = await Assert.ThrowsAsync<SecurityContextException>(async () => await card.StepAsync(default));
+        Assert.Equal(0x8009035F, refused.Status);
+
+        var none = new CredSspClient(new OpenContext { PackageName = "NTLM" }, s_publicKey, null);
+        Assert.NotNull(TsRequest.Decode((await none.StepAsync(default)).Token).PublicKeyProof);
+    }
+
     /// <summary>Each side has a session of its own with someone in between, who passes everything on.</summary>
     [Theory]
     [InlineData(SecurityPackage.Ntlm)]
@@ -63,7 +109,7 @@ public sealed class CredSspTests
     {
         using var initiator = Peers.Client(package);
         using var acceptor = Peers.Server(package);
-        var client = new CredSspClient(initiator, s_publicKey, Peers.Account);
+        var client = new CredSspClient(initiator, s_publicKey, Peers.Account) { AllowsNtlm = true };
         var server = new CredSspServer(acceptor, "another key"u8);
 
         var refused = await Assert.ThrowsAsync<SecurityContextException>(() => RunAsync(client, server));
@@ -220,7 +266,7 @@ public sealed class CredSspTests
         {
             using var initiator = Peers.Client(package);
             using var acceptor = Peers.Server(package);
-            var client = new CredSspClient(initiator, s_publicKey, Peers.Account);
+            var client = new CredSspClient(initiator, s_publicKey, Peers.Account) { AllowsNtlm = true };
             var server = new CredSspServer(acceptor, s_publicKey);
             var altered = random.Next(6);
             var error = await Record.ExceptionAsync(() => RunAsync(client, server, (index, message) =>
@@ -327,7 +373,7 @@ public sealed class CredSspTests
 
         public bool IsComplete => Taken >= Steps;
 
-        public string PackageName => "none";
+        public string PackageName { get; init; } = "Kerberos";
 
         public string? ClientName => null;
 

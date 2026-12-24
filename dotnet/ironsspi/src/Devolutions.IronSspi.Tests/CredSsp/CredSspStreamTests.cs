@@ -26,7 +26,7 @@ public sealed class CredSspStreamTests
         using var acceptor = Peers.Server(server);
 
         // Another account than that of the authentication, to tell them apart.
-        var account = await RunAsync(tls, initiator, acceptor, new NetworkCredential("bob", "other é", "OTHER"));
+        var account = await RunAsync(tls, initiator, acceptor, new NetworkCredential("bob", "other é", "OTHER"), true);
 
         Assert.Equal(("bob", "other é", "OTHER"), (account!.UserName, account.Password, account.Domain));
         Assert.Equal("EXAMPLE\\alice", acceptor.ClientName);
@@ -135,7 +135,7 @@ public sealed class CredSspStreamTests
         using var initiator = Peers.Client(package, new NetworkCredential("alice", "wrong", "EXAMPLE"));
         using var acceptor = Peers.Server(package);
         var server = CredSspStream.AuthenticateAsServerAsync(tls.Server, acceptor);
-        var client = CredSspStream.AuthenticateAsClientAsync(tls.Client, initiator, Peers.Account);
+        var client = CredSspStream.AuthenticateAsClientAsync(tls.Client, initiator, Peers.Account, allowsNtlm: true);
 
         var refused = await Assert.ThrowsAsync<SecurityContextException>(() => client.WaitAsync(s_limit));
 
@@ -152,7 +152,8 @@ public sealed class CredSspStreamTests
         using var initiator = Peers.Client(SecurityPackage.Ntlm);
         using var stop = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => CredSspStream.AuthenticateAsClientAsync(tls.Client, initiator, null, stop.Token).WaitAsync(s_limit));
+            () => CredSspStream.AuthenticateAsClientAsync(tls.Client, initiator, null, cancellationToken: stop.Token)
+                .WaitAsync(s_limit));
 
         using var other = await TlsPair.CreateAsync();
         using var acceptor = Peers.Server(SecurityPackage.Ntlm);
@@ -202,10 +203,14 @@ public sealed class CredSspStreamTests
         };
 
     private static async Task<NetworkCredential?> RunAsync(
-        TlsPair tls, ISecurityContext initiator, ISecurityContext acceptor, NetworkCredential? delegated)
+        TlsPair tls,
+        ISecurityContext initiator,
+        ISecurityContext acceptor,
+        NetworkCredential? delegated,
+        bool allowsNtlm = false)
     {
         var server = CredSspStream.AuthenticateAsServerAsync(tls.Server, acceptor);
-        var client = CredSspStream.AuthenticateAsClientAsync(tls.Client, initiator, delegated);
+        var client = CredSspStream.AuthenticateAsClientAsync(tls.Client, initiator, delegated, allowsNtlm);
         await Task.WhenAll(client, server).WaitAsync(s_limit);
         return await server;
     }

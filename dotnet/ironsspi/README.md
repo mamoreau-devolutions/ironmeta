@@ -143,7 +143,7 @@ password to the server: Remote Desktop has it, and WinRM. `CredSspStream` runs e
 `ISecurityContext` of either library for the authentication:
 
 ```csharp
-// After the TLS handshake, whose check of the certificate may accept any: the exchange proves the server's key.
+// After the TLS handshake, whose check of the certificate may accept any: with Kerberos, the exchange proves the server's key.
 using var security = IronSspiSecurityContextFactory.Instance.CreateClient(options);
 await CredSspStream.AuthenticateAsClientAsync(tls, security, account, cancellationToken);
 // When PROTOCOL_HYBRID_EX was agreed on:
@@ -158,6 +158,11 @@ var authorization = await CredSspStream.ReadAuthorizationAsync(tls, cancellation
   Admin). An NT hash is refused there, as the server would take it for the password.
 - A server that refuses the client says why with an `NTSTATUS`, as Windows does; `SecurityContextException.Status` has it on the
   client's side. A wrong password and an unknown user look the same.
+- **After NTLM the server gets no credentials**, and `SecurityContextException` has the status `SEC_E_POLICY_NLTM_ONLY`
+  (0x8009035F), as with Windows' policy for the delegation. Only Kerberos proves that the server is the one of the target name,
+  and Negotiate also ends with NTLM when it finds no KDC, which anyone on the network can bring about. `allowsNtlm: true` gives
+  the credentials after NTLM too: for a server whose certificate the TLS handshake has checked for its name, or which is known
+  in another way. An IP address as the target always means NTLM. Without credentials to give, NTLM is accepted.
 - The server must have the key of its certificate, which the TLS handshake proves whatever the check of the certificate says.
 - The limit for the time is the caller's, with the `CancellationToken`.
 - `AuthenticateAsClientWithSmartCardAsync` gives the server a smart card instead (`SmartCardCredential`): its PIN, and the names
