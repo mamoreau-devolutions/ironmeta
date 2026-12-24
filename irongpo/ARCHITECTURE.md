@@ -39,6 +39,8 @@ The join of the two protocols belongs in `irongpo-tokio`, and nowhere else: neit
   can show it, a test can stop it after any step, and it can go on later. Every step can be done twice. Of the step that was
   interrupted, only a write to the directory has to be looked at first, and only when a plan is resumed: at the first try, a
   value that is already the new one was written by somebody else, who raised the version to the same number.
+  To go on also needs the version that the plan gave: with another one, somebody changed the policy since, and older files
+  would go over theirs. The folder of a policy gets its permissions after what is in it, as only the folder is looked at.
 - **A new policy has `gpt.ini` last, and a deleted one loses its folder last.** Before, computers do not find the policy, or
   ignore it.
 - **A restore says what it does not know.** An account or a path of the old domain that has no place in the map is kept and named,

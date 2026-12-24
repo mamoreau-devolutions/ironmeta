@@ -2,7 +2,7 @@
 
 use irongpo_core::{MAX_FILE, PolicyFile, PolicyFiles};
 use ironsmb_tokio::pdu::fscc::{AccessMask, FileAttributes, SecurityInformation};
-use ironsmb_tokio::{OpenOptions, Session, Tree};
+use ironsmb_tokio::{DirectoryEntry, OpenOptions, Session, Tree};
 
 use crate::{Error, Result};
 
@@ -60,6 +60,15 @@ pub(crate) async fn read_file(tree: &Tree, path: &str, limit: usize) -> Result<V
     Ok(data)
 }
 
+/// Whether to go into this. A linked folder is refused: what is in it is elsewhere, and not of the policy.
+fn is_folder(path: &str, entry: &DirectoryEntry) -> Result<bool> {
+    let is_folder = entry.is_directory();
+    if is_folder && entry.file_attributes.contains(FileAttributes::REPARSE_POINT) {
+        return Err(Error::Refused(format!("the folder {path} is a link to another place")));
+    }
+    Ok(is_folder)
+}
+
 /// Reads everything in a folder.
 pub(crate) async fn read_folder(tree: &Tree, folder: &str) -> Result<PolicyFiles> {
     let mut files = Vec::new();
@@ -85,7 +94,7 @@ pub(crate) async fn read_folder(tree: &Tree, folder: &str) -> Result<PolicyFiles
                 return Err(Error::TooLarge(format!("the number of files of {folder}")));
             }
             let path = within(&entry.file_name);
-            if entry.is_directory() {
+            if is_folder(&path, &entry)? {
                 folders.push(path.clone());
                 below.push(path);
             } else {
@@ -179,4 +188,25 @@ pub(crate) async fn list(tree: &Tree, folder: &str) -> Result<Vec<Item>> {
         }
     }
     Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The test server shows links as what they lead to.
+    #[test]
+    fn linked_folders_are_not_read() {
+        let entry = |file_attributes| DirectoryEntry {
+            file_attributes,
+            ..DirectoryEntry::default()
+        };
+        let folder = FileAttributes::DIRECTORY;
+        assert!(is_folder("a", &entry(folder)).is_ok_and(|is_folder| is_folder));
+        let link = is_folder("a", &entry(folder | FileAttributes::REPARSE_POINT));
+        assert!(matches!(link, Err(Error::Refused(_))));
+        // Such as one whose contents the server stores in parts.
+        let file = is_folder("a", &entry(FileAttributes::REPARSE_POINT));
+        assert!(file.is_ok_and(|is_folder| !is_folder));
+    }
 }

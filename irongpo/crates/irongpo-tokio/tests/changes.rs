@@ -519,3 +519,99 @@ async fn restore() {
         .await;
     assert!(matches!(refused, Err(Error::Refused(_))));
 }
+
+/// A real directory adds an owner and what comes from above to the permissions that an object is made with.
+#[tokio::test]
+async fn resume_after_the_directory_completed_the_permissions() {
+    let domain = writable();
+    let (_server, client) = domain.connect().await;
+    secure(&client).await;
+    let backup = client.backup(id(4)).await.unwrap();
+    let options = RestoreOptions::default();
+    let (new, plan) = client.plan().restore(&backup, None, &options).await.unwrap();
+    let mut completed = plan.steps[0].clone();
+    let Step::AddObject { attributes, .. } = &mut completed else {
+        panic!("{completed}");
+    };
+    let security = attributes.iter_mut().find(|(name, _)| name == "nTSecurityDescriptor");
+    security.unwrap().1 = descriptor(&[11, 9]);
+    let completed = Plan {
+        steps: vec![completed],
+        warnings: Vec::new(),
+    };
+    client.apply(&completed).await.unwrap();
+    client.resume(&plan, 0).await.unwrap();
+    assert_eq!(
+        client.policy(new).await.unwrap().versions().unwrap().apart(),
+        Sides::default()
+    );
+}
+
+#[tokio::test]
+async fn resume_after_somebody_else_changed_the_policy() {
+    let domain = writable();
+    let (_server, client) = domain.connect().await;
+    secure(&client).await;
+    let mut edit = client.plan().edit(id(2)).await.unwrap();
+    edit.set_registry(Side::User, &setting("Old")).unwrap();
+    let plan = edit.plan().unwrap();
+    client.apply(&first(&plan, 1)).await.unwrap();
+    let mut edit = client.plan().edit(id(2)).await.unwrap();
+    edit.set_registry(Side::User, &setting("Newer")).unwrap();
+    client.apply(&edit.plan().unwrap()).await.unwrap();
+
+    let refused = client.resume(&plan, 1).await.unwrap_err();
+    assert!(
+        refused.done == 1 && matches!(*refused.error, Error::Changed(_)),
+        "{refused}"
+    );
+    let policy = client.policy(id(2)).await.unwrap();
+    let files = client.files(&policy.container).await.unwrap();
+    assert_eq!(files.registry(Side::User).unwrap(), Some(setting("Newer")));
+    assert_eq!(problems(&client).await, []);
+}
+
+/// The permissions of the files are only looked at in the folder of the policy, which must be the last to get them.
+#[tokio::test]
+async fn permissions_of_a_part_of_the_files() {
+    let domain = writable();
+    let (_server, client) = domain.connect().await;
+    secure(&client).await;
+    // More folders in each other than are looked at, so that it stops in between.
+    let deep = domain
+        .folder(3)
+        .join("a\\".repeat(40).replace('\\', std::path::MAIN_SEPARATOR_STR));
+    std::fs::create_dir_all(deep).unwrap();
+    let group = "S-1-5-21-1-2-3-1200".parse().unwrap();
+    let plan = client
+        .plan()
+        .set_permission(id(3), &group, Some((PermissionLevel::Edit, false)));
+    let stopped = client.apply(&plan.await.unwrap()).await.unwrap_err();
+    assert_eq!(stopped.done, 1);
+    assert_eq!(problems(&client).await, [Problem::OtherPermissions { id: id(3) }]);
+}
+
+/// A comment on the policy is in its folder, but of no side.
+#[tokio::test]
+async fn restore_a_file_of_no_side() {
+    let domain = writable();
+    let comment = domain.folder(4).join("GPO.cmt");
+    std::fs::write(&comment, "Old").unwrap();
+    let (_server, client) = domain.connect().await;
+    secure(&client).await;
+    let backup = client.backup(id(4)).await.unwrap();
+    std::fs::write(&comment, "New").unwrap();
+    let version = client.policy(id(4)).await.unwrap().container.version;
+    let plan = client
+        .plan()
+        .restore_over(id(4), &backup, &RestoreOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        matches!(&plan.steps[..], [Step::WriteFile { path, .. }] if path.ends_with("GPO.cmt")),
+        "{plan}"
+    );
+    client.apply(&plan).await.unwrap();
+    assert_eq!(std::fs::read(&comment).unwrap(), b"Old");
+    assert_eq!(client.policy(id(4)).await.unwrap().container.version, version);
+}

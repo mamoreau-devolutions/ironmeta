@@ -37,9 +37,41 @@ impl Client {
     }
 
     /// Goes on with a plan that was interrupted after `done` steps. The step that may have been done is looked at first. Use the
-    /// same domain controller.
+    /// same domain controller. When somebody else changed the settings of the policy since then, this is refused with
+    /// [`Error::Changed`]: the rest of the plan would put older files over theirs.
     pub async fn resume(&self, plan: &Plan, done: usize) -> std::result::Result<(), Interrupted> {
+        self.check_version(plan, done).await.map_err(|error| Interrupted {
+            done,
+            error: Box::new(error),
+        })?;
         self.run(plan, done, true).await
+    }
+
+    /// Whether the policy still has the version that the first steps of a plan gave it.
+    async fn check_version(&self, plan: &Plan, done: usize) -> Result<()> {
+        const VERSION: &str = "versionNumber";
+
+        let given = plan.steps.iter().take(done).rev().find_map(|step| match step {
+            Step::AddObject { dn, attributes } => {
+                let version = attributes.iter().find(|(name, _)| name == VERSION);
+                version.map(|(_, value)| (dn, value))
+            }
+            Step::ModifyObject { dn, changes } => {
+                let version = changes.iter().find(|change| change.name == VERSION);
+                version.and_then(|change| Some((dn, change.to.as_ref()?)))
+            }
+            _ => None,
+        });
+        let Some((dn, version)) = given else {
+            return Ok(());
+        };
+        let entry = self.attributes(dn).await?.unwrap_or_default();
+        let is_same = |(name, value): &(String, Vec<u8>)| name.eq_ignore_ascii_case(VERSION) && value == version;
+        if entry.iter().any(is_same) {
+            Ok(())
+        } else {
+            Err(Error::Changed(dn.clone()))
+        }
     }
 
     async fn run(&self, plan: &Plan, from: usize, mut may_be_done: bool) -> std::result::Result<(), Interrupted> {
@@ -69,7 +101,9 @@ impl Client {
         match step {
             Step::AddObject { dn, attributes } => {
                 let has = |entry: &[(String, Vec<u8>)]| {
-                    attributes.iter().all(|(name, value)| {
+                    // The directory adds an owner and what comes from above to the permissions.
+                    let mut wanted = attributes.iter().filter(|(name, _)| name != "nTSecurityDescriptor");
+                    wanted.all(|(name, value)| {
                         entry
                             .iter()
                             .any(|(other, found)| other.eq_ignore_ascii_case(name) && found == value)
@@ -160,13 +194,13 @@ impl Client {
                 let policy = self.directory.security(dn).await?;
                 let of = |item| sysvol_descriptor(&policy, item);
                 let (root, folder, file) = (of(SysvolItem::Root)?, of(SysvolItem::Folder)?, of(SysvolItem::File)?);
-                sysvol::set_security(&self.tree, path, true, root).await?;
-                // The server does not pass the list on to what is there already.
+                // The server does not pass the list on to what is there already. The folder itself is last: an interruption shows
+                // in it.
                 for item in sysvol::list(&self.tree, path).await? {
                     let descriptor = if item.is_folder { &folder } else { &file };
                     sysvol::set_security(&self.tree, &item.path, item.is_folder, descriptor.clone()).await?;
                 }
-                Ok(())
+                sysvol::set_security(&self.tree, path, true, root).await
             }
             Step::WriteFile { path, data } => sysvol::write_file(&self.tree, path, data).await,
             Step::DeleteFile { path } => sysvol::unless_missing(self.tree.remove_file(path).await),
