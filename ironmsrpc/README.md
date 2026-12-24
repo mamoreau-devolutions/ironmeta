@@ -170,7 +170,7 @@ anything unless configured:
 | `ironmsrpc-even6` | [MS-EVEN6] `IEventService`: query and subscribe to the event logs since Windows Vista, their events as XML, channels, publishers and rendered messages, clear and export logs |
 | `ironmsrpc-tsch` | [MS-TSCH] `ITaskSchedulerService`: folders, tasks, task XML, last run, state, planned runs; `all_tasks` in one call; register, enable, run and delete tasks, create folders; a typed task definition |
 | `ironmsrpc-identities` | Where a machine uses an account: the services and the scheduled tasks that run as it, in every spelling of its name, and its new password for them, with a dry run; other sources can be added |
-| `ironmsrpc-drsr` | [MS-DRSR] `drsuapi` without replication: DsBind, name cracking, domain controller information |
+| `ironmsrpc-drsr` | [MS-DRSR] `drsuapi` without reading the directory through it: DsBind, name cracking, domain controller information, the state of the replication, replicate now |
 | `ironmsrpc-dssp` | [MS-DSSP] `dssetup`: the domain role of a machine and its domain's names and GUID |
 | `ironmsrpc-tsts` | all of [MS-TSTS]: the sessions of a server, their states, users and clients, notifications, log-off, disconnection and messages, listeners, shadowing, processes and shutdown; `server_sessions` reads the sessions with their clients and processes in one call |
 | `ironmsrpc-rprn` | [MS-RPRN] `winspool`: enumerate printers, drivers and ports, open a printer, read its configuration, pause, resume and purge it, list, start, pause, resume, restart and delete jobs |

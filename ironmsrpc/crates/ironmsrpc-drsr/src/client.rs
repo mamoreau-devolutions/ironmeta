@@ -1,9 +1,14 @@
 //! The `drsuapi` calls on an `ironmsrpc-tokio` connection.
 
-use ironmsrpc_core::EncodeResult;
+use ironmsrpc_core::{EncodeResult, Uuid};
 use ironmsrpc_ndr::{ContextHandle, NdrSyntax};
-use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
+use ironmsrpc_tokio::{Error, Result, RpcClient, Transport, check_entries};
 
+use crate::replication::{
+    AttributeChange, NO_MORE_ENTRIES, OPNUM_GET_REPL_INFO, OPNUM_REPLICA_SYNC, REPL_INFO_LINKED_ATTRIBUTES,
+    ReplInfoReply, ReplInfoRequestV2, ReplicationCursor, ReplicationFailure, ReplicationPartner, ReplicationQueue,
+    ValueChange, get_repl_info_response, get_repl_info_stub, repl_info, replica_sync_response, replica_sync_stub,
+};
 use crate::stubs::{
     CrackedName, DRSUAPI, DomainController, DrsExtensions, NTDSAPI_CLIENT_GUID, OPNUM_BIND, OPNUM_CRACK_NAMES,
     OPNUM_DOMAIN_CONTROLLER_INFO, OPNUM_UNBIND, bind_response, bind_stub, crack_names_response, crack_names_stub,
@@ -11,7 +16,8 @@ use crate::stubs::{
 };
 
 /// The capabilities this client announces.
-const CLIENT_FLAGS: u32 = ext::BASE | ext::DCINFO_V1 | ext::DCINFO_V2 | ext::DCINFO_VFFFFFFFF | ext::STRONG_ENCRYPTION;
+const CLIENT_FLAGS: u32 =
+    ext::BASE | ext::DCINFO_V1 | ext::DCINFO_V2 | ext::DCINFO_VFFFFFFFF | ext::GET_REPL_INFO | ext::STRONG_ENCRYPTION;
 
 /// A DRS handle from [`DrsClient::bind`], with the server's capabilities.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,4 +125,193 @@ impl<T: Transport> DrsClient<T> {
         check("IDL_DRSDomainControllerInfo", status)?;
         Ok(dcs)
     }
+
+    async fn repl_info(&self, binding: &DrsBinding, request: &ReplInfoRequestV2) -> Result<ReplInfoReply> {
+        let (syntax, stub) = self
+            .call(OPNUM_GET_REPL_INFO, |s| get_repl_info_stub(s, &binding.handle, request))
+            .await?;
+        let (reply, status) = get_repl_info_response(syntax, &stub)?;
+        check(GET_REPL_INFO, status)?;
+        Ok(reply)
+    }
+
+    async fn neighbors(
+        &self,
+        binding: &DrsBinding,
+        info_type: u32,
+        naming_context: Option<&str>,
+    ) -> Result<Vec<ReplicationPartner>> {
+        let request = ReplInfoRequestV2 {
+            info_type,
+            object: naming_context.map(Into::into),
+            ..ReplInfoRequestV2::default()
+        };
+        match self.repl_info(binding, &request).await? {
+            ReplInfoReply::Neighbors(partners) | ReplInfoReply::RepsTo(partners) => {
+                Ok(partners.unwrap_or_default().items.into_iter().map(Into::into).collect())
+            }
+            _ => Err(another_answer()),
+        }
+    }
+
+    /// The partners that the server replicates from, with the result of the last attempt: one for each partner and
+    /// naming context, or for `naming_context` only (`DC=contoso,DC=com`).
+    ///
+    /// This and what follows needs the right "Monitor Active Directory Replication" or "Manage Replication Topology",
+    /// which administrators have.
+    pub async fn replication_partners(
+        &self,
+        binding: &DrsBinding,
+        naming_context: Option<&str>,
+    ) -> Result<Vec<ReplicationPartner>> {
+        self.neighbors(binding, repl_info::NEIGHBORS, naming_context).await
+    }
+
+    /// The partners that the server notifies of its changes, which then replicate from it.
+    pub async fn notified_partners(
+        &self,
+        binding: &DrsBinding,
+        naming_context: Option<&str>,
+    ) -> Result<Vec<ReplicationPartner>> {
+        self.neighbors(binding, repl_info::REPS_TO, naming_context).await
+    }
+
+    /// The domain controllers that the server could not connect to or replicate from. The server looks at them from time
+    /// to time only, so one that works again may still be here.
+    pub async fn replication_failures(&self, binding: &DrsBinding) -> Result<Vec<ReplicationFailure>> {
+        let mut all = Vec::new();
+        for info_type in [repl_info::CONNECT_FAILURES, repl_info::LINK_FAILURES] {
+            let request = ReplInfoRequestV2 {
+                info_type,
+                ..ReplInfoRequestV2::default()
+            };
+            let (failures, is_connection) = match self.repl_info(binding, &request).await? {
+                ReplInfoReply::ConnectFailures(failures) => (failures, true),
+                ReplInfoReply::LinkFailures(failures) => (failures, false),
+                _ => return Err(another_answer()),
+            };
+            let failures = failures.unwrap_or_default().items.into_iter();
+            all.extend(failures.map(|failure| ReplicationFailure::new(failure, is_connection)));
+        }
+        Ok(all)
+    }
+
+    /// What the server is about to replicate. The first operation is the one that runs.
+    pub async fn replication_queue(&self, binding: &DrsBinding) -> Result<ReplicationQueue> {
+        let request = ReplInfoRequestV2 {
+            info_type: repl_info::PENDING_OPERATIONS,
+            ..ReplInfoRequestV2::default()
+        };
+        let ReplInfoReply::PendingOperations(queue) = self.repl_info(binding, &request).await? else {
+            return Err(another_answer());
+        };
+        let queue = queue.unwrap_or_default();
+        Ok(ReplicationQueue {
+            current_started: queue.current_started.to_system_time(),
+            operations: queue.items.into_iter().map(Into::into).collect(),
+        })
+    }
+
+    /// How far the server is up to date with the changes of each domain controller in `naming_context`.
+    pub async fn replication_cursors(
+        &self,
+        binding: &DrsBinding,
+        naming_context: &str,
+    ) -> Result<Vec<ReplicationCursor>> {
+        let mut request = ReplInfoRequestV2 {
+            info_type: repl_info::CURSORS_3_FOR_NC,
+            object: Some(naming_context.into()),
+            ..ReplInfoRequestV2::default()
+        };
+        let mut all = Vec::new();
+        loop {
+            let ReplInfoReply::Cursors(page) = self.repl_info(binding, &request).await? else {
+                return Err(another_answer());
+            };
+            let page = page.unwrap_or_default();
+            let is_last = page.items.is_empty() || is_last(request.context, page.context);
+            all.extend(page.items.into_iter().map(Into::into));
+            check_entries(GET_REPL_INFO, all.len())?;
+            if is_last {
+                return Ok(all);
+            }
+            request.context = page.context;
+        }
+    }
+
+    /// When and where each attribute of an object changed last. `object` is its distinguished name.
+    pub async fn attribute_changes(&self, binding: &DrsBinding, object: &str) -> Result<Vec<AttributeChange>> {
+        let request = ReplInfoRequestV2 {
+            info_type: repl_info::METADATA_2_FOR_OBJECT,
+            object: Some(object.into()),
+            flags: REPL_INFO_LINKED_ATTRIBUTES,
+            ..ReplInfoRequestV2::default()
+        };
+        let ReplInfoReply::AttributeStamps(stamps) = self.repl_info(binding, &request).await? else {
+            return Err(another_answer());
+        };
+        Ok(stamps.unwrap_or_default().items.into_iter().map(Into::into).collect())
+    }
+
+    /// When and where each value of a linked attribute of an object, such as `member`, was added or removed last. Without
+    /// an `attribute`, those of all of them. Values that were removed are here for as long as the server keeps them.
+    pub async fn value_changes(
+        &self,
+        binding: &DrsBinding,
+        object: &str,
+        attribute: Option<&str>,
+    ) -> Result<Vec<ValueChange>> {
+        let mut request = ReplInfoRequestV2 {
+            info_type: repl_info::METADATA_2_FOR_ATTRIBUTE_VALUE,
+            object: Some(object.into()),
+            attribute: attribute.map(Into::into),
+            ..ReplInfoRequestV2::default()
+        };
+        let mut all = Vec::new();
+        loop {
+            let ReplInfoReply::ValueStamps(page) = self.repl_info(binding, &request).await? else {
+                return Err(another_answer());
+            };
+            let page = page.unwrap_or_default();
+            let is_last = page.items.is_empty() || is_last(request.context, page.context);
+            all.extend(page.items.into_iter().map(Into::into));
+            check_entries(GET_REPL_INFO, all.len())?;
+            if is_last {
+                return Ok(all);
+            }
+            request.context = page.context;
+        }
+    }
+
+    /// `IDL_DRSReplicaSync`: makes the server replicate `naming_context` from the partner whose DSA GUID is `source`
+    /// ([`ReplicationPartner::dsa_guid`]) now. It returns when that is done, or at once with
+    /// [`drs_option::ASYNC`](crate::drs_option::ASYNC) in `options`, which may be 0.
+    ///
+    /// This changes what the server has, and takes time and bandwidth in a large domain. It needs the right "Replication
+    /// Synchronization" on the naming context.
+    pub async fn replicate(
+        &self,
+        binding: &DrsBinding,
+        naming_context: &str,
+        source: Uuid,
+        options: u32,
+    ) -> Result<()> {
+        let (syntax, stub) = self
+            .call(OPNUM_REPLICA_SYNC, |s| {
+                replica_sync_stub(s, &binding.handle, naming_context, source, options)
+            })
+            .await?;
+        check("IDL_DRSReplicaSync", replica_sync_response(syntax, &stub)?)
+    }
+}
+
+const GET_REPL_INFO: &str = "IDL_DRSGetReplInfo";
+
+fn another_answer() -> Error {
+    Error::Protocol(String::from("IDL_DRSGetReplInfo returned information of another type"))
+}
+
+/// Also when the server does not go on: it would send the same page for ever.
+fn is_last(context: u32, next: u32) -> bool {
+    next == NO_MORE_ENTRIES || next <= context
 }

@@ -73,6 +73,38 @@ async fn crack_names_and_list_domain_controllers() {
             .all(|dc| dc.dns_host_name.is_some() && dc.site_name.is_some())
     );
 
+    // The state of the replication; a domain with one domain controller has no partners.
+    let domain_dn = dn
+        .split(',')
+        .filter(|part| part.starts_with("DC="))
+        .collect::<Vec<_>>()
+        .join(",");
+    let partners = drs.replication_partners(&binding, None).await.expect("partners");
+    drs.notified_partners(&binding, Some(&domain_dn))
+        .await
+        .expect("notified partners");
+    drs.replication_failures(&binding).await.expect("failures");
+    drs.replication_queue(&binding).await.expect("queue");
+    let cursors = drs.replication_cursors(&binding, &domain_dn).await.expect("cursors");
+    let changes = drs.attribute_changes(&binding, &dn).await.expect("attribute changes");
+    let object_class = changes
+        .iter()
+        .find(|c| c.attribute == "objectClass")
+        .expect("objectClass");
+    assert!(object_class.version >= 1 && object_class.changed.is_some());
+    let group = format!("CN=Administrators,CN=Builtin,{domain_dn}");
+    let members = drs
+        .value_changes(&binding, &group, Some("member"))
+        .await
+        .expect("value changes");
+    assert!(
+        members
+            .iter()
+            .any(|m| m.deleted.is_none() && m.change.attribute == "member")
+    );
+    assert!(partners.iter().all(|p| p.dsa.is_some() && !p.naming_context.is_empty()));
+    assert!(cursors.iter().any(|c| c.usn > 0));
+
     drs.unbind(&binding).await.expect("IDL_DRSUnbind");
     drs.into_rpc().close().await.unwrap();
 }
