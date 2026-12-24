@@ -7,7 +7,7 @@ use std::time::Duration;
 use ironwmi_wmio::{CimValue, PathParts};
 use tokio::time::Instant;
 
-use crate::access::RowClient;
+use crate::access::{RowClient, RowEvents};
 use crate::admin::{is_no_method, protocol};
 use crate::client::WmiClient;
 use crate::error::{Error, Result};
@@ -37,6 +37,38 @@ impl VirtualMachine {
             state: state(&row),
             path: path(&row)?,
             row,
+        })
+    }
+}
+
+/// A subscription to the changes of the machines: [`HyperV::watch`].
+#[derive(Debug)]
+pub struct MachineWatch {
+    events: RowEvents,
+}
+
+/// Another state or name of a virtual machine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MachineChange {
+    /// The GUID: [`VirtualMachine::id`].
+    pub id: String,
+    pub name: String,
+    /// As [`VirtualMachine::state`].
+    pub state: u16,
+    pub previous_state: u16,
+    /// All the properties of the machine.
+    pub row: Row,
+}
+
+impl MachineChange {
+    fn read(event: &Row) -> Option<Self> {
+        let machine = event.object("TargetInstance")?;
+        Some(Self {
+            id: machine.text("Name").to_owned(),
+            name: machine.text("ElementName").to_owned(),
+            state: state(machine),
+            previous_state: event.object("PreviousInstance").map(state).unwrap_or_default(),
+            row: machine.clone(),
         })
     }
 }
@@ -379,6 +411,36 @@ impl<C: RowClient> HyperV<C> {
             addresses.entry(id.to_ascii_uppercase()).or_default().extend(items);
         }
         Ok(addresses)
+    }
+
+    /// Watches the machines, for [`HyperV::next_changes`]. The server looks at them every two seconds.
+    pub async fn watch(&mut self) -> Result<MachineWatch> {
+        // Without the last condition there is an event for each look at a machine that runs: its uptime changes.
+        let query = "SELECT * FROM __InstanceModificationEvent WITHIN 2 WHERE TargetInstance ISA 'Msvm_ComputerSystem' AND \
+                     (TargetInstance.EnabledState <> PreviousInstance.EnabledState OR \
+                     TargetInstance.ElementName <> PreviousInstance.ElementName)";
+        let events = self.jobs.client.subscribe_rows(query).await?;
+        Ok(MachineWatch { events })
+    }
+
+    /// Waits at most `wait` for machines to change their state or their name, and returns the changes: none is not an error.
+    /// Those of new machines and of deleted ones do not come. Over WinRM, one can come twice, and the server ends a
+    /// watch that nobody asks for some minutes.
+    pub async fn next_changes(&mut self, watch: &mut MachineWatch, wait: Duration) -> Result<Vec<MachineChange>> {
+        const SLICE: Duration = Duration::from_secs(20);
+        let start = Instant::now();
+        loop {
+            let left = wait.saturating_sub(start.elapsed());
+            let rows = self.jobs.client.next_rows(&mut watch.events, left.min(SLICE)).await?;
+            let changes: Vec<_> = rows.iter().filter_map(MachineChange::read).collect();
+            if !changes.is_empty() || start.elapsed() >= wait {
+                return Ok(changes);
+            }
+        }
+    }
+
+    pub async fn end_watch(&mut self, watch: MachineWatch) -> Result<()> {
+        self.jobs.client.unsubscribe_rows(watch.events).await
     }
 
     /// Changes the state of a machine. It returns when Hyper-V has done it, which is before the system of the machine has

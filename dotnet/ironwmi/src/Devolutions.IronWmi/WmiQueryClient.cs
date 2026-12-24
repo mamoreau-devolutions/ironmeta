@@ -300,6 +300,17 @@ public sealed class WmiQueryClient : IAsyncDisposable
             WmiRow row, IReadOnlyList<(string Name, object? Value)>? changes, CancellationToken cancellationToken) =>
             client.ToCimXmlAsync(row, changes, cancellationToken);
 
+        public async IAsyncEnumerable<WmiRow> WatchRowsAsync(
+            string wql, [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            var (winRm, dcom) = await client.ClientAsync(ns, cancellationToken).ConfigureAwait(false);
+            var rows = winRm?.WatchRowsAsync(wql, cancellationToken) ?? dcom!.WatchRowsAsync(wql, cancellationToken);
+            await foreach (var row in rows.ConfigureAwait(false))
+            {
+                yield return row;
+            }
+        }
+
         private string Full(string path) => PathParts.Parse(path) is { Namespace: null } ? $"{ns}:{path}" : path;
     }
 

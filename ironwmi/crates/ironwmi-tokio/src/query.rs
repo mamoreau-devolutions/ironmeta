@@ -34,7 +34,7 @@ pub struct WmiQueryClient {
 }
 
 /// The client of a call, with its context.
-enum Client<'a> {
+pub(crate) enum Client<'a> {
     WinRm(WithContext<'a, WinRmClient>),
     Dcom(WithContext<'a, WmiClient>),
 }
@@ -242,7 +242,7 @@ impl WmiQueryClient {
     }
 
     /// The client of a namespace, connected by the first call that needs it; that of the queries that name none by default.
-    async fn client(&mut self, namespace: Option<&str>) -> Result<Client<'_>> {
+    pub(crate) async fn client(&mut self, namespace: Option<&str>) -> Result<Client<'_>> {
         let namespace = namespace.unwrap_or(&self.namespace).replace('/', "\\");
         let key = key(&namespace);
         match &mut self.clients {

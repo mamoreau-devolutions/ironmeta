@@ -25,4 +25,11 @@ public interface IWmiRowClient
         WmiRow row,
         IReadOnlyList<(string Name, object? Value)>? changes = null,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// The events of a WQL event query, such as
+    /// <c>SELECT * FROM __InstanceCreationEvent WITHIN 1 WHERE TargetInstance ISA 'Win32_Process'</c>, as they come, until the
+    /// caller stops. Over WinRM, one can come twice, and the client waits for them: another client has to make the other calls.
+    /// </summary>
+    IAsyncEnumerable<WmiRow> WatchRowsAsync(string wql, CancellationToken cancellationToken = default);
 }

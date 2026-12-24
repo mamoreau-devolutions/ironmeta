@@ -6,6 +6,7 @@ mod backup;
 #[cfg(feature = "async-calls")]
 mod callback;
 mod client;
+mod cluster;
 mod error;
 mod hyperv;
 mod jobs;
@@ -23,10 +24,11 @@ pub use backup::WmiBackupRestore;
 #[cfg(feature = "async-calls")]
 pub use callback::{AsyncOperation, SinkEvent};
 pub use client::{EventSubscription, ObjectSink, PendingCall, PendingNamespace, QueryResults, WmiClient};
+pub use cluster::{ClusterMachine, ClusterNode, FailoverCluster};
 pub use error::{Error, Result};
 pub use hyperv::{
-    Checkpoint, CheckpointKind, HyperV, MachineAction, MachineError, MachineSummary, OFF, RUNNING, Thumbnail,
-    VirtualMachine,
+    Checkpoint, CheckpointKind, HyperV, MachineAction, MachineChange, MachineError, MachineSummary, MachineWatch, OFF,
+    RUNNING, Thumbnail, VirtualMachine,
 };
 pub use ironmsrpc_tokio::connector::SspiBackend;
 pub use ironmsrpc_tokio::connector::{AuthPackage, Credentials};

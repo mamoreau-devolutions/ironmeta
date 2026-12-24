@@ -103,7 +103,9 @@ firewall lets DCOM in; with `IRONWMI_SQLSERVER_TEST_WRITE=1`, it creates an alia
   execute methods, follow associations, semisynchronous and asynchronous calls, enumerator paging
 - Methods that return a job: wait for it, with its progress and its error, or end it, over DCOM and WinRM
 - Hyper-V: the state, use of the host, IP addresses and screen of virtual machines, the shutdown and restart of their systems,
-  and their checkpoints, over DCOM and WinRM (written from the classes of Windows, not tried on virtual machines yet); instances as CIM-XML text
+  and their checkpoints, over DCOM and WinRM; events when machines change their state; instances as CIM-XML
+  text; the nodes of a failover cluster and the machines on them (written from the classes of Windows and their documentation,
+  not tried on virtual machines or a cluster yet)
 - Windows: restart and shutdown, and reading the registry in its 64-bit or 32-bit view, over DCOM
 - Transports: DCOM ([MS-DCOM] over MS-RPC, with `ironmsrpc-dcom` of [ironmsrpc]) and WS-Management ([MS-WSMV], `ironwmi-wsman`, over HTTP
   with WinRM message encryption)

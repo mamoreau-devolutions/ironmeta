@@ -14,6 +14,9 @@ internal abstract record WqlLiteral
     public sealed record Bool(bool Value) : WqlLiteral;
 
     public sealed record Null : WqlLiteral;
+
+    /// <summary>The value of another property.</summary>
+    public sealed record Property(string Path) : WqlLiteral;
 }
 
 /// <summary>A comparison operator.</summary>
@@ -70,6 +73,16 @@ internal abstract record WqlCondition
         {
             // With NULL, only "= NULL" of an absent value and "<> NULL" of a present one hold.
             var value = Resolve(instance, Path);
+            if (Literal is WqlLiteral.Property other)
+            {
+                WqlLiteral? literal = Resolve(instance, other.Path) switch
+                {
+                    null or Value.NullValue => new WqlLiteral.Null(),
+                    { } v => Repository.KeyText(v) is { } t ? new WqlLiteral.Text(t) : null,
+                };
+                return literal is not null && (this with { Literal = literal }).Holds(instance);
+            }
+
             if (value is null or Value.NullValue)
             {
                 return Literal is WqlLiteral.Null && Operator == WqlOperator.Equal;
@@ -163,7 +176,7 @@ internal sealed record WqlQuery(IReadOnlyList<string>? Properties, string Class,
 
 /// <summary>
 /// The WQL that the server evaluates: <c>SELECT * | p1, p2 FROM Class [WITHIN n] [WHERE condition]</c>. A condition combines
-/// with <c>OR</c>, <c>AND</c>, <c>NOT</c> and parentheses the comparisons (either side may be the property),
+/// with <c>OR</c>, <c>AND</c>, <c>NOT</c> and parentheses the comparisons (either side may be the property, or both),
 /// <c>p [NOT] LIKE 'pattern'</c>, <c>p IS [NOT] NULL</c> and <c>p ISA 'Class'</c>. Literals are quoted strings with
 /// <c>\</c> escapes, numbers, <c>TRUE</c>, <c>FALSE</c> and <c>NULL</c>. Values compare as numbers when both are, else as
 /// text without case.
@@ -472,6 +485,8 @@ internal static class Wql
             (Literal(left), Literal(right)) switch
             {
                 (null, { } value) when IsPath(left) => new WqlCondition.Compare(left, @operator, value),
+                (null, null) when IsPath(left) && IsPath(right) =>
+                    new WqlCondition.Compare(left, @operator, new WqlLiteral.Property(right)),
                 ({ } value, null) when IsPath(right) => new WqlCondition.Compare(right, Swap(@operator), value),
                 _ => null,
             };

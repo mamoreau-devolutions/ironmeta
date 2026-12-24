@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.Net.Sockets;
 using Devolutions.IronWmi.Server;
@@ -524,6 +525,117 @@ public class HyperVTests
 
         Assert.Equal("web <1>", (await hyperV.FindMachineAsync(Guid.Parse(Id)))?.Name);
         Assert.Null(await hyperV.FindMachineAsync(Guid.Parse(Other)));
+    }
+
+    [Theory]
+    [InlineData(WmiTransport.WinRm)]
+    [InlineData(WmiTransport.Dcom)]
+    public async Task ChangesOfMachines(WmiTransport transport)
+    {
+        await using var host = await StartAsync(transport);
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var changes = new List<VirtualMachineChange>();
+        await using var watch = host.HyperV.WatchAsync(cancellation.Token).GetAsyncEnumerator();
+        var next = watch.MoveNextAsync().AsTask();
+        while (!next.IsCompleted)
+        {
+            // Until there is a subscription. The first event is another property that changed.
+            Raise("2", "2");
+            Raise("4", "2");
+            await Task.WhenAny(next, Task.Delay(500, cancellation.Token));
+        }
+
+        Assert.True(await next);
+        var change = watch.Current;
+        Assert.Equal((Guid.Parse(Id), "web <1>", VirtualMachine.Running, 4), (change.Id, change.Name, change.PreviousState, change.State));
+        Raise("3", "4");
+        while (watch.Current.State != VirtualMachine.Off)
+        {
+            Assert.True(await watch.MoveNextAsync());
+        }
+
+        void Raise(string state, string previous) => _repository.RaiseEvent(
+            Namespace,
+            Instance.New("__InstanceModificationEvent", "")
+                .With("TargetInstance", new Value.InstanceValue(SystemIn(Id, "web <1>", state)))
+                .With("PreviousInstance", new Value.InstanceValue(SystemIn(Id, "web <1>", previous))));
+    }
+
+    /// <summary>Subscriptions that the server ends after two seconds give the events of six.</summary>
+    [Fact]
+    public async Task ASubscriptionFollowsAnother()
+    {
+        await using var server = new TestServer(new WmiService(_repository));
+        await using var client = new WinRmClient(server.Client(), Namespace);
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var found = new List<string?>();
+        var raising = Task.Run(async () =>
+        {
+            for (var number = 0; !cancellation.IsCancellationRequested; number++)
+            {
+                _repository.RaiseEvent(Namespace, Instance.New("Changed", "").With("Number", Value.Text($"{number}")));
+                await Task.Delay(100);
+            }
+        });
+        var start = Stopwatch.GetTimestamp();
+        await foreach (var row in client.WatchRowsAsync("SELECT * FROM Changed", TimeSpan.FromSeconds(2), cancellation.Token))
+        {
+            found.Add(row.GetString("Number"));
+            if (Stopwatch.GetElapsedTime(start) > TimeSpan.FromSeconds(6))
+            {
+                break;
+            }
+        }
+
+        await cancellation.CancelAsync();
+        await raising;
+        var numbers = found.Select(n => int.Parse(n!, CultureInfo.InvariantCulture)).Distinct().ToArray();
+        Assert.Equal(Enumerable.Range(numbers[0], numbers.Length), numbers);
+        Assert.True(numbers.Length > 20, $"{numbers.Length}");
+    }
+
+    [Theory]
+    [InlineData(WmiTransport.WinRm)]
+    [InlineData(WmiTransport.Dcom)]
+    public async Task AFailoverCluster(WmiTransport transport)
+    {
+        const string Cluster = FailoverCluster.Namespace;
+        await using var host = await StartAsync(transport);
+        Assert.Null(await FailoverCluster.GetAsync(host.Client));
+
+        Define("MSCluster_Cluster", Key("Name"), Property("Fqdn", "string"));
+        Define("MSCluster_Node", Key("Name"), Property("State", "uint32"));
+        Define(
+            "MSCluster_Resource",
+            Key("Name"),
+            Property("Type", "string"),
+            Property("OwnerNode", "string"),
+            Property("State", "uint32"),
+            """<PROPERTY NAME="PrivateProperties" TYPE="string"><QUALIFIER NAME="EmbeddedInstance" TYPE="string"><VALUE>MSCluster_Property</VALUE></QUALIFIER></PROPERTY>""");
+        Define("MSCluster_Property", Property("VmID", "string"));
+        Assert.Null(await FailoverCluster.GetAsync(host.Client));
+
+        _repository.Add(Cluster, Named("MSCluster_Cluster", "PROD").With("Fqdn", Value.Text("prod.example.com")));
+        _repository.Add(Cluster, Named("MSCluster_Node", "NODE1").With("State", Value.Text("0")));
+        _repository.Add(Cluster, Named("MSCluster_Node", "NODE2").With("State", Value.Text("1")));
+        var properties = Instance.New("MSCluster_Property", "").With("VmID", Value.Text(Id.ToLowerInvariant()));
+        _repository.Add(Cluster, Named("MSCluster_Resource", "Virtual Machine web")
+            .With("Type", Value.Text("Virtual Machine"))
+            .With("OwnerNode", Value.Text("NODE1"))
+            .With("State", Value.Text("2"))
+            .With("PrivateProperties", new Value.InstanceValue(properties)));
+        _repository.Add(Cluster, Named("MSCluster_Resource", "Disk").With("Type", Value.Text("Physical Disk")));
+
+        var cluster = await FailoverCluster.GetAsync(host.Client);
+        Assert.NotNull(cluster);
+        Assert.Equal(("PROD", "example.com"), (cluster.Name, cluster.Domain));
+        Assert.Equal([new("NODE1", 0), new("NODE2", 1)], cluster.Nodes);
+        Assert.Equal([new(Guid.Parse(Id), "Virtual Machine web", "NODE1", 2)], cluster.Machines);
+
+        void Define(string name, params string[] properties) =>
+            _repository.AddClass(Cluster, $"""<CLASS NAME="{name}">{string.Concat(properties)}</CLASS>""");
+
+        static Instance Named(string className, string name) => Instance.New(className, "").With("Name", Value.Text(name));
     }
 
     /// <summary>The clients of one transport do too.</summary>

@@ -507,6 +507,17 @@ public sealed partial class WmiClient : IWmiRowClient, IAsyncDisposable, IDispos
             ServicesOperation.ExecNotificationQuery(wql, ServicesOperation.EnumerationFlags, Context),
             cancellationToken).ConfigureAwait(false));
 
+    /// <inheritdoc />
+    public async IAsyncEnumerable<WmiRow> WatchRowsAsync(
+        string wql, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        await using var subscription = await SubscribeAsync(wql, cancellationToken).ConfigureAwait(false);
+        await foreach (var instance in subscription.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+        {
+            yield return WmiRow.Portable(instance, Home);
+        }
+    }
+
     /// <summary>The sink of the server for this namespace, through which a client raises events.</summary>
     public async Task<WmiObjectSink> OpenObjectSinkAsync(CancellationToken cancellationToken = default) => new(
         _connection,

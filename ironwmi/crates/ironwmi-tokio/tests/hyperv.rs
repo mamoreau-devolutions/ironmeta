@@ -9,8 +9,8 @@ use ironwmi_server::{Repository, ServerConfig, WinRmServer, WmiDcomServer};
 use ironwmi_tokio::connector::Login;
 use ironwmi_tokio::wmio::CimValue;
 use ironwmi_tokio::{
-    AuthPackage, Checkpoint, CheckpointKind, Credentials, DcomClient, Error, JobStatus, MachineAction, MachineError,
-    OFF, RUNNING, Thumbnail, WinRmConnector, WmiClient, WmiQueryClient, WmiTransport,
+    AuthPackage, Checkpoint, CheckpointKind, ClusterMachine, Credentials, DcomClient, Error, JobStatus, MachineAction,
+    MachineError, OFF, RUNNING, Thumbnail, WinRmConnector, WmiClient, WmiQueryClient, WmiTransport,
 };
 
 const NAMESPACE: &str = "root\\virtualization\\v2";
@@ -610,6 +610,104 @@ async fn a_list_of_machines() {
         assert_eq!(machine.expect("a machine").name, "web <1>");
         assert!(hyperv.machine(OTHER).await.expect("machine").is_none());
         assert!(hyperv.machine("x' OR Name<>'").await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn changes_of_machines() {
+    for transport in TRANSPORTS {
+        let (server, mut client) = Server::start(transport, repository(&Calls::default())).await;
+        let change = |state: &str, previous: &str| {
+            let machine = |state| Value::Instance(system(ID, "web <1>", state));
+            let event = Instance::new("__InstanceModificationEvent", "")
+                .with("TargetInstance", machine(state))
+                .with("PreviousInstance", machine(previous));
+            server.repository.lock().expect("lock").raise_event(NAMESPACE, event);
+        };
+        let mut hyperv = client.hyperv();
+        let mut watch = hyperv.watch().await.expect("watch");
+        let none = hyperv.next_changes(&mut watch, Duration::from_millis(100)).await;
+        assert_eq!(none.expect("changes"), []);
+
+        // The first is another property that changed.
+        change("2", "2");
+        change("4", "2");
+        change("3", "4");
+        let mut changes = Vec::new();
+        while changes.len() < 2 {
+            let next = hyperv.next_changes(&mut watch, Duration::from_secs(20)).await;
+            changes.extend(next.expect("changes"));
+        }
+        let states: Vec<_> = changes.iter().map(|c| (c.previous_state, c.state)).collect();
+        assert_eq!(states, [(RUNNING, 4), (4, OFF)]);
+        assert_eq!((changes[0].id.as_str(), changes[0].name.as_str()), (ID, "web <1>"));
+        assert!(!hyperv.machines().await.expect("machines").is_empty());
+        hyperv.end_watch(watch).await.expect("end");
+    }
+}
+
+#[tokio::test]
+async fn a_failover_cluster() {
+    const CLUSTER: &str = "root\\MSCluster";
+    for transport in TRANSPORTS {
+        let (server, mut client) = Server::start(transport, repository(&Calls::default())).await;
+        assert_eq!(client.failover_cluster().await.expect("no feature"), None);
+
+        {
+            let mut repository = server.repository.lock().expect("lock");
+            for (class, properties) in [
+                ("MSCluster_Cluster", vec![key("Name"), property("Fqdn", "string")]),
+                ("MSCluster_Node", vec![key("Name"), property("State", "uint32")]),
+                (
+                    "MSCluster_Resource",
+                    vec![
+                        key("Name"),
+                        property("Type", "string"),
+                        property("OwnerNode", "string"),
+                        property("State", "uint32"),
+                        r#"<PROPERTY NAME="PrivateProperties" TYPE="string"><QUALIFIER NAME="EmbeddedInstance" TYPE="string"><VALUE>MSCluster_Property</VALUE></QUALIFIER></PROPERTY>"#.to_owned(),
+                    ],
+                ),
+                ("MSCluster_Property", vec![property("VmID", "string")]),
+            ] {
+                let class = format!(r#"<CLASS NAME="{class}">{}</CLASS>"#, properties.concat());
+                repository.add_class(CLUSTER, &class).expect("class");
+            }
+        }
+        assert_eq!(client.failover_cluster().await.expect("no cluster"), None);
+
+        {
+            let mut repository = server.repository.lock().expect("lock");
+            let named = |class, name| Instance::new(class, "").with("Name", text(name));
+            let cluster = named("MSCluster_Cluster", "PROD").with("Fqdn", text("prod.example.com"));
+            repository.add(CLUSTER, cluster);
+            for (name, state) in [("NODE1", "0"), ("NODE2", "1")] {
+                repository.add(CLUSTER, named("MSCluster_Node", name).with("State", text(state)));
+            }
+            let private = Instance::new("MSCluster_Property", "").with("VmID", text(&ID.to_lowercase()));
+            let machine = named("MSCluster_Resource", "Virtual Machine web")
+                .with("Type", text("Virtual Machine"))
+                .with("OwnerNode", text("NODE1"))
+                .with("State", text("2"))
+                .with("PrivateProperties", Value::Instance(private));
+            repository.add(CLUSTER, machine);
+            let disk = named("MSCluster_Resource", "Disk").with("Type", text("Physical Disk"));
+            repository.add(CLUSTER, disk);
+        }
+        let cluster = client.failover_cluster().await.expect("cluster").expect("a cluster");
+        assert_eq!(
+            (cluster.name.as_str(), cluster.domain.as_str()),
+            ("PROD", "example.com")
+        );
+        let nodes: Vec<_> = cluster.nodes.iter().map(|n| (n.name.as_str(), n.state)).collect();
+        assert_eq!(nodes, [("NODE1", 0), ("NODE2", 1)]);
+        let expected = ClusterMachine {
+            id: ID.to_owned(),
+            resource: "Virtual Machine web".to_owned(),
+            node: "NODE1".to_owned(),
+            state: 2,
+        };
+        assert_eq!(cluster.machines, [expected]);
     }
 }
 

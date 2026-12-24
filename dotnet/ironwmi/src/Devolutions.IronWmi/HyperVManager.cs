@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Runtime.CompilerServices;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronWmi.Wmio;
 using Devolutions.IronWmi.WsMan;
@@ -73,6 +74,14 @@ public sealed record VirtualMachineSummary(
             row);
     }
 }
+
+/// <summary>Another state or name of a virtual machine.</summary>
+/// <param name="Id">The GUID: <see cref="VirtualMachine.Id"/>.</param>
+/// <param name="Name">Its name.</param>
+/// <param name="State">As <see cref="VirtualMachine.State"/>.</param>
+/// <param name="PreviousState">The state before.</param>
+/// <param name="Row">All the properties of the machine.</param>
+public sealed record VirtualMachineChange(Guid Id, string Name, int State, int PreviousState, WmiRow Row);
 
 /// <summary>A checkpoint of a virtual machine: <c>Msvm_VirtualSystemSettingData</c>.</summary>
 /// <param name="Id">It does not change.</param>
@@ -243,6 +252,29 @@ public sealed class HyperVManager(IWmiRowClient client)
         }
 
         return addresses;
+    }
+
+    /// <summary>
+    /// The machines that change their state or their name, as they do, until the caller stops; the server looks at them every
+    /// two seconds. Those of new machines and of deleted ones do not come. Over WinRM, one can come twice, and the client waits
+    /// for them: another client has to make the other calls.
+    /// </summary>
+    public async IAsyncEnumerable<VirtualMachineChange> WatchAsync(
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        // Without the last condition there is an event for each look at a machine that runs: its uptime changes.
+        const string Query = "SELECT * FROM __InstanceModificationEvent WITHIN 2 WHERE TargetInstance ISA 'Msvm_ComputerSystem' "
+            + "AND (TargetInstance.EnabledState <> PreviousInstance.EnabledState "
+            + "OR TargetInstance.ElementName <> PreviousInstance.ElementName)";
+        await foreach (var change in client.WatchRowsAsync(Query, cancellationToken).ConfigureAwait(false))
+        {
+            if (change["TargetInstance"] is WmiRow machine
+                && Guid.TryParseExact(machine.GetString("Name"), "D", out var id))
+            {
+                var previous = change["PreviousInstance"] is WmiRow before ? StateOf(before) : 0;
+                yield return new(id, machine.GetString("ElementName") ?? "", StateOf(machine), previous, machine);
+            }
+        }
     }
 
     private async Task<IReadOnlyList<VirtualMachine>> MachinesAsync(string query, CancellationToken cancellationToken)

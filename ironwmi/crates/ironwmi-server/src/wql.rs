@@ -27,6 +27,8 @@ pub(crate) enum Literal {
     Number(f64),
     Bool(bool),
     Null,
+    /// The value of another property, at this path.
+    Property(String),
 }
 
 /// A comparison operator.
@@ -275,6 +277,9 @@ impl Parser<'_> {
             let right = self.next()?.to_owned();
             return match (literal(&left), literal(&right)) {
                 (None, Some(value)) if is_path(&left) => Some(Condition::Compare(left, operator, value)),
+                (None, None) if is_path(&left) && is_path(&right) => {
+                    Some(Condition::Compare(left, operator, Literal::Property(right)))
+                }
                 (Some(value), None) if is_path(&right) => Some(Condition::Compare(right, operator.swapped(), value)),
                 _ => None,
             };
@@ -492,7 +497,14 @@ impl Condition {
                 .is_some_and(|text| like(text, pattern)),
             Self::Compare(path, operator, literal) => {
                 let value = resolve(instance, path).filter(|v| **v != Value::Null);
-                compare(value, *operator, literal)
+                match literal {
+                    Literal::Property(other) => {
+                        let other = resolve(instance, other).filter(|v| **v != Value::Null);
+                        let other = other.map_or(Some(Literal::Null), |v| key_text(v).map(Literal::Text));
+                        other.is_some_and(|other| compare(value, *operator, &other))
+                    }
+                    literal => compare(value, *operator, literal),
+                }
             }
         }
     }
@@ -508,6 +520,8 @@ fn compare(value: Option<&Value>, operator: Operator, literal: &Literal) -> bool
     };
     let text = text.as_str();
     let ordering = match literal {
+        // Resolved by the caller.
+        Literal::Property(_) => return false,
         Literal::Null => return operator == Operator::NotEqual,
         Literal::Bool(b) => {
             let Some(value) = parse_bool(text) else { return false };
@@ -730,6 +744,13 @@ mod tests {
             Value::Instance(Instance::new("Win32_Service", "").with("Name", Value::Text("cmd.exe".into()))),
         );
         assert!(!event.selects(&service), "ISA is evaluated");
+        let changed = "SELECT * FROM X WHERE TargetInstance.Handle <> PreviousInstance.Handle";
+        for (previous, is_selected) in [("4", false), ("5", true)] {
+            let event = instance
+                .clone()
+                .with("PreviousInstance", Value::Instance(process("a", previous, "8")));
+            assert_eq!(selects(changed, &event), is_selected);
+        }
         for invalid in [
             "SELECT * FROM X WHERE",
             "SELECT * FROM X WHERE A >",

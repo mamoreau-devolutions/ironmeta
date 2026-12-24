@@ -161,8 +161,9 @@ await client.ShutDownAsync(WmiShutdown.Restart);
 ends the job. The client is one of either transport, on the namespace of the object, or `WmiQueryClient.InNamespace`.
 `HyperVManager` uses it, on the namespace `root\virtualization\v2`, to list virtual machines with their use of
 the host (`GetSummariesAsync`), their IP addresses and their screen, to start and stop them, to ask
-their systems to shut down or restart, and to make, apply, rename and delete their checkpoints. It is written from the classes of
-Windows and not tried on virtual machines yet.
+their systems to shut down or restart, and to make, apply, rename and delete their checkpoints. `WatchAsync` gives
+the machines that change their state, and `FailoverCluster.GetAsync` the nodes of a cluster and the machines on them. All of it is
+written from the classes of Windows and their documentation, and not tried on virtual machines or a cluster yet.
 `ToCimXmlAsync`, of the clients over both transports, gives a row with changes or a new instance as CIM-XML text, which some
 methods take; `InstanceType.ToCimXml` does for an instance of DCOM.
 

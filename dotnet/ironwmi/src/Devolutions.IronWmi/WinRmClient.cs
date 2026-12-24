@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronWmi.Pdu;
@@ -575,6 +576,78 @@ public sealed partial class WinRmClient : IWmiRowClient, IAsyncDisposable, IDisp
         var request = WmiRequest.SubscribeWqlExpiring(Namespace, wql, lifetime is { } t ? Milliseconds(t) : null);
         var subscription = Subscription.Decode(await SendAsync(request, cancellationToken).ConfigureAwait(false));
         return new WinRmSubscription(this, request.ResourceUri, subscription);
+    }
+
+    /// <inheritdoc />
+    public IAsyncEnumerable<WmiRow> WatchRowsAsync(string wql, CancellationToken cancellationToken = default) =>
+        WatchRowsAsync(wql, null, cancellationToken);
+
+    /// <summary>
+    /// The same with subscriptions that end after <paramref name="lifetime"/>. WinRM does not renew them: at half of its time,
+    /// another one takes the place of each.
+    /// </summary>
+    internal async IAsyncEnumerable<WmiRow> WatchRowsAsync(
+        string wql, TimeSpan? lifetime, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        // Also shorter than what most devices on the way allow without traffic.
+        var wait = TimeSpan.FromSeconds(Math.Min(20, OperationTimeout.TotalSeconds / 2));
+        var subscription = await SubscribeAsync(wql, lifetime, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var start = Stopwatch.GetTimestamp();
+            while (true)
+            {
+                var slice = wait;
+                IReadOnlyList<Instance> events = [];
+                if (subscription.Lifetime is { } time)
+                {
+                    slice = time / 4 < wait ? time / 4 : wait;
+                    if (Stopwatch.GetElapsedTime(start) >= time / 2)
+                    {
+                        var next = await SubscribeAsync(wql, lifetime, cancellationToken).ConfigureAwait(false);
+                        var last = subscription;
+                        (subscription, start) = (next, Stopwatch.GetTimestamp());
+                        events = await LastAsync(last, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+
+                if (events.Count == 0)
+                {
+                    events = await subscription.NextAsync(slice, cancellationToken: cancellationToken).ConfigureAwait(false);
+                }
+
+                foreach (var instance in events)
+                {
+                    var schema = instance.ClassName is { } name
+                        ? await KnownClassAsync(name, cancellationToken).ConfigureAwait(false)
+                        : null;
+                    yield return await RowOfAsync(schema ?? Untyped(instance), instance, null, null, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+            }
+        }
+        finally
+        {
+            await subscription.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>What came to a subscription before the one that follows it; it can have ended already.</summary>
+    private static async Task<IReadOnlyList<Instance>> LastAsync(
+        WinRmSubscription subscription, CancellationToken cancellationToken)
+    {
+        await using (subscription.ConfigureAwait(false))
+        {
+            try
+            {
+                return await subscription.NextAsync(TimeSpan.FromMilliseconds(1), cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (WsManFaultException)
+            {
+                return [];
+            }
+        }
     }
 
     internal static uint Milliseconds(TimeSpan time)

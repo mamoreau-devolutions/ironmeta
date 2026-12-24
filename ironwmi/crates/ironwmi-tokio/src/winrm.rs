@@ -1307,7 +1307,7 @@ impl WinRmClient {
     }
 
     /// As [`WinRmClient::row`], but the namespace may not have the class, or not for this user.
-    async fn embedded_row(&mut self, instance: &Instance) -> Result<Row> {
+    pub(crate) async fn embedded_row(&mut self, instance: &Instance) -> Result<Row> {
         let schema = match &instance.class_name {
             Some(class) => match self.class_schema(class).await {
                 Ok(schema) => schema,
