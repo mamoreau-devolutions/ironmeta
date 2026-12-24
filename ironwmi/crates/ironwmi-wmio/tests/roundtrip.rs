@@ -331,6 +331,16 @@ fn spawn_and_set_method_parameters() {
         input.set("Force", CimValue::String("yes".into())),
         Err(PropertyError::Type { .. })
     ));
+    // It may be a password.
+    for value in [
+        CimValue::String("s3cret".into()),
+        CimValue::Array(vec![CimValue::String("s3cret".into())]),
+    ] {
+        let error = input.set("Force", value).expect_err("another type");
+        assert!(!error.to_string().contains("s3cret"), "{error}");
+        assert!(!format!("{error:?}").contains("s3cret"), "{error:?}");
+        assert!(error.to_string().contains("String"), "{error}");
+    }
     assert!(matches!(
         input.set("Missing", CimValue::Boolean(true)),
         Err(PropertyError::Unknown { .. })

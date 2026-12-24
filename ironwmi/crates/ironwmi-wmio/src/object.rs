@@ -96,8 +96,9 @@ impl Method {
     }
 }
 
-/// A property that cannot be set: unknown, or a value of another type.
-#[derive(Debug, Clone, PartialEq)]
+/// A property that cannot be set: unknown, or a value of another type. Neither its text nor its `Debug` form has the value,
+/// which may be a password.
+#[derive(Clone, PartialEq)]
 pub enum PropertyError {
     Unknown {
         class: String,
@@ -118,8 +119,47 @@ impl core::fmt::Display for PropertyError {
                 property,
                 expected,
                 value,
-            } => write!(f, "property {property} is of type {expected:?}, not {value:?}"),
+            } => write!(
+                f,
+                "property {property} is of type {expected:?}, not {}",
+                type_name(value)
+            ),
         }
+    }
+}
+
+impl core::fmt::Debug for PropertyError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Unknown { class, property } => f
+                .debug_struct("Unknown")
+                .field("class", class)
+                .field("property", property)
+                .finish(),
+            Self::Type {
+                property,
+                expected,
+                value,
+            } => f
+                .debug_struct("Type")
+                .field("property", property)
+                .field("expected", expected)
+                .field("value", &format_args!("{}", type_name(value)))
+                .finish(),
+        }
+    }
+}
+
+/// What `value` is, without the value itself.
+fn type_name(value: &CimValue) -> String {
+    match value {
+        CimValue::Array(items) => match items.iter().find_map(CimValue::base_type) {
+            Some(base) => format!("an array of {base:?}"),
+            None => "an array".to_owned(),
+        },
+        value => value
+            .base_type()
+            .map_or_else(|| "Null".to_owned(), |base| format!("{base:?}")),
     }
 }
 
