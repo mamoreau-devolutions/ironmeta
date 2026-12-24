@@ -1115,6 +1115,10 @@ impl<F: ProxyFilter> Relay<F> {
                 )
                 .await?;
             }
+            // No one is there to ask.
+            Event::HostKeyReceived { .. } => return Err(self.upside()?.connector.reject_host_key().into()),
+            Event::PasswordRequest { .. } => self.upside()?.connector.provide_password(None)?,
+            Event::PromptRequest { .. } => self.upside()?.connector.answer_prompts(None)?,
             _ => {}
         }
         Ok(())

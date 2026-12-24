@@ -7,6 +7,7 @@ pub mod kdf;
 pub mod kex;
 mod kex_dh;
 mod kex_hybrid;
+mod key_file;
 pub mod user_key;
 
 pub use cipher::{CipherAlgorithm, DirectionAlgorithms, MacAlgorithm, PacketOpener, PacketSealer};

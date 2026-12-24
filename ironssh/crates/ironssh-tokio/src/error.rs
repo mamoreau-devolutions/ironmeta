@@ -9,6 +9,10 @@ pub enum TokioError {
     Io(std::io::Error),
     /// The SSH connection failed (protocol, authentication, host key, ...).
     Connector(ConnectorError),
+    /// Connecting and logging in took longer than [`ConnectOptions::timeout`](crate::ConnectOptions::timeout).
+    Timeout {
+        limit: core::time::Duration,
+    },
     /// The connection is closed; `reason` is the error that closed it, if any.
     Closed {
         reason: Option<String>,
@@ -47,6 +51,7 @@ impl fmt::Display for TokioError {
         match self {
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::Connector(e) => e.fmt(f),
+            Self::Timeout { limit } => write!(f, "no connection within {} s", limit.as_secs_f32()),
             Self::Closed { reason: Some(reason) } => write!(f, "connection closed: {reason}"),
             Self::Closed { reason: None } => f.write_str("connection closed"),
             Self::RequestRefused => f.write_str("the server refused the channel request"),

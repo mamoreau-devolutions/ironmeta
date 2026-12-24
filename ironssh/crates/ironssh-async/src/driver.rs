@@ -164,6 +164,8 @@ struct Driver<S> {
     failure: Option<Error>,
     gssapi_request: Option<Option<Vec<u8>>>,
     sign_request: bool,
+    /// What only an application that asks its user could answer.
+    question: Option<Event>,
     /// Global requests sent and not answered yet, in order: `None` for a keepalive.
     globals: VecDeque<Option<PendingForward>>,
     /// Keepalives sent since the server was last heard from.
@@ -372,6 +374,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 }
                 Event::SignRequest { .. } => {
                     self.sign_request = true;
+                    continue;
+                }
+                Event::HostKeyReceived { .. } | Event::PasswordRequest { .. } | Event::PromptRequest { .. } => {
+                    self.question = Some(event);
                     continue;
                 }
                 Event::ChannelOpened(id) => {
@@ -810,6 +816,7 @@ where
         failure: None,
         gssapi_request: None,
         sign_request: false,
+        question: None,
         globals: VecDeque::new(),
         keepalives_unanswered: 0,
         has_written: false,
@@ -842,6 +849,18 @@ where
                 // No agent: try the next key or method.
                 driver.connector.sign_failed()?;
                 continue;
+            }
+            match driver.question.take() {
+                Some(Event::HostKeyReceived { .. }) => return Err(driver.connector.reject_host_key().into()),
+                Some(Event::PasswordRequest { .. }) => {
+                    driver.connector.provide_password(None)?;
+                    continue;
+                }
+                Some(Event::PromptRequest { .. }) => {
+                    driver.connector.answer_prompts(None)?;
+                    continue;
+                }
+                _ => {}
             }
             let n = driver.stream.read(&mut buf).await?;
             driver.received(buf.get(..n).unwrap_or_default())?;

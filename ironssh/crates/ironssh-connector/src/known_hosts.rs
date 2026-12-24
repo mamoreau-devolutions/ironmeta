@@ -9,6 +9,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use hmac::{KeyInit as _, Mac as _};
 use ironssh_crypto::HostKey;
+use ironssh_crypto::host_key::HostCertificate;
 
 /// The outcome of looking a host key up.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +42,8 @@ enum Hosts {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Entry {
+    /// Where it is in its file, from 1.
+    line: usize,
     marker: Marker,
     hosts: Hosts,
     key_type: String,
@@ -103,13 +106,16 @@ impl KnownHosts {
     pub fn parse(text: &str) -> (Self, usize) {
         let mut known_hosts = Self::new();
         let mut skipped = 0;
-        for line in without_mark(text).lines() {
+        for (index, line) in without_mark(text).lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             match parse_line(line) {
-                Some(entry) => known_hosts.entries.push(entry),
+                Some(entry) => known_hosts.entries.push(Entry {
+                    line: index + 1,
+                    ..entry
+                }),
                 None => skipped += 1,
             }
         }
@@ -173,6 +179,40 @@ impl KnownHosts {
         }
         // A plain key, or a certificate no trusted CA signed: the key itself must be listed.
         self.check_plain(name, key)
+    }
+
+    /// The number, from 1, of the line to show with what [`check`](Self::check) says of `key`: the one that lists the key,
+    /// or, when the host is listed with other keys, the first of these, of the type of `key` if there is one. `None` when no
+    /// line does. After [`extend`](Self::extend) it is a line of the file the entry came from.
+    pub fn line_number(&self, name: &str, key: &HostKey) -> Option<usize> {
+        let key_blob = key.public_key_blob();
+        let ca_key = key.certificate().map(HostCertificate::ca_key);
+        // Lower is better. A revoked key is revoked wherever it is listed.
+        let rank = |entry: &Entry, name: &str| {
+            let same_key = entry.blob == key_blob;
+            match entry.marker {
+                Marker::Revoked if same_key || ca_key == Some(entry.blob.as_slice()) => Some(0),
+                Marker::CertAuthority if ca_key == Some(entry.blob.as_slice()) && entry.hosts.matches(name) => Some(1),
+                Marker::None if entry.hosts.matches(name) => Some(match (same_key, entry.key_type == key.key_type()) {
+                    (true, _) => 1,
+                    (false, true) => 2,
+                    (false, false) => 3,
+                }),
+                _ => None,
+            }
+        };
+        let find = |name: &str| {
+            self.entries
+                .iter()
+                .filter_map(|entry| Some((rank(entry, name)?, entry.line)))
+                // The first of the best.
+                .min_by_key(|&(rank, _)| rank)
+        };
+        let host = bare_host(name);
+        find(name)
+            // Without the port, only what lists the key counts.
+            .or_else(|| find(host).filter(|&(rank, _)| host != name && rank < 2))
+            .map(|(_, line)| line)
     }
 
     /// The CA lines decide nothing here: only plain lines (and revocations) for the key itself.
@@ -344,6 +384,7 @@ fn parse_line(line: &str) -> Option<Entry> {
         return None;
     }
     Some(Entry {
+        line: 0,
         marker,
         hosts,
         key_type,

@@ -55,6 +55,10 @@ The SSH client sequence, and that of a server for tests and proxies, without I/O
   any sspi-rs network client, such as ironssh-tokio's, which also reaches KDC proxies (MS-KKDCP,
   `https://host/KdcProxy` in `KerberosSettings::kdc_url`, with `kdc_proxy_ca_certificate` as an extra CA, or the only one
   with `kdc_proxy_exclude_system_roots`).
+- Questions to the application: `HostKeyPolicy::Ask` (`Event::HostKeyReceived`, with what the known hosts say of the key and
+  the line that says it, before any credential is sent; `accept_host_key` or `reject_host_key`), `Config::ask_password`
+  (`Event::PasswordRequest` for a missing or refused password) and `Config::ask_prompts` (`Event::PromptRequest`), each up to
+  `Config::max_password_attempts` times. A refused key is in the error, with its line.
 - `KerberosSettings::backend` chooses the security library of that context at run time: `Portable` (sspi-rs), `System` (Windows'
   own SSPI, for its current user or an account with its password) or `Auto`, the default, which is Windows for the current user
   and sspi-rs for an account. `KerberosSettings::current_user` logs in as the user that the calling thread runs as; the

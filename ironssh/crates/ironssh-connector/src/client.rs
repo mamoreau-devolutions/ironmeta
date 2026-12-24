@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use ironssh_crypto::kex::KexOutput;
 use ironssh_crypto::{EcdhExchange, HostKey, PacketOpener, PacketSealer, SessionKeys, Transcript};
 use ironssh_pdu::kex::KEX_STRICT_C;
 use ironssh_pdu::transport::SERVICE_USERAUTH;
@@ -10,15 +11,16 @@ use ironssh_pdu::{
     AuthMethod, ChannelClose, ChannelData, ChannelEof, ChannelFailure, ChannelOpen, ChannelOpenConfirmation,
     ChannelOpenFailure, ChannelOpenFailureReason, ChannelRequest, ChannelRequestKind, ChannelType, ChannelWindowAdjust,
     DecodeErrorKind, Disconnect, DisconnectReason, GlobalRequest, GlobalRequestKind, Identification, KexEcdhReply,
-    KexInit, Message, NameList, PasswordAuth, ServiceRequest, Size, Unimplemented, UserauthFailure, UserauthGssapiMic,
-    UserauthGssapiResponse, UserauthGssapiToken, UserauthInfoRequest, UserauthInfoResponse, UserauthRequest,
-    VersionLine, encode_vec, gssapi_mic_data, msg, read_version_line,
+    KexInit, Message, NameList, PasswordAuth, Prompt, ServiceRequest, Size, Unimplemented, UserauthFailure,
+    UserauthGssapiMic, UserauthGssapiResponse, UserauthGssapiToken, UserauthInfoRequest, UserauthInfoResponse,
+    UserauthRequest, VersionLine, encode_vec, gssapi_mic_data, msg, read_version_line,
 };
+use zeroize::Zeroizing;
 
 use crate::hostkeys;
 use crate::negotiate::{NegotiatedAlgorithms, negotiate, wrong_guess};
 use crate::packet::{Deferred, PacketLayer, take_front};
-use crate::{AuthMethodKind, Config, ConnectorError, ConnectorResult, HostKeyPolicy};
+use crate::{AuthMethodKind, Config, ConnectorError, ConnectorResult, HostKeyPolicy, KnownHostStatus};
 
 /// The window this client grants each channel, and the size it tops it back up to.
 const LOCAL_WINDOW: u32 = 2 * 1024 * 1024;
@@ -45,6 +47,26 @@ pub enum Event {
     Banner(String),
     /// The user is authenticated: channels can be opened.
     Authenticated,
+    /// With [`HostKeyPolicy::Ask`]: the server proved that it holds `key`. Nothing goes on until
+    /// [`ClientConnector::accept_host_key`], or [`ClientConnector::reject_host_key`].
+    HostKeyReceived {
+        key: Box<HostKey>,
+        status: KnownHostStatus,
+        /// The line behind the status ([`KnownHosts::line_number`](crate::KnownHosts::line_number)).
+        line: Option<usize>,
+    },
+    /// With [`Config::ask_password`]: the password is missing, or was refused. `attempt` is the number of this one, from 1.
+    /// Answer with [`ClientConnector::provide_password`].
+    PasswordRequest {
+        attempt: usize,
+    },
+    /// With [`Config::ask_prompts`]: the prompts of `keyboard-interactive`, possibly none. Answer with
+    /// [`ClientConnector::answer_prompts`].
+    PromptRequest {
+        name: String,
+        instruction: String,
+        prompts: Vec<Prompt>,
+    },
     ChannelOpened(ChannelId),
     ChannelOpenFailed {
         channel: ChannelId,
@@ -160,6 +182,9 @@ impl core::fmt::Debug for Event {
             unit: [KeyExchangeDone, Authenticated]
             tuple: [Banner, ChannelOpened, ChannelEof, ChannelClosed, AgentChannelOpened]
             fields: [
+                HostKeyReceived { key, status, line },
+                PasswordRequest { attempt },
+                PromptRequest { name, instruction, prompts },
                 ChannelOpenFailed { channel, reason, description },
                 ChannelRequestResult { channel, success },
                 ExitStatus { channel, status },
@@ -230,6 +255,12 @@ enum KexState {
         negotiated: NegotiatedAlgorithms,
         exchange: EcdhExchange,
         skip_next: bool,
+    },
+    /// The application decides on the host key.
+    AwaitDecision {
+        negotiated: NegotiatedAlgorithms,
+        host_key: Box<HostKey>,
+        output: KexOutput,
     },
     AwaitNewKeys {
         negotiated: NegotiatedAlgorithms,
@@ -309,7 +340,14 @@ pub struct ClientConnector {
     /// Messages held back while a key exchange runs.
     deferred: Deferred,
     auth: AuthState,
+    /// The methods that failed, once per attempt.
     tried_methods: Vec<AuthMethodKind>,
+    /// Those not to try again.
+    abandoned_methods: Vec<AuthMethodKind>,
+    /// [`Event::PasswordRequest`] is out.
+    awaits_password: bool,
+    /// [`Event::PromptRequest`] is out: how many answers it takes.
+    awaited_answers: Option<usize>,
     /// The next private key `publickey` tries.
     next_key: usize,
     /// The keys that the server took with a partial success.
@@ -395,6 +433,9 @@ impl ClientConnector {
             deferred: Deferred::default(),
             auth: AuthState::NotStarted,
             tried_methods: Vec::new(),
+            abandoned_methods: Vec::new(),
+            awaits_password: false,
+            awaited_answers: None,
             next_key: 0,
             used_keys: Vec::new(),
             partial_successes: 0,
@@ -489,10 +530,17 @@ impl ClientConnector {
         if self.server_identification.is_none() && !self.read_identification()? {
             return Ok(());
         }
+        self.process_input()
+    }
+
+    fn process_input(&mut self) -> ConnectorResult<()> {
         let mut input = core::mem::take(&mut self.input);
         let mut rest = input.as_slice();
         let result: ConnectorResult<()> = (|| {
-            while let Some((seq, payload)) = self.packets.receive(&mut rest)? {
+            // What follows the host key waits for the decision on it.
+            while !matches!(self.kex, KexState::AwaitDecision { .. })
+                && let Some((seq, payload)) = self.packets.receive(&mut rest)?
+            {
                 // Key exchange messages do not count, or a small limit would rekey after every exchange.
                 if !is_kex_message(payload.first().copied().unwrap_or_default()) {
                     self.count_bytes(payload.len());
@@ -639,13 +687,7 @@ impl ClientConnector {
     /// host come first, so the server presents a key the client can check (as OpenSSH does).
     fn host_key_algorithms(&self) -> Vec<String> {
         let mut algorithms = self.config.algorithms.host_key.clone();
-        if let HostKeyPolicy::KnownHosts {
-            known_hosts,
-            host,
-            port,
-        } = &self.config.host_key_policy
-        {
-            let name = crate::host_name(host, *port);
+        if let Some((known_hosts, name)) = self.config.host_key_policy.lookup() {
             let types = known_hosts.key_types(&name);
             // A stable sort keeps the configured order within each group.
             algorithms.sort_by_key(|algorithm| {
@@ -950,26 +992,20 @@ impl ClientConnector {
                     server_kexinit: &theirs,
                 };
                 let (host_key, output) = exchange.client_finish(&transcript, &reply, &negotiated.host_key)?;
-                self.check_host_key(&host_key)?;
-                let session_id = self
-                    .session_id
-                    .get_or_insert_with(|| output.exchange_hash.clone())
-                    .clone();
-                let keys = SessionKeys::derive(
-                    &output,
-                    &session_id,
-                    negotiated.client_to_server.key_sizes(),
-                    negotiated.server_to_client.key_sizes(),
-                );
-                let sealer = PacketSealer::new(negotiated.client_to_server, &keys.client_to_server)?;
-                let opener = PacketOpener::new(negotiated.server_to_client, &keys.server_to_client)?;
-                self.packets.send(&encode_vec(&Message::NewKeys)?, &mut self.output)?;
-                self.packets
-                    .set_sealer(sealer, negotiated.compression_client_to_server, self.strict_kex);
-                if self.host_key.is_none() {
-                    self.host_key = Some(host_key);
+                if self.check_host_key(&host_key)? {
+                    return self.accept_kex(negotiated, host_key, &output);
                 }
-                self.kex = KexState::AwaitNewKeys { negotiated, opener };
+                let (status, line) = self.known_host_status(&host_key);
+                self.events.push_back(Event::HostKeyReceived {
+                    key: Box::new(host_key.clone()),
+                    status: status.unwrap_or(KnownHostStatus::Unknown),
+                    line,
+                });
+                self.kex = KexState::AwaitDecision {
+                    negotiated,
+                    host_key: Box::new(host_key),
+                    output,
+                };
                 Ok(())
             }
             (KexState::AwaitNewKeys { negotiated, opener }, Message::NewKeys) => {
@@ -998,39 +1034,113 @@ impl ClientConnector {
         }
     }
 
-    fn check_host_key(&self, host_key: &HostKey) -> ConnectorResult<()> {
-        if let Some(known) = &self.host_key {
+    /// Derives the keys, once the host key is accepted, and starts sending with them.
+    fn accept_kex(
+        &mut self,
+        negotiated: NegotiatedAlgorithms,
+        host_key: HostKey,
+        output: &KexOutput,
+    ) -> ConnectorResult<()> {
+        let session_id = self
+            .session_id
+            .get_or_insert_with(|| output.exchange_hash.clone())
+            .clone();
+        let keys = SessionKeys::derive(
+            output,
+            &session_id,
+            negotiated.client_to_server.key_sizes(),
+            negotiated.server_to_client.key_sizes(),
+        );
+        let sealer = PacketSealer::new(negotiated.client_to_server, &keys.client_to_server)?;
+        let opener = PacketOpener::new(negotiated.server_to_client, &keys.server_to_client)?;
+        self.packets.send(&encode_vec(&Message::NewKeys)?, &mut self.output)?;
+        self.packets
+            .set_sealer(sealer, negotiated.compression_client_to_server, self.strict_kex);
+        if self.host_key.is_none() {
+            self.host_key = Some(host_key);
+        }
+        self.kex = KexState::AwaitNewKeys { negotiated, opener };
+        Ok(())
+    }
+
+    /// What the known hosts say of a key, with the line behind it.
+    fn known_host_status(&self, host_key: &HostKey) -> (Option<KnownHostStatus>, Option<usize>) {
+        self.config
+            .host_key_policy
+            .lookup()
+            .map_or((None, None), |(known_hosts, name)| {
+                (
+                    Some(known_hosts.check(&name, host_key)),
+                    known_hosts.line_number(&name, host_key),
+                )
+            })
+    }
+
+    fn host_key_rejected(&self, host_key: &HostKey) -> ConnectorError {
+        let (status, line) = self.known_host_status(host_key);
+        ConnectorError::HostKeyRejected {
+            key: Box::new(host_key.clone()),
+            status,
+            line,
+        }
+    }
+
+    /// Whether the key is accepted already; `false` leaves it to the application.
+    fn check_host_key(&self, host_key: &HostKey) -> ConnectorResult<bool> {
+        let accepted = match (&self.host_key, &self.config.host_key_policy) {
             // A rekey must not change the server's identity.
-            if known.blob() != host_key.blob() {
-                return Err(ConnectorError::HostKeyRejected {
-                    fingerprint_sha256: host_key.fingerprint_sha256(),
-                });
+            (Some(known), _) => known.blob() == host_key.blob(),
+            (None, HostKeyPolicy::Ask { .. }) => return Ok(false),
+            (None, HostKeyPolicy::AcceptAny) => true,
+            (None, HostKeyPolicy::KnownHosts { .. }) => {
+                self.known_host_status(host_key).0 == Some(KnownHostStatus::Trusted)
             }
-            return Ok(());
+            (None, HostKeyPolicy::Sha256Fingerprints(allowed)) => allowed.contains(&host_key.fingerprint_sha256()),
+        };
+        if accepted {
+            Ok(true)
+        } else {
+            Err(self.host_key_rejected(host_key))
         }
-        match &self.config.host_key_policy {
-            HostKeyPolicy::AcceptAny => Ok(()),
-            HostKeyPolicy::KnownHosts {
-                known_hosts,
-                host,
-                port,
-            } => match known_hosts.check(&crate::host_name(host, *port), host_key) {
-                crate::KnownHostStatus::Trusted => Ok(()),
-                _ => Err(ConnectorError::HostKeyRejected {
-                    fingerprint_sha256: host_key.fingerprint_sha256(),
-                }),
-            },
-            HostKeyPolicy::Sha256Fingerprints(allowed) => {
-                let fingerprint = host_key.fingerprint_sha256();
-                if allowed.contains(&fingerprint) {
-                    Ok(())
-                } else {
-                    Err(ConnectorError::HostKeyRejected {
-                        fingerprint_sha256: fingerprint,
-                    })
-                }
+    }
+
+    /// Answers [`Event::HostKeyReceived`]: goes on with the connection.
+    pub fn accept_host_key(&mut self) -> ConnectorResult<()> {
+        match core::mem::replace(&mut self.kex, KexState::Idle) {
+            KexState::AwaitDecision {
+                negotiated,
+                host_key,
+                output,
+            } => {
+                self.accept_kex(negotiated, *host_key, &output)?;
+                self.process_input()
+            }
+            state => {
+                self.kex = state;
+                Err(ConnectorError::InvalidState {
+                    reason: "no host key waits for a decision",
+                })
             }
         }
+    }
+
+    /// Answers [`Event::HostKeyReceived`]: tells the server, and returns the error that ends the connection. Write the
+    /// output, then close the connection.
+    pub fn reject_host_key(&mut self) -> ConnectorError {
+        let KexState::AwaitDecision { host_key, .. } = &self.kex else {
+            return ConnectorError::InvalidState {
+                reason: "no host key waits for a decision",
+            };
+        };
+        let error = self.host_key_rejected(host_key);
+        let sent = encode_vec(&Message::Disconnect(Disconnect {
+            reason_code: DisconnectReason::HOST_KEY_NOT_VERIFIABLE,
+            description: "the host key was refused".to_owned(),
+            language_tag: String::new(),
+        }))
+        .map_err(ConnectorError::from)
+        .and_then(|payload| self.packets.send(&payload, &mut self.output));
+        sent.err().unwrap_or(error)
     }
 
     // ---- User authentication ----
@@ -1059,17 +1169,20 @@ impl ClientConnector {
         let AuthState::Pending { method, .. } = self.auth else {
             return Err(ConnectorError::protocol("unexpected SSH_MSG_USERAUTH_FAILURE"));
         };
-        if self.pending_signature.is_some() {
+        if self.pending_signature.is_some() || self.awaits_password {
             // The request is not sent yet: there is nothing to refuse.
             return Err(ConnectorError::protocol("unexpected SSH_MSG_USERAUTH_FAILURE"));
         }
         self.gssapi = None;
+        // The server did not wait for them.
+        self.awaited_answers = None;
         match method {
             // The server took it, and wants more: what it refused before may do now, as in OpenSSH.
             Some(method) if failure.partial_success && self.partial_successes < MAX_PARTIAL_SUCCESSES => {
                 self.partial_successes += 1;
                 self.last_success = Some(method);
                 self.tried_methods.clear();
+                self.abandoned_methods.clear();
                 if method == AuthMethodKind::PublicKey {
                     self.used_keys.push(self.next_key);
                 }
@@ -1099,6 +1212,7 @@ impl ClientConnector {
 
     fn try_next_method(&mut self, can_continue: &NameList) -> ConnectorResult<()> {
         let credentials = &self.config.credentials;
+        let attempts = |method| self.tried_methods.iter().filter(|&&tried| tried == method).count();
         let usable = |&method: &AuthMethodKind| {
             can_continue.contains(method.name())
                 && match method {
@@ -1106,7 +1220,16 @@ impl ClientConnector {
                         self.next_key < credentials.private_keys.len() + credentials.external_keys.len()
                     }
                     AuthMethodKind::Password | AuthMethodKind::KeyboardInteractive => {
-                        !self.tried_methods.contains(&method) && credentials.password.is_some()
+                        let asks = match method {
+                            AuthMethodKind::Password => self.config.ask_password,
+                            _ => self.config.ask_prompts,
+                        };
+                        !self.abandoned_methods.contains(&method)
+                            && if asks {
+                                attempts(method) < self.config.max_password_attempts
+                            } else {
+                                attempts(method) == 0 && credentials.password.is_some()
+                            }
                     }
                     // The application runs the GSS-API context: listing the method is enough.
                     AuthMethodKind::GssapiWithMic => !self.tried_methods.contains(&method),
@@ -1130,12 +1253,19 @@ impl ClientConnector {
             method: Some(next),
             info_requests: 0,
         };
-        let password = credentials.password.as_deref().cloned().unwrap_or_default();
+        if next == AuthMethodKind::Password {
+            let attempt = attempts(next) + 1;
+            let password = credentials.password.as_deref().filter(|_| attempt == 1).cloned();
+            return if let Some(password) = password {
+                self.send_password(password)
+            } else {
+                self.awaits_password = true;
+                self.events.push_back(Event::PasswordRequest { attempt });
+                Ok(())
+            };
+        }
         let request = match next {
-            AuthMethodKind::Password => self.auth_request(AuthMethod::Password(PasswordAuth {
-                password,
-                new_password: None,
-            })),
+            AuthMethodKind::Password => return Ok(()),
             AuthMethodKind::KeyboardInteractive => self.auth_request(AuthMethod::KeyboardInteractive {
                 language_tag: String::new(),
                 submethods: String::new(),
@@ -1153,6 +1283,57 @@ impl ClientConnector {
             }
         };
         self.send(&request)
+    }
+
+    fn send_password(&mut self, password: String) -> ConnectorResult<()> {
+        self.send(&self.auth_request(AuthMethod::Password(PasswordAuth {
+            password,
+            new_password: None,
+        })))
+    }
+
+    /// Answers [`Event::PasswordRequest`]. `None` gives the method up, and goes on with the next one, or fails when there is
+    /// none.
+    pub fn provide_password(&mut self, password: Option<Zeroizing<String>>) -> ConnectorResult<()> {
+        if !core::mem::take(&mut self.awaits_password) {
+            return Err(ConnectorError::InvalidState {
+                reason: "no password was asked for",
+            });
+        }
+        match password {
+            Some(mut password) => self.send_password(core::mem::take(&mut *password)),
+            None => self.abandon_method(AuthMethodKind::Password),
+        }
+    }
+
+    /// Answers [`Event::PromptRequest`], with one answer per prompt. `None` gives the method up, and goes on with the next
+    /// one, or fails when there is none. Ignored when the server ended the method in the meantime.
+    pub fn answer_prompts(&mut self, answers: Option<Vec<Zeroizing<String>>>) -> ConnectorResult<()> {
+        let Some(count) = self.awaited_answers else {
+            return Ok(());
+        };
+        if answers.as_ref().is_some_and(|answers| answers.len() != count) {
+            return Err(ConnectorError::InvalidState {
+                reason: "each prompt takes one answer",
+            });
+        }
+        self.awaited_answers = None;
+        match answers {
+            Some(answers) => {
+                let responses = answers
+                    .into_iter()
+                    .map(|mut answer| core::mem::take(&mut *answer))
+                    .collect();
+                self.send_payload(encode_vec(&UserauthInfoResponse { responses })?)
+            }
+            None => self.abandon_method(AuthMethodKind::KeyboardInteractive),
+        }
+    }
+
+    /// Goes on without the method: a new request abandons it (RFC 4252 section 5).
+    fn abandon_method(&mut self, method: AuthMethodKind) -> ConnectorResult<()> {
+        self.abandoned_methods.push(method);
+        self.try_next_method(&self.can_continue.clone())
     }
 
     /// A signed `publickey` request with the current key ([RFC 4252] section 7). The key is offered with its
@@ -1255,10 +1436,11 @@ impl ClientConnector {
     }
 
     fn handle_auth_success(&mut self) -> ConnectorResult<()> {
-        if !matches!(self.auth, AuthState::Pending { .. }) || self.pending_signature.is_some() {
+        if !matches!(self.auth, AuthState::Pending { .. }) || self.pending_signature.is_some() || self.awaits_password {
             return Err(ConnectorError::protocol("unexpected SSH_MSG_USERAUTH_SUCCESS"));
         }
         self.auth = AuthState::Done;
+        self.awaited_answers = None;
         // Delayed compression starts with the next packet either way.
         self.packets.authenticated();
         self.events.push_back(Event::Authenticated);
@@ -1266,6 +1448,11 @@ impl ClientConnector {
     }
 
     fn handle_auth_method(&mut self, raw: &ironssh_pdu::RawMessage) -> ConnectorResult<()> {
+        if self.awaits_password || self.awaited_answers.is_some() {
+            return Err(ConnectorError::protocol(
+                "a user authentication message while the application is asked",
+            ));
+        }
         match self.auth {
             AuthState::Pending {
                 method: Some(AuthMethodKind::KeyboardInteractive),
@@ -1273,14 +1460,22 @@ impl ClientConnector {
             } => {
                 let request: UserauthInfoRequest = raw.decode_as()?;
                 if info_requests >= MAX_INFO_REQUESTS {
-                    // Give the method up, not the login: a new request abandons it (RFC 4252 section 5).
-                    self.tried_methods.push(AuthMethodKind::KeyboardInteractive);
-                    return self.try_next_method(&self.can_continue.clone());
+                    // Give the method up, not the login.
+                    return self.abandon_method(AuthMethodKind::KeyboardInteractive);
                 }
                 self.auth = AuthState::Pending {
                     method: Some(AuthMethodKind::KeyboardInteractive),
                     info_requests: info_requests + 1,
                 };
+                if self.config.ask_prompts {
+                    self.awaited_answers = Some(request.prompts.len());
+                    self.events.push_back(Event::PromptRequest {
+                        name: request.name,
+                        instruction: request.instruction,
+                        prompts: request.prompts,
+                    });
+                    return Ok(());
+                }
                 let credentials = &self.config.credentials;
                 let responses = request
                     .prompts
@@ -1301,8 +1496,7 @@ impl ClientConnector {
             } => {
                 // SSH_MSG_USERAUTH_PASSWD_CHANGEREQ: changing the password is not supported, try another method
                 // among those the server listed.
-                self.tried_methods.push(AuthMethodKind::Password);
-                self.try_next_method(&self.can_continue.clone())
+                self.abandon_method(AuthMethodKind::Password)
             }
             AuthState::Pending {
                 method: Some(AuthMethodKind::GssapiWithMic),

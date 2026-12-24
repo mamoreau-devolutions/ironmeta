@@ -1,7 +1,9 @@
 use core::fmt;
 
-use ironssh_crypto::CryptoError;
+use ironssh_crypto::{CryptoError, HostKey};
 use ironssh_pdu::{DecodeError, DisconnectReason, EncodeError};
+
+use crate::KnownHostStatus;
 
 /// An error that ends the connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,9 +20,15 @@ pub enum ConnectorError {
     NoCommonAlgorithm {
         category: &'static str,
     },
-    /// The host key policy rejected the server's key.
+    /// The host key policy, or the application, rejected the server's key.
     HostKeyRejected {
-        fingerprint_sha256: Vec<u8>,
+        key: Box<HostKey>,
+        /// What the known hosts say of it, when the policy has any.
+        status: Option<KnownHostStatus>,
+        /// The line of the `known_hosts` file behind that, from 1 (see [`KnownHosts::line_number`]).
+        ///
+        /// [`KnownHosts::line_number`]: crate::KnownHosts::line_number
+        line: Option<usize>,
     },
     /// Every authentication method the client could try failed.
     AuthenticationFailed {
@@ -57,7 +65,24 @@ impl fmt::Display for ConnectorError {
             Self::Crypto(e) => e.fmt(f),
             Self::Protocol { reason } => write!(f, "protocol error: {reason}"),
             Self::NoCommonAlgorithm { category } => write!(f, "no {category} algorithm in common with the server"),
-            Self::HostKeyRejected { .. } => f.write_str("the server's host key was rejected"),
+            Self::HostKeyRejected { key, status, line } => {
+                write!(
+                    f,
+                    "the server's host key was rejected ({} {})",
+                    key.key_type(),
+                    key.fingerprint()
+                )?;
+                match status {
+                    Some(KnownHostStatus::Changed) => f.write_str(": the known hosts list another one")?,
+                    Some(KnownHostStatus::Unknown) => f.write_str(": the host is not known")?,
+                    Some(KnownHostStatus::Revoked) => f.write_str(": it is revoked")?,
+                    Some(KnownHostStatus::InvalidCertificate) => {
+                        f.write_str(": its certificate is not valid for the host")?
+                    }
+                    Some(KnownHostStatus::Trusted) | None => {}
+                }
+                line.map_or(Ok(()), |line| write!(f, " (line {line})"))
+            }
             Self::AuthenticationFailed {
                 methods_that_can_continue,
             } => write!(

@@ -284,3 +284,97 @@ fn certificates_of_every_shape() {
         failures.join("\n")
     );
 }
+
+/// PKCS#1, SEC1 and PKCS#8 as `ssh-keygen` writes them, and as `openssl` encrypts them, if `IRONSSH_TEST_OPENSSL` gives one.
+#[test]
+fn pem_files() {
+    let Some(mut keygen) = Keygen::new("pem") else {
+        return;
+    };
+    let openssl = std::env::var("IRONSSH_TEST_OPENSSL")
+        .ok()
+        .filter(|path| !path.is_empty());
+    for key_type in KEY_TYPES.into_iter().filter(|(kind, _)| *kind != "ed25519") {
+        let check = |keygen: &Keygen, name: &str, public: &str, passphrase: &str| {
+            let text = keygen.read(name);
+            let key = UserKey::parse(&text, Some(passphrase)).unwrap_or_else(|e| panic!("{name} {key_type:?}: {e}"));
+            assert_eq!(key.public_key_blob(), blob(&keygen.read(public)));
+            signs(&key).unwrap();
+            if text.contains("ENCRYPTED") {
+                for wrong in [None, Some("wrong")] {
+                    let error = UserKey::parse(&text, wrong).unwrap_err().to_string();
+                    assert!(error.contains("passphrase"), "{error}");
+                }
+            }
+        };
+        for form in ["PEM", "PKCS8"] {
+            for passphrase in ["", "a secret"] {
+                let name = keygen.key(key_type, passphrase, "", &["-m", form]);
+                let public = format!("{name}.pub");
+                check(&keygen, &name, &public, passphrase);
+                let (Some(openssl), "") = (&openssl, passphrase) else {
+                    continue;
+                };
+                let convert = |args: &[&str]| {
+                    let output = Command::new(openssl)
+                        .args(args)
+                        .args(["-in", &name, "-out", "converted"])
+                        .current_dir(&keygen.dir)
+                        .output()
+                        .unwrap();
+                    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                };
+                for args in [
+                    &["-v2", "aes-128-cbc", "-v2prf", "hmacWithSHA1"][..],
+                    &["-v2", "aes-192-cbc", "-v2prf", "hmacWithSHA384", "-iter", "5000"],
+                    &["-v2", "aes-256-cbc", "-v2prf", "hmacWithSHA512"],
+                ] {
+                    convert(&[&["pkcs8", "-topk8", "-passout", "pass:a secret"], args].concat());
+                    check(&keygen, "converted", &public, "a secret");
+                }
+                let kind = if key_type.0 == "rsa" { "rsa" } else { "ec" };
+                for cipher in ["-aes128", "-aes192", "-aes256"] {
+                    let mut args = vec![kind, cipher, "-passout", "pass:a secret"];
+                    if kind == "rsa" {
+                        args.push("-traditional");
+                    }
+                    convert(&args);
+                    check(&keygen, "converted", &public, "a secret");
+                }
+            }
+        }
+    }
+}
+
+/// PuTTY's files in the folder `IRONSSH_TEST_PPK`, with the passphrase `test`; those of version 3 with one are refused.
+#[test]
+fn putty_files() {
+    let Some(dir) = std::env::var_os("IRONSSH_TEST_PPK").filter(|dir| !dir.is_empty()) else {
+        return;
+    };
+    let mut count = 0;
+    for file in std::fs::read_dir(dir).unwrap() {
+        let path = file.unwrap().path();
+        if path.extension().is_none_or(|extension| extension != "ppk") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        count += 1;
+        match UserKey::parse(&text, Some("test")) {
+            Ok(key) => {
+                signs(&key).unwrap();
+                assert!(text.contains(&format!("Comment: {}", key.comment())));
+                if text.contains("Encryption: aes") {
+                    let error = UserKey::parse(&text, Some("wrong")).unwrap_err().to_string();
+                    assert!(error.contains("passphrase"), "{error}");
+                }
+            }
+            Err(e) => assert!(
+                text.contains("Argon2") && e.to_string().contains("Argon2"),
+                "{}: {e}",
+                path.display()
+            ),
+        }
+    }
+    assert!(count > 0);
+}

@@ -19,8 +19,9 @@ use std::time::Duration;
 
 use ironssh_tokio::proxy::Upstream;
 use ironssh_tokio::{
-    Agent, AuthMethodKind, ChannelEvent, Client, Config, ConnectorError, Credentials, FileAttributes, HostKeyPolicy,
-    KnownHosts, OpenFlags, SftpPath, StatusCode, TokioError, TokioResult, UserCertificateOptions, UserKey,
+    Agent, AuthMethodKind, ChannelEvent, Client, Config, ConnectOptions, ConnectorError, Credentials, FileAttributes,
+    HostKeyPolicy, KnownHostStatus, KnownHosts, OpenFlags, SftpPath, StatusCode, TokioError, TokioResult,
+    UserCertificateOptions, UserKey,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
@@ -243,6 +244,65 @@ async fn echo(client: &Client, data: &[u8]) {
     written.unwrap();
     read.unwrap();
     assert!(echoed == data, "{} of {}", echoed.len(), data.len());
+}
+
+/// Keys of PEM files, encrypted too, and the questions about the host key.
+#[tokio::test]
+async fn pem_keys_and_host_key_questions() {
+    let forms = [
+        ("rsa", "PEM"),
+        ("rsa", "PKCS8"),
+        ("ecdsa", "PEM"),
+        ("ecdsa", "PKCS8"),
+        ("ed25519", "RFC4716"),
+    ];
+    let Some(server) = Sshd::start("", async |server| {
+        let mut authorized = String::new();
+        for (kind, form) in forms {
+            let name = format!("{kind}-{form}");
+            server
+                .keygen(&["-t", kind, "-m", form, "-N", "a secret", "-f", &name])
+                .await;
+            authorized += &server.read(&format!("{name}.pub"));
+        }
+        save(&server.path("authorized"), &authorized);
+    })
+    .await
+    else {
+        return;
+    };
+    let mut known = String::new();
+    for (kind, form) in forms {
+        let key = UserKey::parse(&server.read(&format!("{kind}-{form}")), Some("a secret")).unwrap();
+        let mut config = server.config_with(vec![key]);
+        config.host_key_policy = HostKeyPolicy::Ask {
+            known_hosts: KnownHosts::parse(&known).0,
+            host: "server".to_owned(),
+            port: 22,
+        };
+        let expected = if known.is_empty() {
+            KnownHostStatus::Unknown
+        } else {
+            KnownHostStatus::Trusted
+        };
+        let (tell, asked) = std::sync::mpsc::channel();
+        let options = ConnectOptions::new(config).on_host_key(move |question| {
+            tell.send(question).unwrap();
+            async { true }
+        });
+        let client = limited(Client::connect_with(("127.0.0.1", server.port), options))
+            .await
+            .unwrap();
+        check(&client).await;
+        let question = asked.recv().unwrap();
+        assert_eq!(question.status, expected);
+        known = KnownHosts::remember(&known, "server", &question.key).unwrap();
+        assert!(
+            server
+                .read("host.pub")
+                .starts_with(known.trim_start_matches("server ").trim_end())
+        );
+    }
 }
 
 // ---- Algorithms ----

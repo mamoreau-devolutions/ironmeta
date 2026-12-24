@@ -372,6 +372,13 @@ impl HostKey {
         KexHash::Sha256.digest(&self.public_key)
     }
 
+    /// The fingerprint as OpenSSH writes it: `SHA256:` and base64.
+    pub fn fingerprint(&self) -> String {
+        use base64::Engine as _;
+        let digest = base64::engine::general_purpose::STANDARD_NO_PAD.encode(self.fingerprint_sha256());
+        format!("SHA256:{digest}")
+    }
+
     /// The RSA modulus size in bits, for an RSA key.
     pub fn rsa_bits(&self) -> Option<usize> {
         match self.key {

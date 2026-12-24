@@ -125,7 +125,7 @@ impl SshOptions {
         };
         let mut private_keys = Vec::new();
         if let Some((pem, passphrase)) = &self.private_key {
-            private_keys.push(UserKey::from_openssh(pem, passphrase.as_deref()).map_err(js_error)?);
+            private_keys.push(UserKey::parse(pem, passphrase.as_deref()).map_err(js_error)?);
         }
         let credentials = Credentials {
             username: self.username.clone(),

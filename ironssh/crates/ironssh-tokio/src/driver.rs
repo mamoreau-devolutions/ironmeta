@@ -4,13 +4,14 @@ use std::collections::HashMap;
 
 use crate::kdc_proxy::KdcNetworkClient;
 use ironssh_connector::{
-    ChannelId, ClientConnector, Config, ConnectorError, Event, KerberosContext, KerberosSettings, RemoteForwards,
+    ChannelId, ClientConnector, ConnectorError, Event, KerberosContext, KerberosSettings, RemoteForwards,
 };
 use ironssh_pdu::{ChannelRequestKind, ChannelType};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::{ChannelEvent, ConnectionInfo, TokioError, TokioResult};
+use crate::login::{LoginTimer, Question};
+use crate::{ChannelEvent, ConnectOptions, ConnectionInfo, TokioError, TokioResult};
 
 type Reply<T> = oneshot::Sender<TokioResult<T>>;
 type OpenReply = Reply<(ChannelId, mpsc::UnboundedReceiver<ChannelEvent>)>;
@@ -108,6 +109,8 @@ struct Driver<S> {
     gssapi_request: Option<Option<Vec<u8>>>,
     /// A signature the connector asked for: public key, algorithm, data.
     sign_request: Option<(Vec<u8>, String, Vec<u8>)>,
+    /// What the connector asks the application.
+    question: Option<Question>,
     /// Global requests awaiting their answer, in order: `tcpip-forward` ones carry their reply, keepalives
     /// nothing.
     globals: std::collections::VecDeque<Option<PendingForward>>,
@@ -150,7 +153,7 @@ pub(crate) const LONGEST_LAST_WRITES: std::time::Duration = std::time::Duration:
 
 /// The interval between keepalives. Zero means never, as it does for OpenSSH, and one past what the clock can count
 /// is cut to a year.
-pub(crate) fn keepalive_interval(config: &Config) -> Option<core::time::Duration> {
+pub(crate) fn keepalive_interval(config: &ironssh_connector::Config) -> Option<core::time::Duration> {
     const LONGEST: core::time::Duration = core::time::Duration::from_secs(365 * 24 * 3600);
     config
         .keepalive_interval
@@ -299,6 +302,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     fn dispatch(&mut self, banners: &mut Vec<String>) -> bool {
         let mut authenticated = false;
         while let Some(event) = self.connector.poll_event() {
+            let event = match Question::from_event(event) {
+                Ok(question) => {
+                    self.question = Some(question);
+                    continue;
+                }
+                Err(event) => event,
+            };
             let (id, channel_event) = match event {
                 Event::Authenticated => {
                     authenticated = true;
@@ -780,15 +790,20 @@ pub(crate) async fn gssapi_step(
 /// connection ends.
 pub(crate) async fn run<S>(
     stream: S,
-    config: Config,
-    mut agent: Option<crate::Agent>,
+    options: ConnectOptions,
+    mut timer: LoginTimer,
     mut commands: mpsc::UnboundedReceiver<Command>,
     mut ready: oneshot::Sender<TokioResult<(ConnectionInfo, Vec<String>)>>,
     host_keys: watch::Sender<Option<Vec<Vec<u8>>>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut config = config;
+    let ConnectOptions {
+        mut config,
+        mut agent,
+        mut callbacks,
+        ..
+    } = options;
     let kerberos_settings = config.kerberos.clone();
     // The window follows what the application reads (`Command::Consumed`).
     config.auto_window_adjust = false;
@@ -812,6 +827,7 @@ pub(crate) async fn run<S>(
         failure: None,
         gssapi_request: None,
         sign_request: None,
+        question: None,
         globals: std::collections::VecDeque::new(),
         keepalives_unanswered: 0,
         has_written: false,
@@ -830,24 +846,34 @@ pub(crate) async fn run<S>(
     let mut gssapi_error = None;
     let login = async {
         loop {
-            driver.flush().await?;
+            timer.run(driver.flush()).await?;
             if driver.dispatch(&mut banners) {
                 return Ok(());
             }
+            if let Some(question) = driver.question.take() {
+                if let Err(e) = callbacks.answer(question, &mut driver.connector, &mut timer).await {
+                    // It tells the server why it leaves.
+                    let _ = timer.run(driver.flush()).await;
+                    return Err(e.into());
+                }
+                continue;
+            }
             if let Some(server_token) = driver.gssapi_request.take() {
-                gssapi_step(
-                    &mut driver.connector,
-                    &mut kerberos,
-                    kerberos_settings.as_ref(),
-                    server_token,
-                    &mut gssapi_error,
-                )
-                .await?;
+                timer
+                    .run(gssapi_step(
+                        &mut driver.connector,
+                        &mut kerberos,
+                        kerberos_settings.as_ref(),
+                        server_token,
+                        &mut gssapi_error,
+                    ))
+                    .await?;
                 continue;
             }
             if let Some((public_key, algorithm, data)) = driver.sign_request.take() {
                 let signature = match agent.as_mut() {
-                    Some(agent) => agent.sign(&public_key, &data, &algorithm).await.ok(),
+                    // It may ask the user to confirm.
+                    Some(agent) => timer.ask(agent.sign(&public_key, &data, &algorithm)).await.ok(),
                     None => None,
                 };
                 match signature {
@@ -857,7 +883,7 @@ pub(crate) async fn run<S>(
                 }
                 continue;
             }
-            driver.read(&mut buf).await?;
+            timer.run(driver.read(&mut buf)).await?;
         }
     };
     let result = tokio::select! {

@@ -73,7 +73,7 @@ pub fn host_key(data: &[u8]) {
 pub fn user_key(data: &[u8]) {
     let text = String::from_utf8_lossy(data);
     let (key_text, certificate) = text.split_once("\n\n").unwrap_or((&text, ""));
-    if let Ok(key) = UserKey::from_openssh(key_text, None) {
+    if let Ok(key) = UserKey::parse(key_text, None) {
         let _ = key.with_certificate(certificate);
     }
 }

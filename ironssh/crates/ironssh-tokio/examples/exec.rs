@@ -73,14 +73,14 @@ async fn run() -> Result<ExitCode, String> {
     let mut private_keys = Vec::new();
     if let Some(path) = var("IRONSSH_KEY") {
         let pem = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
-        private_keys.push(UserKey::from_openssh(&pem, None).map_err(|e| format!("{path}: {e}"))?);
+        private_keys.push(UserKey::parse(&pem, None).map_err(|e| format!("{path}: {e}"))?);
     }
     for path in host_config.iter().flat_map(|h| &h.identity_files) {
         // Missing and passphrase-protected files are skipped, as ssh does for the default ones.
         let path = expand_home(path);
         if let Some(key) = std::fs::read_to_string(&path)
             .ok()
-            .and_then(|pem| UserKey::from_openssh(&pem, None).ok())
+            .and_then(|pem| UserKey::parse(&pem, None).ok())
         {
             private_keys.push(key);
         }

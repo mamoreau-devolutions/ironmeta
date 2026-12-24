@@ -44,7 +44,10 @@ SSH key exchange, host keys, key derivation and packet protection, for both side
   and a `HostCertificate` (CA key, type, principals, validity) once their CA signature is checked; whether
   the CA is trusted is the caller's decision.
 
-- User keys (`UserKey`): OpenSSH private key files (encrypted or not) through picky, signing for `publickey`
+- Private key files (`UserKey::parse`): OpenSSH's format, PKCS#8 (also encrypted, with PBES2: PBKDF2 and AES-CBC), PKCS#1 and
+  SEC1 (also with the old AES encryption of PEM), and PuTTY's PPK, versions 2 and 3. Not read: files encrypted with 3DES, and PPK
+  version 3 with a passphrase, which takes Argon2 (PuTTYgen also saves version 2).
+- User keys (`UserKey`): signing for `publickey`
   authentication with `ssh-ed25519`, `rsa-sha2-256` / `rsa-sha2-512` and `ecdsa-sha2-nistp256` /
   `-nistp384` / `-nistp521` (also the test server's host keys). `UserKey::with_certificate` attaches an OpenSSH user certificate (a `-cert.pub`
   line, parsed by picky and checked to certify this key): the request then names the `*-cert-v01@openssh.com`

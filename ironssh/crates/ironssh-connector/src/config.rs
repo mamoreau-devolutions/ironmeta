@@ -28,6 +28,32 @@ pub enum HostKeyPolicy {
         host: String,
         port: u16,
     },
+    /// Ask the application with [`Event::HostKeyReceived`](crate::Event::HostKeyReceived), whatever `known_hosts` says, before
+    /// any credential is sent. `known_hosts`, possibly empty, gives the status to show, and the preferred key types.
+    Ask {
+        known_hosts: KnownHosts,
+        host: String,
+        port: u16,
+    },
+}
+
+impl HostKeyPolicy {
+    /// The known hosts, and the name that the server has there.
+    pub(crate) fn lookup(&self) -> Option<(&KnownHosts, String)> {
+        match self {
+            Self::KnownHosts {
+                known_hosts,
+                host,
+                port,
+            }
+            | Self::Ask {
+                known_hosts,
+                host,
+                port,
+            } => Some((known_hosts, crate::host_name(host, *port))),
+            Self::AcceptAny | Self::Sha256Fingerprints(_) => None,
+        }
+    }
 }
 
 /// What the client authenticates with. `Debug` does not print the password or the keys.
@@ -171,6 +197,14 @@ pub struct Config {
     pub algorithms: Algorithms,
     /// The methods to try, in order, among those the server accepts.
     pub auth_methods: Vec<AuthMethodKind>,
+    /// Ask the application, with [`Event::PasswordRequest`](crate::Event::PasswordRequest), when the password is missing or
+    /// was refused. Default: off.
+    pub ask_password: bool,
+    /// Ask the application, with [`Event::PromptRequest`](crate::Event::PromptRequest), for the answers of
+    /// `keyboard-interactive`. When off, the default, the hidden prompts get the password and the others the user name.
+    pub ask_prompts: bool,
+    /// How often a method that asks the application is tried, as OpenSSH's `NumberOfPasswordPrompts`. Default: 3.
+    pub max_password_attempts: usize,
     /// Whether the server is granted channel window again as soon as data arrives. When off, the application
     /// reports what it consumed with [`ClientConnector::consume`], and the server stops sending once the 2 MiB
     /// window is used: received data stays bounded by what the application keeps up with.
@@ -216,6 +250,9 @@ impl Config {
                 AuthMethodKind::Password,
                 AuthMethodKind::KeyboardInteractive,
             ],
+            ask_password: false,
+            ask_prompts: false,
+            max_password_attempts: 3,
             auto_window_adjust: true,
             rekey_after_bytes: Some(1 << 30),
             kerberos: None,

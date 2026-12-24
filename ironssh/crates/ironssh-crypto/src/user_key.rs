@@ -105,10 +105,32 @@ impl UserKey {
     /// when it is encrypted: with `aes256-ctr` (what `ssh-keygen` uses) or `aes256-cbc`. Other ciphers are
     /// refused; `ssh-keygen -p -Z aes256-ctr` changes a key's.
     pub fn from_openssh(pem: &str, passphrase: Option<&str>) -> CryptoResult<Self> {
-        check_private_key_file(pem)?;
-        let key = SshPrivateKey::from_pem_str(pem, passphrase.map(str::to_owned))
-            .map_err(|e| CryptoError::InvalidUserKey { reason: e.to_string() })?;
+        let invalid = |reason: &str| CryptoError::InvalidUserKey {
+            reason: reason.to_owned(),
+        };
+        let is_encrypted = check_private_key_file(pem)?;
+        if is_encrypted && passphrase.is_none() {
+            return Err(invalid("the key needs a passphrase"));
+        }
+        let key = SshPrivateKey::from_pem_str(pem, passphrase.map(str::to_owned)).map_err(|e| {
+            if is_encrypted {
+                invalid("the file is damaged, or the passphrase is wrong")
+            } else {
+                invalid(&e.to_string())
+            }
+        })?;
         Self::from_picky(key)
+    }
+
+    /// The comment of the key, which its file holds.
+    pub fn comment(&self) -> &str {
+        &self.key.comment
+    }
+
+    #[must_use]
+    pub fn with_comment(mut self, comment: impl Into<String>) -> Self {
+        self.key.comment = comment.into();
+        self
     }
 
     /// A new random Ed25519 key, such as a one-session key to certify with [`Self::sign_user_certificate`].
@@ -355,8 +377,8 @@ impl fmt::Debug for UserKey {
 }
 
 /// Checks the outer structure of an OpenSSH private key file (`PROTOCOL.key`) before picky reads it: picky
-/// panics on the AES-128 ciphers, and allocates whatever length a damaged file gives.
-fn check_private_key_file(pem: &str) -> CryptoResult<()> {
+/// panics on the AES-128 ciphers, and allocates whatever length a damaged file gives. Tells whether the file is encrypted.
+fn check_private_key_file(pem: &str) -> CryptoResult<bool> {
     let invalid = |reason: &str| CryptoError::InvalidUserKey {
         reason: reason.to_owned(),
     };
@@ -387,7 +409,7 @@ fn check_private_key_file(pem: &str) -> CryptoResult<()> {
     match (cipher, kdf) {
         ("none", "none") => {}
         // Its fields can only be read once decrypted, which a wrong passphrase does not get past.
-        ("aes256-ctr" | "aes256-cbc", "bcrypt") => return Ok(()),
+        ("aes256-ctr" | "aes256-cbc", "bcrypt") => return Ok(true),
         _ => {
             return Err(CryptoError::unsupported(format!(
                 "a private key encrypted with `{cipher}` ({kdf})"
@@ -406,7 +428,7 @@ fn check_private_key_file(pem: &str) -> CryptoResult<()> {
     for _ in 0..=fields {
         src.read_string()?;
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Reads one DER element with tag `tag`, returning its contents.

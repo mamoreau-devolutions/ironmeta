@@ -7,7 +7,7 @@ wasm-bindgen bindings, over a WebSocket to [Devolutions Gateway].
   `wss://gateway/jet/fwd/tcp/{id}?token=...` (association token with `jet_ap` `ssh`, `sftp` or `scp`: the
   gateway opens TCP to the token's `dst_hst`, port 22 by default, and copies bytes). SSH carries its own
   encryption, so the byte pipe is all it needs.
-- Logins: password (and `keyboard-interactive`), an OpenSSH private key, or Kerberos (`gssapi-with-mic`) through
+- Logins: password (and `keyboard-interactive`), a private key file, or Kerberos (`gssapi-with-mic`) through
   a KDC proxy only, `https://gateway/jet/KdcProxy/{token}`, posted with `fetch` (`FetchNetworkClient`); `tcp://`
   and `udp://` KDCs are refused.
 - Server keys: give the SHA-256 fingerprint to trust (`hostKeySha256`), or `acceptAnyHostKey()` for a first

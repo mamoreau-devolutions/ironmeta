@@ -12,6 +12,11 @@ connector; `Client` and `Channel` are handles that talk to it.
   SSPI instead of sspi-rs, and `KerberosSettings::current_user` logs in as the current user (see `ironssh-connector`); so can the
   login of the proxy to the server. The examples have `--kerberos`, `--current-user`, `--kdc URL`, `--delegate` and
   `--sspi auto|sspi-rs|system`.
+- `Client::connect_with` and `connect_stream_with` take `ConnectOptions`: async callbacks that decide on the host key
+  (`on_host_key`, with `HostKeyPolicy::Ask`), give the password (`on_password`, again when it was refused) and answer the prompts of
+  `keyboard-interactive` (`on_prompts`), an agent, and the time that connecting and logging in may take (`timeout`, 30 s by
+  default, for every way to connect). The time stands still while the application or the agent is asked. To record an accepted
+  key: `KnownHosts::remember`.
 - `Agent`, a client of an SSH agent (`Agent::connect_default`: `SSH_AUTH_SOCK`, or on Windows the OpenSSH
   agent's `\\.\pipe\openssh-ssh-agent`; any stream with `Agent::new`). `Client::connect_with_agent` tries
   the keys it holds for `publickey`, after the configured ones; a key the agent refuses to use is skipped,

@@ -6,6 +6,7 @@ mod config_file;
 mod driver;
 mod error;
 mod kdc_proxy;
+mod login;
 mod outbound_proxy;
 pub mod proxy;
 mod sftp;
@@ -22,9 +23,10 @@ pub use config_file::{expand_home, load_ssh_config, local_user};
 pub use error::{TokioError, TokioResult};
 pub use ironssh_connector::{
     AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, CurrentUser, HostConfig, HostKey, HostKeyPolicy,
-    KerberosSettings, KnownHostStatus, KnownHosts, MatchContext, NegotiatedAlgorithms, SshConfig, SshConfigWarning,
-    SspiBackend, UserCertificateOptions, UserKey,
+    KerberosSettings, KnownHostStatus, KnownHosts, MatchContext, NegotiatedAlgorithms, Prompt, SshConfig,
+    SshConfigWarning, SspiBackend, UserCertificateOptions, UserKey, Zeroizing, host_name,
 };
+pub use login::{ConnectOptions, HostKeyQuestion, PromptQuestion};
 use std::net::SocketAddr;
 
 pub use ironssh_connector::{MIT_MAGIC_COOKIE, X11Cookie};
@@ -39,6 +41,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 pub use x11::X11Display;
 
 use crate::driver::Command;
+use crate::login::LoginTimer;
 
 /// Something that happened on a channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,51 +118,61 @@ pub struct Client {
 }
 
 impl Client {
-    /// Connects over TCP, runs the key exchange and authenticates.
+    /// Connects over TCP, runs the key exchange and authenticates, within [`ConnectOptions::DEFAULT_TIMEOUT`].
     pub async fn connect(addr: impl ToSocketAddrs, config: Config) -> TokioResult<Self> {
-        let stream = TcpStream::connect(addr).await?;
+        Self::connect_with(addr, ConnectOptions::new(config)).await
+    }
+
+    /// Connects over TCP, runs the key exchange and authenticates, asking the application on the way, and within
+    /// [`ConnectOptions::timeout`].
+    pub async fn connect_with(addr: impl ToSocketAddrs, options: ConnectOptions) -> TokioResult<Self> {
+        let timer = options.start_timer();
+        let stream = timer.run(async { Ok(TcpStream::connect(addr).await?) }).await?;
         stream.set_nodelay(true)?;
-        Self::connect_stream(stream, config).await
+        Self::start(stream, options, timer).await
+    }
+
+    /// [`connect_with`](Self::connect_with) over an established stream.
+    pub async fn connect_stream_with<S>(stream: S, options: ConnectOptions) -> TokioResult<Self>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    {
+        let timer = options.start_timer();
+        Self::start(stream, options, timer).await
     }
 
     /// Like [`connect`](Self::connect), with the keys of an SSH `agent` tried for `publickey` after
     /// [`Credentials::private_keys`] (list [`AuthMethodKind::PublicKey`] in the configuration).
     pub async fn connect_with_agent(addr: impl ToSocketAddrs, config: Config, agent: Agent) -> TokioResult<Self> {
-        let stream = TcpStream::connect(addr).await?;
-        stream.set_nodelay(true)?;
-        Self::connect_stream_with_agent(stream, config, agent).await
+        Self::connect_with(addr, ConnectOptions::new(config).agent(agent)).await
     }
 
-    /// Runs the key exchange and authentication over an established stream.
+    /// [`connect`](Self::connect) over an established stream.
     pub async fn connect_stream<S>(stream: S, config: Config) -> TokioResult<Self>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
     {
-        Self::start(stream, config, None).await
+        Self::connect_stream_with(stream, ConnectOptions::new(config)).await
     }
 
     /// [`connect_stream`](Self::connect_stream) with an SSH agent, as for
     /// [`connect_with_agent`](Self::connect_with_agent).
-    pub async fn connect_stream_with_agent<S>(stream: S, mut config: Config, mut agent: Agent) -> TokioResult<Self>
+    pub async fn connect_stream_with_agent<S>(stream: S, config: Config, agent: Agent) -> TokioResult<Self>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
     {
-        for identity in agent.identities().await? {
-            if !config.credentials.external_keys.contains(&identity.public_key) {
-                config.credentials.external_keys.push(identity.public_key);
-            }
-        }
-        Self::start(stream, config, Some(agent)).await
+        Self::connect_stream_with(stream, ConnectOptions::new(config).agent(agent)).await
     }
 
-    async fn start<S>(stream: S, config: Config, agent: Option<Agent>) -> TokioResult<Self>
+    async fn start<S>(stream: S, mut options: ConnectOptions, mut timer: LoginTimer) -> TokioResult<Self>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
     {
+        options.list_agent_keys(&mut timer).await?;
         let (commands, receiver) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = oneshot::channel();
         let (host_keys_tx, host_keys) = watch::channel(None);
-        tokio::spawn(driver::run(stream, config, agent, receiver, ready_tx, host_keys_tx));
+        tokio::spawn(driver::run(stream, options, timer, receiver, ready_tx, host_keys_tx));
         let (info, banners) = ready_rx.await.map_err(|_| TokioError::closed())??;
         Ok(Self {
             commands,

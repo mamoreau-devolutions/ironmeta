@@ -2151,6 +2151,7 @@ dependencies = [
  "p521",
  "picky",
  "poly1305",
+ "sha1",
  "sha2",
  "sntrup-kem",
  "x25519-dalek",
