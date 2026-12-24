@@ -32,7 +32,7 @@ pub(crate) fn unusable(operation: &str, what: &str) -> Error {
 }
 
 const NOTHING: &str = "nothing";
-const OTHER_LEVEL: &str = "another level than asked for";
+pub(crate) const OTHER_LEVEL: &str = "another level than asked for";
 const WRONG_COUNT: &str = "another number of entries than it says";
 
 fn all<E, I: TryFrom<E, Error = &'static str>>(count: u32, elements: Option<Vec<E>>) -> Checked<Vec<I>> {
@@ -197,7 +197,12 @@ impl<T: Transport> DfsClient<T> {
             share_name: None,
             level,
         };
-        Ok(self.call(&request).await?.info)
+        let info = self.call(&request).await?.info;
+        if info.discriminant() == u64::from(level) {
+            Ok(info)
+        } else {
+            Err(unusable(GetInfo::NAME, OTHER_LEVEL))
+        }
     }
 
     /// One root or folder.

@@ -34,6 +34,10 @@ enum Fault {
     NoInfo,
     /// The level of another call.
     OtherLevel,
+    /// Entries of a lower level than asked for, which have less in them.
+    LowerLevel,
+    /// An entry whose path is empty.
+    EmptyPath,
     /// More entries than there are.
     WrongCount,
     /// Everything in one page, and a handle of 0.
@@ -126,6 +130,7 @@ impl State {
             return empty(error::NOT_FOUND);
         };
         let info = match request.level {
+            _ if self.fault == Fault::LowerLevel => Info::Level1(Some(level1(entry))),
             1 => Info::Level1(Some(level1(entry))),
             2 => Info::Level2(Some(level2(entry))),
             3 => Info::Level3(Some(level3(entry))),
@@ -219,6 +224,17 @@ impl State {
             Fault::EmptyPage => handle = 9,
             Fault::ZeroHandle => handle = 0,
             Fault::OtherLevel => info.container = Container::Level300(Some(Container300::default())),
+            Fault::LowerLevel => {
+                let entry = level1(self.namespaces[0][0].clone());
+                info.container = Container::Level1(Some(vec![entry].into()));
+                handle = 0;
+            }
+            Fault::EmptyPath => {
+                let Container::Level1(Some(container)) = &mut info.container else {
+                    panic!()
+                };
+                container.buffer.as_mut().unwrap()[0].entry_path = Some("".into());
+            }
             Fault::WrongCount => {
                 let Container::Level1(Some(container)) = &mut info.container else {
                     panic!()
@@ -762,12 +778,25 @@ async fn servers_that_do_not_end_or_make_no_sense() {
         (Fault::EmptyPage, "a page that does not advance"),
         (Fault::NoInfo, "no entries"),
         (Fault::OtherLevel, "another level than asked for"),
+        (Fault::EmptyPath, "an entry without a path"),
         (Fault::WrongCount, "another number of entries than it says"),
     ] {
         server.state.lock().unwrap().fault = fault;
         match dfs.entries(ROOT, Detail::Path).collect().await {
             Err(Error::Protocol(message)) => assert!(message.ends_with(expected), "{fault:?}: {message}"),
             other => panic!("{fault:?}: {other:?}"),
+        }
+    }
+    // It would look like an entry without targets.
+    server.state.lock().unwrap().fault = Fault::LowerLevel;
+    let results = [
+        dfs.entries(ROOT, Detail::Full).collect().await.map(drop),
+        dfs.entry(ROOT, Detail::Full).await.map(drop),
+    ];
+    for result in results {
+        match result {
+            Err(Error::Protocol(message)) => assert!(message.ends_with("another level than asked for"), "{message}"),
+            other => panic!("{other:?}"),
         }
     }
     server.state.lock().unwrap().fault = Fault::ZeroHandle;

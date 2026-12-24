@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use ironmsrpc_tokio::{Error, Result, Transport, check_entries};
 
-use crate::client::{DfsClient, unusable};
+use crate::client::{DfsClient, OTHER_LEVEL, unusable};
 use crate::entry::Checked;
 use crate::message::{EnumEx, Method as _, Reply as _};
 use crate::structures::{Container, error};
@@ -63,6 +63,10 @@ impl<'a, T: Transport, I> Pages<'a, T, I> {
             }
         }
         let info = page.info.ok_or_else(|| unusable(EnumEx::NAME, "no entries"))?;
+        // An entry of a lower level would look like one without targets.
+        if info.level != self.request.level || info.container.discriminant() != u64::from(self.request.level) {
+            return Err(unusable(EnumEx::NAME, OTHER_LEVEL));
+        }
         let entries = (self.convert)(info.container).map_err(|what| unusable(EnumEx::NAME, what))?;
         self.count += entries.len();
         check_entries(EnumEx::NAME, self.count)?;

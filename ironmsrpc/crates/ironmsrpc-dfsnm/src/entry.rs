@@ -201,7 +201,7 @@ pub struct Root {
 pub(crate) type Checked<T> = Result<T, &'static str>;
 
 pub(crate) fn text(value: Option<WideString>, or: &'static str) -> Checked<String> {
-    value.map(|v| v.0).ok_or(or)
+    value.map(|v| v.0).filter(|text| !text.is_empty()).ok_or(or)
 }
 
 /// An array with the number that stands beside it.
