@@ -75,7 +75,7 @@ impl PoolOptions {
                 value
                     .trim()
                     .parse::<u64>()
-                    .map_err(|_| Error::Usage(format!("invalid number `{value}` for `{key}`")))
+                    .map_err(|_| Error::Usage(format!("invalid number for `{key}`")))
             };
             match normalized.as_str() {
                 "maxpoolsize" => {
@@ -544,6 +544,15 @@ mod tests {
         match future.as_mut().poll(&mut cx) {
             Poll::Ready(output) => output,
             Poll::Pending => panic!("the future waited"),
+        }
+    }
+
+    #[test]
+    fn errors_do_not_repeat_values() {
+        for key in ["Max Pool Size", "Connection Lifetime"] {
+            let error = PoolOptions::from_connection_string(&format!("{key}=5 Password=secret")).unwrap_err();
+            let text = format!("{error} {error:?}");
+            assert!(text.contains(key) && !text.contains("secret"), "{text}");
         }
     }
 }

@@ -41,7 +41,7 @@ impl FromStr for EncryptionMode {
             "true" | "yes" | "mandatory" | "on" | "required" => Ok(Self::On),
             "false" | "no" | "optional" | "off" => Ok(Self::Off),
             "none" | "notsupported" | "disabled" => Ok(Self::NotSupported),
-            other => Err(ConnectorError::config(format!("unknown Encrypt value `{other}`"))),
+            _ => Err(ConnectorError::config("unknown Encrypt value")),
         }
     }
 }
@@ -114,7 +114,7 @@ impl FromStr for SspiBackend {
             "auto" => Ok(Self::Auto),
             "sspi-rs" | "sspirs" | "portable" | "rust" => Ok(Self::Portable),
             "system" | "native" | "windows" | "sspi" | "gssapi" => Ok(Self::System),
-            other => Err(ConnectorError::config(format!("unknown SSPI library `{other}`"))),
+            _ => Err(ConnectorError::config("unknown SSPI Library (auto, sspi-rs or system)")),
         }
     }
 }
@@ -434,6 +434,8 @@ impl Config {
     /// (seconds, 1 to 60), `MultiSubnetFailover`.
     /// Unknown keys are ignored. The last value of a key wins, whichever of its names is used, and an empty one
     /// (`Encrypt=;`) stands for the default, except for `Server Certificate SHA256`, where it is an error.
+    ///
+    /// Errors name a key, and never repeat its value: when a semicolon is missing, a password may be part of it.
     pub fn from_connection_string(s: &str) -> ConnectorResult<Self> {
         let mut config = Self::default();
         let mut username = None;
@@ -472,9 +474,9 @@ impl Config {
                         "enabled" => Some(config.column_encryption.take().unwrap_or_default()),
                         "disabled" => None,
                         _ => {
-                            return Err(ConnectorError::config(format!(
-                                "invalid Column Encryption Setting {value:?} (Enabled or Disabled)"
-                            )));
+                            return Err(ConnectorError::config(
+                                "invalid Column Encryption Setting (Enabled or Disabled)",
+                            ));
                         }
                     }
                 }
@@ -497,46 +499,49 @@ impl Config {
                 "packetsize" => {
                     config.packet_size = value
                         .parse()
-                        .map_err(|_| ConnectorError::config(format!("invalid packet size `{value}`")))?;
+                        .map_err(|_| ConnectorError::config(format!("invalid number for `{key}`")))?;
                 }
                 "networklibrary" | "network" | "net" => {
                     network_library = match value.to_ascii_lowercase().as_str() {
                         "dbmssocn" => SqlTransport::Tcp,
                         "dbnmpntw" | "dbmslpcn" => SqlTransport::NamedPipe,
-                        other => return Err(ConnectorError::config(format!("unknown Network Library `{other}`"))),
+                        _ => return Err(ConnectorError::config("unknown Network Library (dbmssocn or dbnmpntw)")),
                     };
                 }
                 "applicationintent" => {
                     config.application_intent = match value.to_ascii_lowercase().as_str() {
                         "readonly" => ApplicationIntent::ReadOnly,
                         "readwrite" => ApplicationIntent::ReadWrite,
-                        other => return Err(ConnectorError::config(format!("unknown ApplicationIntent `{other}`"))),
+                        _ => {
+                            return Err(ConnectorError::config(
+                                "unknown ApplicationIntent (ReadOnly or ReadWrite)",
+                            ));
+                        }
                     };
                 }
                 "connecttimeout" | "connectiontimeout" | "timeout" => {
                     let secs: u64 = value
                         .parse()
-                        .map_err(|_| ConnectorError::config(format!("invalid timeout `{value}`")))?;
+                        .map_err(|_| ConnectorError::config(format!("invalid number of seconds for `{key}`")))?;
                     config.connect_timeout = Duration::from_secs(secs);
                 }
                 "accesstoken" => access_token = Some(value),
                 "connectretrycount" => {
-                    config.connect_retry_count = value.parse().map_err(|_| {
-                        ConnectorError::config(format!("invalid ConnectRetryCount `{value}` (0 to 255)"))
-                    })?;
+                    config.connect_retry_count = value
+                        .parse()
+                        .map_err(|_| ConnectorError::config("invalid ConnectRetryCount (0 to 255)"))?;
                 }
                 "connectretryinterval" => {
                     let secs = value
                         .parse::<u64>()
                         .ok()
                         .filter(|secs| (1..=60).contains(secs))
-                        .ok_or_else(|| {
-                            ConnectorError::config(format!("invalid ConnectRetryInterval `{value}` (1 to 60 seconds)"))
-                        })?;
+                        .ok_or_else(|| ConnectorError::config("invalid ConnectRetryInterval (1 to 60 seconds)"))?;
                     config.connect_retry_interval = Duration::from_secs(secs);
                 }
                 "multisubnetfailover" => config.multi_subnet_failover = parse_bool(&key, &value, false)?,
-                _ => tracing::debug!(key, "ignoring unknown connection string key"),
+                // Not its name: it may be the end of a password with a semicolon.
+                _ => tracing::debug!("ignoring an unknown connection string key"),
             }
         }
 
@@ -551,7 +556,7 @@ impl Config {
             Some("ntlm") => Some(SspiPackage::Ntlm),
             Some("kerberos") => Some(SspiPackage::Kerberos),
             Some("negotiate" | "windows") => Some(SspiPackage::Negotiate),
-            Some(other) => return Err(ConnectorError::config(format!("unsupported Authentication `{other}`"))),
+            Some(_) => return Err(ConnectorError::config("unsupported Authentication")),
         };
 
         config.credentials = if let Some(token) = access_token {
@@ -607,9 +612,9 @@ impl Config {
             value = rest.trim();
             transport = SqlTransport::NamedPipe;
         } else if value.contains(':') && !value.starts_with('[') && value.matches(':').count() == 1 {
-            return Err(ConnectorError::config(format!(
-                "unsupported protocol in server `{value}` (tcp, np or lpc)"
-            )));
+            return Err(ConnectorError::config(
+                "unsupported protocol in the server (tcp, np or lpc)",
+            ));
         }
 
         if let Some(path) = value.strip_prefix(r"\\") {
@@ -633,7 +638,7 @@ impl Config {
                 let port = port
                     .trim()
                     .parse()
-                    .map_err(|_| ConnectorError::config(format!("invalid port `{port}`")))?;
+                    .map_err(|_| ConnectorError::config("invalid port in the server"))?;
                 (rest, Some(port))
             }
             None => (value, None),
@@ -698,7 +703,7 @@ fn parse_bool(key: &str, value: &str, sspi_allowed: bool) -> ConnectorResult<boo
         "true" | "yes" | "1" => Ok(true),
         "sspi" if sspi_allowed => Ok(true),
         "false" | "no" | "0" => Ok(false),
-        _ => Err(ConnectorError::config(format!("invalid boolean `{value}` for `{key}`"))),
+        _ => Err(ConnectorError::config(format!("invalid boolean for `{key}`"))),
     }
 }
 
@@ -1064,5 +1069,32 @@ mod tests {
         assert_eq!(transport("Network Library=dbnmpntw;Server=db"), SqlTransport::NamedPipe);
         assert_eq!(transport("Server=tcp:db;Network Library=dbnmpntw"), SqlTransport::Tcp);
         assert!(Config::from_connection_string("Network Library=dbmsrpcn").is_err());
+    }
+
+    /// Without the semicolon before it, the password is part of a value: errors name the key only.
+    #[test]
+    fn errors_do_not_repeat_values() {
+        for (key, value) in [
+            ("Server", "db,1433"),
+            ("Server", "db:1433"),
+            ("Encrypt", "true"),
+            ("TrustServerCertificate", "true"),
+            ("Integrated Security", "SSPI"),
+            ("SSPI Library", "auto"),
+            ("Authentication", "Ntlm"),
+            ("Column Encryption Setting", "Enabled"),
+            ("Packet Size", "4096"),
+            ("Network Library", "dbmssocn"),
+            ("ApplicationIntent", "ReadOnly"),
+            ("Connect Timeout", "15"),
+            ("ConnectRetryCount", "1"),
+            ("ConnectRetryInterval", "10"),
+        ] {
+            let error =
+                Config::from_connection_string(&format!("{key}={value} Password=secret;Database=app")).unwrap_err();
+            let text = format!("{error} {error:?}");
+            assert!(!text.contains("secret"), "{text}");
+            assert!(text.to_lowercase().contains(&key.to_lowercase()), "{key}: {text}");
+        }
     }
 }

@@ -58,23 +58,30 @@ impl Handler for Echo {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Error> {
+/// The user, the password, and the files of the certificate and its key.
+fn parse(mut args: impl Iterator<Item = String>) -> Result<[String; 4], String> {
     let (mut user, mut password, mut certificate, mut key) = (None, None, None, None);
-    let mut args = std::env::args().skip(1);
     while let Some(option) = args.next() {
         let value = args.next().ok_or(USAGE)?;
         match option.as_str() {
             "--user" => user = Some(value),
             "--password" => password = Some(value),
-            "--cert" => certificate = Some(std::fs::read(value)?),
-            "--key" => key = Some(std::fs::read(value)?),
-            _ => return Err(format!("unknown option `{option}`\n{USAGE}").into()),
+            "--cert" => certificate = Some(value),
+            "--key" => key = Some(value),
+            // Not shown: it may be a password, or its second word.
+            _ => return Err(format!("unknown option\n{USAGE}")),
         }
     }
-    let (Some(username), Some(password), Some(certificate), Some(key)) = (user, password, certificate, key) else {
-        return Err(USAGE.into());
-    };
+    match (user, password, certificate, key) {
+        (Some(user), Some(password), Some(certificate), Some(key)) => Ok([user, password, certificate, key]),
+        _ => Err(USAGE.to_owned()),
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Error> {
+    let [username, password, certificate, key] = parse(std::env::args().skip(1))?;
+    let (certificate, key) = (std::fs::read(certificate)?, std::fs::read(key)?);
     let tls = ServerTlsConfig::new(vec![certificate.clone()], key)?;
     let accounts = LoginAuthenticator::new("RUST")
         .with_sql_login(username.as_str(), password.as_str())
@@ -126,5 +133,23 @@ async fn main() -> Result<(), Error> {
             // How a connection ends is for the client to tell.
             drop(ironsql_proxy::terminate(client, &proxy, accounts, ForwardAll).await);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is not an option may be a password, or its second word.
+    #[test]
+    fn errors_do_not_repeat_arguments() {
+        for args in [
+            &["-psecret", "x"][..],
+            &["--password=secret", "x"],
+            &["--password", "my", "secret", "--user", "me"],
+        ] {
+            let error = parse(args.iter().map(|&arg| arg.to_owned())).unwrap_err();
+            assert_eq!(error, format!("unknown option\n{USAGE}"));
+        }
     }
 }

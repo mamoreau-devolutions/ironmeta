@@ -14,6 +14,10 @@ categories = ["database", "network-programming"]
 [lib]
 doctest = false
 
+[[example]]
+name = "tds_test_server"
+test = true
+
 [dependencies]
 ironsql-core = { workspace = true }
 ironsql-pdu = { workspace = true } # public

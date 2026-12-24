@@ -1,5 +1,5 @@
 //! The URL of a KDC proxy may hold a token, as that of Devolutions Gateway does: it is in no error, and in no log of
-//! these crates.
+//! these crates. Nor is what may be the end of a password in a connection string.
 //!
 //! A test binary of its own, as it collects the logs of the whole process.
 
@@ -108,6 +108,9 @@ async fn the_token_of_a_kdc_proxy_stays_out_of_errors_and_logs() {
             assert!(texts.iter().all(|text| !text.contains(TOKEN)), "{texts:#?}");
         }
     }
+
+    // A semicolon in a password without quotes: what follows is an unknown key.
+    Config::from_connection_string(&format!("Server=db;Password=x;{TOKEN}=y")).unwrap();
 
     let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
     let leaks = logs.lines().filter(|line| line.contains(TOKEN)).collect::<Vec<_>>();
