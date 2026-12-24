@@ -1,6 +1,6 @@
 //! What administers the server of a client.
 
-use ironwmi_connector::{DfsNamespaces, Features, Replication, ServerOverview, Shares, Storage};
+use ironwmi_connector::{DfsNamespaces, Features, FileResources, Replication, ServerOverview, Shares, Storage};
 
 use crate::client::WmiClient;
 use crate::error::Result;
@@ -37,6 +37,12 @@ impl WmiClient {
     pub fn replication(&self) -> Replication<&Self> {
         Replication::new(self)
     }
+
+    /// The quotas, file screens and storage reports of a file server. The client is on the namespace
+    /// `root\Microsoft\Windows\FSRM`.
+    pub fn file_resources(&self) -> FileResources<&Self> {
+        FileResources::new(self)
+    }
 }
 
 #[cfg(feature = "winrm")]
@@ -72,6 +78,12 @@ impl crate::WinRmClient {
     pub fn replication(&mut self) -> Replication<&mut Self> {
         Replication::new(self)
     }
+
+    /// The quotas, file screens and storage reports of a file server. The client is on the namespace
+    /// `root\Microsoft\Windows\FSRM`.
+    pub fn file_resources(&mut self) -> FileResources<&mut Self> {
+        FileResources::new(self)
+    }
 }
 
 /// Whatever the namespace of the client.
@@ -105,6 +117,11 @@ impl crate::WmiQueryClient {
     /// The replication of DFS on the server.
     pub fn replication(&mut self) -> Replication<crate::access::InNamespace<'_>> {
         Replication::new(self.within("root\\MicrosoftDFS"))
+    }
+
+    /// The quotas, file screens and storage reports of a file server.
+    pub fn file_resources(&mut self) -> FileResources<crate::access::InNamespace<'_>> {
+        FileResources::new(self.within("root\\Microsoft\\Windows\\FSRM"))
     }
 
     fn within(&mut self, namespace: &str) -> crate::access::InNamespace<'_> {

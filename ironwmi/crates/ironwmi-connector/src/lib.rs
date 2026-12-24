@@ -15,6 +15,7 @@ mod overview;
 mod query;
 mod refresher;
 mod replication;
+mod resources;
 #[doc(hidden)]
 pub mod row;
 mod shares;
@@ -43,6 +44,11 @@ pub use replication::{
     BacklogFile, ReplicatedFolder, ReplicatedFolderState, Replication, ReplicationConnection,
     ReplicationConnectionState, ReplicationGroup, ReplicationMember, ReplicationService, ReplicationServiceState,
     VersionVector,
+};
+pub use resources::{
+    AutoQuota, CommandAccount, EventLevel, FileGroup, FileResources, FileScreen, FileScreenException,
+    FileScreenTemplate, Notification, NotificationAction, Quota, QuotaTemplate, QuotaThreshold, ReportFormat,
+    ReportKind, ReportSchedule, ReportState, StorageReport,
 };
 pub use row::{Row, RowValue};
 pub use shares::{NewShare, Share, ShareAccess, ShareChanges, ShareOpenFile, ShareRight, ShareSession, Shares};

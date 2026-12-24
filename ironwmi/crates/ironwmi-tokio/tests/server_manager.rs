@@ -14,6 +14,8 @@ use ironwmi_tokio::{
 mod classes;
 #[path = "common/file_services.rs"]
 mod file_services;
+#[path = "common/resources.rs"]
+mod resources;
 #[path = "common/transports.rs"]
 mod transports;
 

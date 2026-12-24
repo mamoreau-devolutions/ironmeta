@@ -68,6 +68,11 @@ pub(crate) fn text(value: &str) -> Value {
     Value::Text(value.to_owned())
 }
 
+pub(crate) fn object(class: &str, properties: &[(&str, &str)]) -> Instance {
+    let with = |object: Instance, (name, value): &(&str, &str)| object.with(*name, text(value));
+    properties.iter().fold(Instance::new(class, ""), with)
+}
+
 pub(crate) fn texts(input: &Instance, name: &str) -> String {
     match input.get(name) {
         Some(Value::Array(items)) => {

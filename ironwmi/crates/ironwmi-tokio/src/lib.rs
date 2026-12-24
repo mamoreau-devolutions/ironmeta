@@ -32,6 +32,11 @@ pub use ironmsrpc_tokio::dcom::DcomClient;
 pub use ironmsrpc_tokio::pdu::AuthLevel;
 pub use ironwmi_connector::RowClient;
 pub use ironwmi_connector::{
+    AutoQuota, CommandAccount, EventLevel, FileGroup, FileResources, FileScreen, FileScreenException,
+    FileScreenTemplate, Notification, NotificationAction, Quota, QuotaTemplate, QuotaThreshold, ReportFormat,
+    ReportKind, ReportSchedule, ReportState, StorageReport,
+};
+pub use ironwmi_connector::{
     BacklogFile, ReplicatedFolder, ReplicatedFolderState, Replication, ReplicationConnection,
     ReplicationConnectionState, ReplicationGroup, ReplicationMember, ReplicationService, ReplicationServiceState,
     VersionVector,

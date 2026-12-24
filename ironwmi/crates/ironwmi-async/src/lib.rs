@@ -12,6 +12,11 @@ pub use error::{Error, Result};
 pub use hyperv::{Clock, WithClock};
 pub use ironmsrpc_async::dcom::{Connect, DcomClient, JmuxConnect, MakeBinder};
 pub use ironwmi_connector::{
+    AutoQuota, CommandAccount, EventLevel, FileGroup, FileResources, FileScreen, FileScreenException,
+    FileScreenTemplate, Notification, NotificationAction, Quota, QuotaTemplate, QuotaThreshold, ReportFormat,
+    ReportKind, ReportSchedule, ReportState, StorageReport,
+};
+pub use ironwmi_connector::{
     BacklogFile, ReplicatedFolder, ReplicatedFolderState, Replication, ReplicationConnection,
     ReplicationConnectionState, ReplicationGroup, ReplicationMember, ReplicationService, ReplicationServiceState,
     VersionVector,

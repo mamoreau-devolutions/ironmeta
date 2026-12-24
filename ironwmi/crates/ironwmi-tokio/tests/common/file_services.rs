@@ -20,11 +20,6 @@ const DFSR: &str = "root\\MicrosoftDFS";
 const NAMESPACE: &str = "\\\\contoso.com\\public";
 const FOLDER: &str = "\\\\contoso.com\\public\\tools\\new";
 
-fn object(class: &str, properties: &[(&str, &str)]) -> Instance {
-    let with = |object: Instance, (name, value): &(&str, &str)| object.with(*name, text(value));
-    properties.iter().fold(Instance::new(class, ""), with)
-}
-
 fn dfs_namespace() -> Instance {
     let properties = [
         ("NamespacePath", NAMESPACE),

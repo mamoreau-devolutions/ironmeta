@@ -8,8 +8,8 @@ use ironmsrpc_async::dcom::Connect;
 use ironwmi_connector::arguments::{changed, cim_xml, set_all, within};
 use ironwmi_connector::row::Home;
 use ironwmi_connector::{
-    DfsNamespaces, Features, HyperV, Jobs, NotificationQuery, PutInstance, Query, Replication, Row, RowClient,
-    RowError, ServerOverview, Shares, Storage,
+    DfsNamespaces, Features, FileResources, HyperV, Jobs, NotificationQuery, PutInstance, Query, Replication, Row,
+    RowClient, RowError, ServerOverview, Shares, Storage,
 };
 use ironwmi_pdu::flags;
 use ironwmi_wmio::{CimValue, InstanceType, ObjectBlock, path_class};
@@ -80,6 +80,12 @@ impl<C: Connect> WmiClient<C> {
     /// The replication of DFS on the server. The client is on the namespace `root\MicrosoftDFS`.
     pub fn replication<T: Clock>(&self) -> Replication<WithClock<'_, C, T>> {
         Replication::new(self.with_clock())
+    }
+
+    /// The quotas, file screens and storage reports of a file server. The client is on the namespace
+    /// `root\Microsoft\Windows\FSRM`.
+    pub fn file_resources<T: Clock>(&self) -> FileResources<WithClock<'_, C, T>> {
+        FileResources::new(self.with_clock())
     }
 
     fn home(&self) -> Home<'_> {
