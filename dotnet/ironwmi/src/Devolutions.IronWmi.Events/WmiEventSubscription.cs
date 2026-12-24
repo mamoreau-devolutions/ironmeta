@@ -49,12 +49,15 @@ public sealed class WmiEventSubscription(
     private readonly string _wql = wql ?? throw new ArgumentNullException(nameof(wql));
     private readonly EventSubscriptionOptions _options = options ?? new EventSubscriptionOptions();
 
+    /// <summary>What came and the caller did not get yet, because it stopped.</summary>
+    private readonly Queue<WmiEventItem> _items = new();
+
     /// <summary>When the server last answered.</summary>
     private DateTimeOffset? _lastAnswer = since;
 
     /// <summary>
     /// The events and losses, until the caller stops or cancels. Read by one caller at a time; to stop is a break, and the
-    /// first item of the next read says so.
+    /// next read says so, after the events that had come already.
     /// </summary>
     /// <exception cref="Exception">
     /// An error that another attempt does not help against, such as a refused login or a query that is wrong.
@@ -62,6 +65,11 @@ public sealed class WmiEventSubscription(
     public async IAsyncEnumerable<WmiEventItem> ReadAllAsync(
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
+        while (_items.TryDequeue(out var item))
+        {
+            yield return item;
+        }
+
         var retry = new EventRetry(_options);
         while (true)
         {
@@ -73,7 +81,6 @@ public sealed class WmiEventSubscription(
                 while (failure is null)
                 {
                     IReadOnlyList<WmiRow> rows = [];
-                    WmiEventItem.Lost? loss = null;
                     try
                     {
                         var isNew = batches is null;
@@ -90,7 +97,11 @@ public sealed class WmiEventSubscription(
                         var now = _options.Time.GetUtcNow();
                         if (isNew)
                         {
-                            loss = _lastAnswer is { } last ? new WmiEventItem.Lost(last, now) : null;
+                            if (_lastAnswer is { } last)
+                            {
+                                _items.Enqueue(new WmiEventItem.Lost(last, now));
+                            }
+
                             retry.Connected();
                         }
 
@@ -102,14 +113,14 @@ public sealed class WmiEventSubscription(
                         failure = e;
                     }
 
-                    if (loss is not null)
-                    {
-                        yield return loss;
-                    }
-
                     foreach (var row in rows)
                     {
-                        yield return new WmiEventItem.Event(row);
+                        _items.Enqueue(new WmiEventItem.Event(row));
+                    }
+
+                    while (_items.TryDequeue(out var item))
+                    {
+                        yield return item;
                     }
                 }
             }

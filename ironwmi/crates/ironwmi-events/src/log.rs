@@ -235,12 +235,10 @@ impl<T: Transport> LogSubscription<T> {
                 Start::Oldest => Bookmark::default(),
                 Start::Now => {
                     let (channel, query) = (self.source.channel.as_deref(), &self.source.query);
-                    let query = client
-                        .query(channel, query, query_flags::OLDEST_FIRST)
-                        .await
-                        .map_err(Error::Rpc)?;
+                    let query = client.query(channel, query, query_flags::OLDEST_FIRST);
+                    let query = limited(LIMIT, "reading the log", query).await?;
                     let end = end_of(&client, &query).await?;
-                    client.close_query(query).await.map_err(Error::Rpc)?;
+                    limited(LIMIT, "reading the log", client.close_query(query)).await?;
                     end
                 }
             },
@@ -250,7 +248,7 @@ impl<T: Transport> LogSubscription<T> {
         let mut query = self.subscribe(&client, &position).await?;
         let (losses, is_renumbered) = losses(&client, &mut position).await?;
         if is_renumbered {
-            client.close_query(query).await.map_err(Error::Rpc)?;
+            limited(LIMIT, "closing the subscription", client.close_query(query)).await?;
             query = self.subscribe(&client, &position).await?;
         }
         self.position = Some(position);

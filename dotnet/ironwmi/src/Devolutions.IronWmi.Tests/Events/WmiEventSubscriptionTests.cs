@@ -55,6 +55,33 @@ public class WmiEventSubscriptionTests
         Assert.Equal(3, connects);
     }
 
+    /// <summary>What came with the last item before the caller stops is first when it reads again.</summary>
+    [Fact]
+    public async Task ACallerThatStopsAmongEvents()
+    {
+        var repository = TestRepository.Create();
+        await using var server = new TestServer(new WmiService(repository));
+        var subscription = new WmiEventSubscription(
+            _ => Task.FromResult<IWmiRowClient>(new WinRmClient(server.Client())), Wql, DateTimeOffset.UtcNow, Options);
+        await using (var events = new EventReader<WmiEventItem>(subscription.ReadAllAsync))
+        {
+            Assert.IsType<WmiEventItem.Lost>(await events.NextAsync());
+            foreach (var name in new[] { "1.exe", "2.exe", "3.exe" })
+            {
+                repository.RaiseEvent(TestRepository.Namespace, Created(name));
+            }
+
+            Assert.Equal("1.exe", NameOf(await events.NextAsync()));
+        }
+
+        await using (var events = new EventReader<WmiEventItem>(subscription.ReadAllAsync))
+        {
+            Assert.Equal("2.exe", NameOf(await events.NextAsync()));
+            Assert.Equal("3.exe", NameOf(await events.NextAsync()));
+            Assert.IsType<WmiEventItem.Lost>(await events.NextAsync());
+        }
+    }
+
     [Fact]
     public async Task AWrongPasswordIsTriedOnce()
     {

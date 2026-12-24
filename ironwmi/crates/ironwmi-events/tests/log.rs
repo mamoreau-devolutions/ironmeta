@@ -3,7 +3,9 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use ironmsrpc_connector::{BindConfig, Binder};
@@ -42,8 +44,12 @@ struct Logs {
     /// How often a client connected, and how often it asked for events.
     connects: usize,
     reads: Vec<usize>,
+    /// How often it asked, also for the end of a log.
+    asks: usize,
     /// The next connections that fail so.
     failures: Vec<RpcError>,
+    /// The next connections that say nothing more.
+    silent: Vec<()>,
 }
 
 #[derive(Clone, Default)]
@@ -162,6 +168,7 @@ impl Logs {
 
     fn next(&mut self, handle: ContextHandle, count: usize) -> Option<Vec<Vec<u8>>> {
         let open = self.open.iter_mut().find(|o| o.handles[0] == handle)?;
+        self.asks += 1;
         let mut records = Vec::new();
         for (channel, query, last) in &mut open.channels {
             let mut events: Vec<Event> = self.events[channel.as_str()].clone();
@@ -299,12 +306,22 @@ impl EventLog {
         let services = Services::new(vec![Arc::new(self.clone()) as Arc<dyn Service>]);
         let server = Server::new(services, ConnectionConfig::new(Vec::new()));
         let (client, stream) = tokio::io::duplex(64 * 1024);
-        let serving = tokio::spawn(async move { drop(server.serve_stream(stream).await) });
+        let is_silent = Arc::new(AtomicBool::new(false));
+        let silent = Arc::clone(&is_silent);
+        let serving = tokio::spawn(async move {
+            let mut serving = Box::pin(server.serve_stream(stream));
+            core::future::poll_fn(|context| match silent.load(Ordering::Relaxed) {
+                true => Poll::Pending,
+                false => serving.as_mut().poll(context).map(drop),
+            })
+            .await;
+        });
         self.0.lock().unwrap().connections.push(serving.abort_handle());
         let binder = Binder::new(BindConfig::new(vec![EVENT_SERVICE]))?;
-        Ok(EventServiceClient::new(
-            RpcClient::bind(StreamTransport::new(client), binder).await?,
-        ))
+        let client = RpcClient::bind(StreamTransport::new(client), binder).await?;
+        let silent = self.0.lock().unwrap().silent.pop();
+        is_silent.store(silent.is_some(), Ordering::Relaxed);
+        Ok(EventServiceClient::new(client))
     }
 
     fn subscribe(&self, source: LogSource, start: Start) -> LogSubscription<Transport> {
@@ -498,7 +515,12 @@ async fn a_quiet_subscription_is_not_a_loss() {
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(600)).await;
         tokio::time::resume();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Until the client has asked for the end of the log, and for events since then.
+        let asks = || log.0.lock().unwrap().asks;
+        let before = asks();
+        while asks() < before + 6 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         log.cut();
         let new = vec![(9, 9, 4), (10, 10, 2)];
         log.0.lock().unwrap().events.insert("System".to_owned(), new);
@@ -516,6 +538,22 @@ async fn a_slow_reader_leaves_the_events_on_the_server() {
     assert_eq!(ids(&mut events, 4).await, [1, 2, 3, 4]);
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(log.0.lock().unwrap().reads, [3, 3]);
+}
+
+/// A server that says nothing once it is connected: another attempt after some time.
+#[tokio::test(start_paused = true)]
+async fn a_silent_server() {
+    let log = EventLog::new(&["System"]);
+    log.0.lock().unwrap().silent.push(());
+    let written = log.clone();
+    let mut events = log.subscribe(system(), Start::Now).with_observer(move |state| {
+        if matches!(state, State::Connected) {
+            written.write("System", 1..=1);
+        }
+    });
+    let next = tokio::time::timeout(Duration::from_secs(600), events.next()).await;
+    assert!(matches!(next, Ok(Ok(Some(LogItem::Event(_))))), "{next:?}");
+    assert_eq!(log.0.lock().unwrap().connects, 2);
 }
 
 #[tokio::test]

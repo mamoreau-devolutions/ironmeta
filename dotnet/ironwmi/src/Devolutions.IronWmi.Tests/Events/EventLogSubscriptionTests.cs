@@ -156,6 +156,31 @@ public class EventLogSubscriptionTests
         }
     }
 
+    /// <summary>A caller that stops at the first of two losses gets the other one when it reads again.</summary>
+    [Fact]
+    public async Task TwoLosses()
+    {
+        var log = new EventLogServer("Application", "System");
+        log.Write("Application", 1, 2);
+        log.Write("System", 11, 12);
+        var subscription = Subscribe(log, new EventLogSource(null, TwoChannels), EventLogStart.Oldest);
+        var losses = new List<string>();
+        await using (var events = Read(subscription))
+        {
+            await ExpectAsync(events, 1, 2, 11, 12);
+            log.Replace("Application", new(8, 8), new(9, 9));
+            log.Replace("System", new(18, 18), new(19, 19));
+            losses.Add(Assert.IsType<EventLogItem.Lost>(await events.NextAsync()).Channel);
+        }
+
+        await using (var events = Read(subscription))
+        {
+            losses.Add(Assert.IsType<EventLogItem.Lost>(await events.NextAsync()).Channel);
+            Assert.Equal(["Application", "System"], losses.Order(StringComparer.Ordinal));
+            await ExpectAsync(events, 8, 9, 18, 19);
+        }
+    }
+
     /// <summary>Events that the query does not select push the last one that it did out of the log.</summary>
     [Fact]
     public async Task AQuietSubscriptionIsNotALoss()

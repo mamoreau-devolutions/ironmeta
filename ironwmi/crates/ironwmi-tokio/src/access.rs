@@ -171,8 +171,14 @@ impl WinRmEvents {
         if lifetime.is_some_and(|lifetime| self.since.elapsed() >= lifetime / 2) {
             let next = Self::start(client, self.wql.clone(), self.lifetime_ms).await?;
             let mut last = std::mem::replace(self, next).subscription;
-            // What came before the new one. The old one can have ended already.
-            instances = client.next_events(&mut last, MAX_EVENTS, 1).await.unwrap_or_default();
+            // All that came before the new one. If the old one has ended already, events are lost: that is an error.
+            loop {
+                let page = client.next_events(&mut last, MAX_EVENTS, 1).await?;
+                if page.is_empty() {
+                    break;
+                }
+                instances.extend(page);
+            }
             if let Err(error) = client.unsubscribe(last).await {
                 tracing::debug!(%error, "the end of a subscription that another one follows");
             }
@@ -362,6 +368,29 @@ mod tests {
         }
         found.dedup();
         assert_eq!(found, ["0", "1", "2", "3", "4", "5"]);
+
+        // More than one page of them, just before another one follows.
+        let wait = Duration::from_millis(100);
+        while events.since.elapsed() > wait * 2 {
+            events.next(&mut client, wait).await.expect("events");
+        }
+        for number in 0..250 {
+            let event = Instance::new("Changed", "").with("Number", Value::Text(number.to_string()));
+            let repository = server.repository();
+            repository.lock().expect("lock").raise_event("root\\a", event);
+        }
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        found.clear();
+        for _ in 0..3 {
+            let rows = events.next(&mut client, wait).await.expect("events");
+            found.extend(rows.iter().map(|row| row.text("Number").to_owned()));
+        }
+        let missing: Vec<_> = (0..250).filter(|n| !found.contains(&n.to_string())).collect();
+        assert!(missing.is_empty(), "{missing:?}");
+
+        // The server ended it while nobody read: what came since then is lost.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(events.next(&mut client, wait).await.is_err());
         client.unsubscribe(events.subscription).await.expect("unsubscribe");
     }
 }

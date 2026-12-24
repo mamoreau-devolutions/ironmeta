@@ -976,7 +976,7 @@ pub struct EventSubscription {
 
 impl EventSubscription {
     /// Waits at most `timeout` milliseconds for up to `max` events; returns the events received, possibly
-    /// none.
+    /// none. The error is [`ironmsrpc_tokio::Error::Closed`] once the server has ended the subscription.
     pub async fn next_events(&mut self, max: u32, timeout: i32) -> Result<Vec<EncodingUnit>> {
         let Some(enumerator) = &self.enumerator else {
             return Ok(Vec::new());
@@ -988,7 +988,7 @@ impl EventSubscription {
         let response = enumerator
             .call_waiting(QueryEnumeration::OPNUM, &request, timeout)
             .await?;
-        Ok(paging.response(&response)?.objects)
+        events_of(paging.response(&response)?)
     }
 
     /// Ends the subscription.
@@ -1069,4 +1069,27 @@ fn wbem(operation: &'static str, status: WbemStatus) -> Result<()> {
         return Err(ironwmi_connector::Error::Wbem { operation, status }.into());
     }
     Ok(())
+}
+
+/// A page without events is `done` when the server has ended the subscription, and not when none came in time.
+fn events_of(page: Page) -> Result<Vec<EncodingUnit>> {
+    if page.done && page.objects.is_empty() {
+        return Err(ironmsrpc_tokio::Error::Closed.into());
+    }
+    Ok(page.objects)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_end_of_a_subscription_is_an_error() {
+        let page = |done| Page {
+            objects: Vec::new(),
+            done,
+        };
+        assert!(events_of(page(false)).expect("no event in time").is_empty());
+        assert!(events_of(page(true)).is_err());
+    }
 }

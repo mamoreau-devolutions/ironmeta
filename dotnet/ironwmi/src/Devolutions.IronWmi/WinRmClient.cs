@@ -602,7 +602,7 @@ public sealed partial class WinRmClient : IWmiRowClient, IWmiEventBatches, IAsyn
         }
     }
 
-    private async IAsyncEnumerable<IReadOnlyList<WmiRow>> WatchBatchesAsync(
+    internal async IAsyncEnumerable<IReadOnlyList<WmiRow>> WatchBatchesAsync(
         string wql, TimeSpan? lifetime, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         // Also shorter than what most devices on the way allow without traffic.
@@ -652,20 +652,26 @@ public sealed partial class WinRmClient : IWmiRowClient, IWmiEventBatches, IAsyn
         }
     }
 
-    /// <summary>What came to a subscription before the one that follows it; it can have ended already.</summary>
+    /// <summary>
+    /// All that came to a subscription before the one that follows it. If it has ended already, events are lost: that is an
+    /// error.
+    /// </summary>
     private static async Task<IReadOnlyList<Instance>> LastAsync(
         WinRmSubscription subscription, CancellationToken cancellationToken)
     {
         await using (subscription.ConfigureAwait(false))
         {
-            try
+            var events = new List<Instance>();
+            while (true)
             {
-                return await subscription.NextAsync(TimeSpan.FromMilliseconds(1), cancellationToken: cancellationToken)
+                var page = await subscription.NextAsync(TimeSpan.FromMilliseconds(1), cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
-            }
-            catch (WsManFaultException)
-            {
-                return [];
+                if (page.Count == 0)
+                {
+                    return events;
+                }
+
+                events.AddRange(page);
             }
         }
     }

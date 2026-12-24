@@ -102,6 +102,9 @@ public sealed class EventLogSubscription(
     private readonly EventLogSource _source = source ?? throw new ArgumentNullException(nameof(source));
     private readonly EventSubscriptionOptions _options = options ?? new EventSubscriptionOptions();
 
+    /// <summary>Losses that the caller did not get yet, because it stopped.</summary>
+    private readonly Queue<EventLogItem> _losses = new();
+
     /// <summary>
     /// The position after the last event that the caller got; null before the first connection. Without events for some minutes
     /// it moves on, so that a caller that rarely gets one may store it now and then.
@@ -122,6 +125,11 @@ public sealed class EventLogSubscription(
         var retry = new EventRetry(_options);
         Connection? connection = null;
         var isBusy = false;
+        while (_losses.TryDequeue(out var loss))
+        {
+            yield return loss;
+        }
+
         try
         {
             while (true)
@@ -133,7 +141,8 @@ public sealed class EventLogSubscription(
                 {
                     if (connection is null)
                     {
-                        (connection, items) = await OpenAsync(cancellationToken).ConfigureAwait(false);
+                        connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+                        items = [];
                         retry.Connected();
                     }
                     else
@@ -147,6 +156,11 @@ public sealed class EventLogSubscription(
                 }
 
                 isBusy = failure is not null;
+                while (_losses.TryDequeue(out var loss))
+                {
+                    yield return loss;
+                }
+
                 foreach (var item in items)
                 {
                     if (item is EventLogItem.Event { Bookmark: var bookmark })
@@ -184,7 +198,7 @@ public sealed class EventLogSubscription(
         }
     }
 
-    private async Task<(Connection Connection, IReadOnlyList<EventLogItem> Items)> OpenAsync(CancellationToken cancellationToken)
+    private async Task<Connection> OpenAsync(CancellationToken cancellationToken)
     {
         var rpc = await EventRetry.LimitAsync(EventRetry.Limit, "connecting", _connect, cancellationToken).ConfigureAwait(false);
         try
@@ -203,7 +217,12 @@ public sealed class EventLogSubscription(
             }
 
             Bookmark = position;
-            return (new Connection(rpc, client, query) { QuietSince = _options.Time.GetTimestamp() }, losses);
+            foreach (var loss in losses)
+            {
+                _losses.Enqueue(loss);
+            }
+
+            return new Connection(rpc, client, query) { QuietSince = _options.Time.GetTimestamp() };
         }
         catch
         {
