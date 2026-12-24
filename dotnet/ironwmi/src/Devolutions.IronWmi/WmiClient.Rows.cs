@@ -55,6 +55,25 @@ public sealed partial class WmiClient
         return output is null ? new WmiRow("", Array.Empty<(string, object?)>(), Home) : WmiRow.Portable(output, Home);
     }
 
+    /// <summary>
+    /// A new object of a class: an argument for a method that takes one. It is not in the namespace: see
+    /// <see cref="CreateRowAsync"/>.
+    /// </summary>
+    /// <param name="className">The class.</param>
+    /// <param name="properties">Its properties, of the types that <see cref="InvokeRowAsync"/> takes.</param>
+    /// <param name="cancellationToken">Cancels the read of the class.</param>
+    /// <exception cref="ArgumentException">The class has no such property, or it has another type.</exception>
+    public async Task<CimValue> NewObjectAsync(
+        string className,
+        IReadOnlyList<(string Name, object? Value)> properties,
+        CancellationToken cancellationToken = default)
+    {
+        var definition = await CachedClassAsync(Home.Within(className), cancellationToken).ConfigureAwait(false);
+        var instance = definition.SpawnInstance();
+        Set(instance, properties);
+        return new CimValue.Object(ObjectBlock.Instance(instance));
+    }
+
     /// <summary>Creates an instance and returns its path, in the form of <see cref="WmiRow.Path"/>.</summary>
     /// <param name="className">The class.</param>
     /// <param name="properties">Its properties, of the types that <see cref="InvokeRowAsync"/> takes.</param>
@@ -226,7 +245,10 @@ public sealed partial class WmiClient
         }
     }
 
-    private void Set(InstanceType instance, IReadOnlyList<(string Name, object? Value)> values)
+    private void Set(InstanceType instance, IReadOnlyList<(string Name, object? Value)> values) => Set(instance, values, Home);
+
+    internal static void Set(
+        InstanceType instance, IReadOnlyList<(string Name, object? Value)> values, WmiHome home)
     {
         foreach (var (name, value) in values)
         {
@@ -234,7 +256,7 @@ public sealed partial class WmiClient
                 ?? throw new UnknownPropertyException(instance.ClassName, name);
             if (WmiArgument.Convert(name, value, property.CimType) is { } converted)
             {
-                instance.Set(name, FullReference(converted, Home));
+                instance.Set(name, FullReference(converted, home));
             }
             else
             {

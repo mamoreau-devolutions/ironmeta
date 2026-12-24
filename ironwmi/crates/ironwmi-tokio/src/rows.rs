@@ -7,7 +7,7 @@ use ironwmi_connector::arguments::{changed, cim_xml, full_reference, is_referenc
 use ironwmi_pdu::{WbemStatus, flags};
 #[cfg(feature = "winrm")]
 use ironwmi_wmio::{CimBaseType, PropertyError};
-use ironwmi_wmio::{CimValue, PathParts};
+use ironwmi_wmio::{CimValue, ObjectBlock, PathParts};
 
 use crate::client::WmiClient;
 use crate::error::{Error, Result};
@@ -115,6 +115,15 @@ impl WmiClient {
         ))
     }
 
+    /// A new object of `class` with `properties`, typed as those of [`WmiClient::invoke_row`]: an argument for a method that takes
+    /// one. It is not in the namespace: see [`WmiClient::create_row`].
+    pub async fn new_object(&self, class: &str, properties: &[(&str, CimValue)]) -> Result<CimValue> {
+        let class = within(class, self.namespace())?;
+        let mut instance = self.cached_class(class).await?.spawn_instance();
+        set_all(&mut instance, properties, self.namespace())?;
+        Ok(CimValue::Object(Box::new(ObjectBlock::instance(instance))))
+    }
+
     /// Creates an instance of `class` with `properties`, typed as those of [`WmiClient::invoke_row`], and returns its path,
     /// in the form of [`Row::path`]. After an [`Error::Timeout`], the server may still create it.
     pub async fn create_row(&self, class: &str, properties: &[(&str, CimValue)]) -> Result<String> {
@@ -150,13 +159,14 @@ impl WmiClient {
 
 #[cfg(feature = "winrm")]
 mod winrm {
+    use ironwmi_wmio::{CimType, ClassPart, InstanceType, ObjectBlock, Property};
     use ironwmi_wsman::request::{self, Request};
     use ironwmi_wsman::schema::{ClassSchema, PropertySchema};
     use ironwmi_wsman::{Reference, Value, response};
 
     use super::{
         CimBaseType, CimValue, Error, PARAMETERS, PathParts, PropertyError, Result, Row, changed, check_instance,
-        declared, invalid_path, within,
+        declared, invalid_path, set_all, within,
     };
     use crate::WinRmClient;
     use crate::row::{path_of, write_path};
@@ -254,6 +264,11 @@ mod winrm {
                     let value = match value {
                         // Declared as a string.
                         CimValue::Object(_) if declaration.embedded => value.clone(),
+                        CimValue::Array(items)
+                            if declaration.embedded && items.iter().all(|item| matches!(item, CimValue::Object(_))) =>
+                        {
+                            value.clone()
+                        }
                         value => declared(name, value.clone(), ty)?,
                     };
                     let sent = Value::from_cim_in(&value, self.namespace()).ok_or_else(|| PropertyError::Type {
@@ -323,6 +338,30 @@ mod winrm {
                 methods: Vec::new(),
             };
             self.row_of(&parameters, &output, None).await
+        }
+
+        /// A new object of `class` with `properties`: see [`WmiClient::new_object`].
+        pub async fn new_object(&mut self, class: &str, properties: &[(&str, CimValue)]) -> Result<CimValue> {
+            let schema = self.class_schema(within(class, self.namespace())?).await?;
+            let mut part = ClassPart {
+                name: Some(schema.name.clone()),
+                ..ClassPart::default()
+            };
+            for (order, property) in (0..).zip(&schema.properties) {
+                let ty = CimType {
+                    base: if property.embedded {
+                        CimBaseType::Object
+                    } else {
+                        property.ty.base
+                    },
+                    ..property.ty
+                };
+                part.properties.push(Property::new(&property.name, ty, order, 0));
+            }
+            part.sort_properties();
+            let mut instance = InstanceType::of_class(part);
+            set_all(&mut instance, properties, self.namespace())?;
+            Ok(CimValue::Object(Box::new(ObjectBlock::instance(instance))))
         }
 
         /// Creates an instance of `class` with `properties` and returns its path: see [`WmiClient::create_row`].

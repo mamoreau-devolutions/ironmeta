@@ -35,6 +35,12 @@ pub use ironwmi_connector::{
     Checkpoint, CheckpointKind, HyperV, MachineAction, MachineChange, MachineError, MachineSummary, MachineWatch, OFF,
     RUNNING, Thumbnail, VirtualMachine,
 };
+pub use ironwmi_connector::{
+    Disk, FormatOptions, NewLetter, NewPartition, Partition, PartitionStyle, Storage, StorageHealth, Volume,
+};
+pub use ironwmi_connector::{
+    FeatureChange, FeatureKind, FeatureRequest, FeatureState, FeatureStatus, Features, ServerFeature,
+};
 pub use ironwmi_connector::{InstalledUpdate, RestartReason, ServerOverview, StoppedService};
 pub use ironwmi_connector::{JobStatus, Jobs, Started};
 pub use ironwmi_connector::{

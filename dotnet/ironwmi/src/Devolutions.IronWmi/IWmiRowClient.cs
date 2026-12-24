@@ -1,3 +1,5 @@
+using Devolutions.IronWmi.Wmio;
+
 namespace Devolutions.IronWmi;
 
 /// <summary>
@@ -25,6 +27,10 @@ public interface IWmiRowClient
         WmiRow row,
         IReadOnlyList<(string Name, object? Value)>? changes = null,
         CancellationToken cancellationToken = default);
+
+    /// <inheritdoc cref="WmiClient.NewObjectAsync"/>
+    Task<CimValue> NewObjectAsync(
+        string className, IReadOnlyList<(string Name, object? Value)> properties, CancellationToken cancellationToken = default);
 
     /// <inheritdoc cref="WmiClient.UpdateRowAsync"/>
     Task UpdateRowAsync(

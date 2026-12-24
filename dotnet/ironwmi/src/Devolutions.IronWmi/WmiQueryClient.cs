@@ -47,6 +47,12 @@ public sealed class WmiQueryClient : IAsyncDisposable
     /// <summary>The transport that the server has: the same for all queries.</summary>
     public WmiTransport Transport => _winRm is null ? WmiTransport.Dcom : WmiTransport.WinRm;
 
+    /// <summary>
+    /// <see cref="WinRmClient.MaxEnvelopeSize"/>, for the namespaces that no call used yet. The server has a limit of its own, by
+    /// default the same: <c>MaxEnvelopeSizekb</c> in the configuration of WinRM.
+    /// </summary>
+    public uint MaxEnvelopeSize { get; set; } = 512_000;
+
     /// <summary>Connects over WinRM, then over DCOM if <paramref name="isUnavailable"/> says so.</summary>
     /// <param name="winRm">
     /// For WinRM. The current Windows user, if asked for here or for DCOM, is that of this thread, for all the connections.
@@ -300,6 +306,14 @@ public sealed class WmiQueryClient : IAsyncDisposable
             WmiRow row, IReadOnlyList<(string Name, object? Value)>? changes, CancellationToken cancellationToken) =>
             client.ToCimXmlAsync(row, changes, cancellationToken);
 
+        public async Task<CimValue> NewObjectAsync(
+            string className, IReadOnlyList<(string Name, object? Value)> properties, CancellationToken cancellationToken)
+        {
+            var (winRm, dcom) = await client.ClientAsync(ns, cancellationToken).ConfigureAwait(false);
+            return await (winRm?.NewObjectAsync(className, properties, cancellationToken)
+                ?? dcom!.NewObjectAsync(className, properties, cancellationToken)).ConfigureAwait(false);
+        }
+
         public Task UpdateRowAsync(
             string path, IReadOnlyList<(string Name, object? Value)> properties, CancellationToken cancellationToken) =>
             client.UpdateAsync(Full(path), properties, cancellationToken);
@@ -384,7 +398,8 @@ public sealed class WmiQueryClient : IAsyncDisposable
         var owner = _owner ?? this;
         if (_winRm is { } transport)
         {
-            var winRm = owner._winRmClients.GetOrAdd(ns, n => new WinRmClient(transport, n));
+            var winRm = owner._winRmClients.GetOrAdd(
+                ns, n => new WinRmClient(transport, n) { MaxEnvelopeSize = owner.MaxEnvelopeSize });
             return (_context is null ? winRm : winRm.WithContext(_context), null);
         }
 

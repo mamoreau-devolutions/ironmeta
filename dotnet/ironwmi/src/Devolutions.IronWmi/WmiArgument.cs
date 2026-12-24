@@ -15,7 +15,7 @@ internal static class WmiArgument
     /// <param name="name">The property or parameter.</param>
     /// <param name="value">The value.</param>
     /// <param name="type">Its declared type.</param>
-    /// <param name="isEmbedded">Whether it is an embedded instance, which some definitions have as a string.</param>
+    /// <param name="isEmbedded">Whether it is an embedded instance, or an array of them, which some definitions have as a string.</param>
     /// <exception cref="ArgumentException">It is of another type.</exception>
     public static CimValue? Convert(string name, object? value, CimType type, bool isEmbedded = false)
     {
@@ -24,10 +24,14 @@ internal static class WmiArgument
             return null;
         }
 
-        return From(value, type) is { } cim && (cim.TryConform(type, out var conformed) || (isEmbedded && cim is CimValue.Object))
+        return From(value, type) is { } cim && (cim.TryConform(type, out var conformed) || (isEmbedded && IsObject(cim)))
             ? conformed
             : throw new ArgumentException($"{name}: a {value.GetType().Name} is not a value of the type {type}", name);
     }
+
+    /// <summary>Whether it is an embedded object, or an array of them.</summary>
+    private static bool IsObject(CimValue value) =>
+        value is CimValue.Object || (value is CimValue.Array { Items: var items } && items.All(i => i is CimValue.Object));
 
     /// <summary>The value, of the type or of one that converts to it.</summary>
     private static CimValue? From(object? value, CimType type)

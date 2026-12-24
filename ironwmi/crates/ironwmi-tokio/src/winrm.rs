@@ -167,6 +167,8 @@ struct Connector {
     path: String,
     /// The language of the server's texts, when it is not that of [`Settings`].
     locale: Option<String>,
+    /// The largest answer, when it is not that of [`Settings`].
+    max_envelope_size: Option<u32>,
     /// What a TCP connection to `server:port` goes through.
     http_proxy: Option<HttpProxy>,
     /// Opens the connections instead of a TCP connection to `server:port`.
@@ -301,6 +303,14 @@ impl WinRmConnector {
     #[must_use]
     pub fn with_locale(mut self, locale: impl Into<String>) -> Self {
         self.0.locale = Some(locale.into());
+        self
+    }
+
+    /// The largest answer, in octets: [`WinRmClient::set_max_envelope_size`]. The server has a limit of its own, by default the
+    /// same: `MaxEnvelopeSizekb` in the configuration of WinRM.
+    #[must_use]
+    pub fn with_max_envelope_size(mut self, octets: u32) -> Self {
+        self.0.max_envelope_size = Some(octets);
         self
     }
 
@@ -578,6 +588,9 @@ impl WinRmClient {
         let mut settings = Settings::new(format!("{scheme}://{server}:{port}{}", connector.path));
         if let Some(locale) = &connector.locale {
             settings.locale.clone_from(locale);
+        }
+        if let Some(octets) = connector.max_envelope_size {
+            settings.max_envelope_size = octets;
         }
         let timeout = Duration::from_secs(u64::from(settings.operation_timeout)) + TIMEOUT_MARGIN;
         Self {
@@ -1611,6 +1624,7 @@ impl Connector {
             spn: None,
             path: "/wsman".to_owned(),
             locale: None,
+            max_envelope_size: None,
             http_proxy: None,
             dial: None,
             supplied: false,

@@ -187,7 +187,8 @@ impl Value {
         }
         // The type of an embedded instance is `<class>_Type`. Its properties can have any name, those of the elements
         // of dates and references too (`Interval` of `MSFT_TaskRepetitionPattern`).
-        if !element.children.is_empty() && element.attribute("type").is_some_and(|t| t.ends_with("_Type")) {
+        let is_text = element.children.is_empty() && !element.text.trim().is_empty();
+        if !is_text && element.attribute("type").is_some_and(|t| t.ends_with("_Type")) {
             return Self::embedded(element);
         }
         if let Some(datetime) = element.child("Datetime") {

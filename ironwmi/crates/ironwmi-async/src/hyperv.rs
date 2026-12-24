@@ -8,10 +8,11 @@ use ironmsrpc_async::dcom::Connect;
 use ironwmi_connector::arguments::{changed, cim_xml, set_all, within};
 use ironwmi_connector::row::Home;
 use ironwmi_connector::{
-    HyperV, Jobs, NotificationQuery, PutInstance, Query, Row, RowClient, RowError, ServerOverview, Shares,
+    Features, HyperV, Jobs, NotificationQuery, PutInstance, Query, Row, RowClient, RowError, ServerOverview, Shares,
+    Storage,
 };
 use ironwmi_pdu::flags;
-use ironwmi_wmio::{CimValue, InstanceType, path_class};
+use ironwmi_wmio::{CimValue, InstanceType, ObjectBlock, path_class};
 
 use crate::client::{EventSubscription, WmiClient};
 use crate::error::{Error, Result};
@@ -55,9 +56,19 @@ impl<C: Connect> WmiClient<C> {
         ServerOverview::read(self.with_clock::<T>()).await
     }
 
+    /// The roles and features of the server. The client is on the namespace `root\Microsoft\Windows\ServerManager`.
+    pub fn features<T: Clock>(&self) -> Features<WithClock<'_, C, T>> {
+        Features::new(self.with_clock())
+    }
+
     /// The SMB shares of the server. The client is on the namespace `root\Microsoft\Windows\SMB`.
     pub fn shares<T: Clock>(&self) -> Shares<WithClock<'_, C, T>> {
         Shares::new(self.with_clock())
+    }
+
+    /// The disks of the server, their partitions and volumes. The client is on the namespace `root\Microsoft\Windows\Storage`.
+    pub fn storage<T: Clock>(&self) -> Storage<WithClock<'_, C, T>> {
+        Storage::new(self.with_clock())
     }
 
     fn home(&self) -> Home<'_> {
@@ -119,6 +130,13 @@ impl<C: Connect, T: Clock> RowClient for WithClock<'_, C, T> {
             || Row::new(self.client.home(), String::new(), Vec::new()),
             |output| Row::from_dcom(&output, self.client.home()),
         ))
+    }
+
+    async fn new_object(&mut self, class: &str, properties: &[(&str, CimValue)]) -> Result<CimValue> {
+        let class = within(class, self.client.namespace())?;
+        let mut instance = self.client.cached_class(class).await?.spawn_instance();
+        set_all(&mut instance, properties, self.client.namespace())?;
+        Ok(CimValue::Object(Box::new(ObjectBlock::instance(instance))))
     }
 
     async fn text_of(&mut self, row: &Row, changes: &[(&str, CimValue)]) -> Result<String> {

@@ -43,6 +43,26 @@ public sealed partial class WinRmClient
         return await RowOfAsync(parameters, output, null, null, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <inheritdoc cref="WmiClient.NewObjectAsync"/>
+    public async Task<CimValue> NewObjectAsync(
+        string className,
+        IReadOnlyList<(string Name, object? Value)> properties,
+        CancellationToken cancellationToken = default)
+    {
+        var schema = await GetClassAsync(Home.Within(className), cancellationToken).ConfigureAwait(false);
+        var part = new ClassPart { Name = schema.Name };
+        foreach (var (order, property) in schema.Properties.Index())
+        {
+            var type = property.Embedded ? property.Type with { Base = CimBaseType.Object } : property.Type;
+            part.Properties.Add(new(property.Name, type, (ushort)order, 0));
+        }
+
+        part.SortProperties();
+        var instance = InstanceType.OfClass(part);
+        WmiClient.Set(instance, properties, Home);
+        return new CimValue.Object(ObjectBlock.Instance(instance));
+    }
+
     /// <inheritdoc cref="WmiClient.CreateRowAsync"/>
     public async Task<string> CreateRowAsync(
         string className,

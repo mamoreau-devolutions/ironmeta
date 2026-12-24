@@ -32,6 +32,14 @@ pub trait RowClient {
         arguments: &[(&str, CimValue)],
     ) -> impl Future<Output = Result<Row, Self::Error>>;
 
+    /// A new object of `class` with `properties`, typed as the arguments of [`RowClient::call`]: an argument for a method that
+    /// takes one. It is not in the namespace.
+    fn new_object(
+        &mut self,
+        class: &str,
+        properties: &[(&str, CimValue)],
+    ) -> impl Future<Output = Result<CimValue, Self::Error>>;
+
     /// The text of an object with `changes` to its properties, an `INSTANCE` element of the DMTF's CIM DTD 2.0.
     fn text_of(&mut self, row: &Row, changes: &[(&str, CimValue)])
     -> impl Future<Output = Result<String, Self::Error>>;

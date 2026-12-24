@@ -6,8 +6,8 @@
 
 use ironwmi_tokio::wmio::CimValue;
 use ironwmi_tokio::{
-    AuthPackage, Credentials, DcomClient, NewShare, Result, ShareChanges, ShareRight, Timeouts, WinRmConnector,
-    WmiQueryClient, WmiTransport,
+    AuthPackage, Credentials, DcomClient, NewShare, Result, ServerFeature, ShareChanges, ShareRight, Timeouts,
+    WinRmConnector, WmiQueryClient, WmiTransport,
 };
 
 fn env(name: &str) -> Option<String> {
@@ -51,6 +51,77 @@ async fn overview() {
         assert!(overview.started.is_some() && !overview.uptime.is_zero());
         client.close().await.expect("close");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn features() {
+    for mut client in clients().await {
+        let start = std::time::Instant::now();
+        let all = match client.features().list().await {
+            Ok(all) => all,
+            // The default of a server.
+            Err(error) if client.transport() == WmiTransport::WinRm => {
+                assert!(error.to_string().contains("envelope size"), "{error}");
+                continue;
+            }
+            Err(error) => panic!("{error}"),
+        };
+        println!("{:?} in {:?}: {}", client.transport(), start.elapsed(), all.len());
+        let feature = |name: &str| all.iter().find(|feature| feature.name == name).expect("feature");
+        assert!(feature("FileAndStorage-Services").is_installed());
+        assert_eq!(
+            feature("File-Services").parent.as_deref(),
+            Some("FileAndStorage-Services")
+        );
+        println!("{:#?}", feature("Web-Server"));
+        let names = |features: Vec<&ServerFeature>| features.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        for name in ["Web-Asp-Net45", "RDS-Gateway", "Hyper-V"] {
+            println!(
+                "to add {name}: {:?}",
+                names(ServerFeature::to_add(&all, &[name]).expect("names"))
+            );
+        }
+        println!(
+            "to remove: {:?}",
+            names(ServerFeature::to_remove(&all, &["Web-Server"]).expect("names"))
+        );
+        client.close().await.expect("close");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disks_and_volumes() {
+    let mut found = Vec::new();
+    for mut client in clients().await {
+        let mut storage = client.storage();
+        let disks = storage.disks().await.expect("disks");
+        let partitions = storage.partitions().await.expect("partitions");
+        let volumes = storage.volumes().await.expect("volumes");
+        assert!(disks[0].size >= partitions[0].size && disks[0].partition_count > 0);
+        let windows = partitions
+            .iter()
+            .find(|partition| partition.is_boot)
+            .expect("that of Windows");
+        assert_eq!(windows.drive_letter, Some('C'));
+        let volume = volumes
+            .iter()
+            .find(|volume| Some(&volume.name) == windows.volume.as_ref());
+        let volume = volume.expect("its volume");
+        assert_eq!((volume.drive_letter, volume.file_system.as_str()), (Some('C'), "NTFS"));
+        let (least, most) = storage.supported_sizes(windows).await.expect("sizes");
+        assert!(least <= windows.size && windows.size <= most, "{least} {most}");
+        let letters: Vec<_> = volumes.iter().map(|volume| volume.drive_letter).collect();
+        println!("{} of {}, {least} to {most}, {letters:?}", volume.free, volume.size);
+        found.push((
+            disks[0].name.clone(),
+            windows.path.clone(),
+            volume.path.clone(),
+            letters,
+        ));
+        client.close().await.expect("close");
+    }
+    found.dedup();
+    assert!(found.len() < 2, "{found:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

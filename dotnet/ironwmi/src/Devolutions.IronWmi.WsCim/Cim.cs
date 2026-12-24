@@ -62,7 +62,8 @@ public abstract partial record Value
         // The type of an embedded instance is `<class>_Type`. Its properties can have any name, those of the elements of dates and
         // references too (`Interval` of MSFT_TaskRepetitionPattern).
         var type = element.Attribute("type");
-        if (type?.EndsWith("_Type", StringComparison.Ordinal) == true && element.Children.Count > 0)
+        var isText = element.Children.Count == 0 && !string.IsNullOrWhiteSpace(element.Text);
+        if (!isText && type?.EndsWith("_Type", StringComparison.Ordinal) == true)
         {
             return Embedded(element, type);
         }

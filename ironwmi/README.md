@@ -106,6 +106,11 @@ firewall lets DCOM in; with `IRONWMI_SQLSERVER_TEST_WRITE=1`, it creates an alia
   and their checkpoints, over DCOM and WinRM; events when machines change their state; instances as CIM-XML
   text; the nodes of a failover cluster and the machines on them (written from the classes of Windows and their documentation,
   not tried on virtual machines or a cluster yet)
+- What Server Manager shows and does, over DCOM and WinRM: an overview of a server; its roles and features, added and removed
+  with progress, never with a restart; disks, partitions and volumes; shares, their permissions, sessions and open files. Read on
+  a Windows Server, and a share made there; the other changes were tried with the test server only. The features of a Windows
+  Server are more than the 500 KB that its WinRM gives by default (`MaxEnvelopeSizekb`): list them over DCOM, or raise it there
+  and in `WinRmConnector::with_max_envelope_size`
 - Windows: restart and shutdown, and reading the registry in its 64-bit or 32-bit view, over DCOM
 - Transports: DCOM ([MS-DCOM] over MS-RPC, with `ironmsrpc-dcom` of [ironmsrpc]) and WS-Management ([MS-WSMV], `ironwmi-wsman`, over HTTP
   with WinRM message encryption)

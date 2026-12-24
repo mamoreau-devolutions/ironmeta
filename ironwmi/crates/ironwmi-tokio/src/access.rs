@@ -103,6 +103,10 @@ impl RowClient for &WmiClient {
         self.invoke_row(path, method, arguments).await
     }
 
+    async fn new_object(&mut self, class: &str, properties: &[(&str, CimValue)]) -> Result<CimValue> {
+        WmiClient::new_object(self, class, properties).await
+    }
+
     async fn text_of(&mut self, row: &Row, changes: &[(&str, CimValue)]) -> Result<String> {
         self.row_cim_xml(row, changes).await
     }
@@ -198,6 +202,10 @@ impl RowClient for &mut crate::WinRmClient {
         self.invoke_row(path, method, arguments).await
     }
 
+    async fn new_object(&mut self, class: &str, properties: &[(&str, CimValue)]) -> Result<CimValue> {
+        crate::WinRmClient::new_object(self, class, properties).await
+    }
+
     async fn text_of(&mut self, row: &Row, changes: &[(&str, CimValue)]) -> Result<String> {
         self.row_cim_xml(row, changes).await
     }
@@ -259,6 +267,13 @@ impl RowClient for InNamespace<'_> {
             format!("{}:{path}", self.namespace)
         };
         self.client.invoke(&path, method, arguments).await
+    }
+
+    async fn new_object(&mut self, class: &str, properties: &[(&str, CimValue)]) -> Result<CimValue> {
+        match self.client.client(Some(&self.namespace)).await? {
+            Client::WinRm(mut client) => client.new_object(class, properties).await,
+            Client::Dcom(client) => client.new_object(class, properties).await,
+        }
     }
 
     async fn text_of(&mut self, row: &Row, changes: &[(&str, CimValue)]) -> Result<String> {

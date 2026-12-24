@@ -9,7 +9,7 @@ namespace Devolutions.IronWmi.Tests.Dcom;
 
 /// <summary>
 /// The classes of a test server, written in short: <c>name:uint32</c>, <c>*name:string</c> for a key, <c>name:string[]</c> for
-/// an array and <c>name:string&lt;Class&gt;</c> for an embedded object.
+/// an array, <c>name:reference</c>, and <c>name:string&lt;Class&gt;</c> for an embedded object.
 /// </summary>
 internal sealed class ServerClasses(string ns)
 {
@@ -91,7 +91,9 @@ internal sealed class ServerClasses(string ns)
             type = type[..start];
         }
 
-        return $"""<{tag} NAME="{name}" TYPE="{type}">{qualifiers}</{tag}>""";
+        return type == "reference"
+            ? $"""<{tag}.REFERENCE NAME="{name}">{qualifiers}</{tag}.REFERENCE>"""
+            : $"""<{tag} NAME="{name}" TYPE="{type}">{qualifiers}</{tag}>""";
     }
 }
 

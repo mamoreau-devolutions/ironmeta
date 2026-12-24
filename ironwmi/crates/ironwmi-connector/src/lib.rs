@@ -5,6 +5,7 @@ mod access;
 pub mod arguments;
 mod call_result;
 mod error;
+mod features;
 mod hyperv;
 mod jobs;
 mod login;
@@ -15,10 +16,12 @@ mod refresher;
 #[doc(hidden)]
 pub mod row;
 mod shares;
+mod storage;
 
 pub use access::{RowClient, RowError};
 pub use call_result::{CallResult, Poll};
 pub use error::{Error, Result};
+pub use features::{FeatureChange, FeatureKind, FeatureRequest, FeatureState, FeatureStatus, Features, ServerFeature};
 pub use hyperv::{
     Checkpoint, CheckpointKind, HyperV, MachineAction, MachineChange, MachineError, MachineSummary, MachineWatch, OFF,
     RUNNING, Thumbnail, VirtualMachine,
@@ -32,3 +35,6 @@ pub use query::{EnumeratorControl, NotificationQuery, Page, Query, QueryEnumerat
 pub use refresher::{Added, RefreshEntry, RefreshMode, RefreshTarget, Refreshed, RefresherState};
 pub use row::{Row, RowValue};
 pub use shares::{NewShare, Share, ShareAccess, ShareChanges, ShareOpenFile, ShareRight, ShareSession, Shares};
+pub use storage::{
+    Disk, FormatOptions, NewLetter, NewPartition, Partition, PartitionStyle, Storage, StorageHealth, Volume,
+};
