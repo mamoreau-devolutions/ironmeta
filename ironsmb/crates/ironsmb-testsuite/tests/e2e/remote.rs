@@ -3,6 +3,8 @@
 //! - `IRONSMB_TEST_SERVER`: `host` or `host:port`.
 //! - `IRONSMB_TEST_SHARE`: a writable share; the tests work in a fresh directory and remove it.
 //! - `IRONSMB_TEST_USER` and `IRONSMB_TEST_PASSWORD`: NTLM credentials (`user` or `DOMAIN\user`).
+//! - `IRONSMB_TEST_SHARE_PATH`: the path of the share on the server, for a test with junctions.
+//! - `IRONSMB_TEST_COPY_SIZE`: the size of a large file that the server copies.
 //! - `IRONSMB_TEST_ALL_DIALECTS`: set to `1` to fail when the server rejects one of the dialects.
 //! - `IRONSMB_TEST_DFS_PATH`: `namespace\link`, a DFS link to the root of `IRONSMB_TEST_SHARE` on the same
 //!   server; the DFS test runs only when it is set.
@@ -35,7 +37,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ironsmb_server::Dialect;
 use ironsmb_tokio::connector::{SspiBackend, SspiPackage};
 use ironsmb_tokio::pdu::fscc::{
-    AccessMask, FileInformationClass, FsInformationClass, InfoType, SecurityInformation, ShareAccess, fsctl,
+    AccessMask, FileAttributes, FileInformationClass, FsInformationClass, InfoType, SecurityInformation, ShareAccess,
+    fsctl,
 };
 use ironsmb_tokio::pdu::{CompletionFilter, NtStatus};
 use ironsmb_tokio::{
@@ -876,6 +879,181 @@ async fn remote_transfers_while_watching() {
         for watcher in watchers {
             watcher.close().await.expect("close");
         }
+        tree.remove_directory(&dir).await.expect("rmdir");
+        tested += 1;
+    }
+    assert!(tested > 0, "the server accepted no dialect");
+}
+
+/// Deletes a directory with its content, as an application does: what a junction shows is not in it, and stays.
+async fn remove_tree(tree: &Tree, path: &str) {
+    for entry in tree.list_directory(path).await.expect("list") {
+        let child = format!(r"{path}\{}", entry.file_name);
+        if !entry.file_attributes.contains(FileAttributes::DIRECTORY) {
+            tree.remove_file(&child).await.expect("rm");
+        } else if entry.file_attributes.contains(FileAttributes::REPARSE_POINT) {
+            tree.remove_directory(&child).await.expect("rmdir of a link");
+        } else {
+            Box::pin(remove_tree(tree, &child)).await;
+        }
+    }
+    tree.remove_directory(path).await.expect("rmdir");
+}
+
+/// What a file manager does: uploads that nobody else opens meanwhile, conflicts, downloads, renames, and directories
+/// deleted with their content. With `IRONSMB_TEST_SHARE_PATH`, the path of the share on the server (`C:\data`), a
+/// junction is in one of them.
+#[tokio::test]
+async fn remote_file_management() {
+    let Some(target) = target() else { return };
+    let tree = connect(&target, ClientConfig::default()).await.expect("connect");
+    let other = connect(&target, ClientConfig::default()).await.expect("connect");
+    let dir = unique_dir("manages");
+    tree.create_directory_all(&format!(r"{dir}\sub\deep"))
+        .await
+        .expect("mkdir");
+    let path = format!(r"{dir}\sub\a.bin");
+    let data = pattern(20_000_003, 6);
+    let alone = OpenOptions::new()
+        .write(true)
+        .directory(false)
+        .share(ShareAccess::empty());
+    let replaced = alone.clone().create(true).truncate(true);
+    for options in [alone.clone().create_new(true), replaced] {
+        let file = tree.open(&path, &options).await.expect("open");
+        let error = other.read_file(&path).await.expect_err("in use");
+        assert_eq!(error.status(), Some(NtStatus::SHARING_VIOLATION));
+        for (index, part) in data.chunks(1 << 20).enumerate() {
+            file.write_all_at((index as u64) << 20, part).await.expect("write");
+        }
+        file.close().await.expect("close");
+    }
+    let error = tree.open(&path, &alone.create_new(true)).await.expect_err("it exists");
+    assert_eq!(error.status(), Some(NtStatus::OBJECT_NAME_COLLISION));
+
+    let shared = OpenOptions::new().read(true).share(ShareAccess::READ);
+    let file = tree.open(&path, &shared).await.expect("open");
+    let error = other
+        .open(&path, &OpenOptions::new().write(true))
+        .await
+        .expect_err("only read meanwhile");
+    assert_eq!(error.status(), Some(NtStatus::SHARING_VIOLATION));
+    let mut read = Vec::new();
+    loop {
+        let part = file.read_at(read.len() as u64, 1 << 20).await.expect("read");
+        if part.is_empty() {
+            break;
+        }
+        read.extend(part);
+    }
+    assert!(read == data);
+    file.close().await.expect("close");
+
+    let new = format!("{path}.new");
+    tree.write_file(&new, b"saved").await.expect("write");
+    let error = tree.rename(&new, &path, false).await.expect_err("it exists");
+    assert_eq!(error.status(), Some(NtStatus::OBJECT_NAME_COLLISION));
+    tree.rename(&new, &path, true).await.expect("replace");
+    assert_eq!(other.read_file(&path).await.expect("read"), b"saved");
+    tree.rename(&format!(r"{dir}\sub"), &format!(r"{dir}\moved"), false)
+        .await
+        .expect("rename a directory");
+
+    if let Ok(root) = std::env::var("IRONSMB_TEST_SHARE_PATH") {
+        tree.create_directory(&format!(r"{dir}\kept")).await.expect("mkdir");
+        tree.write_file(&format!(r"{dir}\kept\a.txt"), b"kept")
+            .await
+            .expect("write");
+        // A mount point ([MS-FSCC] 2.1.2.5).
+        let name: Vec<u8> = format!(r"\??\{root}\{dir}\kept")
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let length = name.len() as u16;
+        let mut point = 0xA000_0003_u32.to_le_bytes().to_vec();
+        for field in [length + 12, 0, 0, length, length + 2, 0] {
+            point.extend(field.to_le_bytes());
+        }
+        point.extend(name);
+        point.extend([0; 4]);
+        let options = OpenOptions::new().write(true).create(true).directory(true).link(true);
+        let link = tree
+            .open(&format!(r"{dir}\moved\deep\link"), &options)
+            .await
+            .expect("open");
+        link.fsctl(fsctl::SET_REPARSE_POINT, point, 0).await.expect("junction");
+        link.close().await.expect("close");
+        let shown = tree.read_file(&format!(r"{dir}\moved\deep\link\a.txt")).await;
+        assert_eq!(shown.expect("read"), b"kept");
+        remove_tree(&tree, &format!(r"{dir}\moved")).await;
+        let kept = tree.read_file(&format!(r"{dir}\kept\a.txt")).await;
+        assert_eq!(kept.expect("read"), b"kept");
+    }
+    remove_tree(&tree, &dir).await;
+    assert!(!other.exists(&dir).await.expect("exists"));
+}
+
+/// The server copies files itself: with `IRONSMB_TEST_COPY_SIZE` (bytes), one of that size.
+#[tokio::test]
+async fn remote_server_side_copies() {
+    let Some(target) = target() else { return };
+    let size = std::env::var("IRONSMB_TEST_COPY_SIZE")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    let mut tested = 0;
+    for dialect in Dialect::ALL {
+        let config = ClientConfig::default().with_dialect_range(dialect, dialect);
+        let Some(tree) = connect(&target, config).await else {
+            continue;
+        };
+        let dir = unique_dir("copies");
+        tree.create_directory(&dir).await.expect("mkdir");
+        let (from, to) = (format!(r"{dir}\a.bin"), format!(r"{dir}\b.bin"));
+        // More than one request copies.
+        let data = pattern(40_000_001, 9);
+        tree.write_file(&from, &data).await.expect("write");
+        let mut seen = Vec::new();
+        tree.copy_file_with(&from, &to, false, |bytes| seen.push(bytes))
+            .await
+            .expect("copy");
+        assert!(
+            seen.len() > 1 && seen.is_sorted() && seen.last() == Some(&40_000_001),
+            "{seen:?}"
+        );
+        assert!(tree.read_file(&to).await.expect("read") == data);
+
+        let error = tree.copy_file(&from, &to, false).await.expect_err("it exists");
+        assert_eq!(error.status(), Some(NtStatus::OBJECT_NAME_COLLISION));
+        let error = tree.copy_file(&to, &to, true).await.expect_err("itself");
+        assert_eq!(error.status(), Some(NtStatus::SHARING_VIOLATION));
+        assert!(tree.read_file(&to).await.expect("read") == data);
+
+        tree.write_file(&from, b"short").await.expect("write");
+        tree.copy_file(&from, &to, true).await.expect("replace");
+        assert_eq!(tree.read_file(&to).await.expect("read"), b"short");
+        tree.write_file(&from, b"").await.expect("write");
+        tree.copy_file(&from, &to, true).await.expect("nothing to copy");
+        assert_eq!(tree.read_file(&to).await.expect("read"), b"");
+        tree.remove_file(&to).await.expect("rm");
+
+        tree.write_file(&from, &data).await.expect("write");
+        crate::copy::leave_halfway(&tree, &from, &to).await;
+        crate::copy::until_gone(&tree, &to).await;
+
+        if let Some(size) = size.filter(|_| dialect == Dialect::SMB_3_1_1) {
+            let big = tree.open(&from, &OpenOptions::new().write(true)).await.expect("open");
+            big.set_len(size).await.expect("grow");
+            big.write_all_at(size - 5, b"ended").await.expect("write");
+            big.close().await.expect("close");
+            tree.copy_file(&from, &to, false).await.expect("copy");
+            let copy = tree.open(&to, &OpenOptions::new().read(true)).await.expect("open");
+            assert_eq!(copy.metadata().await.expect("metadata").end_of_file, size);
+            assert_eq!(copy.read_at(0, 1000).await.expect("read"), data[..1000]);
+            assert_eq!(copy.read_at(size - 5, 10).await.expect("read"), b"ended");
+            copy.close().await.expect("close");
+            tree.remove_file(&to).await.expect("rm");
+        }
+        tree.remove_file(&from).await.expect("rm");
         tree.remove_directory(&dir).await.expect("rmdir");
         tested += 1;
     }

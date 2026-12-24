@@ -88,6 +88,12 @@ async fn files_and_pipes_through_jet_fwd_tcp() {
     assert!(tree.exists("web/renamed.txt".to_owned()).await.unwrap());
     assert!(tree.stat("web/nested".to_owned()).await.unwrap().is_directory());
     tree.remove_file("web/renamed.txt".to_owned()).await.unwrap();
+    let (from, to) = ("web/nested/big.bin".to_owned(), "web/copy.bin".to_owned());
+    tree.copy_file(from.clone(), to.clone(), false, None).await.unwrap();
+    assert_eq!(tree.read_file(to.clone()).await.unwrap(), big);
+    let stop = js_sys::Function::new_with_args("bytes", "return false");
+    assert!(tree.copy_file(from, to.clone(), true, Some(stop)).await.is_err());
+    assert!(!tree.exists(to).await.unwrap());
     tree.remove_file("web/nested/big.bin".to_owned()).await.unwrap();
     tree.remove_directory("web/nested".to_owned()).await.unwrap();
     assert!(tree.read_file("web/nested/big.bin".to_owned()).await.is_err());

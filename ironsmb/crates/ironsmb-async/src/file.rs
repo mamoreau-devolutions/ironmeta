@@ -3,11 +3,11 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use futures_util::future::try_join_all;
-use ironsmb_connector::{DirectoryChanges, Metadata};
+use ironsmb_connector::{DirectoryChanges, Metadata, ServerCopy};
 use ironsmb_core::ReadCursor;
 use ironsmb_pdu::fscc::{
     DirectoryEntry, FileInformationClass, FileNetworkOpenInformation, FileNotifyInformation, InfoType,
-    SecurityInformation,
+    SecurityInformation, fsctl,
 };
 use ironsmb_pdu::{
     ChangeNotifyFlags, ChangeNotifyRequest, CloseFlags, CloseRequest, Command, CompletionFilter, CreateResponse,
@@ -16,6 +16,7 @@ use ironsmb_pdu::{
     WriteRequest,
 };
 
+use crate::connection::Response;
 use crate::tree::Tree;
 use crate::{Error, Result};
 
@@ -372,7 +373,8 @@ impl File {
         Ok(self.ioctl(ctl_code, input, max_output).await?.data)
     }
 
-    pub(crate) async fn ioctl(&self, ctl_code: u32, input: Vec<u8>, max_output: u32) -> Result<ReadResult> {
+    /// Sends an FSCTL; the answer may be a failure.
+    async fn send_ioctl(&self, ctl_code: u32, input: Vec<u8>, max_output: u32) -> Result<Response> {
         let size = input.len().max(max_output as usize);
         let request = RequestBody::Ioctl(IoctlRequest {
             ctl_code,
@@ -382,7 +384,38 @@ impl File {
             max_output_response: max_output,
             flags: IoctlFlags::IS_FSCTL,
         });
-        let response = self.tree.send(&request, size).await?.check(Command::Ioctl)?;
+        self.tree.send(&request, size).await
+    }
+
+    /// Prepares the copy of this file by the server ([`File::copy_chunks`]).
+    pub(crate) async fn server_copy(&self) -> Result<ServerCopy> {
+        let key = self
+            .fsctl(fsctl::SRV_REQUEST_RESUME_KEY, Vec::new(), ServerCopy::KEY_OUTPUT)
+            .await?;
+        Ok(ServerCopy::new(&key, self.metadata().await?.end_of_file)?)
+    }
+
+    /// Has the server write the next part of `copy` to this file; `false` when nothing is left.
+    pub(crate) async fn copy_chunks(&self, copy: &mut ServerCopy) -> Result<bool> {
+        while let Some(input) = copy.request() {
+            let before = copy.copied();
+            let response = self
+                .send_ioctl(fsctl::SRV_COPYCHUNK, input, ServerCopy::COPY_OUTPUT)
+                .await?;
+            copy.answer(response.header.status, &response.body)?;
+            // Nothing was when the server told its limits.
+            if copy.copied() > before {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) async fn ioctl(&self, ctl_code: u32, input: Vec<u8>, max_output: u32) -> Result<ReadResult> {
+        let response = self
+            .send_ioctl(ctl_code, input, max_output)
+            .await?
+            .check(Command::Ioctl)?;
         match response.body {
             ResponseBody::Ioctl(body) => Ok(ReadResult {
                 data: limited_output(Command::Ioctl, body.output, max_output)?,
@@ -501,7 +534,7 @@ impl Drop for File {
 }
 
 /// The size that a read or a write of `len` bytes goes again with, when the server took back the credits it costs.
-fn smaller(result: &Result<crate::connection::Response>, len: usize) -> Option<usize> {
+fn smaller(result: &Result<Response>, len: usize) -> Option<usize> {
     match result {
         Err(Error::Credits { granted, .. }) => {
             Some((*granted as usize).saturating_mul(65536)).filter(|size| (1..len).contains(size))

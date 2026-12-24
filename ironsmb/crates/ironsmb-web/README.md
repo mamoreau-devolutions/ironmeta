@@ -11,7 +11,7 @@ bindings, over a WebSocket to [Devolutions Gateway].
 - API: `SmbSession.connect(url, new ConnectOptions().serverName("fs.example.com").credentials(user, password))`
   (`.package("kerberos").kdcProxyUrl(url)`, `.spn(...)`, `.requireEncryption(true)`), then
   `treeConnect(share)` → `SmbTree`: `listDirectory`, `readFile`, `writeFile`, `createDirectory`, `removeFile`,
-  `removeDirectory`, `rename`, `exists`, `stat`, `open(path, write, create)` → `SmbFile` (`readAt`, `writeAt`,
+  `removeDirectory`, `rename`, `copyFile(from, to, replace, onProgress)`, `exists`, `stat`, `open(path, write, create)` → `SmbFile` (`readAt`, `writeAt`,
   `size`, `setLength`, `close`), `openPipe(name)` → `SmbPipe` (`transact`, `write`, `readMessage`, `close`),
   `disconnect`; `close()` logs off. Paths take `/` or `\`. Sizes and offsets are JavaScript numbers (exact below
   2^53); times are milliseconds since 1970.

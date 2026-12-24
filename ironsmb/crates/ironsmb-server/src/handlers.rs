@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 use ironsmb_core::{ReadCursor, WriteBuf};
 use ironsmb_crypto::{Cipher, PreauthHash, SessionKeys, SigningAlgorithm};
 use ironsmb_pdu::compression::{CompressionAlgorithm, CompressionCapabilities, CompressionContext};
+use ironsmb_pdu::copychunk::{
+    CopyChunk, CopyChunkRequest, CopyChunkResponse, RESUME_KEY_RESPONSE_SIZE, ResumeKey, encode_resume_key,
+};
 use ironsmb_pdu::dfs::{
     self, DfsReferral, DfsReferralRequest, DfsReferralResponse, ReferralEntryFlags, ReferralHeaderFlags,
 };
@@ -2067,6 +2070,20 @@ impl Connection {
                 });
                 Ok(reply)
             }
+            fsctl::SRV_REQUEST_RESUME_KEY if self.config.copy_limits.is_some() => {
+                self.open(session_id, tree_id, request.file_id)?;
+                if (request.max_output_response as usize) < RESUME_KEY_RESPONSE_SIZE {
+                    return Err(NtStatus::INVALID_PARAMETER.into());
+                }
+                Ok(ioctl_reply(
+                    NtStatus::SUCCESS,
+                    request,
+                    encode_resume_key(&resume_key(request.file_id)),
+                ))
+            }
+            fsctl::SRV_COPYCHUNK | fsctl::SRV_COPYCHUNK_WRITE if self.config.copy_limits.is_some() => {
+                self.copy_chunks(session_id, tree_id, request)
+            }
             _ => {
                 if request.file_id != FileId::RELATED {
                     self.open(session_id, tree_id, request.file_id)?;
@@ -2074,6 +2091,94 @@ impl Connection {
                 Err(NtStatus::NOT_SUPPORTED.into())
             }
         }
+    }
+
+    /// Copies between two files of the session ([MS-SMB2] 3.3.5.15.6).
+    fn copy_chunks(&mut self, session_id: u64, tree_id: u32, request: &IoctlRequest) -> HandlerResult {
+        let limits = self.config.copy_limits.unwrap_or_default();
+        self.open(session_id, tree_id, request.file_id)?;
+        if (request.max_output_response as usize) < CopyChunkResponse::SIZE {
+            return Err(NtStatus::INVALID_PARAMETER.into());
+        }
+        let over_the_limits = || {
+            Ok(ioctl_reply(
+                NtStatus::INVALID_PARAMETER,
+                request,
+                CopyChunkResponse::from(limits).encode(),
+            ))
+        };
+        let Ok(copy) = CopyChunkRequest::decode(&mut ReadCursor::new(&request.input)) else {
+            return over_the_limits();
+        };
+        let source_id = self
+            .session(session_id)?
+            .opens
+            .iter()
+            .map(|(&volatile, open)| FileId {
+                persistent: open.persistent,
+                volatile,
+            })
+            .find(|id| resume_key(*id) == copy.source_key)
+            .ok_or(NtStatus::OBJECT_NAME_NOT_FOUND)?;
+        let total: u64 = copy.chunks.iter().map(|chunk| u64::from(chunk.length)).sum();
+        if copy.chunks.len() > limits.chunks as usize
+            || total > u64::from(limits.total)
+            || copy.chunks.iter().any(|chunk| {
+                chunk.length == 0
+                    || chunk.length > limits.chunk_size
+                    || (chunk.target_offset != u64::MAX && i64::try_from(chunk.target_offset).is_err())
+            })
+        {
+            return over_the_limits();
+        }
+
+        let source_tree = self
+            .session(session_id)?
+            .opens
+            .get(&source_id.volatile)
+            .map(|open| open.tree_id)
+            .ok_or(NtStatus::OBJECT_NAME_NOT_FOUND)?;
+        let source = self.open(session_id, source_tree, source_id)?;
+        if source.pipe.is_some() {
+            return over_the_limits();
+        }
+        if !source.access.contains(AccessMask::FILE_READ_DATA) {
+            return Err(NtStatus::ACCESS_DENIED.into());
+        }
+        let mut from = CopySide::new(source, source_id)?;
+        let target = self.open(session_id, tree_id, request.file_id)?;
+        if target.pipe.is_some() {
+            return over_the_limits();
+        }
+        if !target
+            .access
+            .intersects(AccessMask::FILE_WRITE_DATA | AccessMask::FILE_APPEND_DATA)
+            || (request.ctl_code == fsctl::SRV_COPYCHUNK && !target.access.contains(AccessMask::FILE_READ_DATA))
+        {
+            return Err(NtStatus::ACCESS_DENIED.into());
+        }
+        let mut to = CopySide::new(target, request.file_id)?;
+
+        let mut written = CopyChunkResponse::default();
+        let mut status = NtStatus::SUCCESS;
+        for chunk in &copy.chunks {
+            if let Err(error) = copy_chunk(&self.locks, &mut from, &mut to, chunk) {
+                status = error;
+                break;
+            }
+            written.chunks_written += 1;
+            written.total_bytes_written += chunk.length;
+        }
+        if written.chunks_written > 0 {
+            self.oplocks.break_for_write(&to.path, to.owner);
+            close_lost_durable(&self.durable, &self.locks, &self.changes, &self.oplocks, &to.path);
+            self.changes.one(
+                &to.path,
+                FileAction::MODIFIED,
+                CompletionFilter::SIZE | CompletionFilter::LAST_WRITE,
+            );
+        }
+        Ok(ioctl_reply(status, request, written.encode()))
     }
 
     pub(crate) fn query_directory(
@@ -2600,6 +2705,74 @@ impl Connection {
 }
 
 /// Whether a range goes beyond what a file can hold: offsets are signed ([MS-FSA] 2.1.5.3, 2.1.5.4).
+/// The key that names an open as the source of a copy.
+fn resume_key(id: FileId) -> ResumeKey {
+    let mut key = ResumeKey::default();
+    key[..8].copy_from_slice(&id.persistent.to_le_bytes());
+    key[8..16].copy_from_slice(&id.volatile.to_le_bytes());
+    key
+}
+
+fn ioctl_reply(status: NtStatus, request: &IoctlRequest, output: Vec<u8>) -> Reply {
+    Reply::with_status(
+        status,
+        ResponseBody::Ioctl(IoctlResponse {
+            ctl_code: request.ctl_code,
+            file_id: request.file_id,
+            input: Vec::new(),
+            output,
+        }),
+    )
+}
+
+/// One of the two files of a copy.
+struct CopySide {
+    file: fs::File,
+    path: std::path::PathBuf,
+    owner: Owner,
+}
+
+impl CopySide {
+    fn new(open: &Open, id: FileId) -> Result<Self, NtStatus> {
+        let file = open.file.as_ref().ok_or(NtStatus::INVALID_DEVICE_REQUEST)?;
+        Ok(Self {
+            file: file.try_clone().map_err(|e| status_from_io(&e))?,
+            path: open.path.clone(),
+            owner: Owner {
+                connection: open.owner,
+                file: id.volatile,
+            },
+        })
+    }
+}
+
+fn copy_chunk(locks: &LockTable, from: &mut CopySide, to: &mut CopySide, chunk: &CopyChunk) -> Result<(), NtStatus> {
+    let io = |e: io::Error| status_from_io(&e);
+    let length = u64::from(chunk.length);
+    let size = from.file.metadata().map_err(io)?.len();
+    if chunk.source_offset.checked_add(length).is_none_or(|end| end > size) {
+        return Err(NtStatus::INVALID_VIEW_SIZE);
+    }
+    let target_offset = if chunk.target_offset == u64::MAX {
+        to.file.metadata().map_err(io)?.len()
+    } else {
+        chunk.target_offset
+    };
+    if past_the_largest_file(target_offset, length) {
+        return Err(NtStatus::INVALID_PARAMETER);
+    }
+    if locks.conflicts(&from.path, from.owner, chunk.source_offset, length, false)
+        || locks.conflicts(&to.path, to.owner, target_offset, length, true)
+    {
+        return Err(NtStatus::FILE_LOCK_CONFLICT);
+    }
+    let mut data = vec![0u8; chunk.length as usize];
+    from.file.seek(SeekFrom::Start(chunk.source_offset)).map_err(io)?;
+    from.file.read_exact(&mut data).map_err(io)?;
+    to.file.seek(SeekFrom::Start(target_offset)).map_err(io)?;
+    to.file.write_all(&data).map_err(io)
+}
+
 fn past_the_largest_file(offset: u64, length: u64) -> bool {
     offset.checked_add(length).is_none_or(|end| i64::try_from(end).is_err())
 }

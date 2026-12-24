@@ -1,5 +1,7 @@
 //! The JavaScript-facing API.
 
+use core::ops::ControlFlow;
+
 use gloo_net::websocket::futures::WebSocket;
 use ironsmb_async::connector::SspiPackage;
 use ironsmb_async::{
@@ -332,6 +334,39 @@ impl SmbTree {
             .rename(&path(&from), &path(&to), replace)
             .await
             .map_err(js_error)
+    }
+
+    /// Has the server copy a file within the share: its data does not come here. `onProgress`, if given, is called
+    /// with the bytes copied so far; when it returns `false`, the copy stops and what it wrote is deleted.
+    #[wasm_bindgen(js_name = copyFile)]
+    pub async fn copy_file(
+        &self,
+        from: String,
+        to: String,
+        replace: bool,
+        #[wasm_bindgen(js_name = onProgress)] on_progress: Option<js_sys::Function>,
+    ) -> Result<(), JsValue> {
+        let mut thrown = None;
+        let copied = self
+            .tree
+            .copy_file_with(&path(&from), &path(&to), replace, |bytes| {
+                #[expect(clippy::cast_precision_loss, reason = "JavaScript numbers")]
+                let bytes = JsValue::from_f64(bytes as f64);
+                let answer = on_progress.as_ref().map(|f| f.call1(&JsValue::UNDEFINED, &bytes));
+                match answer {
+                    Some(Err(error)) => {
+                        thrown = Some(error);
+                        ControlFlow::Break(())
+                    }
+                    Some(Ok(answer)) if answer.as_bool() == Some(false) => ControlFlow::Break(()),
+                    _ => ControlFlow::Continue(()),
+                }
+            })
+            .await;
+        match thrown {
+            Some(error) => Err(error),
+            None => copied.map_err(js_error),
+        }
     }
 
     pub async fn exists(&self, file: String) -> Result<bool, JsValue> {

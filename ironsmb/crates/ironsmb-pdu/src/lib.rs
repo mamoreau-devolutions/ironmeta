@@ -2,6 +2,7 @@
 
 mod body;
 pub mod compression;
+pub mod copychunk;
 mod create;
 pub mod dfs;
 pub mod durable;

@@ -5,7 +5,7 @@ use std::future::ready;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 
 pub use ironsmb_connector::OpenOptions;
 use ironsmb_connector::{new_lease_key, normalize_share_path};
@@ -29,6 +29,9 @@ use crate::{Error, Result};
 
 /// How long [`Tree::recover`] tries to reclaim a handle the server still holds for its lost connection.
 const RECLAIM_PATIENCE: Duration = Duration::from_secs(10);
+
+/// How long a copy that failed tries to delete what it wrote.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 struct TreeInner {
@@ -541,6 +544,78 @@ impl Tree {
         result.and(closed)
     }
 
+    /// Has the server copy a file within the share: its data does not come through the client.
+    ///
+    /// An existing `to` is replaced with `replace_if_exists`, and stays as it is when the source cannot be opened or
+    /// the server does not copy files at all (`STATUS_NOT_SUPPORTED` or `STATUS_INVALID_DEVICE_REQUEST`: read and
+    /// write the file then). Once `to` is open, a copy that fails deletes `to`; so does one whose future is
+    /// dropped, in the background. A file cannot be copied onto itself (`STATUS_SHARING_VIOLATION`).
+    pub async fn copy_file(&self, from: &str, to: &str, replace_if_exists: bool) -> Result<()> {
+        self.copy_file_with(from, to, replace_if_exists, |_| {}).await
+    }
+
+    /// Like [`Tree::copy_file`], and calls `progress` with the bytes copied so far.
+    pub async fn copy_file_with(
+        &self,
+        from: &str,
+        to: &str,
+        replace_if_exists: bool,
+        mut progress: impl FnMut(u64),
+    ) -> Result<()> {
+        let (copied, mut news) = mpsc::unbounded_channel();
+        let (tree, from, to) = (self.clone(), from.to_owned(), to.to_owned());
+        // On its own, so that it cleans up when the caller leaves, which drops `news`.
+        let copying = tokio::spawn(async move { tree.copy_until_left(&from, &to, replace_if_exists, &copied).await });
+        while let Some(bytes) = news.recv().await {
+            progress(bytes);
+        }
+        copying
+            .await
+            .unwrap_or_else(|error| Err(Error::Closed(format!("the copy did not end: {error}"))))
+    }
+
+    async fn copy_until_left(
+        &self,
+        from: &str,
+        to: &str,
+        replace_if_exists: bool,
+        copied: &mpsc::UnboundedSender<u64>,
+    ) -> Result<()> {
+        let source = self.open(from, &OpenOptions::new().read(true).directory(false)).await?;
+        let result = async {
+            // Before the target is touched: servers that cannot copy fail here.
+            let mut copy = source.server_copy().await?;
+            if copied.is_closed() {
+                return Err(left());
+            }
+            let target = self.open(to, &OpenOptions::copy_target(replace_if_exists)).await?;
+            let written = async {
+                while target.copy_chunks(&mut copy).await? {
+                    if copied.send(copy.copied()).is_err() {
+                        return Err(left());
+                    }
+                }
+                // Also for an empty file.
+                if copied.is_closed() { Err(left()) } else { Ok(()) }
+            }
+            .await;
+            let closed = target.close().await;
+            let result = written.and(closed);
+            if result.is_err() {
+                // When this fails too, it stays.
+                let _ = tokio::time::timeout(CLEANUP_TIMEOUT, self.remove_file(to)).await;
+            }
+            result
+        }
+        .await;
+        let closed = source.close().await;
+        // The copy is whole, whatever became of the source.
+        if let Err(error) = closed {
+            tracing::debug!(%error, "cannot close the source of a copy");
+        }
+        result
+    }
+
     /// Attributes, times and size of a file or directory.
     pub async fn metadata(&self, path: &str) -> Result<Metadata> {
         let file = self.open(path, &OpenOptions::new()).await?;
@@ -618,6 +693,11 @@ impl Tree {
         })
         .await
     }
+}
+
+/// What a copy ends with when its caller is gone, for nobody to see.
+fn left() -> Error {
+    Error::Closed(String::from("the caller left"))
 }
 
 /// A share that this crate connected for a purpose of its own: disconnected also when the caller leaves in the middle.

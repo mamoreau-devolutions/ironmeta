@@ -3,6 +3,7 @@
 mod anonymous;
 pub mod codec;
 mod config;
+mod copy;
 mod error;
 mod negotiate;
 mod network;
@@ -12,6 +13,7 @@ pub mod sspi_auth;
 mod unc;
 
 pub use config::{ClientConfig, Credentials, CurrentLogon, EncryptionMode, SspiBackend, SspiPackage};
+pub use copy::ServerCopy;
 pub use error::{ConnectorError, ConnectorResult};
 pub use ironsmb_crypto as crypto;
 pub use ironsmb_pdu as pdu;

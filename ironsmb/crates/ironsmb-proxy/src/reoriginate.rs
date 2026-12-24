@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use ironsmb_pdu::copychunk::{ResumeKey, decode_resume_key};
 use ironsmb_pdu::{
     CloseFlags, CloseRequest, Command, CreateContext, FileId, Header, HeaderFlags, LockFlags, LockRequest, NtStatus,
     RequestBody, ResponseBody, ShareFlags, ShareType, TreeConnectResponse,
@@ -63,6 +64,8 @@ struct Open {
     path: String,
     /// A pipe that may be served here.
     pipe: Option<Arc<Pipe>>,
+    /// What names it as the source of a copy by the server.
+    resume_key: Option<ResumeKey>,
 }
 
 impl Open {
@@ -658,6 +661,20 @@ impl<F: Filter> CallContext<F> {
         {
             return Err(NtStatus::NETWORK_NAME_DELETED);
         }
+        // A copy names its source, which must be of the session too.
+        if let RequestBody::Ioctl(ioctl) = &call.body
+            && matches!(ioctl.ctl_code, fsctl::SRV_COPYCHUNK | fsctl::SRV_COPYCHUNK_WRITE)
+        {
+            let key = decode_resume_key(&ioctl.input).ok();
+            if key.is_none()
+                || !tracker
+                    .opens
+                    .values()
+                    .any(|open| open.session_id == session_id && open.resume_key == key)
+            {
+                return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
+            }
+        }
         match request_file_id(&call.body) {
             // Requests that are not about a handle (some FSCTLs) carry the RELATED one.
             Some(id) if id != FileId::RELATED => match tracker.opens.get(&id) {
@@ -930,8 +947,16 @@ impl<F: Filter> CallContext<F> {
                         share: request.share.clone(),
                         path: request.path.clone().unwrap_or_default(),
                         pipe,
+                        resume_key: None,
                     },
                 );
+            }
+            (Command::Ioctl, ResponseBody::Ioctl(ioctl)) if ioctl.ctl_code == fsctl::SRV_REQUEST_RESUME_KEY => {
+                if let Some(open) = request.file_id.and_then(|id| tracker.opens.get_mut(&id))
+                    && Some(open.serial) == named.open
+                {
+                    open.resume_key = decode_resume_key(&ioctl.output).ok();
+                }
             }
             (Command::Close, _) => {
                 if let Some(file_id) = request.file_id {
@@ -985,6 +1010,7 @@ mod tests {
             share: None,
             path: String::new(),
             pipe: None,
+            resume_key: None,
         };
         tracker.opens.insert(FILE, open);
     }

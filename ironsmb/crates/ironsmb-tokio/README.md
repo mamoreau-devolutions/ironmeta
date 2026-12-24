@@ -6,7 +6,8 @@ Asynchronous [MS-SMB2] client on top of Tokio.
   and multi-credit (large MTU) requests are used for big reads and writes
 - Signing (HMAC-SHA256, AES-CMAC, AES-GMAC) and encryption (AES-CCM, AES-GCM) follow the negotiated dialect,
   the session and the share; FSCTL_VALIDATE_NEGOTIATE_INFO protects SMB 3.0 and 3.0.2 against downgrades
-- `Client` → `Session` → `Tree` → `File`, with helpers to read, write, list, stat, rename and delete
+- `Client` → `Session` → `Tree` → `File`, with helpers to read, write, list, stat, rename, copy (by the
+  server) and delete
 
 ```rust,no_run
 use ironsmb_tokio::{Client, Credentials};

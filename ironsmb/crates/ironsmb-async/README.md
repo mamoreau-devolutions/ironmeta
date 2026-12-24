@@ -12,7 +12,7 @@ browser over a WebSocket (see `ironsmb-web`).
 - **Authentication without blocking**: Kerberos sends its KDC requests through an [`AsyncNetworkClient`] (a KDC
   proxy reached with `fetch` in a browser); NTLM needs none ([`NoNetwork`]).
 - **Files**: open, read and write (pipelined), list, stat, rename, delete, truncate, flush, locks, query and set
-  information, FSCTLs, change notifications. A dropped [`File`] is closed without waiting; a dropped request is
+  information, FSCTLs, change notifications, copies made by the server (`Tree::copy_file`). A dropped [`File`] is closed without waiting; a dropped request is
   cancelled with SMB2 CANCEL.
 - **Named pipes** ([`Pipe`]): `transact` (`FSCTL_PIPE_TRANSCEIVE`), `read`, `read_message`, `write`, and the pipe
   as a `futures` `AsyncRead + AsyncWrite` stream, which is what DCE/RPC over `ncacn_np` needs.

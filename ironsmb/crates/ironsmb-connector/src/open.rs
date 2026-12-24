@@ -96,6 +96,21 @@ impl OpenOptions {
         self
     }
 
+    /// The target of a copy by the server ([`ServerCopy`](crate::ServerCopy)), which nobody else opens meanwhile: a
+    /// file is not copied onto itself.
+    pub fn copy_target(replace_if_exists: bool) -> Self {
+        let options = Self::new()
+            .read(true)
+            .write(true)
+            .directory(false)
+            .share(ShareAccess::empty());
+        if replace_if_exists {
+            options.create(true).truncate(true)
+        } else {
+            options.create_new(true)
+        }
+    }
+
     /// Read access (data, attributes and extended attributes).
     pub fn read(mut self, read: bool) -> Self {
         let rights = AccessMask::FILE_READ_DATA | AccessMask::FILE_READ_EA | AccessMask::READ_CONTROL;

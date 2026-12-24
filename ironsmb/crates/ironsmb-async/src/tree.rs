@@ -1,5 +1,7 @@
 //! Tree connects (shares) and path-based operations.
 
+use std::io;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use ironsmb_connector::{Metadata, OpenOptions, normalize_share_path};
@@ -243,6 +245,66 @@ impl Tree {
             .await;
         let closed = file.close().await;
         result.and(closed)
+    }
+
+    /// Has the server copy a file within the share: its data does not come through the client.
+    ///
+    /// An existing `to` is replaced with `replace_if_exists`, and stays as it is when the source cannot be opened or
+    /// the server does not copy files at all (`STATUS_NOT_SUPPORTED` or `STATUS_INVALID_DEVICE_REQUEST`: read and
+    /// write the file then). Once `to` is open, a copy that fails deletes `to`. A file cannot be copied onto itself
+    /// (`STATUS_SHARING_VIOLATION`).
+    ///
+    /// Dropping the future leaves what was written; to stop a copy, use [`Tree::copy_file_with`].
+    pub async fn copy_file(&self, from: &str, to: &str, replace_if_exists: bool) -> Result<()> {
+        self.copy_file_with(from, to, replace_if_exists, |_| ControlFlow::Continue(()))
+            .await
+    }
+
+    /// Like [`Tree::copy_file`], and calls `progress` with the bytes copied so far. `ControlFlow::Break` stops the
+    /// copy: `to` is deleted, and the error is an [`io::ErrorKind::Interrupted`].
+    pub async fn copy_file_with(
+        &self,
+        from: &str,
+        to: &str,
+        replace_if_exists: bool,
+        progress: impl FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<()> {
+        let source = self.open(from, &OpenOptions::new().read(true).directory(false)).await?;
+        let result = self.copy_open(&source, to, replace_if_exists, progress).await;
+        // The copy is whole or not, whatever becomes of the source.
+        if let Err(error) = source.close().await {
+            tracing::debug!(%error, "cannot close the source of a copy");
+        }
+        result
+    }
+
+    async fn copy_open(
+        &self,
+        source: &File,
+        to: &str,
+        replace_if_exists: bool,
+        mut progress: impl FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<()> {
+        // Before the target is touched: servers that cannot copy fail here.
+        let mut copy = source.server_copy().await?;
+        let target = self.open(to, &OpenOptions::copy_target(replace_if_exists)).await?;
+        let written = async {
+            while target.copy_chunks(&mut copy).await? {
+                if progress(copy.copied()).is_break() {
+                    let stopped = io::Error::new(io::ErrorKind::Interrupted, "the copy was stopped");
+                    return Err(Error::Io(stopped));
+                }
+            }
+            Ok(())
+        }
+        .await;
+        let closed = target.close().await;
+        let result = written.and(closed);
+        if result.is_err() {
+            // When this fails too, it stays.
+            let _ = self.remove_file(to).await;
+        }
+        result
     }
 
     /// Attributes, times and size of a file or directory.

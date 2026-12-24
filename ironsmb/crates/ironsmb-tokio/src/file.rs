@@ -3,11 +3,12 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
+use ironsmb_connector::ServerCopy;
 pub use ironsmb_connector::{DirectoryChanges, Metadata};
 use ironsmb_core::ReadCursor;
 pub use ironsmb_pdu::fscc::DirectoryEntry;
 use ironsmb_pdu::fscc::{
-    FileInformationClass, FileNetworkOpenInformation, FileNotifyInformation, InfoType, SecurityInformation,
+    FileInformationClass, FileNetworkOpenInformation, FileNotifyInformation, InfoType, SecurityInformation, fsctl,
 };
 use ironsmb_pdu::{
     ChangeNotifyFlags, ChangeNotifyRequest, CloseFlags, CloseRequest, Command, CompletionFilter, CreateResponse,
@@ -19,6 +20,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
 use crate::client::to_the_end;
+use crate::connection::Response;
 use crate::oplock::{Caching, OpenRecord};
 use crate::tree::{DurableHandle, Tree};
 use crate::{Error, Result};
@@ -99,7 +101,7 @@ impl Handle {
     /// Sends a request on the open (`make` builds it for a FileId). When the connection of a durable handle is
     /// lost, the tree reclaims its durable handles on a new connection ([`Tree::recover`]) and the request goes
     /// again, except a LOCK, which may have been granted: its error is returned once the handle is back.
-    async fn send(&self, size: usize, make: impl Fn(FileId) -> RequestBody) -> Result<crate::connection::Response> {
+    async fn send(&self, size: usize, make: impl Fn(FileId) -> RequestBody) -> Result<Response> {
         self.send_accepted(size, make, &Arc::default()).await
     }
 
@@ -109,7 +111,7 @@ impl Handle {
         size: usize,
         make: impl Fn(FileId) -> RequestBody,
         accepted: &Arc<Notify>,
-    ) -> Result<crate::connection::Response> {
+    ) -> Result<Response> {
         let binding = self.binding();
         let body = make(binding.file_id);
         let lock = matches!(body, RequestBody::Lock(_));
@@ -129,12 +131,7 @@ impl Handle {
 
     /// Sends a request on an open, without a timeout when it may take as long as others please: the other end of the
     /// pipe, or whoever holds the range or changes the directory.
-    async fn send_on(
-        tree: &Tree,
-        body: RequestBody,
-        size: usize,
-        accepted: &Arc<Notify>,
-    ) -> Result<crate::connection::Response> {
+    async fn send_on(tree: &Tree, body: RequestBody, size: usize, accepted: &Arc<Notify>) -> Result<Response> {
         let waits = tree.share_type() == ShareType::PIPE
             || match &body {
                 RequestBody::ChangeNotify(_) => true,
@@ -616,21 +613,7 @@ impl File {
 
     /// Sends an FSCTL and returns its output.
     pub async fn fsctl(&self, ctl_code: u32, input: Vec<u8>, max_output: u32) -> Result<Vec<u8>> {
-        let size = input.len().max(max_output as usize);
-        let response = self
-            .handle
-            .send(size, |file_id| {
-                RequestBody::Ioctl(IoctlRequest {
-                    ctl_code,
-                    file_id,
-                    input: input.clone(),
-                    max_input_response: 0,
-                    max_output_response: max_output,
-                    flags: IoctlFlags::IS_FSCTL,
-                })
-            })
-            .await?
-            .check(Command::Ioctl)?;
+        let response = self.ioctl(ctl_code, &input, max_output).await?.check(Command::Ioctl)?;
         match response.body {
             ResponseBody::Ioctl(body) => limited_output(Command::Ioctl, body.output, max_output),
             _ => Err(Error::Status {
@@ -638,6 +621,47 @@ impl File {
                 status: response.header.status,
             }),
         }
+    }
+
+    /// Sends an FSCTL; the answer may be a failure.
+    async fn ioctl(&self, ctl_code: u32, input: &[u8], max_output: u32) -> Result<Response> {
+        let size = input.len().max(max_output as usize);
+        self.handle
+            .send(size, |file_id| {
+                RequestBody::Ioctl(IoctlRequest {
+                    ctl_code,
+                    file_id,
+                    input: input.to_vec(),
+                    max_input_response: 0,
+                    max_output_response: max_output,
+                    flags: IoctlFlags::IS_FSCTL,
+                })
+            })
+            .await
+    }
+
+    /// Prepares the copy of this file by the server ([`File::copy_chunks`]).
+    pub(crate) async fn server_copy(&self) -> Result<ServerCopy> {
+        let key = self
+            .fsctl(fsctl::SRV_REQUEST_RESUME_KEY, Vec::new(), ServerCopy::KEY_OUTPUT)
+            .await?;
+        Ok(ServerCopy::new(&key, self.metadata().await?.end_of_file)?)
+    }
+
+    /// Has the server write the next part of `copy` to this file; `false` when nothing is left.
+    pub(crate) async fn copy_chunks(&self, copy: &mut ServerCopy) -> Result<bool> {
+        while let Some(input) = copy.request() {
+            let before = copy.copied();
+            let response = self
+                .ioctl(fsctl::SRV_COPYCHUNK, &input, ServerCopy::COPY_OUTPUT)
+                .await?;
+            copy.answer(response.header.status, &response.body)?;
+            // Nothing was when the server told its limits.
+            if copy.copied() > before {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Waits for changes in this directory (and its subdirectories with `watch_tree`) that match `filter`
@@ -697,8 +721,7 @@ impl File {
 
     /// Writes `input` to a named pipe and reads the reply (FSCTL_PIPE_TRANSCEIVE).
     pub async fn transceive(&self, input: Vec<u8>, max_output: u32) -> Result<Vec<u8>> {
-        self.fsctl(ironsmb_pdu::fscc::fsctl::PIPE_TRANSCEIVE, input, max_output)
-            .await
+        self.fsctl(fsctl::PIPE_TRANSCEIVE, input, max_output).await
     }
 
     /// Lists the entries of an open directory that match `pattern` (such as `*`), `.` and `..` included.
@@ -775,7 +798,7 @@ impl Drop for File {
 }
 
 /// The size that a read or a write of `len` bytes goes again with, when the server took back the credits it costs.
-fn smaller(result: &Result<crate::connection::Response>, len: usize) -> Option<usize> {
+fn smaller(result: &Result<Response>, len: usize) -> Option<usize> {
     match result {
         Err(Error::Credits { granted, .. }) => {
             Some((*granted as usize).saturating_mul(65536)).filter(|size| (1..len).contains(size))

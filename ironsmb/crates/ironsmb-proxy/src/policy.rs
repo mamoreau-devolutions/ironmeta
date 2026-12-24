@@ -1,7 +1,7 @@
 //! A [`Filter`] from rules, as a gateway configures one.
 
 use ironsmb_pdu::ReadCursor;
-use ironsmb_pdu::fscc::{AccessMask, CreateDisposition, CreateOptions, FileRenameInformation, InfoType};
+use ironsmb_pdu::fscc::{AccessMask, CreateDisposition, CreateOptions, FileRenameInformation, InfoType, fsctl};
 use ironsmb_pdu::{ChangeNotifyFlags, Command, RequestBody};
 
 use crate::filter::{Filter, OpaqueFrame, RequestInfo, Verdict, is_tree_path, share_name};
@@ -17,19 +17,17 @@ pub const BASELINE_FSCTLS: [u32; 6] = [
     0x0011_0018,
 ];
 
-/// `FSCTL_SET_REPARSE_POINT` ([MS-FSCC] 2.3.81).
-const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
-
 /// A filter that denies what its rules do not allow.
 ///
 /// - Shares: only those allowed by name (`allow_share`, case-insensitive), or any (`allow_any_share`). `IPC$` is a
 ///   share like the others: allow it for named pipes.
 /// - Named pipes: when `allow_pipe` was called, only those pipes may be opened on `IPC$`.
 /// - Paths: with `allow_path_prefix`, a CREATE on a disk share must name a path under one of the prefixes.
-/// - `read_only`: denies opening for writing or deleting, creating or overwriting, WRITE and SET_INFO (except on
-///   named pipes).
+/// - `read_only`: denies opening for writing or deleting, creating or overwriting, WRITE, SET_INFO and copies by the
+///   server (except on named pipes).
 ///   Setting a reparse point, which could lead out of the prefix, is denied unless `allow_fsctl` allows it.
-/// - Commands: `deny_command` refuses a command outright.
+/// - Commands: `deny_command` refuses a command outright; refusing WRITE refuses the copies by the server
+///   (`FSCTL_SRV_COPYCHUNK`, `FSCTL_SRV_COPYCHUNK_WRITE`) too.
 /// - IOCTLs: when `allow_fsctl` was called, only [`BASELINE_FSCTLS`] and those codes pass.
 /// - Encrypted or compressed frames cannot be inspected: refused (the connection ends) unless `allow_opaque`.
 ///   With session encryption (`SMB2_SESSION_FLAG_ENCRYPT_DATA`) every request after SESSION_SETUP is encrypted,
@@ -215,8 +213,16 @@ impl Policy {
                 }
             }
             RequestBody::Ioctl(ioctl) => {
+                if matches!(ioctl.ctl_code, fsctl::SRV_COPYCHUNK | fsctl::SRV_COPYCHUNK_WRITE) {
+                    if self.denied_commands.contains(&Command::Write) {
+                        return Err("command denied");
+                    }
+                    if self.read_only {
+                        return Err("read-only");
+                    }
+                }
                 // A junction or a link under a prefix would lead the server out of it.
-                if ioctl.ctl_code == FSCTL_SET_REPARSE_POINT && self.path_prefixes.is_some() && self.fsctls.is_none() {
+                if ioctl.ctl_code == fsctl::SET_REPARSE_POINT && self.path_prefixes.is_some() && self.fsctls.is_none() {
                     return Err("reparse points not allowed under path prefixes");
                 }
                 if let Some(codes) = &self.fsctls

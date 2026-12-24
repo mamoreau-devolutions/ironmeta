@@ -10,7 +10,7 @@ implements the commands a file client needs.
 - Signing (HMAC-SHA256, AES-CMAC, AES-GMAC) and encryption (AES-128/256-CCM/GCM), per session or per share.
 - NEGOTIATE, SESSION_SETUP (with reauthentication), LOGOFF, TREE_CONNECT, TREE_DISCONNECT, CREATE, CLOSE,
   FLUSH, READ, WRITE, LOCK, CANCEL, IOCTL (`FSCTL_VALIDATE_NEGOTIATE_INFO`, `FSCTL_DFS_GET_REFERRALS`,
-  `FSCTL_PIPE_TRANSCEIVE`), ECHO, QUERY_DIRECTORY, QUERY_INFO, SET_INFO, and compound requests.
+  `FSCTL_PIPE_TRANSCEIVE`, `FSCTL_SRV_COPYCHUNK` within `ServerConfig::copy_limits`), ECHO, QUERY_DIRECTORY, QUERY_INFO, SET_INFO, and compound requests.
 - Session expiry (`ServerConfig::session_lifetime`): requests on an expired session get
   `STATUS_NETWORK_SESSION_EXPIRED` until the client reauthenticates.
 - Connections on which nobody logs in end after 45 seconds (`ServerConfig::login_timeout`).

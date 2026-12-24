@@ -3,6 +3,8 @@
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+use std::ops::ControlFlow;
+
 mod common;
 #[path = "../../ironsmb-testsuite/tests/e2e/forger.rs"]
 mod forger;
@@ -12,7 +14,7 @@ use common::{Fixture, SHARE, credentials, pattern};
 use futures_util::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use ironsmb_async::pdu::fscc::ShareAccess;
 use ironsmb_async::pdu::{Dialect, NtStatus};
-use ironsmb_async::{Client, ClientConfig, EncryptionMode, NoNetwork, OpenOptions, Tree};
+use ironsmb_async::{Client, ClientConfig, EncryptionMode, Error, NoNetwork, OpenOptions, Tree};
 
 async fn exercise_files(tree: &Tree, seed: u8) {
     // Several requests in flight, larger than one READ or WRITE of a small-MTU dialect.
@@ -93,6 +95,38 @@ async fn encrypted_and_signed_sessions() {
     assert!(!tree.is_encrypted());
     assert!(tree.session().info().signing_required);
     exercise_files(&tree, 9).await;
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn copies_made_by_the_server() {
+    let fixture = Fixture::with_config(|mut config| {
+        config.copy_limits.as_mut().unwrap().chunks = 1;
+        config
+    })
+    .await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    let data = pattern(3_000_000, 5);
+    tree.write_file("a", &data).await.unwrap();
+    let mut seen = Vec::new();
+    tree.copy_file_with("a", "b", false, |bytes| {
+        seen.push(bytes);
+        ControlFlow::Continue(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(seen, [1 << 20, 2 << 20, 3_000_000]);
+    assert!(tree.read_file("b").await.unwrap() == data);
+    let error = tree.copy_file("a", "b", false).await.unwrap_err();
+    assert_eq!(error.status(), Some(NtStatus::OBJECT_NAME_COLLISION));
+    let error = tree.copy_file("b", "b", true).await.unwrap_err();
+    assert_eq!(error.status(), Some(NtStatus::SHARING_VIOLATION));
+    let error = tree
+        .copy_file_with("a", "c", false, |_| ControlFlow::Break(()))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Io(e) if e.kind() == std::io::ErrorKind::Interrupted));
+    assert!(!tree.exists("c").await.unwrap());
     fixture.shutdown().await;
 }
 
@@ -348,10 +382,7 @@ async fn connection_end_fails_requests() {
     let tree = fixture.tree(ClientConfig::default()).await;
     fixture.shutdown().await;
     let error = tree.list_directory("").await.unwrap_err();
-    assert!(
-        matches!(error, ironsmb_async::Error::Closed(_) | ironsmb_async::Error::Io(_)),
-        "{error}"
-    );
+    assert!(matches!(error, Error::Closed(_) | Error::Io(_)), "{error}");
 }
 
 /// As with the Tokio client: a response is checked with the keys of the session of its request, so one naming a
@@ -375,7 +406,7 @@ async fn forged_responses_are_refused() {
     assert_eq!(file.read_at(0, 4).await.unwrap(), b"true"[..]);
     forging.store(true, std::sync::atomic::Ordering::SeqCst);
     let result = file.read_at(0, 4).await;
-    assert!(matches!(result, Err(ironsmb_async::Error::Connector(_))), "{result:?}");
+    assert!(matches!(result, Err(Error::Connector(_))), "{result:?}");
 }
 
 /// A server cannot have written or read more than it was asked to: the counts would send the caller past its data.
@@ -403,9 +434,9 @@ async fn counts_beyond_the_request_are_refused() {
     assert_eq!(file.write_at(0, b"data").await.unwrap(), 4);
     altering.store(true, std::sync::atomic::Ordering::SeqCst);
     let written = file.write_at(0, b"data").await;
-    assert!(matches!(written, Err(ironsmb_async::Error::Protocol(_))), "{written:?}");
+    assert!(matches!(written, Err(Error::Protocol(_))), "{written:?}");
     let read = file.read_at(0, 4).await;
-    assert!(matches!(read, Err(ironsmb_async::Error::Protocol(_))), "{read:?}");
+    assert!(matches!(read, Err(Error::Protocol(_))), "{read:?}");
     fixture.shutdown().await;
 }
 
@@ -433,12 +464,9 @@ async fn outputs_beyond_the_request_are_refused() {
     let file = tree.open("output.txt", &options).await.unwrap();
     altering.store(true, std::sync::atomic::Ordering::SeqCst);
     let metadata = file.metadata().await;
-    assert!(
-        matches!(metadata, Err(ironsmb_async::Error::Protocol(_))),
-        "{metadata:?}"
-    );
+    assert!(matches!(metadata, Err(Error::Protocol(_))), "{metadata:?}");
     let entries = tree.list_directory("").await;
-    assert!(matches!(entries, Err(ironsmb_async::Error::Protocol(_))), "{entries:?}");
+    assert!(matches!(entries, Err(Error::Protocol(_))), "{entries:?}");
     fixture.shutdown().await;
 }
 
@@ -465,7 +493,7 @@ async fn dropping_the_driver_fails_requests() {
         .await
         .expect("the request ends")
         .unwrap();
-    assert!(matches!(result, Err(ironsmb_async::Error::Closed(_))), "{result:?}");
+    assert!(matches!(result, Err(Error::Closed(_))), "{result:?}");
     fixture.shutdown().await;
 }
 
@@ -513,7 +541,7 @@ async fn a_doubtful_negotiation_ends_the_connection() {
     forging.store(true, std::sync::atomic::Ordering::SeqCst);
     session.tree_connect(SHARE).await.unwrap_err();
     let error = client.echo().await.unwrap_err();
-    assert!(matches!(error, ironsmb_async::Error::Closed(_)), "{error}");
+    assert!(matches!(error, Error::Closed(_)), "{error}");
     fixture.shutdown().await;
 }
 
@@ -595,7 +623,7 @@ async fn an_endless_pipe_message_is_refused() {
     altering.store(true, std::sync::atomic::Ordering::SeqCst);
     let read = tokio::time::timeout(std::time::Duration::from_secs(20), pipe.read_message()).await;
     let error = read.expect("an answer").unwrap_err();
-    assert!(matches!(error, ironsmb_async::Error::Protocol(_)), "{error}");
+    assert!(matches!(error, Error::Protocol(_)), "{error}");
 }
 
 /// A server may never let the client hold what its largest reads and writes cost: they shrink. A request that waits for

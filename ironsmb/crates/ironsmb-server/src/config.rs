@@ -287,6 +287,8 @@ pub struct ServerConfig {
     /// How long a durable open waits for its client after the connection broke, unless a version 2 request
     /// asks for less (up to 300 seconds).
     pub durable_handle_timeout: Duration,
+    /// The most the server copies for one `FSCTL_SRV_COPYCHUNK`; `None` for a server that copies nothing.
+    pub copy_limits: Option<ironsmb_pdu::copychunk::CopyLimits>,
     /// Lets clients bind more connections to their SMB 3.x sessions (`SMB2_GLOBAL_CAP_MULTI_CHANNEL`).
     pub multichannel: bool,
     /// Answers domain, DC and domain root referrals as a domain controller of this domain ([MS-DFSC] 3.2.5.5).
@@ -361,6 +363,7 @@ impl Default for ServerConfig {
             durable_handles: true,
             durable_handle_timeout: Duration::from_secs(60),
             persistent_handles: true,
+            copy_limits: Some(ironsmb_pdu::copychunk::CopyLimits::default()),
             multichannel: true,
             dfs_domain: None,
             network_interfaces: Vec::new(),

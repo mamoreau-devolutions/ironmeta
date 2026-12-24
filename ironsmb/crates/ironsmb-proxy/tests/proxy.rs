@@ -21,6 +21,7 @@ use ironsmb_proxy::{
 };
 use ironsmb_server::{KerberosService, Server, ServerConfig, ServerHandle, Share, User};
 use ironsmb_tokio::connector::SspiPackage;
+use ironsmb_tokio::pdu::copychunk::{CopyChunk, CopyChunkRequest, decode_resume_key};
 use ironsmb_tokio::pdu::fscc::{AccessMask, CreateDisposition, ShareAccess, fsctl};
 use ironsmb_tokio::pdu::{
     ChangeNotifyFlags, ChangeNotifyRequest, CloseFlags, CloseRequest, CloseResponse, Command, CompletionFilter,
@@ -1820,6 +1821,129 @@ async fn reoriginate_keeps_the_sessions_of_a_client_apart() {
     drop(client);
     finish(task).await;
     backend.handle.shutdown().await;
+}
+
+/// The source of a copy by the server is a file of the session that asks: the server has them all in one.
+#[tokio::test]
+async fn reoriginate_keeps_the_copies_of_a_session_apart() {
+    let ioctl = |file_id: FileId, ctl_code: u32, input: Vec<u8>| {
+        RequestBody::Ioctl(IoctlRequest {
+            ctl_code,
+            file_id,
+            input,
+            max_output_response: 32,
+            flags: IoctlFlags::IS_FSCTL,
+            ..IoctlRequest::default()
+        })
+    };
+    let backend = backend(|mut c| {
+        c.copy_limits.as_mut().unwrap().total = 3;
+        c
+    })
+    .await;
+    let policy = Policy::new().allow_any_share();
+    let (proxy, task) = terminating_proxy(backend.connect(), inbound(), policy);
+    let (mut client, mut tree) = raw_client(proxy).await;
+    let mut keys = Vec::new();
+    for second in [false, true] {
+        if second {
+            client.authenticate(&credentials(PROXY_USER, PROXY_PASSWORD)).await;
+            let connect = RequestBody::TreeConnect(TreeConnectRequest {
+                flags: 0,
+                path: r"\\localhost\data".to_owned(),
+            });
+            let header = client.header(Command::TreeConnect);
+            client.send_encrypted(vec![(header, connect)]).await;
+            tree = finals(&mut client, 1).await[0].header.tree_id;
+        }
+        let header = on_tree(&mut client, tree, Command::Create, false);
+        client.send_encrypted(vec![(header, create(r"docs\real.txt"))]).await;
+        let ResponseBody::Create(source) = finals(&mut client, 1).await.remove(0).body else {
+            panic!("CREATE response expected");
+        };
+        let header = on_tree(&mut client, tree, Command::Ioctl, false);
+        let request = ioctl(source.file_id, fsctl::SRV_REQUEST_RESUME_KEY, Vec::new());
+        client.send_encrypted(vec![(header, request)]).await;
+        let ResponseBody::Ioctl(answer) = finals(&mut client, 1).await.remove(0).body else {
+            panic!("IOCTL response expected");
+        };
+        keys.push(decode_resume_key(&answer.output).unwrap());
+    }
+
+    let mut new = create("copy.txt");
+    if let RequestBody::Create(request) = &mut new {
+        request.desired_access = AccessMask::GENERIC_ALL;
+        request.create_disposition = CreateDisposition::CREATE;
+    }
+    let header = on_tree(&mut client, tree, Command::Create, false);
+    client.send_encrypted(vec![(header, new)]).await;
+    let ResponseBody::Create(target) = finals(&mut client, 1).await.remove(0).body else {
+        panic!("CREATE response expected");
+    };
+    let mut answers = Vec::new();
+    for (key, length) in [(keys[0], 2), (keys[1], 2), (keys[1], 4), ([0; 24], 2)] {
+        let copy = CopyChunkRequest {
+            source_key: key,
+            chunks: vec![CopyChunk {
+                length,
+                ..CopyChunk::default()
+            }],
+        };
+        let header = on_tree(&mut client, tree, Command::Ioctl, false);
+        let request = ioctl(target.file_id, fsctl::SRV_COPYCHUNK, copy.encode());
+        client.send_encrypted(vec![(header, request)]).await;
+        answers.push(finals(&mut client, 1).await.remove(0));
+    }
+    assert_eq!(
+        statuses(&answers),
+        [
+            NtStatus::OBJECT_NAME_NOT_FOUND,
+            NtStatus::SUCCESS,
+            NtStatus::INVALID_PARAMETER,
+            NtStatus::OBJECT_NAME_NOT_FOUND
+        ]
+    );
+    // The limits get through.
+    let ResponseBody::Ioctl(limits) = &answers[2].body else {
+        panic!("the limits expected");
+    };
+    assert_eq!(limits.output[8..], [3, 0, 0, 0]);
+    drop(client);
+    finish(task).await;
+    backend.handle.shutdown().await;
+}
+
+/// A copy by the server is a write.
+#[test]
+fn policies_see_copies_by_the_server_as_writes() {
+    let allowed = |mut policy: Policy, ctl_code| {
+        let request = RequestInfo {
+            command: Command::Ioctl,
+            message_id: 1,
+            session_id: 1,
+            tree_id: 1,
+            share: Some(r"\\files\data".to_owned()),
+            path: None,
+            dfs: false,
+            dfs_share: false,
+            file_id: None,
+            visibility: Visibility::Clear,
+            body: Some(RequestBody::Ioctl(IoctlRequest {
+                ctl_code,
+                ..IoctlRequest::default()
+            })),
+        };
+        policy.on_request(&request) == Verdict::Allow
+    };
+    let policy = Policy::new().allow_share("data");
+    for code in [fsctl::SRV_COPYCHUNK, fsctl::SRV_COPYCHUNK_WRITE] {
+        assert!(allowed(policy.clone(), code));
+        assert!(!allowed(policy.clone().read_only(), code));
+        assert!(!allowed(policy.clone().read_only().allow_fsctl(code), code));
+        assert!(!allowed(policy.clone().deny_command(Command::Write), code));
+        assert!(!allowed(policy.clone().allow_fsctl(1), code));
+        assert!(allowed(policy.clone().allow_fsctl(code), code));
+    }
 }
 
 /// The client is offered no larger reads and writes than the server takes.

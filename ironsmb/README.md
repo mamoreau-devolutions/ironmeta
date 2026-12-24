@@ -44,7 +44,8 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
   injection), seeing every request in the clear whatever the signing and encryption
 - **Client**: concurrent requests on one connection, credit management, multi-credit (large MTU) reads and
   writes, pipelined transfers, compound responses, interim `STATUS_PENDING` responses; open, read, write,
-  list (with wildcards), stat, rename, delete, truncate, flush, query and set information, FSCTLs; any request
+  list (with wildcards), stat, rename, delete, truncate, flush, query and set information, FSCTLs; copies made by the
+  server within a share (`Tree::copy_file`, `FSCTL_SRV_COPYCHUNK`), with progress; any request
   as it is (`Session::request_raw`); requests of an authenticated session are signed even when neither side
   requires it, unless `ClientConfig::always_sign` is off (then only when required, as Windows clients do, and the
   requests that always are, such as the TREE_CONNECTs of SMB 3.1.1)

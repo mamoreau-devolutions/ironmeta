@@ -34,6 +34,7 @@ Wire formats of [MS-SMB2] section 2 and [MS-FSCC]:
   uncompressed, cuts runs of one byte at both ends into Pattern_V1 payloads when chained, and gives up when the
   result is not smaller
 - `fscc`: file information classes, directory entries, file system information, FSCTL codes
+- `copychunk`: what a copy made by the server takes and answers: resume key, chunks, limits
 - `dfs`: DFS referral requests and responses ([MS-DFSC] 2.2)
 - `rpc`: connection-oriented DCE/RPC PDUs (bind, request, response, fault) and the NDR of srvsvc
   `NetrShareEnum`
@@ -63,6 +64,7 @@ Sans-I/O state machines for the parts of the connection that are a sequence of m
 | `SessionSetup` | runs SPNEGO through SSPI (`SessionStep::Send` / `Established`), derives and checks session keys |
 | `ClientConfig`, `Credentials` | dialects, signing and encryption policy, ciphers, security package and library |
 | `UncPath` | `\\server\share\path`, `//server/share` and `smb://` parsing |
+| `copy` | `ServerCopy`: the requests of a copy made by the server, within the limits it tells when it refuses one |
 | `codec` | message protection shared by the drivers: `seal_request_with` (sign, compress, encrypt, in that order), `open_frame_with` (decrypt, decompress), `verify_response` |
 | `OpenOptions`, `Metadata` | what an open asks for and returns, shared by the drivers |
 | `AsyncNetworkClient` | sspi-rs's network requests sent asynchronously; `start_async` / `response_received_async` drive the SSPI generator with awaits (the sync methods run the same code polled once) |

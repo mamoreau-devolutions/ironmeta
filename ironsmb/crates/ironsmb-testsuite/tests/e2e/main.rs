@@ -3,6 +3,7 @@
 mod anonymous;
 mod common;
 mod compression;
+mod copy;
 #[cfg(windows)]
 mod current_user;
 mod dfs;

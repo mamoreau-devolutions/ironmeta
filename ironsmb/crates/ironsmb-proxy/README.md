@@ -31,7 +31,7 @@ to the server on port 445. The relay is sans I/O, so another runtime drives it t
 
 `Policy` is a `Filter` from rules, as a gateway configures one, and denies what they do not allow: shares by name
 (or any), named pipes on `IPC$`, path prefixes, read-only access (no opening for write or delete, no creating or
-overwriting, no WRITE or SET_INFO outside pipes), commands, FSCTLs (`allow_fsctl`, on top of `BASELINE_FSCTLS`),
+overwriting, no WRITE, SET_INFO or copy made by the server outside pipes), commands, FSCTLs (`allow_fsctl`, on top of `BASELINE_FSCTLS`),
 and opaque frames (refused unless `allow_opaque`).
 
 ## What a relay sees
