@@ -1493,6 +1493,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironmsrpc-icpr"
+version = "0.1.0"
+dependencies = [
+ "ironmsrpc-connector",
+ "ironmsrpc-core",
+ "ironmsrpc-dcom",
+ "ironmsrpc-icpr",
+ "ironmsrpc-ndr",
+ "ironmsrpc-pdu",
+ "ironmsrpc-proxy",
+ "ironmsrpc-server",
+ "ironmsrpc-tokio",
+ "picky",
+ "picky-asn1-der",
+ "picky-asn1-x509",
+ "tokio",
+]
+
+[[package]]
 name = "ironmsrpc-iisa"
 version = "0.1.0"
 dependencies = [

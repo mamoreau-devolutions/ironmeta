@@ -177,6 +177,7 @@ anything unless configured:
 | `ironmsrpc-dnsp` | [MS-DNSP] `DnsServer`: zones (list, create, delete, pause, reload), their records page by page, typed by record type, add, replace and delete records, settings of zones and the server, trust points and anchors |
 | `ironmsrpc-dhcpm` | [MS-DHCPM] `dhcpsrv` and `dhcpsrv2`: scopes with their ranges, exclusions, reservations and superscopes, leases page by page, options, filters, policies, the settings and statistics of the server, IPv4 and IPv6; failover relationships read only |
 | `ironmsrpc-iisa` | [MC-IISA] over DCOM: the application pools, sites and virtual directories of IIS, the accounts that they use and their passwords, start, stop and recycle, any configuration section; a test server |
+| `ironmsrpc-icpr` | [MS-ICPR] and [MS-WCCE]: certificates from a Windows CA over RPC or DCOM, waiting requests, requests on behalf of someone, the properties and templates of the CA; the CAs and templates of a domain from entries of its directory; a test CA |
 | `ironmsrpc-gkdi` | [MS-GKDI] `ISDKey`: the messages of `GetKey`, for servers and proxies (the client is in [sspi-rs]) |
 | `ironmsrpc` | meta crate |
 
@@ -210,6 +211,8 @@ option.
 [MS-DNSP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dnsp/
 [MS-DHCPM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dhcpm/
 [MC-IISA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-iisa/
+[MS-ICPR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-icpr/
+[MS-WCCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wcce/
 [MS-GKDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-gkdi/
 [MS-RPRN]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rprn/
 [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
