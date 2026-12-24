@@ -137,7 +137,7 @@ mod windows {
         for (credentials, message) in [
             (
                 Credentials::current_user().with_kdc_url("tcp://dc.example.com:88"),
-                "takes no KDC URL",
+                "its URL is not https://",
             ),
             (Credentials::new("", ""), "needs a user name"),
         ] {
