@@ -56,6 +56,20 @@ public class DirectoryReplicationLiveTests
             () => directory.GetDomainControllersAsync("no-such-domain.invalid"));
         Assert.Equal(RpcError.Status, error.Error);
 
+        // The state of the replication; a domain with one domain controller has no partners.
+        var domain = string.Join(',', found[0].Name!.Split(',').Where(p => p.StartsWith("DC=", StringComparison.Ordinal)));
+        Assert.All(await directory.GetReplicationPartnersAsync(), p => Assert.NotNull(p.SettingsObjectName));
+        await directory.GetNotifiedPartnersAsync(domain);
+        await directory.GetReplicationFailuresAsync();
+        Assert.NotNull((await directory.GetReplicationQueueAsync()).Items);
+        Assert.Contains(await directory.GetReplicationCursorsAsync(domain), c => c.Usn > 0);
+        var change = Assert.Single(
+            await directory.GetAttributeChangesAsync(found[0].Name!), c => c.AttributeName == "objectClass");
+        Assert.True(change.Version >= 1 && change.Changed is not null);
+        Assert.Contains(
+            await directory.GetValueChangesAsync($"CN=Administrators,CN=Builtin,{domain}", "member"),
+            m => m.Deleted is null && m.AttributeName == "member" && m.Created is not null);
+
         // The server closes the handle.
         Assert.Equal((default, 0u), await rpc.CallAsync(DirectoryReplicationService.Unbind, directory.Handle));
     }

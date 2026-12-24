@@ -23,6 +23,7 @@ public sealed class DirectoryReplicationClient(RpcClient rpc)
         | DirectoryCapabilities.DomainControllerInfoV1
         | DirectoryCapabilities.DomainControllerInfoV2
         | DirectoryCapabilities.DomainControllerInfoVFFFFFFFF
+        | DirectoryCapabilities.GetReplicationInfo
         | DirectoryCapabilities.StrongEncryption;
 
     public RpcClient Rpc { get; } = rpc ?? throw new ArgumentNullException(nameof(rpc));
@@ -42,7 +43,7 @@ public sealed class DirectoryReplicationClient(RpcClient rpc)
 /// An open directory: see <see cref="DirectoryReplicationClient.BindAsync"/>. Disposing it closes the handle; the
 /// server also closes those of a connection that ends.
 /// </summary>
-public sealed class RemoteDirectory : IAsyncDisposable
+public sealed partial class RemoteDirectory : IAsyncDisposable
 {
     private readonly ContextHandle _handle;
     private int _isDisposed;

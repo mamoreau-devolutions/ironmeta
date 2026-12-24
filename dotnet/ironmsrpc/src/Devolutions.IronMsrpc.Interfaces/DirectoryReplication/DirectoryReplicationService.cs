@@ -7,7 +7,7 @@ using static Devolutions.IronMsrpc.Ndr.NdrType;
 namespace Devolutions.IronMsrpc.Interfaces.DirectoryReplication;
 
 /// <summary>
-/// The operations of <c>drsuapi</c>, the directory replication service (MS-DRSR 4.1), that do not replicate. The
+/// The operations of <c>drsuapi</c>, the directory replication service (MS-DRSR 4.1), that do not hand it out. The
 /// statuses are Win32 errors.
 /// </summary>
 /// <remarks>Domain controllers serve them over TCP, to authenticated clients.</remarks>
@@ -80,4 +80,26 @@ public static class DirectoryReplicationService
         "IDL_DRSDomainControllerInfo",
         Parameters(ContextHandle.Ndr, U32, DomainControllerInfoRequest.Ndr),
         Parameters(U32, DomainControllerInfoReply.Ndr, U32));
+
+    /// <summary>
+    /// <c>IDL_DRSGetReplInfo</c>: the state of the replication. The version of the request is 2, that of the reply the
+    /// <see cref="ReplicationInfoKind"/> asked for.
+    /// </summary>
+    public static readonly RpcOperation<
+        (ContextHandle Handle, uint Version, ReplicationInfoRequest Request),
+        (uint Version, ReplicationInfo Reply, uint Status)> GetReplicationInfo = new(
+        Interface,
+        19,
+        "IDL_DRSGetReplInfo",
+        Parameters(ContextHandle.Ndr, U32, ReplicationInfoRequest.Ndr),
+        Parameters(U32, ReplicationInfo.Ndr, U32));
+
+    /// <summary><c>IDL_DRSReplicaSync</c>: replicates from a partner now. The version is 1.</summary>
+    public static readonly RpcOperation<
+        (ContextHandle Handle, uint Version, ReplicateRequest Request), uint> Replicate = new(
+        Interface,
+        2,
+        "IDL_DRSReplicaSync",
+        Parameters(ContextHandle.Ndr, U32, ReplicateRequest.Ndr),
+        Parameters(U32));
 }
