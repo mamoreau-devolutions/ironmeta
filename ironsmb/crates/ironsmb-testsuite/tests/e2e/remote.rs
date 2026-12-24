@@ -882,6 +882,45 @@ async fn remote_transfers_while_watching() {
     assert!(tested > 0, "the server accepted no dialect");
 }
 
+/// The closings of callers that leave are made, on a connection that stays. With `IRONSMB_TEST_LINGER` (seconds) it
+/// stays that long, to look at what the server has open.
+#[tokio::test]
+async fn remote_closings_whose_callers_leave() {
+    let Some(target) = target() else { return };
+    let other = connect(&target, ClientConfig::default()).await.expect("connect");
+    let dir = unique_dir("closings");
+    other.create_directory(&dir).await.expect("mkdir");
+    let mut clients = Vec::new();
+    for closing in ["file", "tree", "session"] {
+        let stream = tcp(&target.address).await;
+        let (client, gate) = crate::local::gated_client(stream, &target.host).await;
+        let session = client
+            .authenticate(&credentials_for(&target.user, &target.password))
+            .await
+            .expect("authenticate");
+        let tree = session.tree_connect(&target.share).await.expect("tree connect");
+        let inside = format!("{dir}/");
+        crate::local::closes_though_the_caller_leaves(closing, &client, &tree, &inside, &gate, &other).await;
+        // A referral given up at any point leaves no IPC$ connected.
+        if closing == "file" {
+            for micros in [0, 300, 1000, 3000] {
+                let referral = session.dfs_referral("\\\\server\\share");
+                let _ = tokio::time::timeout(Duration::from_micros(micros), referral).await;
+            }
+            client.echo().await.expect("the connection goes on");
+        }
+        clients.push((client, tree));
+    }
+    if let Some(linger) = std::env::var("IRONSMB_TEST_LINGER").ok().and_then(|s| s.parse().ok()) {
+        tokio::time::sleep(Duration::from_secs(linger)).await;
+    }
+    drop(clients);
+    for name in ["alone.bin", "big.bin"] {
+        other.remove_file(&format!("{dir}/{name}")).await.expect("rm");
+    }
+    other.remove_directory(&dir).await.expect("rmdir");
+}
+
 /// A client that is dropped while it writes leaves nothing open on the server, whatever was on its way.
 #[tokio::test]
 async fn remote_dropped_clients_leave_nothing_open() {

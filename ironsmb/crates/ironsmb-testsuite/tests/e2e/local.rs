@@ -630,8 +630,10 @@ async fn requests_that_cannot_be_encoded_cost_no_credit() {
 }
 
 /// A client whose requests stop while the test holds the lock.
-async fn gated_client(fixture: &Fixture) -> (Client, std::sync::Arc<tokio::sync::Mutex<()>>) {
-    let server = fixture.connect();
+pub(crate) async fn gated_client(
+    server: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+    server_name: &str,
+) -> (Client, std::sync::Arc<tokio::sync::Mutex<()>>) {
     let (client_end, relay_end) = tokio::io::duplex(4096);
     let (mut from_client, mut to_client) = tokio::io::split(relay_end);
     let (mut from_server, mut to_server) = tokio::io::split(server);
@@ -646,7 +648,7 @@ async fn gated_client(fixture: &Fixture) -> (Client, std::sync::Arc<tokio::sync:
             to_server.write_all(&buffer[..n]).await.expect("relay");
         }
     });
-    let client = Client::connect_stream(client_end, "localhost", crate::common::patient(ClientConfig::default()))
+    let client = Client::connect_stream(client_end, server_name, crate::common::patient(ClientConfig::default()))
         .await
         .expect("connect");
     (client, gate)
@@ -657,42 +659,56 @@ async fn gated_client(fixture: &Fixture) -> (Client, std::sync::Arc<tokio::sync:
 #[tokio::test]
 async fn a_closing_whose_caller_leaves_is_made() {
     let fixture = Fixture::start().await;
-    let alone = OpenOptions::new().write(true).create(true).share(ShareAccess::empty());
     for closing in ["file", "tree", "session"] {
-        let (client, gate) = gated_client(&fixture).await;
+        let (client, gate) = gated_client(fixture.connect(), "localhost").await;
         let session = client.authenticate(&credentials()).await.expect("authenticate");
         let tree = session.tree_connect(SHARE).await.expect("tree connect");
-        let big = tree.open("big.bin", &alone).await.expect("open");
-        let mut file = Some(tree.open("alone.bin", &alone).await.expect("open"));
-
-        let held = gate.lock().await;
-        // It has the connection, and does not get through.
-        let mut write = Box::pin(big.write_at(0, &[7; 60_000]));
-        let blocked = tokio::time::timeout(Duration::from_millis(200), &mut write).await;
-        assert!(blocked.is_err(), "the frame cannot have left whole");
-        let leaving = async {
-            match closing {
-                "file" => file.take().expect("open").close().await,
-                "tree" => tree.clone().disconnect().await,
-                _ => session.clone().logoff().await,
-            }
-        };
-        let left = tokio::time::timeout(Duration::from_millis(200), leaving).await;
-        assert!(left.is_err(), "{closing}: the connection was free");
-        drop(held);
-        let _ = write.await;
-        client.echo().await.expect("the connection goes on");
-
         let other = fixture.tree(ClientConfig::default()).await;
-        let limit = tokio::time::Instant::now() + Duration::from_secs(5);
-        while let Err(error) = other.open("alone.bin", &alone).await {
-            assert_eq!(error.status(), Some(NtStatus::SHARING_VIOLATION), "{closing}: {error}");
-            assert!(
-                tokio::time::Instant::now() < limit,
-                "{closing}: left open on the server"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        closes_though_the_caller_leaves(closing, &client, &tree, "", &gate, &other).await;
+    }
+}
+
+/// Leaves the `closing` of a file, of its tree or of its session while the gate holds the request, and sees with
+/// `other` that the server has the file closed, the connection being there still.
+pub(crate) async fn closes_though_the_caller_leaves(
+    closing: &str,
+    client: &Client,
+    tree: &Tree,
+    directory: &str,
+    gate: &tokio::sync::Mutex<()>,
+    other: &Tree,
+) {
+    let alone = OpenOptions::new().write(true).create(true).share(ShareAccess::empty());
+    let path = format!("{directory}alone.bin");
+    let big = tree.open(&format!("{directory}big.bin"), &alone).await.expect("open");
+    let mut file = Some(tree.open(&path, &alone).await.expect("open"));
+
+    let held = gate.lock().await;
+    // It has the connection, and does not get through.
+    let mut write = Box::pin(big.write_at(0, &[7; 60_000]));
+    let blocked = tokio::time::timeout(Duration::from_millis(200), &mut write).await;
+    assert!(blocked.is_err(), "the frame cannot have left whole");
+    let leaving = async {
+        match closing {
+            "file" => file.take().expect("open").close().await,
+            "tree" => tree.clone().disconnect().await,
+            _ => tree.session().clone().logoff().await,
         }
+    };
+    let left = tokio::time::timeout(Duration::from_millis(200), leaving).await;
+    assert!(left.is_err(), "{closing}: the connection was free");
+    drop(held);
+    let _ = write.await;
+    client.echo().await.expect("the connection goes on");
+
+    let limit = tokio::time::Instant::now() + Duration::from_secs(5);
+    while let Err(error) = other.open(&path, &alone).await {
+        assert_eq!(error.status(), Some(NtStatus::SHARING_VIOLATION), "{closing}: {error}");
+        assert!(
+            tokio::time::Instant::now() < limit,
+            "{closing}: left open on the server"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -700,7 +716,7 @@ async fn a_closing_whose_caller_leaves_is_made() {
 #[tokio::test]
 async fn a_dropped_write_leaves_whole_frames() {
     let fixture = Fixture::start().await;
-    let (client, gate) = gated_client(&fixture).await;
+    let (client, gate) = gated_client(fixture.connect(), "localhost").await;
     let session = client.authenticate(&credentials()).await.expect("authenticate");
     let tree = session.tree_connect(SHARE).await.expect("tree connect");
     let file = tree
