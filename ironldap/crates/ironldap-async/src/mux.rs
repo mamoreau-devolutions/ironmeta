@@ -11,9 +11,9 @@ use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
 use futures_util::io::{AsyncRead, AsyncWrite};
-use ironldap_connector::{ReceiveBuffer, ResultLimits, SaslLayer};
+use ironldap_connector::{ConnectorError, ReceiveBuffer, ResultLimits, SaslLayer};
 use ironldap_pdu::extended::NOTICE_OF_DISCONNECTION_OID;
-use ironldap_pdu::{LdapMessage, ProtocolOp, decode_exact, encode_vec, message_len};
+use ironldap_pdu::{LdapMessage, ProtocolOp, decode_exact, encode_vec, message_id, message_len};
 
 use crate::{Error, Result};
 
@@ -34,9 +34,18 @@ const YIELD_BYTES: usize = 256 * 1024;
 struct Route {
     queue: VecDeque<(LdapMessage, usize)>,
     unread: usize,
-    /// Set once it received more than the connection's limit unread: it was abandoned.
-    overflowed: bool,
+    /// Why it was abandoned, for its reader once the queue is empty. Nothing more is kept.
+    failure: Option<Error>,
     waker: Option<Waker>,
+}
+
+/// A message received.
+struct Received {
+    id: u32,
+    /// The message, or why it cannot be read.
+    message: Result<LdapMessage>,
+    /// Its encoded size.
+    len: usize,
 }
 
 #[derive(Debug)]
@@ -179,11 +188,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
             self.replace_layer(layer);
         }
         self.bind = None;
-        for (_, bytes) in core::mem::take(&mut self.held) {
-            if self.closed.is_none()
-                && let Err(error) = self.push(&bytes)
-            {
-                self.fail(error.to_string());
+        for (id, bytes) in core::mem::take(&mut self.held) {
+            if self.closed.is_some() {
+                break;
+            }
+            match self.push(&bytes) {
+                Ok(()) => {}
+                // Too large for the security layer: it fails alone.
+                Err(error @ Error::Connector(ConnectorError::Config(_))) => {
+                    if let Some(route) = self.routes.get_mut(&id) {
+                        route.failure = Some(error);
+                    }
+                }
+                Err(error) => {
+                    self.fail(error.to_string());
+                }
             }
         }
         self.wake_all();
@@ -327,19 +346,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
             let Some(route) = self.routes.get_mut(&id) else {
                 return Poll::Ready(Err(Error::Protocol(format!("no request {id} is outstanding"))));
             };
-            if route.overflowed {
-                self.routes.remove(&id);
-                self.wake_others(id);
-                return Poll::Ready(Err(Error::Protocol(format!(
-                    "request {id} received more than {} bytes not read: it was abandoned",
-                    self.max_unread
-                ))));
-            }
             if let Some((message, len)) = route.queue.pop_front() {
                 route.unread -= len;
                 // This request may have been watching the transport: hand it over.
                 self.wake_others(id);
                 return Poll::Ready(Ok((message, len)));
+            }
+            if let Some(error) = route.failure.take() {
+                self.routes.remove(&id);
+                self.wake_others(id);
+                return Poll::Ready(Err(error));
             }
             if let Some(reason) = &self.closed {
                 return Poll::Ready(Err(Error::Closed(reason.clone())));
@@ -359,9 +375,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
                 return Poll::Pending;
             }
             match self.next_message() {
-                Ok(Some((message, len))) => {
-                    let other = message.message_id;
-                    self.dispatch(message, len);
+                Ok(Some(Received {
+                    id: other,
+                    message,
+                    len,
+                })) => {
+                    match message {
+                        Ok(message) => self.dispatch(message, len),
+                        // It may be why the server leaves, or what a bind changed.
+                        Err(error) if other == 0 || self.bind.is_some_and(|(bind, _)| bind == other) => {
+                            self.fail(error.to_string());
+                            return Poll::Ready(Err(error));
+                        }
+                        Err(error) => self.give_up(other, error),
+                    }
                     if other != id
                         && self
                             .routes
@@ -429,27 +456,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
             *answered = true;
         }
         match self.routes.get_mut(&id) {
-            Some(route) if route.overflowed => {}
+            Some(route) if route.failure.is_some() => {}
             Some(route) => {
                 route.unread += len;
                 if route.unread > self.max_unread {
-                    route.overflowed = true;
                     route.queue.clear();
                     route.unread = 0;
-                    let abandon = ProtocolOp::AbandonRequest(ironldap_pdu::AbandonRequest { message_id: id });
-                    if let Err(error) = self.enqueue(abandon, Vec::new(), false) {
-                        tracing::debug!(%error, "abandoning a request nobody reads");
-                    }
+                    let error = Error::Protocol(format!(
+                        "request {id} received more than {} bytes not read: it was abandoned",
+                        self.max_unread
+                    ));
+                    self.give_up(id, error);
                 } else {
                     route.queue.push_back((message, len));
-                }
-                if let Some(route) = self.routes.get_mut(&id)
-                    && let Some(waker) = route.waker.take()
-                {
-                    waker.wake();
+                    if let Some(waker) = route.waker.take() {
+                        waker.wake();
+                    }
                 }
             }
             None => tracing::debug!(id = message.message_id, "dropping a message for no outstanding request"),
+        }
+    }
+
+    /// Fails the request `id` once what it received is read, and asks the server to stop.
+    fn give_up(&mut self, id: u32, error: Error) {
+        let Some(route) = self.routes.get_mut(&id).filter(|route| route.failure.is_none()) else {
+            return;
+        };
+        route.failure = Some(error);
+        if let Some(waker) = route.waker.take() {
+            waker.wake();
+        }
+        let abandon = ProtocolOp::AbandonRequest(ironldap_pdu::AbandonRequest { message_id: id });
+        if let Err(error) = self.enqueue(abandon, Vec::new(), false) {
+            tracing::debug!(%error, "abandoning a request that failed");
         }
     }
 
@@ -469,17 +509,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
         }
     }
 
-    /// Decodes the next complete message and its encoded length, if the buffers hold one.
-    fn next_message(&mut self) -> Result<Option<(LdapMessage, usize)>> {
+    /// The next complete message, if the buffers hold one. Fails when nothing after it can be read either.
+    fn next_message(&mut self) -> Result<Option<Received>> {
         loop {
             match message_len(&self.plain) {
                 Ok(len) if len > MAX_MESSAGE_LEN => {
                     return Err(Error::Protocol(format!("message of {len} bytes")));
                 }
                 Ok(len) if self.plain.len() >= len => {
-                    let message = decode_exact(self.plain.get(..len).unwrap_or_default())?;
+                    let bytes = self.plain.get(..len).unwrap_or_default();
+                    let received = Received {
+                        id: message_id(bytes)?,
+                        message: decode_exact(bytes).map_err(Error::Decode),
+                        len,
+                    };
                     self.plain.consume(len);
-                    return Ok(Some((message, len)));
+                    return Ok(Some(received));
                 }
                 Ok(_) => {}
                 Err(e) if e.is_incomplete() => {}

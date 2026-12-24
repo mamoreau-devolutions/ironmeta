@@ -19,7 +19,7 @@ use ironldap_async::connector::{Bind, Credentials, KdcClient, SaslOptions, SspiP
 use ironldap_async::pdu::extended::NOTICE_OF_DISCONNECTION_OID;
 use ironldap_async::pdu::{
     AbandonRequest, BindResponse, ExtendedResponse, Filter, LdapMessage, LdapResult, ProtocolOp, ResultCode,
-    SearchRequest, SearchScope, decode_exact, encode_vec, message_len,
+    SearchRequest, SearchResultEntry, SearchScope, decode_exact, encode_vec, message_len,
 };
 use ironldap_async::{Client, Error, NoNetwork};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
@@ -231,4 +231,43 @@ async fn what_came_before_a_failed_write() {
         assert_eq!(error.to_string().contains("shutting down"), has_notice, "{error}");
         assert!(matches!(soon(client.who_am_i()).await, Err(Error::Closed(_))));
     }
+}
+
+/// A response that cannot be read fails its request, which the server is told to stop; the others go on.
+#[tokio::test]
+async fn an_unreadable_response_fails_its_request_only() {
+    let (client_side, mut server) = tokio::io::duplex(64 * 1024);
+    let mut client = Client::new(Compat(client_side));
+    let mut searcher = client.new_handle();
+    let search = searcher.start_search(search_request(), Vec::new()).await.unwrap();
+    let id = recv(&mut server).await.message_id;
+    let entry = ProtocolOp::SearchResultEntry(SearchResultEntry {
+        object_name: String::from("CN=~"),
+        attributes: Vec::new(),
+    });
+    let mut unreadable = encode_vec(&LdapMessage::new(id, entry.clone())).unwrap();
+    let at = unreadable.iter().position(|&b| b == b'~').unwrap();
+    unreadable[at] = 0xff;
+    let answer = async {
+        let asked = recv(&mut server).await.message_id;
+        send(&mut server, id, entry).await;
+        server.write_all(&unreadable).await.unwrap();
+        send(&mut server, asked, me()).await;
+    };
+    let (asked, ()) = tokio::join!(soon(client.who_am_i()), answer);
+    assert_eq!(asked.unwrap(), "u:me");
+    soon(searcher.next_response(search)).await.unwrap();
+    let failed = soon(searcher.next_response(search)).await;
+    assert!(matches!(failed, Err(Error::Decode(_))), "{failed:?}");
+
+    // The abandon request leaves with the next one. Another response to the request given up changes nothing.
+    server.write_all(&unreadable).await.unwrap();
+    let answer = async {
+        let abandon = ProtocolOp::AbandonRequest(AbandonRequest { message_id: id });
+        assert_eq!(recv(&mut server).await.protocol_op, abandon);
+        let asked = recv(&mut server).await.message_id;
+        send(&mut server, asked, me()).await;
+    };
+    let (asked, ()) = tokio::join!(soon(client.who_am_i()), answer);
+    assert_eq!(asked.unwrap(), "u:me");
 }

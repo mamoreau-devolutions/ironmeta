@@ -78,6 +78,10 @@ internal sealed class Route(int messageId, UnreadLimit unread)
             {
                 throw new ArgumentException(refused.Message, refused);
             }
+            catch (ChannelClosedException e) when (e.InnerException is LdapFormatException unreadable)
+            {
+                throw new LdapFormatException(unreadable.Message);
+            }
             catch (ChannelClosedException)
             {
                 throw new InvalidOperationException("the request was given up");

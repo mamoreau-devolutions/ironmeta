@@ -29,7 +29,7 @@ pub use ironldap_core::{
     Decode, DecodeError, DecodeErrorKind, DecodeResult, Encode, EncodeError, EncodeResult, ReadCursor, WriteBuf,
     decode_exact, encode_vec,
 };
-pub use message::{LdapMessage, ProtocolOp, encode_sicily_response, message_len};
+pub use message::{LdapMessage, ProtocolOp, encode_sicily_response, message_id, message_len};
 pub use ops::{
     AbandonRequest, AddRequest, Attribute, Authentication, BindRequest, BindResponse, Change, CompareRequest,
     DelRequest, DerefAliases, ModifyDnRequest, ModifyOperation, ModifyRequest, PartialAttribute, SaslCredentials,

@@ -16,7 +16,7 @@ use ironldap_pdu::ad::Notification;
 use ironldap_pdu::extended::NOTICE_OF_DISCONNECTION_OID;
 use ironldap_pdu::{
     AbandonRequest, BindRequest, BindResponse, Control, ExtendedResponse, Filter, LdapMessage, LdapResult, ProtocolOp,
-    ResultCode, SearchRequest, SearchScope, decode_exact, encode_vec, message_len,
+    ResultCode, SearchRequest, SearchResultEntry, SearchScope, decode_exact, encode_vec, message_len,
 };
 use ironldap_tokio::proxy::{ProxyConfig, terminate_streams};
 use ironldap_tokio::{Auth, Client, ClientConfig, Error};
@@ -283,4 +283,77 @@ async fn a_stopped_proxy_closes_the_connection_to_the_server() {
     assert!(matches!(server.recv().await.protocol_op, ProtocolOp::SearchRequest(_)));
     proxy.abort();
     while server.next().await.is_some() {}
+}
+
+fn entry() -> ProtocolOp {
+    ProtocolOp::SearchResultEntry(SearchResultEntry {
+        object_name: String::from("CN=a"),
+        attributes: Vec::new(),
+    })
+}
+
+/// An entry whose name is not UTF-8.
+fn unreadable(id: u32) -> Vec<u8> {
+    let entry = ProtocolOp::SearchResultEntry(SearchResultEntry {
+        object_name: String::from("CN=~"),
+        attributes: Vec::new(),
+    });
+    let mut bytes = encode_vec(&LdapMessage::new(id, entry)).unwrap();
+    let at = bytes.iter().position(|&b| b == b'~').unwrap();
+    bytes[at] = 0xff;
+    bytes
+}
+
+/// A response that cannot be read fails its request, which the server is told to stop; the others go on.
+#[tokio::test]
+async fn an_unreadable_response_fails_its_request_only() {
+    let (client, mut server) = connect().await;
+    let mut search = client.search(everything(), Vec::new()).await.unwrap();
+    let id = server.recv().await.message_id;
+    let asker = client.clone();
+    let asking = tokio::spawn(async move { asker.who_am_i().await });
+    let asked = server.recv().await.message_id;
+    server.send(id, entry()).await;
+    server.stream.write_all(&unreadable(id)).await.unwrap();
+    server.send(asked, me()).await;
+    assert_eq!(soon(asking).await.unwrap().unwrap(), "u:me");
+    assert!(soon(search.next()).await.unwrap().is_some());
+    let failed = soon(search.next()).await;
+    assert!(matches!(failed, Err(Error::Decode(_))), "{failed:?}");
+    let abandon = ProtocolOp::AbandonRequest(AbandonRequest { message_id: id });
+    assert_eq!(server.recv().await.protocol_op, abandon);
+
+    // One for a request given up already.
+    server.stream.write_all(&unreadable(id)).await.unwrap();
+    let (asked, ()) = tokio::join!(soon(client.who_am_i()), async {
+        let id = server.recv().await.message_id;
+        server.send(id, me()).await;
+    });
+    assert_eq!(asked.unwrap(), "u:me");
+}
+
+/// A request that cannot be sent fails alone, also when it waited for the end of a bind.
+#[tokio::test]
+async fn a_request_that_cannot_be_sent_fails_alone() {
+    for is_held in [false, true] {
+        let (client, mut server) = connect().await;
+        let asker = client.clone();
+        let asking = tokio::spawn(async move { asker.who_am_i().await });
+        let asked = server.recv().await.message_id;
+        let binder = client.clone();
+        let binding = is_held.then(|| tokio::spawn(async move { binder.rebind(admin()).await }));
+        let bind = if is_held { server.recv().await.message_id } else { 0 };
+        // Too deep to be encoded.
+        let deep = (0..200).fold(Filter::present("cn"), |filter, _| Filter::Not(Box::new(filter)));
+        let request = SearchRequest::new("DC=example,DC=com", SearchScope::WholeSubtree, deep);
+        let mut search = client.search(request, Vec::new()).await.unwrap();
+        if let Some(binding) = binding {
+            server.answer_bind(bind, ResultCode::SUCCESS).await;
+            soon(binding).await.unwrap().unwrap();
+        }
+        let sent = soon(search.next()).await;
+        assert!(matches!(sent, Err(Error::Encode(_))), "{sent:?}");
+        server.send(asked, me()).await;
+        assert_eq!(soon(asking).await.unwrap().unwrap(), "u:me");
+    }
 }

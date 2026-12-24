@@ -411,8 +411,14 @@ internal sealed class Connection : IAsyncDisposable
             var framer = new Framer();
             while (true)
             {
-                while (framer.TryRead(out var message, out var length))
+                while (framer.TryRead(out var received))
                 {
+                    if (received.Message is not { } message)
+                    {
+                        FailUnreadable(received.Id, received.Error!);
+                        continue;
+                    }
+
                     if (message.IsUnsolicited)
                     {
                         // RFC 4511 defines the Notice of Disconnection only; the server closes the connection after it.
@@ -420,7 +426,7 @@ internal sealed class Connection : IAsyncDisposable
                         return;
                     }
 
-                    if (Dispatch(message, length) is { } bindEnd)
+                    if (Dispatch(message, received.Length) is { } bindEnd)
                     {
                         // The messages after a bind response may use a new security layer: decode nothing more until
                         // the client has handled the response. Only the client knows whether it ends the bind.
@@ -468,6 +474,32 @@ internal sealed class Connection : IAsyncDisposable
         if (broken is null)
         {
             Close(reason, cause);
+        }
+    }
+
+    /// <summary>
+    /// Fails the request whose response cannot be read, and tells the server to stop. The others go on, unless the
+    /// message may be why the server leaves, or what a bind changed: this then throws.
+    /// </summary>
+    private void FailUnreadable(int messageId, LdapFormatException error)
+    {
+        lock (_gate)
+        {
+            if (messageId == 0 || messageId == _bindId)
+            {
+                throw error;
+            }
+
+            if (!_routes.Remove(messageId, out var route))
+            {
+                return;
+            }
+
+            route.Close(error);
+            if (_closed is null && !_isUnbound && _nextId <= int.MaxValue)
+            {
+                Send(new LdapMessage(NextId(), new AbandonRequest(messageId)));
+            }
         }
     }
 

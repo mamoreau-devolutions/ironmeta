@@ -390,6 +390,17 @@ pub fn message_len(bytes: &[u8]) -> DecodeResult<usize> {
     ironldap_core::ber::frame_len(bytes)
 }
 
+/// Reads the message ID of the complete `LDAPMessage` in `bytes`, whatever its operation is worth: when the message
+/// cannot be decoded, it tells which request that concerns.
+pub fn message_id(bytes: &[u8]) -> DecodeResult<u32> {
+    let mut contents = ReadCursor::new(bytes).read_element(Tag::SEQUENCE)?;
+    let id = read_max_int(&mut contents, LdapMessage::CTX, "messageID")?;
+    if contents.is_empty() {
+        return Err(DecodeError::invalid_field(LdapMessage::CTX, "protocolOp", "missing"));
+    }
+    Ok(id)
+}
+
 /// Encodes the response of a Sicily bind step ([MS-ADTS] 5.1.1.1.3), whose `serverCreds` take the place of
 /// the `matchedDN` and may not be UTF-8: `LdapResult` cannot carry them, and [`BindResponse`] decodes them into
 /// `server_sasl_creds`.

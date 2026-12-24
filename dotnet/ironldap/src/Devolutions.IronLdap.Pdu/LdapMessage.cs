@@ -79,6 +79,18 @@ public sealed record LdapMessage(int MessageId, ProtocolOp ProtocolOp)
     }
 
     /// <summary>
+    /// Reads the message ID of the complete message in <paramref name="bytes"/>, whatever its operation is worth: when
+    /// the message cannot be decoded, it tells which request that concerns.
+    /// </summary>
+    public static int DecodeMessageId(ReadOnlySpan<byte> bytes)
+    {
+        var reader = new BerReader(bytes);
+        var contents = reader.ReadElement(BerTag.Sequence);
+        var messageId = Wire.ReadMaxInt(ref contents, "messageID");
+        return contents.IsEmpty ? throw new LdapFormatException("a message without operation") : messageId;
+    }
+
+    /// <summary>
     /// The size of the message at the start of <paramref name="bytes"/>, from its header alone: a stream reader learns
     /// how many bytes to wait for, and can refuse an oversized message before buffering it. False while the header is
     /// incomplete.

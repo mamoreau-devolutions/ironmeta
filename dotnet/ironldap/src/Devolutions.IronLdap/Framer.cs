@@ -1,8 +1,14 @@
-using System.Diagnostics.CodeAnalysis;
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
 
 namespace Devolutions.IronLdap;
+
+/// <summary>A message received.</summary>
+/// <param name="Id">Its message ID.</param>
+/// <param name="Message">The message; null when it cannot be read.</param>
+/// <param name="Error">Why it cannot.</param>
+/// <param name="Length">Its encoded size.</param>
+internal readonly record struct Received(int Id, LdapMessage? Message, LdapFormatException? Error, int Length);
 
 /// <summary>Turns received bytes into messages, through the SASL security layer once there is one.</summary>
 internal sealed class Framer
@@ -40,8 +46,10 @@ internal sealed class Framer
         Incoming.Append(leftover);
     }
 
-    /// <summary>Decodes the next message, if it is complete.</summary>
-    public bool TryRead([NotNullWhen(true)] out LdapMessage? message, out int length)
+    /// <summary>
+    /// Decodes the next message, if it is complete. Throws when nothing after it can be read either.
+    /// </summary>
+    public bool TryRead(out Received received)
     {
         while (true)
         {
@@ -54,8 +62,8 @@ internal sealed class Framer
 
                 if (_plain.Count >= size)
                 {
-                    length = (int)size;
-                    message = LdapMessage.Decode(_plain.Span[..length]);
+                    var length = (int)size;
+                    received = Decode(_plain.Span[..length]);
                     _plain.Consume(length);
                     return true;
                 }
@@ -64,12 +72,25 @@ internal sealed class Framer
             // More LDAP bytes are needed: unwrap the next SASL buffer, if it is complete.
             if (_layer is null || !_layer.TryGetLength(_raw.Span, out var wrapped) || _raw.Count < wrapped)
             {
-                (message, length) = (null, 0);
+                received = default;
                 return false;
             }
 
             _plain.Append(_layer.Unwrap(_raw.Span[..wrapped]));
             _raw.Consume(wrapped);
+        }
+    }
+
+    private static Received Decode(ReadOnlySpan<byte> bytes)
+    {
+        var id = LdapMessage.DecodeMessageId(bytes);
+        try
+        {
+            return new Received(id, LdapMessage.Decode(bytes), null, bytes.Length);
+        }
+        catch (LdapFormatException e)
+        {
+            return new Received(id, null, e, bytes.Length);
         }
     }
 }

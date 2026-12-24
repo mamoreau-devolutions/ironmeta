@@ -7,13 +7,13 @@ use std::time::Duration;
 
 use ironldap_connector::sspi::network_client::NetworkClient;
 use ironldap_connector::{
-    Bind, BindStep, KdcClient, ReceiveBuffer, RootDse, SaslLayer, SaslOptions, SecurityLayer, check_start_tls_response,
-    start_tls_request, tls_server_end_point,
+    Bind, BindStep, ConnectorError, KdcClient, ReceiveBuffer, RootDse, SaslLayer, SaslOptions, SecurityLayer,
+    check_start_tls_response, start_tls_request, tls_server_end_point,
 };
 use ironldap_pdu::extended::NOTICE_OF_DISCONNECTION_OID;
 use ironldap_pdu::{
     AbandonRequest, Control, ExtendedRequest, LdapMessage, MAX_INT, ProtocolOp, ResultCode, decode_exact, encode_vec,
-    message_len,
+    message_id, message_len,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::runtime::Handle;
@@ -28,7 +28,16 @@ use crate::{Error, Result, last_writes};
 pub(crate) const MAX_MESSAGE_LEN: usize = 64 * 1024 * 1024;
 
 /// How long to go on reading once a write failed.
-const LAST_READ: Duration = Duration::from_secs(1);
+pub(crate) const LAST_READ: Duration = Duration::from_secs(1);
+
+/// A message received.
+pub(crate) struct Received {
+    pub(crate) id: u32,
+    /// The message, or why it cannot be read.
+    message: Result<LdapMessage>,
+    /// Its encoded size.
+    size: usize,
+}
 
 /// Turns messages into bytes and back, through the SASL security layer once there is one.
 #[derive(Debug, Default)]
@@ -75,17 +84,22 @@ impl Framer {
         self.incoming().extend_from_slice(&leftover);
     }
 
-    /// Decodes the next complete message, if the buffers hold one; with its size.
-    pub(crate) fn next_message(&mut self) -> Result<Option<(LdapMessage, usize)>> {
+    /// The next complete message, if the buffers hold one. Fails when nothing after it can be read either.
+    pub(crate) fn next_message(&mut self) -> Result<Option<Received>> {
         loop {
             match message_len(&self.plain) {
                 Ok(len) if len > MAX_MESSAGE_LEN => {
                     return Err(Error::Protocol(format!("message of {len} bytes")));
                 }
                 Ok(len) if self.plain.len() >= len => {
-                    let message = decode_exact(&self.plain[..len])?;
+                    let bytes = &self.plain[..len];
+                    let received = Received {
+                        id: message_id(bytes)?,
+                        message: decode_exact(bytes).map_err(Error::Decode),
+                        size: len,
+                    };
                     self.plain.consume(len);
-                    return Ok(Some((message, len)));
+                    return Ok(Some(received));
                 }
                 Ok(_) => {}
                 Err(e) if e.is_incomplete() => {}
@@ -161,8 +175,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Setup<S> {
 
     async fn read_message(&mut self) -> Result<LdapMessage> {
         loop {
-            if let Some((message, _)) = self.framer.next_message()? {
-                return Ok(message);
+            if let Some(received) = self.framer.next_message()? {
+                return received.message;
             }
             if self.stream.read_buf(self.framer.incoming()).await? == 0 {
                 return Err(Error::Closed(String::from("the server closed the connection")));
@@ -617,8 +631,11 @@ pub(crate) async fn run<S>(
                         framer.replace_layer(layer);
                     }
                     let requests = held.take().unwrap_or_default();
-                    if let Err(e) = requests.iter().try_for_each(|m| outgoing.push(&mut framer, m)) {
-                        break e.to_string();
+                    let sent = requests
+                        .iter()
+                        .try_for_each(|message| send(&mut outgoing, &mut framer, message, &mut routes));
+                    if let Err(reason) = sent {
+                        break reason;
                     }
                 }
                 bind = None;
@@ -646,11 +663,7 @@ pub(crate) async fn run<S>(
                     held.push(message);
                     continue;
                 }
-                if let Err(e) = outgoing.push(&mut framer, &message) {
-                    let reason = e.to_string();
-                    if let Some(route) = routes.remove(&id) {
-                        let _ = route.send(Err(e));
-                    }
+                if let Err(reason) = send(&mut outgoing, &mut framer, &message, &mut routes) {
                     break reason;
                 }
             }
@@ -712,6 +725,25 @@ pub(crate) async fn run<S>(
     fail(&mut routes, &reason);
 }
 
+/// Sends a request. One that cannot be encoded, or is too large for the security layer, fails alone; any other failure
+/// is the reason to close the connection.
+fn send(
+    outgoing: &mut Outgoing,
+    framer: &mut Framer,
+    message: &LdapMessage,
+    routes: &mut HashMap<u32, Route>,
+) -> core::result::Result<(), String> {
+    let Err(error) = outgoing.push(framer, message) else {
+        return Ok(());
+    };
+    let is_refused = matches!(error, Error::Encode(_) | Error::Connector(ConnectorError::Config(_)));
+    let reason = error.to_string();
+    if let Some(route) = routes.remove(&message.message_id) {
+        let _ = route.send(Err(error));
+    }
+    if is_refused { Ok(()) } else { Err(reason) }
+}
+
 fn fail(routes: &mut HashMap<u32, Route>, reason: &str) {
     for (_, route) in routes.drain() {
         let _ = route.send(Err(Error::Closed(reason.to_owned())));
@@ -743,17 +775,29 @@ fn dispatch(
     unread: &UnreadLimit,
 ) -> Dispatch {
     loop {
-        let (message, size) = match framer.next_message() {
+        let Received { id, message, size } = match framer.next_message() {
             Ok(Some(received)) => received,
             Ok(None) => return Dispatch::Continue,
             Err(e) => return Dispatch::Close(e.to_string()),
+        };
+        let message = match message {
+            Ok(message) => message,
+            // It may be why the server leaves, or what a bind changed.
+            Err(e) if id == 0 || *bind == Some(id) => return Dispatch::Close(e.to_string()),
+            Err(e) => {
+                // Its reader gives the request up, and the server is told; what still comes until then is dropped.
+                if let Some(route) = routes.get_mut(&id) {
+                    let (closed, _) = mpsc::unbounded_channel();
+                    let _ = core::mem::replace(route, closed).send(Err(e));
+                }
+                continue;
+            }
         };
         if message.is_unsolicited() {
             // The only unsolicited notification of RFC 4511 is the Notice of Disconnection; the server closes
             // the connection after it.
             return Dispatch::Close(disconnection_reason(&message));
         }
-        let id = message.message_id;
         let last = is_final(&message.protocol_op);
         // The messages after a bind response may use a new security layer: decode nothing more until the client
         // has handled the response. Only the client knows whether it ends the bind (a Sicily negotiation is

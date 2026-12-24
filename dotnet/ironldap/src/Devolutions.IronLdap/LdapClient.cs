@@ -787,8 +787,8 @@ public sealed class LdapClient : IAsyncDisposable
         await stream.WriteAsync(request, cancellationToken).ConfigureAwait(false);
         await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
         var framer = new Framer();
-        LdapMessage? message;
-        while (!framer.TryRead(out message, out _))
+        Received received;
+        while (!framer.TryRead(out received))
         {
             var count = await stream.ReadAsync(framer.GetMemory(), cancellationToken).ConfigureAwait(false);
             if (count == 0)
@@ -799,6 +799,7 @@ public sealed class LdapClient : IAsyncDisposable
             framer.Advance(count);
         }
 
+        var message = received.Message ?? throw received.Error!;
         if (message.IsUnsolicited)
         {
             throw new LdapConnectionClosedException(Connection.DisconnectionReason(message));

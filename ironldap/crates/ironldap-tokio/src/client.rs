@@ -933,7 +933,12 @@ impl Exchange {
         let message = pending.recv().await;
         let ended = match &message {
             Ok(message) => is_final(&message.protocol_op),
-            Err(error) => !matches!(error, Error::Timeout),
+            Err(Error::Timeout) => false,
+            Err(_) => {
+                // Unless the connection closed, the server may go on.
+                let _ = self.client.abandon(pending.id);
+                true
+            }
         };
         if ended {
             self.pending = None;
@@ -1012,6 +1017,8 @@ impl Search {
                 }
                 Err(Error::Timeout) => return Err(Error::Timeout),
                 Err(e) => {
+                    // Unless the connection closed, the server may go on.
+                    let _ = self.client.abandon(pending.id);
                     self.pending = None;
                     return Err(e);
                 }

@@ -111,6 +111,37 @@ public class CrossingTests
         await Assert.ThrowsAsync<LdapConnectionClosedException>(() => Soon(binding));
     }
 
+    /// <summary>
+    /// A response that cannot be read fails its request, which the server is told to stop; the others go on.
+    /// </summary>
+    [Fact]
+    public async Task AnUnreadableResponseFailsItsRequestOnly()
+    {
+        var (client, server) = await ScriptedServer.ConnectAsync(Options);
+        await using var closing = client;
+        using var search = client.Search(Everything);
+        var id = await server.ReceiveAsync<SearchRequest>();
+        var asking = client.WhoAmIAsync();
+        var asked = await server.ReceiveAsync<ExtendedRequest>();
+
+        // Its name is not UTF-8.
+        var unreadable = server.Encode(id, Entry with { ObjectName = "CN=~" });
+        unreadable[Array.IndexOf(unreadable, (byte)'~')] = 0xFF;
+        await server.SendAsync(id, Entry);
+        await server.Stream.WriteAsync(unreadable);
+        await server.SendAsync(asked, Me);
+        Assert.Equal("u:me", await Soon(asking));
+        Assert.NotNull(await Soon(search.ReadAsync().AsTask()));
+        await Assert.ThrowsAsync<LdapFormatException>(() => Soon(search.ReadAsync().AsTask()));
+        Assert.Equal(new AbandonRequest(id), (await server.ReceiveAsync()).ProtocolOp);
+
+        // One for a request given up already.
+        await server.Stream.WriteAsync(unreadable);
+        asking = client.WhoAmIAsync();
+        await server.SendAsync(await server.ReceiveAsync<ExtendedRequest>(), Me);
+        Assert.Equal("u:me", await Soon(asking));
+    }
+
     /// <summary>A search disposed before its end is not complete, whatever its pages so far.</summary>
     [Fact]
     public async Task SearchesGivenUpAreNotComplete()
