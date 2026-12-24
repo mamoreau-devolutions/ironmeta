@@ -893,4 +893,48 @@ mod tests {
         };
         assert_eq!(BatchResponse::decode(&response).unwrap(), responses);
     }
+
+    /// What an application logs of a message has no secret in it.
+    #[test]
+    fn messages_do_not_show_secrets() {
+        let change = |name: &str| {
+            let attribute = PartialAttribute::new(name, [b"secret".to_vec()]);
+            ProtocolOp::ModifyRequest(ModifyRequest {
+                object: String::from("CN=a"),
+                changes: vec![Change::new(ModifyOperation::Replace, attribute)],
+            })
+        };
+        let modify = PasswordModify {
+            new_password: Some(b"secret".to_vec()),
+            ..PasswordModify::default()
+        };
+        let sasl = |authentication| {
+            ProtocolOp::BindRequest(BindRequest {
+                version: 3,
+                name: String::new(),
+                authentication,
+            })
+        };
+        let secret = format!("{:?}", b"secret").replace(['[', ']'], "");
+        let shown = |op: ProtocolOp| format!("{:?}", LdapMessage::new(1, op)).contains(&secret);
+        assert!(shown(change("description")));
+        for op in [
+            change("unicodePwd"),
+            change("userPassword;x-option"),
+            change("msLAPS-Password"),
+            ProtocolOp::ExtendedRequest(ExtendedRequest::password_modify(&modify)),
+            ProtocolOp::ExtendedResponse(ExtendedResponse {
+                response_value: Some(b"secret".to_vec()),
+                ..ExtendedResponse::default()
+            }),
+            sasl(Authentication::Sasl(SaslCredentials {
+                mechanism: String::from("PLAIN"),
+                credentials: Some(b"secret".to_vec()),
+            })),
+            sasl(Authentication::SicilyResponse(b"secret".to_vec())),
+        ] {
+            let name = op.name();
+            assert!(!shown(op), "{name}");
+        }
+    }
 }

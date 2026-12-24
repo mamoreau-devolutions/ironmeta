@@ -10,8 +10,31 @@ use crate::common::{read_bytes, read_enum, read_max_int, read_string, read_strin
 use crate::filter::AttributeValueAssertion;
 use crate::{Filter, LdapResult};
 
+/// Shows how long a value that may be secret is, and nothing else of it.
+pub(crate) struct Hidden<'a>(pub(crate) &'a [u8]);
+
+impl fmt::Debug for Hidden<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} bytes>", self.0.len())
+    }
+}
+
+/// The attributes that hold a password, or what a password is made from.
+const SECRET_ATTRIBUTES: [&str; 10] = [
+    "unicodePwd",
+    "userPassword",
+    "dBCSPwd",
+    "ms-Mcs-AdmPwd",
+    "msLAPS-Password",
+    "msDS-ManagedPassword",
+    "msFVE-RecoveryPassword",
+    "msFVE-KeyPackage",
+    "trustAuthOutgoing",
+    "trustAuthIncoming",
+];
+
 /// `PartialAttribute` (and `Attribute`): an attribute description and its values.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, PartialEq, Eq, Hash, Default)]
 pub struct PartialAttribute {
     /// `type`: an attribute description, such as `cn` or `member;range=0-1499`.
     pub attr_type: String,
@@ -21,6 +44,21 @@ pub struct PartialAttribute {
 
 /// `Attribute`: a [`PartialAttribute`] with at least one value.
 pub type Attribute = PartialAttribute;
+
+/// Without the values of the attributes that hold a password.
+impl fmt::Debug for PartialAttribute {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = self.attr_type.split(';').next().unwrap_or_default();
+        let mut shown = f.debug_struct("PartialAttribute");
+        shown.field("attr_type", &self.attr_type);
+        if SECRET_ATTRIBUTES.iter().any(|secret| secret.eq_ignore_ascii_case(name)) {
+            let values: Vec<_> = self.values.iter().map(|value| Hidden(value)).collect();
+            shown.field("values", &values).finish()
+        } else {
+            shown.field("values", &self.values).finish()
+        }
+    }
+}
 
 impl PartialAttribute {
     pub fn new<V: Into<Vec<u8>>>(attr_type: impl Into<String>, values: impl IntoIterator<Item = V>) -> Self {
@@ -96,26 +134,33 @@ pub enum Authentication {
 
 impl fmt::Debug for Authentication {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Keep passwords, and what proves that one is known, out of logs.
         match self {
-            // Keep passwords out of logs.
-            Self::Simple(password) => f
-                .debug_tuple("Simple")
-                .field(&format_args!("<{} bytes>", password.len()))
-                .finish(),
+            Self::Simple(password) => f.debug_tuple("Simple").field(&Hidden(password)).finish(),
             Self::Sasl(sasl) => f.debug_tuple("Sasl").field(sasl).finish(),
             Self::SicilyPackageDiscovery(v) => f.debug_tuple("SicilyPackageDiscovery").field(v).finish(),
-            Self::SicilyNegotiate(v) => f.debug_tuple("SicilyNegotiate").field(v).finish(),
-            Self::SicilyResponse(v) => f.debug_tuple("SicilyResponse").field(v).finish(),
+            Self::SicilyNegotiate(v) => f.debug_tuple("SicilyNegotiate").field(&Hidden(v)).finish(),
+            Self::SicilyResponse(v) => f.debug_tuple("SicilyResponse").field(&Hidden(v)).finish(),
         }
     }
 }
 
 /// `SaslCredentials`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, PartialEq, Eq, Hash, Default)]
 pub struct SaslCredentials {
     /// `mechanism`: such as `GSS-SPNEGO`, `GSSAPI` or `EXTERNAL`.
     pub mechanism: String,
     pub credentials: Option<Vec<u8>>,
+}
+
+/// Without the credentials: a password, with some mechanisms.
+impl fmt::Debug for SaslCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SaslCredentials")
+            .field("mechanism", &self.mechanism)
+            .field("credentials", &self.credentials.as_deref().map(Hidden))
+            .finish()
+    }
 }
 
 /// `BindRequest [APPLICATION 0]`.

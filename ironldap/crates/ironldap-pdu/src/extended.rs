@@ -7,6 +7,7 @@
 use ironldap_core::{Decode as _, DecodeError, DecodeResult, EncodeResult, ReadCursor, Tag, WriteBuf};
 
 use crate::common::{complete, read_bytes, read_string};
+use crate::ops::Hidden;
 use crate::{LdapMessage, LdapResult, ProtocolOp};
 
 /// StartTLS ([RFC 4511] section 4.14): `LDAP_SERVER_START_TLS_OID`.
@@ -42,12 +43,22 @@ const REQUEST_NAME: Tag = Tag::context(0, false);
 const REQUEST_VALUE: Tag = Tag::context(1, false);
 
 /// `ExtendedRequest [APPLICATION 23]`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, PartialEq, Eq, Hash, Default)]
 pub struct ExtendedRequest {
     /// `requestName [0]`: the OID of the operation.
     pub request_name: String,
     /// `requestValue [1]`.
     pub request_value: Option<Vec<u8>>,
+}
+
+/// Without the value: that of a password modify request has the passwords.
+impl core::fmt::Debug for ExtendedRequest {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExtendedRequest")
+            .field("request_name", &self.request_name)
+            .field("request_value", &self.request_value.as_deref().map(Hidden))
+            .finish()
+    }
 }
 
 impl ExtendedRequest {
@@ -152,13 +163,24 @@ impl ExtendedRequest {
 }
 
 /// `ExtendedResponse [APPLICATION 24]`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct ExtendedResponse {
     pub result: LdapResult,
     /// `responseName [10]`.
     pub response_name: Option<String>,
     /// `responseValue [11]`.
     pub response_value: Option<Vec<u8>>,
+}
+
+/// Without the value: that of a password modify response has the password that the server made.
+impl core::fmt::Debug for ExtendedResponse {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExtendedResponse")
+            .field("result", &self.result)
+            .field("response_name", &self.response_name)
+            .field("response_value", &self.response_value.as_deref().map(Hidden))
+            .finish()
+    }
 }
 
 impl ExtendedResponse {
