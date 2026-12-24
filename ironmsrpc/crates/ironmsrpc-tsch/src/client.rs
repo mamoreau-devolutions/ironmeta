@@ -208,18 +208,13 @@ impl<T: Transport> TaskSchedulerClient<T> {
         Ok(self.scheduled_runs(path, Some(now), None, 1).await?.first().copied())
     }
 
-    /// All the tasks in the folder `path` (`\` is the root) and the folders under it, with their definition, status and
-    /// next run after `now`: see [`next_run`](Self::next_run). The `flags` are those of [`tasks`](Self::tasks).
+    /// The paths of all the tasks in the folder `path` (`\` is the root) and the folders under it. The `flags` are those of
+    /// [`tasks`](Self::tasks).
     ///
-    /// Several calls for each task. A task or folder that the caller may not read, or that was deleted meanwhile, is a
-    /// failure in the second list; only one that ends the connection is an error.
-    pub async fn all_tasks(
-        &self,
-        path: &str,
-        flags: u32,
-        now: SystemTime,
-    ) -> Result<(Vec<TaskOverview>, Vec<TaskFailure>)> {
-        let (mut tasks, mut failures) = (Vec::new(), Vec::new());
+    /// A folder that the caller may not read, or that was deleted meanwhile, is a failure in the second list; only one that
+    /// ends the connection is an error.
+    pub async fn all_paths(&self, path: &str, flags: u32) -> Result<(Vec<String>, Vec<TaskFailure>)> {
+        let (mut paths, mut failures) = (Vec::new(), Vec::new());
         let mut folders = vec![(path.to_owned(), 0)];
         let mut count = 0;
         while let Some((folder, depth)) = folders.pop() {
@@ -236,10 +231,27 @@ impl<T: Transport> TaskSchedulerClient<T> {
             count += names.len();
             check_entries("the tree of folders", count)?;
             for name in names {
-                let path = path_of(prefix, &name)?;
-                let task = self.overview(&path, now).await;
-                tasks.extend(tolerate(&path, task, &mut failures)?);
+                paths.push(path_of(prefix, &name)?);
             }
+        }
+        Ok((paths, failures))
+    }
+
+    /// The tasks of [`all_paths`](Self::all_paths) with their definition, status and next run after `now`: see
+    /// [`next_run`](Self::next_run).
+    ///
+    /// Several calls for each task. A task that the caller may not read is a failure in the second list too.
+    pub async fn all_tasks(
+        &self,
+        path: &str,
+        flags: u32,
+        now: SystemTime,
+    ) -> Result<(Vec<TaskOverview>, Vec<TaskFailure>)> {
+        let (paths, mut failures) = self.all_paths(path, flags).await?;
+        let mut tasks = Vec::with_capacity(paths.len());
+        for path in paths {
+            let task = self.overview(&path, now).await;
+            tasks.extend(tolerate(&path, task, &mut failures)?);
         }
         Ok((tasks, failures))
     }

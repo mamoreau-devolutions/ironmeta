@@ -37,7 +37,7 @@ service for servers and proxies.
 ## Testing
 
 ```sh
-cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom -p ironmsrpc-tokio -p ironmsrpc-scmr -p ironmsrpc-samr -p ironmsrpc-lsa -p ironmsrpc-srvs -p ironmsrpc-wkst -p ironmsrpc-rrp -p ironmsrpc-nrpc -p ironmsrpc-even -p ironmsrpc-even6 -p ironmsrpc-tsch -p ironmsrpc-drsr -p ironmsrpc-dssp -p ironmsrpc-tsts -p ironmsrpc-rprn -p ironmsrpc-rsp -p ironmsrpc-dnsp -p ironmsrpc-dhcpm -p ironmsrpc-fasp -p ironmsrpc-gkdi -p ironmsrpc-iisa
+cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom -p ironmsrpc-tokio -p ironmsrpc-scmr -p ironmsrpc-samr -p ironmsrpc-lsa -p ironmsrpc-srvs -p ironmsrpc-wkst -p ironmsrpc-rrp -p ironmsrpc-nrpc -p ironmsrpc-even -p ironmsrpc-even6 -p ironmsrpc-tsch -p ironmsrpc-drsr -p ironmsrpc-dssp -p ironmsrpc-tsts -p ironmsrpc-rprn -p ironmsrpc-rsp -p ironmsrpc-dnsp -p ironmsrpc-dhcpm -p ironmsrpc-fasp -p ironmsrpc-gkdi -p ironmsrpc-iisa -p ironmsrpc-identities
 ```
 
 The tests check round trips and known byte layouts: the examples of [MS-RPCE] section 4 (`RPC_UNICODE_STRING`,
@@ -169,6 +169,7 @@ anything unless configured:
 | `ironmsrpc-even` | [MS-EVEN] `eventlog`: open a classic event log, count and read its records, write events, clear it |
 | `ironmsrpc-even6` | [MS-EVEN6] `IEventService`: query and subscribe to the event logs since Windows Vista, their events as XML, channels, publishers and rendered messages, clear and export logs |
 | `ironmsrpc-tsch` | [MS-TSCH] `ITaskSchedulerService`: folders, tasks, task XML, last run, state, planned runs; `all_tasks` in one call; register, enable, run and delete tasks, create folders; a typed task definition |
+| `ironmsrpc-identities` | Where a machine uses an account: the services and the scheduled tasks that run as it, in every spelling of its name, and its new password for them, with a dry run; other sources can be added |
 | `ironmsrpc-drsr` | [MS-DRSR] `drsuapi` without replication: DsBind, name cracking, domain controller information |
 | `ironmsrpc-dssp` | [MS-DSSP] `dssetup`: the domain role of a machine and its domain's names and GUID |
 | `ironmsrpc-tsts` | all of [MS-TSTS]: the sessions of a server, their states, users and clients, notifications, log-off, disconnection and messages, listeners, shadowing, processes and shutdown; `server_sessions` reads the sessions with their clients and processes in one call |

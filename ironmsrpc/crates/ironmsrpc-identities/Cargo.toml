@@ -1,0 +1,33 @@
+[package]
+name = "ironmsrpc-identities"
+version = "0.1.0"
+readme = "README.md"
+description = "Where a Windows machine uses an account: its services and scheduled tasks, and their passwords, on top of IronMSRPC"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["msrpc", "services", "tasks", "accounts", "passwords"]
+categories = ["network-programming"]
+
+[lib]
+doctest = false
+
+[dependencies]
+ironmsrpc-lsa = { workspace = true, features = ["tokio"] } # public
+ironmsrpc-ndr = { workspace = true } # public
+ironmsrpc-scmr = { workspace = true, features = ["tokio"] } # public
+ironmsrpc-tokio = { workspace = true } # public
+ironmsrpc-tsch = { workspace = true, features = ["tokio"] } # public
+
+[dev-dependencies]
+ironmsrpc-connector = { workspace = true }
+ironmsrpc-core = { workspace = true }
+ironmsrpc-pdu = { workspace = true }
+ironmsrpc-server = { workspace = true, features = ["tokio"] }
+ironmsrpc-tokio = { workspace = true, features = ["smb"] }
+tokio = { workspace = true, features = ["io-util", "rt", "rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

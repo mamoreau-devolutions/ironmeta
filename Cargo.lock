@@ -1570,6 +1570,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironmsrpc-identities"
+version = "0.1.0"
+dependencies = [
+ "ironmsrpc-connector",
+ "ironmsrpc-core",
+ "ironmsrpc-lsa",
+ "ironmsrpc-ndr",
+ "ironmsrpc-pdu",
+ "ironmsrpc-scmr",
+ "ironmsrpc-server",
+ "ironmsrpc-tokio",
+ "ironmsrpc-tsch",
+ "tokio",
+]
+
+[[package]]
 name = "ironmsrpc-iisa"
 version = "0.1.0"
 dependencies = [
