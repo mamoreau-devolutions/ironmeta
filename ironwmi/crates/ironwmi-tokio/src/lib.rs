@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+mod access;
 mod admin;
 mod backup;
 #[cfg(feature = "async-calls")]
@@ -14,6 +15,9 @@ mod row;
 mod rows;
 mod scope;
 
+#[cfg(feature = "winrm")]
+pub use access::InNamespace;
+pub use access::RowClient;
 pub use admin::{Hive, Registry, RegistryValue, Shutdown};
 pub use backup::WmiBackupRestore;
 #[cfg(feature = "async-calls")]
@@ -26,7 +30,7 @@ pub use ironmsrpc_tokio::connector::{AuthPackage, Credentials};
 pub use ironmsrpc_tokio::dcom::DcomClient;
 pub use ironmsrpc_tokio::pdu::AuthLevel;
 pub use ironwmi_pdu::{CimStatus, ContextValue, WbemContext};
-pub use jobs::{JobStatus, Started};
+pub use jobs::{JobStatus, Jobs, Started};
 pub use object::Timeouts;
 pub use refresher::Refresher;
 pub use row::{Row, RowValue};

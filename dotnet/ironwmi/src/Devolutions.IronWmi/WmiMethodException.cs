@@ -34,6 +34,20 @@ public sealed class WmiMethodException : Exception
         }
     }
 
+    /// <exception cref="WmiMethodException">The <c>ReturnValue</c> is not 0.</exception>
+    internal static void CheckRow(string method, WmiRow output)
+    {
+        if (output.GetValue<long>("ReturnValue") is not { } code)
+        {
+            throw new IronMeta.Core.WireFormatException($"{method} has no ReturnValue");
+        }
+
+        if (code != 0)
+        {
+            throw new WmiMethodException(method, unchecked((uint)code));
+        }
+    }
+
     /// <summary>The output of a method.</summary>
     /// <exception cref="WmiMethodException">Its <c>ReturnValue</c> is not 0.</exception>
     internal static WmiRow Check(string method, Wmio.InstanceType? output)

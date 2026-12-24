@@ -1,0 +1,28 @@
+namespace Devolutions.IronWmi;
+
+/// <summary>
+/// The objects of a namespace over DCOM or WinRM, the same by both: what <see cref="WmiJobs"/> and <see cref="HyperVManager"/>
+/// work with. <see cref="WmiClient"/> and <see cref="WinRmClient"/> are one, and <see cref="WmiQueryClient.InNamespace"/> gives
+/// one.
+/// </summary>
+public interface IWmiRowClient
+{
+    /// <summary>The objects that a WQL query gives.</summary>
+    IAsyncEnumerable<WmiRow> QueryRowsAsync(string wql, CancellationToken cancellationToken = default);
+
+    /// <inheritdoc cref="WmiClient.GetRowAsync"/>
+    Task<WmiRow> GetRowAsync(string path, CancellationToken cancellationToken = default);
+
+    /// <inheritdoc cref="WmiClient.InvokeRowAsync"/>
+    Task<WmiRow> InvokeRowAsync(
+        string path,
+        string method,
+        IReadOnlyList<(string Name, object? Value)>? arguments = null,
+        CancellationToken cancellationToken = default);
+
+    /// <inheritdoc cref="WmiClient.ToCimXmlAsync(WmiRow, IReadOnlyList{ValueTuple{string, object}}, CancellationToken)"/>
+    Task<string> ToCimXmlAsync(
+        WmiRow row,
+        IReadOnlyList<(string Name, object? Value)>? changes = null,
+        CancellationToken cancellationToken = default);
+}

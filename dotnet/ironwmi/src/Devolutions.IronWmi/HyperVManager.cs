@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronWmi.Wmio;
 
@@ -7,9 +8,9 @@ namespace Devolutions.IronWmi;
 /// <param name="Id">The GUID, which does not change.</param>
 /// <param name="Name">The name that people gave it; several can have the same.</param>
 /// <param name="State"><c>EnabledState</c>: 2 is running, 3 is off, 6 is saved, 9 is paused, 10 is starting.</param>
-/// <param name="Instance">All the properties.</param>
-/// <param name="Path">Its path, for the methods of <see cref="WmiClient"/>.</param>
-public sealed record VirtualMachine(Guid Id, string Name, int State, InstanceType Instance, string Path)
+/// <param name="Row">All the properties.</param>
+/// <param name="Path">Its path, for other calls.</param>
+public sealed record VirtualMachine(Guid Id, string Name, int State, WmiRow Row, string Path)
 {
     /// <summary>The <see cref="State"/> of a machine that runs.</summary>
     public const int Running = 2;
@@ -22,9 +23,9 @@ public sealed record VirtualMachine(Guid Id, string Name, int State, InstanceTyp
 /// <param name="Id">It does not change.</param>
 /// <param name="Name">Its name.</param>
 /// <param name="ParentId">The <see cref="Id"/> of the checkpoint it was made from.</param>
-/// <param name="Instance">All the properties.</param>
-/// <param name="Path">Its path, for the methods of <see cref="WmiClient"/>.</param>
-public sealed record VirtualMachineCheckpoint(string Id, string Name, string? ParentId, InstanceType Instance, string Path);
+/// <param name="Row">All the properties.</param>
+/// <param name="Path">Its path, for other calls.</param>
+public sealed record VirtualMachineCheckpoint(string Id, string Name, string? ParentId, WmiRow Row, string Path);
 
 /// <summary>
 /// What to do with a virtual machine: the <c>RequestedState</c> of <c>RequestStateChange</c>.
@@ -44,27 +45,39 @@ public enum VirtualMachineAction
 }
 
 /// <summary>
-/// The virtual machines of a server. The methods wait for the jobs that Hyper-V gives, as
-/// <see cref="WmiClient.InvokeAndWaitAsync"/> does.
+/// The virtual machines of a server, over DCOM or WinRM. The methods wait for the jobs that Hyper-V gives, as
+/// <see cref="WmiJobs.RunAsync"/> does.
 /// </summary>
-/// <param name="client">A client on the namespace <c>root\virtualization\v2</c>.</param>
-public sealed class HyperVManager(WmiClient client)
+/// <param name="client">A client on the namespace <see cref="Namespace"/>.</param>
+public sealed class HyperVManager(IWmiRowClient client)
 {
+    /// <summary>The namespace of Hyper-V.</summary>
+    public const string Namespace = @"root\virtualization\v2";
+
     private const string Snapshots = "Msvm_VirtualSystemSnapshotService";
     private const string Management = "Msvm_VirtualSystemManagementService";
+
+    /// <param name="client">A client, whatever its namespace.</param>
+    public HyperVManager(WmiQueryClient client)
+        : this((client ?? throw new ArgumentNullException(nameof(client))).InNamespace(Namespace))
+    {
+    }
+
+    /// <summary>How long to wait for a job: see <see cref="WmiJobs.Limit"/>.</summary>
+    public TimeSpan? JobLimit { get; init; }
+
+    private WmiJobs Jobs => new(client) { Limit = JobLimit };
 
     public async Task<IReadOnlyList<VirtualMachine>> GetMachinesAsync(CancellationToken cancellationToken = default)
     {
         var machines = new List<VirtualMachine>();
-        await foreach (var system in client.QueryAsync("SELECT * FROM Msvm_ComputerSystem", cancellationToken)
+        await foreach (var row in client.QueryRowsAsync("SELECT * FROM Msvm_ComputerSystem", cancellationToken)
             .ConfigureAwait(false))
         {
             // The server itself is one, whose name is no GUID.
-            var row = WmiRow.From(system);
             if (Guid.TryParseExact(row.GetString("Name"), "D", out var id))
             {
-                machines.Add(new(
-                    id, row.GetString("ElementName") ?? "", StateOf(system), system, PathOf(system)));
+                machines.Add(new(id, row.GetString("ElementName") ?? "", StateOf(row), row, PathOf(row)));
             }
         }
 
@@ -82,10 +95,10 @@ public sealed class HyperVManager(WmiClient client)
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(machine);
-        return client.InvokeAndWaitAsync(
+        return Jobs.RunAsync(
             machine.Path,
             "RequestStateChange",
-            [("RequestedState", new CimValue.Uint16((ushort)action))],
+            [("RequestedState", (int)action)],
             progress,
             cancellationToken);
     }
@@ -126,7 +139,7 @@ public sealed class HyperVManager(WmiClient client)
     public async Task<int> GetStateAsync(VirtualMachine machine, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(machine);
-        return StateOf(await client.GetAsync(machine.Path, cancellationToken).ConfigureAwait(false));
+        return StateOf(await client.GetRowAsync(machine.Path, cancellationToken).ConfigureAwait(false));
     }
 
     /// <summary>
@@ -137,18 +150,16 @@ public sealed class HyperVManager(WmiClient client)
     public async Task WaitForStateAsync(
         VirtualMachine machine, int state, TimeSpan limit, CancellationToken cancellationToken = default)
     {
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        linked.CancelAfter(limit);
-        try
+        var start = Stopwatch.GetTimestamp();
+        while (await GetStateAsync(machine, cancellationToken).ConfigureAwait(false) != state)
         {
-            while (await GetStateAsync(machine, linked.Token).ConfigureAwait(false) != state)
+            var left = limit - Stopwatch.GetElapsedTime(start);
+            if (left <= TimeSpan.Zero)
             {
-                await Task.Delay(TimeSpan.FromSeconds(1), linked.Token).ConfigureAwait(false);
+                throw new TimeoutException($"the virtual machine is not in state {state} after {limit}");
             }
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && linked.IsCancellationRequested)
-        {
-            throw new TimeoutException($"the virtual machine is not in state {state} after {limit}");
+
+            await Task.Delay(TimeSpan.FromSeconds(Math.Min(left.TotalSeconds, 1)), cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -159,18 +170,17 @@ public sealed class HyperVManager(WmiClient client)
         ArgumentNullException.ThrowIfNull(machine);
         var checkpoints = new List<VirtualMachineCheckpoint>();
         var query = $"SELECT * FROM Msvm_VirtualSystemSettingData WHERE VirtualSystemIdentifier='{NameOf(machine)}'";
-        await foreach (var settings in client.QueryAsync(query, cancellationToken).ConfigureAwait(false))
+        await foreach (var row in client.QueryRowsAsync(query, cancellationToken).ConfigureAwait(false))
         {
             // The others are the settings that the machine has, or will have.
-            var row = WmiRow.From(settings);
             if (row.GetString("VirtualSystemType")?.StartsWith("Microsoft:Hyper-V:Snapshot:", StringComparison.Ordinal) == true)
             {
                 checkpoints.Add(new(
                     row.GetString("InstanceID") ?? "",
                     row.GetString("ElementName") ?? "",
-                    IdOf(row.GetString("Parent")),
-                    settings,
-                    PathOf(settings)));
+                    IdOf(row.GetReference("Parent")),
+                    row,
+                    PathOf(row)));
             }
         }
 
@@ -189,9 +199,9 @@ public sealed class HyperVManager(WmiClient client)
             Snapshots,
             "CreateSnapshot",
             [
-                ("AffectedSystem", new CimValue.Reference(machine.Path)),
-                ("SnapshotSettings", new CimValue.String("")),
-                ("SnapshotType", new CimValue.Uint16(Full)),
+                ("AffectedSystem", machine.Path),
+                ("SnapshotSettings", ""),
+                ("SnapshotType", Full),
             ],
             progress,
             cancellationToken);
@@ -207,7 +217,7 @@ public sealed class HyperVManager(WmiClient client)
     {
         ArgumentNullException.ThrowIfNull(checkpoint);
         return CallAsync(
-            Snapshots, "ApplySnapshot", [("Snapshot", new CimValue.Reference(checkpoint.Path))], progress, cancellationToken);
+            Snapshots, "ApplySnapshot", [("Snapshot", checkpoint.Path)], progress, cancellationToken);
     }
 
     /// <summary>Deletes a checkpoint, and with <paramref name="isTree"/> those that were made from it.</summary>
@@ -221,12 +231,12 @@ public sealed class HyperVManager(WmiClient client)
         return CallAsync(
             Snapshots,
             isTree ? "DestroySnapshotTree" : "DestroySnapshot",
-            [(isTree ? "SnapshotSettingData" : "AffectedSnapshot", new CimValue.Reference(checkpoint.Path))],
+            [(isTree ? "SnapshotSettingData" : "AffectedSnapshot", checkpoint.Path)],
             progress,
             cancellationToken);
     }
 
-    public Task RenameCheckpointAsync(
+    public async Task RenameCheckpointAsync(
         VirtualMachineCheckpoint checkpoint,
         string name,
         IProgress<WmiJobStatus>? progress = null,
@@ -234,24 +244,21 @@ public sealed class HyperVManager(WmiClient client)
     {
         ArgumentNullException.ThrowIfNull(checkpoint);
         ArgumentNullException.ThrowIfNull(name);
-        var settings = checkpoint.Instance.Clone();
-        settings.Set("ElementName", new CimValue.String(name));
-        return CallAsync(
-            Management,
-            "ModifySystemSettings",
-            [("SystemSettings", new CimValue.String(settings.ToCimXml()))],
-            progress,
-            cancellationToken);
+        var settings = await client.ToCimXmlAsync(checkpoint.Row, [("ElementName", name)], cancellationToken)
+            .ConfigureAwait(false);
+        await CallAsync(
+            Management, "ModifySystemSettings", [("SystemSettings", settings)], progress, cancellationToken)
+            .ConfigureAwait(false);
     }
 
-    private static int StateOf(InstanceType machine) => WmiRow.From(machine).GetValue<ushort>("EnabledState") ?? 0;
+    private static int StateOf(WmiRow machine) => machine.GetValue<ushort>("EnabledState") ?? 0;
 
     /// <summary>Whether the integration service of a system does not answer.</summary>
-    private static bool HasLostContact(InstanceType component)
+    private static bool HasLostContact(WmiRow component)
     {
         const ushort NoContact = 12;
         const ushort LostCommunication = 13;
-        return WmiRow.From(component).GetValueOrDefault("OperationalStatus") is ushort[] and
+        return component.GetArray<ushort>("OperationalStatus") is
             [NoContact or LostCommunication, ..];
     }
 
@@ -265,9 +272,9 @@ public sealed class HyperVManager(WmiClient client)
             throw new VirtualMachineException(VirtualMachineProblem.NotRunning, state);
         }
 
-        InstanceType? component = null;
+        WmiRow? component = null;
         var query = $"SELECT * FROM Msvm_ShutdownComponent WHERE SystemName='{NameOf(machine)}'";
-        await foreach (var instance in client.QueryAsync(query, cancellationToken).ConfigureAwait(false))
+        await foreach (var instance in client.QueryRowsAsync(query, cancellationToken).ConfigureAwait(false))
         {
             component ??= instance;
         }
@@ -277,21 +284,22 @@ public sealed class HyperVManager(WmiClient client)
             throw new VirtualMachineException(VirtualMachineProblem.NoIntegrationServices);
         }
 
-        var output = await client.InvokeAsync(
+        var output = await client.InvokeRowAsync(
             PathOf(component),
             method,
-            [("Force", new CimValue.Boolean(isForced)), ("Reason", new CimValue.String(reason))],
+            [("Force", isForced), ("Reason", reason)],
             cancellationToken).ConfigureAwait(false);
-        switch (WmiMethodException.ReturnValue(output))
+        var code = output.GetValue<long>("ReturnValue");
+        switch (code)
         {
-            case WmiClient.JobStarted:
+            case WmiJobs.JobStarted:
                 // The method has no job among its results.
                 return;
             case (long)VirtualMachineProblem.NotReady or (long)VirtualMachineProblem.Locked
                 or (long)VirtualMachineProblem.ShuttingDown:
-                throw new VirtualMachineException((VirtualMachineProblem)WmiMethodException.ReturnValue(output)!);
+                throw new VirtualMachineException((VirtualMachineProblem)code);
             default:
-                WmiMethodException.CheckCode(method, output);
+                WmiMethodException.CheckRow(method, output);
                 return;
         }
     }
@@ -299,31 +307,27 @@ public sealed class HyperVManager(WmiClient client)
     /// <summary>The name that Hyper-V has for a machine: its GUID in capitals.</summary>
     private static string NameOf(VirtualMachine machine) => machine.Id.ToString("D").ToUpperInvariant();
 
-    private static string PathOf(InstanceType instance) =>
-        instance.RelativePath() ?? throw new WireFormatException("an instance without key");
+    private static string PathOf(WmiRow row) =>
+        row.Path ?? throw new WireFormatException("an instance without key");
 
     /// <summary>The identifier in a path, whose only key it is.</summary>
-    private static string? IdOf(string? path)
-    {
-        const string Key = "InstanceID=\"";
-        var start = path?.IndexOf(Key, StringComparison.Ordinal) ?? -1;
-        return start < 0 ? null : path![(start + Key.Length)..].TrimEnd('"').Replace(@"\\", @"\", StringComparison.Ordinal);
-    }
+    private static string? IdOf(string? path) =>
+        path is not null && PathParts.Parse(path) is { Keys: [var key] } ? key.Value : null;
 
-    private async Task CallAsync(
+    private async Task<WmiRow> CallAsync(
         string className,
         string method,
-        IReadOnlyList<(string Name, CimValue Value)> parameters,
+        IReadOnlyList<(string Name, object? Value)> parameters,
         IProgress<WmiJobStatus>? progress,
         CancellationToken cancellationToken)
     {
         string? service = null;
-        await foreach (var instance in client.QueryAsync($"SELECT * FROM {className}", cancellationToken).ConfigureAwait(false))
+        await foreach (var instance in client.QueryRowsAsync($"SELECT * FROM {className}", cancellationToken).ConfigureAwait(false))
         {
             service ??= PathOf(instance);
         }
 
-        await client.InvokeAndWaitAsync(
+        return await Jobs.RunAsync(
             service ?? throw new WireFormatException($"the server has no {className}"),
             method,
             parameters,

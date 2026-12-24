@@ -2,6 +2,9 @@
 
 use ironwmi_wmio::{CimBaseType, CimDateTime, CimType, CimValue, InstanceType, PathParts};
 
+use crate::admin::protocol;
+use crate::error::{Error, Result};
+
 /// An object that a query or a call gives: where it is, its class and its properties.
 ///
 /// [`Row::path`] names it in other calls. A query gives the keys of the objects with the properties that it selects.
@@ -88,6 +91,35 @@ impl Row {
         match self.value(name) {
             Some(RowValue::Objects(rows)) => rows,
             _ => &[],
+        }
+    }
+
+    /// The text of the property `name`, empty for none.
+    pub(crate) fn text(&self, name: &str) -> &str {
+        self.get(name).and_then(CimValue::as_str).unwrap_or_default()
+    }
+
+    /// The number of the property `name`, 0 for none.
+    pub(crate) fn number<T: TryFrom<u64> + Default>(&self, name: &str) -> T {
+        let number = self.get(name).and_then(CimValue::as_u64);
+        number.and_then(|n| T::try_from(n).ok()).unwrap_or_default()
+    }
+
+    /// The `ReturnValue` of the output of a method.
+    pub(crate) fn return_value(&self) -> Option<i64> {
+        self.get("ReturnValue").and_then(CimValue::as_i64)
+    }
+
+    /// Fails when the `ReturnValue` of the output of `method` is not 0.
+    pub(crate) fn check(&self, method: &str) -> Result<()> {
+        match self.return_value() {
+            Some(0) => Ok(()),
+            // Some methods return an HRESULT as a signed number.
+            Some(code) => Err(Error::Method {
+                method: method.to_owned(),
+                code: code as u32,
+            }),
+            None => Err(protocol("a method without ReturnValue")),
         }
     }
 

@@ -18,7 +18,7 @@ namespace Devolutions.IronWmi;
 /// A SOAP fault is a <see cref="WsManFaultException"/>. The other failures are those of
 /// <see cref="WinRmTransport.SendAsync"/>.
 /// </remarks>
-public sealed partial class WinRmClient : IAsyncDisposable, IDisposable
+public sealed partial class WinRmClient : IWmiRowClient, IAsyncDisposable, IDisposable
 {
     /// <summary>What a request waits for on top of the operation timeout that the server applies.</summary>
     private static readonly TimeSpan TimeoutMargin = TimeSpan.FromSeconds(30);
@@ -293,7 +293,14 @@ public sealed partial class WinRmClient : IAsyncDisposable, IDisposable
                 Value.ReferenceValue v => PathOf(v.Reference),
                 Value.ArrayValue v when v.Items.Any(i => i is Value.ReferenceValue) && v.Items.All(i => i is Value.ReferenceValue or Value.NullValue) =>
                     v.Items.Select(i => i is Value.ReferenceValue r ? PathOf(r.Reference) : null).ToArray(),
-                _ => value.ToCim(property.Type) is { } typed ? WmiRow.ToObject(typed) : null,
+                _ => value.ToCim(property.Type) switch
+                {
+                    null => null,
+
+                    // A provider can give the path as text.
+                    CimValue.Reference r => WmiRow.RelativePath(r.Value, Namespace),
+                    { } typed => WmiRow.ToObject(typed),
+                },
             }));
         }
 

@@ -28,7 +28,7 @@ public enum PutMode
 /// <see cref="IOException"/> when the call does not go through or the connection is lost; and a
 /// <see cref="WireFormatException"/> when the server's answer is malformed.
 /// </remarks>
-public sealed partial class WmiClient : IAsyncDisposable, IDisposable
+public sealed partial class WmiClient : IWmiRowClient, IAsyncDisposable, IDisposable
 {
     private readonly WmiConnection _connection;
     private readonly ComObject _services;

@@ -2,12 +2,15 @@
 
 use std::time::Duration;
 
-use ironwmi_wmio::{CimValue, InstanceType};
+use ironwmi_wmio::{CimValue, PathParts};
+use tokio::time::Instant;
 
-use crate::admin::{check, is_no_method, protocol, return_value};
+use crate::access::RowClient;
+use crate::admin::{is_no_method, protocol};
 use crate::client::WmiClient;
 use crate::error::{Error, Result};
-use crate::jobs::{JOB_STARTED, JobStatus};
+use crate::jobs::{JOB_STARTED, JobStatus, Jobs};
+use crate::row::Row;
 
 /// A virtual machine: `Msvm_ComputerSystem`.
 #[derive(Debug, Clone, PartialEq)]
@@ -19,8 +22,8 @@ pub struct VirtualMachine {
     /// `EnabledState`: 2 is running, 3 is off, 6 is saved, 9 is paused, 10 is starting.
     pub state: u16,
     /// All the properties.
-    pub instance: InstanceType,
-    /// Its path, for the methods of [`WmiClient`].
+    pub row: Row,
+    /// Its path, for other calls.
     pub path: String,
 }
 
@@ -98,38 +101,68 @@ pub struct Checkpoint {
     /// The [`Checkpoint::id`] of the checkpoint it was made from.
     pub parent: Option<String>,
     /// All the properties.
-    pub instance: InstanceType,
-    /// Its path, for the methods of [`WmiClient`].
+    pub row: Row,
+    /// Its path, for other calls.
     pub path: String,
 }
 
-/// The virtual machines of a server: see [`WmiClient::hyperv`]. The calls wait for the jobs that Hyper-V gives, whose
-/// states `on_progress` gets.
+/// The virtual machines of a server, over DCOM or WinRM: `client.hyperv()`. The calls wait for the jobs that Hyper-V
+/// gives, whose states `on_progress` gets.
 #[derive(Debug, Clone, Copy)]
-pub struct HyperV<'a> {
-    client: &'a WmiClient,
+pub struct HyperV<C> {
+    jobs: Jobs<C>,
 }
 
 impl WmiClient {
     /// The virtual machines of the server. The client is on the namespace `root\virtualization\v2`.
-    pub fn hyperv(&self) -> HyperV<'_> {
-        HyperV { client: self }
+    pub fn hyperv(&self) -> HyperV<&Self> {
+        HyperV { jobs: self.jobs() }
     }
 }
 
-impl HyperV<'_> {
-    pub async fn machines(&self) -> Result<Vec<VirtualMachine>> {
-        let systems = self.client.query_instances("SELECT * FROM Msvm_ComputerSystem").await?;
+#[cfg(feature = "winrm")]
+impl crate::WinRmClient {
+    /// The virtual machines of the server. The client is on the namespace `root\virtualization\v2`.
+    pub fn hyperv(&mut self) -> HyperV<&mut Self> {
+        HyperV { jobs: self.jobs() }
+    }
+}
+
+#[cfg(feature = "winrm")]
+impl crate::WmiQueryClient {
+    /// The virtual machines of the server, whatever the namespace of the client.
+    pub fn hyperv(&mut self) -> HyperV<crate::access::InNamespace<'_>> {
+        let client = crate::access::InNamespace {
+            client: self,
+            namespace: "root\\virtualization\\v2".to_owned(),
+        };
+        HyperV {
+            jobs: Jobs::new(client),
+        }
+    }
+}
+
+impl<C: RowClient> HyperV<C> {
+    /// Waits no longer than `limit` for a job: see [`Jobs::with_limit`].
+    #[must_use]
+    pub fn with_limit(self, limit: Duration) -> Self {
+        Self {
+            jobs: self.jobs.with_limit(limit),
+        }
+    }
+
+    pub async fn machines(&mut self) -> Result<Vec<VirtualMachine>> {
+        let systems = self.jobs.client.rows("SELECT * FROM Msvm_ComputerSystem").await?;
         // The server itself is one, whose name is no GUID.
-        let machines = systems.into_iter().filter(|system| is_guid(text(system, "Name")));
+        let machines = systems.into_iter().filter(|system| is_guid(system.text("Name")));
         machines
-            .map(|instance| {
+            .map(|row| {
                 Ok(VirtualMachine {
-                    id: text(&instance, "Name").to_owned(),
-                    name: text(&instance, "ElementName").to_owned(),
-                    state: state(&instance),
-                    path: path(&instance)?,
-                    instance,
+                    id: row.text("Name").to_owned(),
+                    name: row.text("ElementName").to_owned(),
+                    state: state(&row),
+                    path: path(&row)?,
+                    row,
                 })
             })
             .collect()
@@ -138,14 +171,14 @@ impl HyperV<'_> {
     /// Changes the state of a machine. It returns when Hyper-V has done it, which is before the system of the machine has
     /// started.
     pub async fn request(
-        &self,
+        &mut self,
         machine: &VirtualMachine,
         action: MachineAction,
         on_progress: impl FnMut(&JobStatus),
     ) -> Result<()> {
         let arguments = [("RequestedState", CimValue::Uint16(action as u16))];
-        self.client
-            .call_and_wait(&machine.path, "RequestStateChange", arguments, on_progress)
+        self.jobs
+            .run(&machine.path, "RequestStateChange", &arguments, on_progress)
             .await?;
         Ok(())
     }
@@ -159,7 +192,7 @@ impl HyperV<'_> {
     /// # Errors
     ///
     /// [`Error::Machine`] when the machine does not run, or its system cannot be asked.
-    pub async fn shut_down(&self, machine: &VirtualMachine, is_forced: bool, reason: &str) -> Result<()> {
+    pub async fn shut_down(&mut self, machine: &VirtualMachine, is_forced: bool, reason: &str) -> Result<()> {
         self.ask_system(machine, "InitiateShutdown", is_forced, reason).await
     }
 
@@ -168,7 +201,7 @@ impl HyperV<'_> {
     /// # Errors
     ///
     /// [`Error::Machine`], also for a server whose Hyper-V cannot ask for it.
-    pub async fn restart(&self, machine: &VirtualMachine, is_forced: bool, reason: &str) -> Result<()> {
+    pub async fn restart(&mut self, machine: &VirtualMachine, is_forced: bool, reason: &str) -> Result<()> {
         let result = self.ask_system(machine, "InitiateReboot", is_forced, reason).await;
         result.map_err(|error| match error {
             error if is_no_method(&error) => Error::Machine(MachineError::NoRestart),
@@ -177,7 +210,7 @@ impl HyperV<'_> {
     }
 
     async fn ask_system(
-        &self,
+        &mut self,
         machine: &VirtualMachine,
         method: &'static str,
         is_forced: bool,
@@ -188,7 +221,7 @@ impl HyperV<'_> {
             return Err(Error::Machine(MachineError::NotRunning { state }));
         }
         let query = format!("SELECT * FROM Msvm_ShutdownComponent WHERE SystemName='{}'", machine.id);
-        let components = self.client.query_instances(&query).await?;
+        let components = self.jobs.client.rows(&query).await?;
         let component = components
             .first()
             .filter(|component| !has_lost_contact(component))
@@ -197,20 +230,20 @@ impl HyperV<'_> {
             ("Force", CimValue::Boolean(is_forced)),
             ("Reason", CimValue::String(reason.to_owned())),
         ];
-        let output = self.client.call_method(&path(component)?, method, arguments).await?;
-        match output.as_ref().and_then(return_value) {
+        let output = self.jobs.client.call(&path(component)?, method, &arguments).await?;
+        match output.return_value() {
             // The method has no job among its results.
             Some(0 | JOB_STARTED) => Ok(()),
             Some(32780) => Err(Error::Machine(MachineError::NotReady)),
             Some(32781) => Err(Error::Machine(MachineError::Locked)),
             Some(32782) => Err(Error::Machine(MachineError::ShuttingDown)),
-            _ => check(method, output).map(drop),
+            _ => output.check(method),
         }
     }
 
     /// The `EnabledState` that a machine has now.
-    pub async fn state(&self, machine: &VirtualMachine) -> Result<u16> {
-        Ok(state(&self.client.get_instance(&machine.path).await?))
+    pub async fn state(&mut self, machine: &VirtualMachine) -> Result<u16> {
+        Ok(state(&self.jobs.client.row(&machine.path).await?))
     }
 
     /// Asks once a second for the state of a machine until it is `state`, such as [`OFF`] after [`HyperV::shut_down`].
@@ -218,72 +251,79 @@ impl HyperV<'_> {
     /// # Errors
     ///
     /// [`Error::Timeout`] when it is not after `limit`.
-    pub async fn wait_for_state(&self, machine: &VirtualMachine, state: u16, limit: Duration) -> Result<()> {
-        let wait = async {
-            while self.state(machine).await? != state {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+    pub async fn wait_for_state(&mut self, machine: &VirtualMachine, state: u16, limit: Duration) -> Result<()> {
+        let start = Instant::now();
+        while self.state(machine).await? != state {
+            let left = limit.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                let message = format!("the virtual machine is not in state {state} after {limit:?}");
+                return Err(Error::Timeout(message));
             }
-            Ok(())
-        };
-        let message = || format!("the virtual machine is not in state {state} after {limit:?}");
-        tokio::time::timeout(limit, wait)
-            .await
-            .map_err(|_| Error::Timeout(message()))?
+            tokio::time::sleep(left.min(Duration::from_secs(1))).await;
+        }
+        Ok(())
     }
 
     /// The checkpoints of a machine, in the order of the server.
-    pub async fn checkpoints(&self, machine: &VirtualMachine) -> Result<Vec<Checkpoint>> {
+    pub async fn checkpoints(&mut self, machine: &VirtualMachine) -> Result<Vec<Checkpoint>> {
         let query = format!(
             "SELECT * FROM Msvm_VirtualSystemSettingData WHERE VirtualSystemIdentifier='{}'",
             machine.id
         );
-        let settings = self.client.query_instances(&query).await?;
+        let settings = self.jobs.client.rows(&query).await?;
         // The others are the settings that the machine has, or will have.
         let checkpoints = settings.into_iter().filter(|settings| {
-            let kind = text(settings, "VirtualSystemType");
+            let kind = settings.text("VirtualSystemType");
             kind.starts_with("Microsoft:Hyper-V:Snapshot:")
         });
         checkpoints
-            .map(|instance| {
+            .map(|row| {
                 // A path, whose only key is the identifier.
-                let parent = instance.get("Parent").and_then(CimValue::as_str);
-                let parent = parent.and_then(|path| {
-                    let (_, id) = path.split_once("InstanceID=\"")?;
-                    Some(id.trim_end_matches('"').replace("\\\\", "\\"))
-                });
+                let parent = row.reference("Parent");
+                let parent = parent.and_then(|path| PathParts::parse(&path)?.keys.pop());
                 Ok(Checkpoint {
-                    id: text(&instance, "InstanceID").to_owned(),
-                    name: text(&instance, "ElementName").to_owned(),
-                    parent,
-                    path: path(&instance)?,
-                    instance,
+                    id: row.text("InstanceID").to_owned(),
+                    name: row.text("ElementName").to_owned(),
+                    parent: parent.map(|(_, id)| id),
+                    path: path(&row)?,
+                    row,
                 })
             })
             .collect()
     }
 
     /// Makes a checkpoint, with the memory of a machine that runs. Hyper-V names it: [`HyperV::rename_checkpoint`].
-    pub async fn create_checkpoint(&self, machine: &VirtualMachine, on_progress: impl FnMut(&JobStatus)) -> Result<()> {
+    pub async fn create_checkpoint(
+        &mut self,
+        machine: &VirtualMachine,
+        on_progress: impl FnMut(&JobStatus),
+    ) -> Result<()> {
         const FULL: u16 = 2;
         let arguments = [
             ("AffectedSystem", CimValue::Reference(machine.path.clone())),
             ("SnapshotSettings", CimValue::String(String::new())),
             ("SnapshotType", CimValue::Uint16(FULL)),
         ];
-        self.call_service(SNAPSHOTS, "CreateSnapshot", arguments, on_progress)
+        self.call_service(SNAPSHOTS, "CreateSnapshot", &arguments, on_progress)
             .await
+            .map(drop)
     }
 
     /// Takes a machine back to a checkpoint: what it did since is lost. The machine has to be off or saved.
-    pub async fn apply_checkpoint(&self, checkpoint: &Checkpoint, on_progress: impl FnMut(&JobStatus)) -> Result<()> {
+    pub async fn apply_checkpoint(
+        &mut self,
+        checkpoint: &Checkpoint,
+        on_progress: impl FnMut(&JobStatus),
+    ) -> Result<()> {
         let arguments = [("Snapshot", CimValue::Reference(checkpoint.path.clone()))];
-        self.call_service(SNAPSHOTS, "ApplySnapshot", arguments, on_progress)
+        self.call_service(SNAPSHOTS, "ApplySnapshot", &arguments, on_progress)
             .await
+            .map(drop)
     }
 
     /// Deletes a checkpoint, and with `is_tree` those that were made from it.
     pub async fn delete_checkpoint(
-        &self,
+        &mut self,
         checkpoint: &Checkpoint,
         is_tree: bool,
         on_progress: impl FnMut(&JobStatus),
@@ -294,63 +334,54 @@ impl HyperV<'_> {
             ("DestroySnapshot", "AffectedSnapshot")
         };
         let arguments = [(parameter, CimValue::Reference(checkpoint.path.clone()))];
-        self.call_service(SNAPSHOTS, method, arguments, on_progress).await
+        self.call_service(SNAPSHOTS, method, &arguments, on_progress)
+            .await
+            .map(drop)
     }
 
     pub async fn rename_checkpoint(
-        &self,
+        &mut self,
         checkpoint: &Checkpoint,
         name: &str,
         on_progress: impl FnMut(&JobStatus),
     ) -> Result<()> {
-        let mut settings = checkpoint.instance.clone();
-        settings.set("ElementName", CimValue::String(name.to_owned()))?;
-        let settings = settings.to_cim_xml().map_err(|e| protocol(&e.to_string()))?;
+        let changes = [("ElementName", CimValue::String(name.to_owned()))];
+        let settings = self.jobs.client.text_of(&checkpoint.row, &changes).await?;
         let arguments = [("SystemSettings", CimValue::String(settings))];
-        self.call_service(MANAGEMENT, "ModifySystemSettings", arguments, on_progress)
+        self.call_service(MANAGEMENT, "ModifySystemSettings", &arguments, on_progress)
             .await
+            .map(drop)
     }
 
-    async fn call_service<'a>(
-        &self,
+    async fn call_service(
+        &mut self,
         class: &str,
         method: &str,
-        arguments: impl IntoIterator<Item = (&'a str, CimValue)>,
+        arguments: &[(&str, CimValue)],
         on_progress: impl FnMut(&JobStatus),
-    ) -> Result<()> {
-        let services = self.client.instances(class).await?;
-        let service = path(
-            services
-                .first()
-                .ok_or_else(|| protocol("the server has no such service"))?,
-        )?;
-        self.client
-            .call_and_wait(&service, method, arguments, on_progress)
-            .await?;
-        Ok(())
+    ) -> Result<Row> {
+        let services = self.jobs.client.rows(&format!("SELECT * FROM {class}")).await?;
+        let service = services
+            .first()
+            .ok_or_else(|| protocol(&format!("the server has no {class}")))?;
+        self.jobs.run(&path(service)?, method, arguments, on_progress).await
     }
 }
 
 const SNAPSHOTS: &str = "Msvm_VirtualSystemSnapshotService";
 const MANAGEMENT: &str = "Msvm_VirtualSystemManagementService";
 
-fn text<'a>(instance: &'a InstanceType, name: &str) -> &'a str {
-    instance.get(name).and_then(CimValue::as_str).unwrap_or_default()
+fn path(row: &Row) -> Result<String> {
+    let path = row.path().map(str::to_owned);
+    path.ok_or_else(|| protocol("an instance without key"))
 }
 
-fn path(instance: &InstanceType) -> Result<String> {
-    instance
-        .relative_path()
-        .ok_or_else(|| protocol("an instance without key"))
-}
-
-fn state(machine: &InstanceType) -> u16 {
-    let state = machine.get("EnabledState").and_then(CimValue::as_u64);
-    state.and_then(|n| u16::try_from(n).ok()).unwrap_or_default()
+fn state(machine: &Row) -> u16 {
+    machine.number("EnabledState")
 }
 
 /// Whether the integration service of a system does not answer.
-fn has_lost_contact(component: &InstanceType) -> bool {
+fn has_lost_contact(component: &Row) -> bool {
     const NO_CONTACT: u64 = 12;
     const LOST_COMMUNICATION: u64 = 13;
     match component.get("OperationalStatus") {

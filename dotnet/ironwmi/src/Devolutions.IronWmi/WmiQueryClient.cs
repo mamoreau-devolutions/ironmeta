@@ -272,6 +272,37 @@ public sealed class WmiQueryClient : IAsyncDisposable
     /// </summary>
     public WmiQueryClient WithContext(WbemContext? context) => new(this, context);
 
+    /// <summary>
+    /// This client in one namespace, such as <c>root\virtualization\v2</c>: for <see cref="WmiJobs"/>, for instance. It shares
+    /// this client's connections, and ends with it.
+    /// </summary>
+    public IWmiRowClient InNamespace(string ns)
+    {
+        ArgumentNullException.ThrowIfNull(ns);
+        return new Rows(this, ns);
+    }
+
+    private sealed class Rows(WmiQueryClient client, string ns) : IWmiRowClient
+    {
+        public IAsyncEnumerable<WmiRow> QueryRowsAsync(string wql, CancellationToken cancellationToken) =>
+            client.QueryAsync(wql, ns, cancellationToken);
+
+        public Task<WmiRow> GetRowAsync(string path, CancellationToken cancellationToken) =>
+            client.GetAsync(Full(path), cancellationToken);
+
+        public Task<WmiRow> InvokeRowAsync(
+            string path,
+            string method,
+            IReadOnlyList<(string Name, object? Value)>? arguments,
+            CancellationToken cancellationToken) => client.InvokeAsync(Full(path), method, arguments, cancellationToken);
+
+        public Task<string> ToCimXmlAsync(
+            WmiRow row, IReadOnlyList<(string Name, object? Value)>? changes, CancellationToken cancellationToken) =>
+            client.ToCimXmlAsync(row, changes, cancellationToken);
+
+        private string Full(string path) => PathParts.Parse(path) is { Namespace: null } ? $"{ns}:{path}" : path;
+    }
+
     public async ValueTask DisposeAsync()
     {
         if (_owner is not null)

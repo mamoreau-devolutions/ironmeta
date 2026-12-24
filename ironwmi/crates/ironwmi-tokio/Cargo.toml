@@ -65,6 +65,10 @@ name = "http_proxy"
 required-features = ["winrm"]
 
 [[test]]
+name = "hyperv"
+required-features = ["winrm"]
+
+[[test]]
 name = "query_client"
 required-features = ["winrm"]
 

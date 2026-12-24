@@ -7,6 +7,7 @@ use ironwmi_connector::Login;
 use ironwmi_pdu::{WbemContext, hresult};
 use ironwmi_wmio::{AssociationQuery, CimValue, PathParts};
 
+use crate::access::InNamespace;
 use crate::client::WmiClient;
 use crate::error::{Error, Result};
 use crate::object::Timeouts;
@@ -274,6 +275,14 @@ impl WmiQueryClient {
                     None => unreachable!("connected above"),
                 }
             }
+        }
+    }
+
+    pub(crate) fn in_own_namespace(&mut self) -> InNamespace<'_> {
+        let namespace = self.namespace.clone();
+        InNamespace {
+            client: self,
+            namespace,
         }
     }
 

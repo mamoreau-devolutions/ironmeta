@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Net.Sockets;
 using Devolutions.IronWmi.Server;
 using Devolutions.IronWmi.Tests.Server;
 using Devolutions.IronWmi.Wmio;
@@ -15,7 +16,7 @@ public class HyperVTests
 {
     private const string Namespace = @"root\virtualization\v2";
     private const string Id = "5E8D3A5C-2B8F-4D8E-9A41-3C6D0A7B1F20";
-    private const string Job = "Msvm_ConcreteJob.InstanceID=\"J1\"";
+    private const string Job = $"{Namespace}:Msvm_ConcreteJob.InstanceID=\"J1\"";
     private readonly ConcurrentQueue<string> _calls = [];
     private readonly Repository _repository = new();
 
@@ -59,6 +60,7 @@ public class HyperVTests
             Property("JobStatus", "string"),
             state);
 
+        _repository.AddClass(@"root\cimv2", """<CLASS NAME="Other"></CLASS>""");
         AddSystem("HOST", "HOST", "2");
         AddSystem(Id, "web <1>", "3");
         AddSettings("Microsoft:0", "web <1>", "System", null);
@@ -165,7 +167,7 @@ public class HyperVTests
 
             // Windows gives the whole path, with a name of the server that the client may not know.
             return result == "4096"
-                ? [("ReturnValue", Value.Text(result)), ("Job", Value.Text($@"\\SRV\{Namespace}:{Job}"))]
+                ? [("ReturnValue", Value.Text(result)), ("Job", Value.Text($@"\\SRV\{Job}"))]
                 : [("ReturnValue", Value.Text(result))];
         });
 
@@ -182,14 +184,41 @@ public class HyperVTests
         });
     }
 
-    private static WmiClientOptions Options(DcomHost host) => host.Client with { Namespace = Namespace };
-
-    [Fact]
-    public async Task Machines()
+    /// <summary>A server of one transport, with a client on another namespace than that of Hyper-V.</summary>
+    private async Task<Host> StartAsync(WmiTransport transport)
     {
-        await using var host = new DcomHost(_repository);
-        await using var client = await WmiClient.ConnectAsync(Options(host));
-        var hyperV = new HyperVManager(client);
+        var winRm = new TestServer(new WmiService(_repository));
+        var dcom = new DcomHost(_repository);
+        var options = transport == WmiTransport.WinRm
+            ? winRm.Client()
+            : winRm.Client() with
+            {
+                Connector = new WmiQueryClientTests.Failing(new SocketException((int)SocketError.ConnectionRefused)),
+            };
+        var client = await WmiQueryClient.ConnectAsync(options, dcom.Client);
+        Assert.Equal(transport, client.Transport);
+        return new(winRm, dcom, client);
+    }
+
+    private sealed record Host(TestServer WinRm, DcomHost Dcom, WmiQueryClient Client) : IAsyncDisposable
+    {
+        public HyperVManager HyperV => new(Client);
+
+        public async ValueTask DisposeAsync()
+        {
+            await Client.DisposeAsync();
+            await WinRm.DisposeAsync();
+            await Dcom.DisposeAsync();
+        }
+    }
+
+    [Theory]
+    [InlineData(WmiTransport.WinRm)]
+    [InlineData(WmiTransport.Dcom)]
+    public async Task Machines(WmiTransport transport)
+    {
+        await using var host = await StartAsync(transport);
+        var hyperV = host.HyperV;
         var machine = Assert.Single(await hyperV.GetMachinesAsync());
         Assert.Equal((Guid.Parse(Id), "web <1>", 3), (machine.Id, machine.Name, machine.State));
 
@@ -200,12 +229,13 @@ public class HyperVTests
         Assert.Equal(["RequestStateChange(2)"], _calls);
     }
 
-    [Fact]
-    public async Task ShutdownOfTheSystem()
+    [Theory]
+    [InlineData(WmiTransport.WinRm)]
+    [InlineData(WmiTransport.Dcom)]
+    public async Task ShutdownOfTheSystem(WmiTransport transport)
     {
-        await using var host = new DcomHost(_repository);
-        await using var client = await WmiClient.ConnectAsync(Options(host));
-        var hyperV = new HyperVManager(client);
+        await using var host = await StartAsync(transport);
+        var hyperV = host.HyperV;
         var machine = Assert.Single(await hyperV.GetMachinesAsync());
 
         var error = await FailureAsync(hyperV.ShutDownAsync(machine));
@@ -240,30 +270,33 @@ public class HyperVTests
             Assert.ThrowsAsync<VirtualMachineException>(() => task);
     }
 
-    [Fact]
-    public async Task AServerWithoutARestart()
+    [Theory]
+    [InlineData(WmiTransport.WinRm)]
+    [InlineData(WmiTransport.Dcom)]
+    public async Task AServerWithoutARestart(WmiTransport transport)
     {
         AddClass(
             "Msvm_ShutdownComponent",
             Key("DeviceID"),
             Key("SystemName"),
+            """<PROPERTY.ARRAY NAME="OperationalStatus" TYPE="uint16"></PROPERTY.ARRAY>""",
             Method("InitiateShutdown", ("Force", "boolean"), ("Reason", "string")));
         _repository.Add(Namespace, ShutdownComponent("2"));
         _repository.Replace(Namespace, SystemIn(Id, "web <1>", "2"));
-        await using var host = new DcomHost(_repository);
-        await using var client = await WmiClient.ConnectAsync(Options(host));
-        var hyperV = new HyperVManager(client);
+        await using var host = await StartAsync(transport);
+        var hyperV = host.HyperV;
         var machine = Assert.Single(await hyperV.GetMachinesAsync());
         var error = await Assert.ThrowsAsync<VirtualMachineException>(() => hyperV.RestartAsync(machine));
         Assert.Equal(VirtualMachineProblem.NoRestart, error.Problem);
     }
 
-    [Fact]
-    public async Task FailedAndCancelledJobs()
+    [Theory]
+    [InlineData(WmiTransport.WinRm)]
+    [InlineData(WmiTransport.Dcom)]
+    public async Task FailedAndCancelledJobs(WmiTransport transport)
     {
-        await using var host = new DcomHost(_repository);
-        await using var client = await WmiClient.ConnectAsync(Options(host));
-        var hyperV = new HyperVManager(client);
+        await using var host = await StartAsync(transport);
+        var hyperV = host.HyperV;
         var machine = Assert.Single(await hyperV.GetMachinesAsync());
         var failed = JobIn("10", "50").With("ErrorCode", Value.Text("32779")).With("ErrorDescription", Value.Text("No memory"));
         var error = await Assert.ThrowsAsync<WmiJobException>(
@@ -276,19 +309,22 @@ public class HyperVTests
             machine, VirtualMachineAction.Start, new Progress(_ => cancellation.Cancel()), cancellation.Token));
         Assert.Equal("RequestStateChange(4)", _calls.Last());
 
-        var started = await client.StartMethodAsync(
-            machine.Path, "RequestStateChange", [("RequestedState", new CimValue.Uint16(2))]);
+        var jobs = new WmiJobs(host.Client.InNamespace(Namespace)) { Limit = TimeSpan.FromMilliseconds(300) };
+        var started = await jobs.StartAsync(machine.Path, "RequestStateChange", [("RequestedState", 2)]);
         Assert.Equal(Job, started.Job);
-        error = await Assert.ThrowsAsync<WmiJobException>(() => client.WaitForJobAsync(Job, Play(JobIn("8", "0"))));
+        var timeout = await Assert.ThrowsAsync<TimeoutException>(() => jobs.WaitAsync(Job));
+        Assert.Contains("J1", timeout.Message, StringComparison.Ordinal);
+        error = await Assert.ThrowsAsync<WmiJobException>(() => jobs.WaitAsync(Job, Play(JobIn("8", "0"))));
         Assert.Equal(8, error.Status.State);
     }
 
-    [Fact]
-    public async Task Checkpoints()
+    [Theory]
+    [InlineData(WmiTransport.WinRm)]
+    [InlineData(WmiTransport.Dcom)]
+    public async Task Checkpoints(WmiTransport transport)
     {
-        await using var host = new DcomHost(_repository);
-        await using var client = await WmiClient.ConnectAsync(Options(host));
-        var hyperV = new HyperVManager(client);
+        await using var host = await StartAsync(transport);
+        var hyperV = host.HyperV;
         var machine = Assert.Single(await hyperV.GetMachinesAsync());
         var checkpoints = await hyperV.GetCheckpointsAsync(machine);
         Assert.Equal(
@@ -313,6 +349,25 @@ public class HyperVTests
         Assert.StartsWith("ModifySystemSettings(<INSTANCE CLASSNAME=\"Msvm_VirtualSystemSettingData\">", calls[4]);
         Assert.Contains("<PROPERTY NAME=\"ElementName\" TYPE=\"string\"><VALUE>a &amp; b</VALUE></PROPERTY>", calls[4]);
         Assert.Contains("<VALUE>Microsoft:2</VALUE>", calls[4]);
+    }
+
+    /// <summary>The clients of one transport do too.</summary>
+    [Fact]
+    public async Task ClientsOfOneTransport()
+    {
+        await using var winRm = new TestServer(new WmiService(_repository));
+        await using var dcom = new DcomHost(_repository);
+        await using var first = await WmiClient.ConnectAsync(dcom.Client with { Namespace = Namespace });
+        await using var second = new WinRmClient(winRm.Client(), Namespace);
+        foreach (var client in new IWmiRowClient[] { first, second })
+        {
+            var hyperV = new HyperVManager(client);
+            var machine = Assert.Single(await hyperV.GetMachinesAsync());
+            Assert.Equal(VirtualMachine.Off, await hyperV.GetStateAsync(machine));
+            await hyperV.DeleteCheckpointAsync((await hyperV.GetCheckpointsAsync(machine))[0]);
+        }
+
+        Assert.Equal(2, _calls.Count);
     }
 
     /// <summary>Reports at once, where <see cref="Progress{T}"/> posts.</summary>

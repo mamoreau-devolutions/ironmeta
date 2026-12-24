@@ -622,7 +622,7 @@ public partial class WmiQueryClientTests
         return (first, second);
     }
 
-    private sealed class Failing(Exception error) : IStreamConnector
+    internal sealed class Failing(Exception error) : IStreamConnector
     {
         public ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken = default) =>
             throw error;

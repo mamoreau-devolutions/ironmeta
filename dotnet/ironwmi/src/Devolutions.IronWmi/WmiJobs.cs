@@ -1,12 +1,12 @@
+using System.Diagnostics;
 using Devolutions.IronMeta.Core;
-using Devolutions.IronWmi.Wmio;
 
 namespace Devolutions.IronWmi;
 
 /// <summary>What a method that may give a job returned.</summary>
 /// <param name="Output">The output parameters. What the job makes is in them before it exists.</param>
 /// <param name="Job">The path of the job; null when the method did everything before it returned.</param>
-public sealed record WmiStartedMethod(InstanceType Output, string? Job);
+public sealed record WmiStartedMethod(WmiRow Output, string? Job);
 
 /// <summary>The state of a job: <c>CIM_ConcreteJob</c>.</summary>
 /// <param name="State"><c>JobState</c>: 4 is running, 7 is completed.</param>
@@ -25,9 +25,8 @@ public sealed record WmiJobStatus(
 
     public bool IsSuccessful => State is 7 or 32768;
 
-    internal static WmiJobStatus From(InstanceType job)
+    internal static WmiJobStatus From(WmiRow row)
     {
-        var row = WmiRow.From(job);
         return new(
             Number("JobState"),
             Number("PercentComplete"),
@@ -61,34 +60,41 @@ public sealed class WmiJobException : Exception
     }
 }
 
-/// <content>Methods that go on after they return: those of the DMTF's profiles, of Hyper-V and of storage.</content>
-public sealed partial class WmiClient
+/// <summary>
+/// Methods that go on after they return, those of the DMTF's profiles, of Hyper-V and of storage: they give a job. Over DCOM or
+/// WinRM.
+/// </summary>
+/// <param name="client">The client, on the namespace of the objects.</param>
+public sealed class WmiJobs(IWmiRowClient client)
 {
     /// <summary><c>Method Parameters Checked - Job Started</c>.</summary>
     internal const int JobStarted = 4096;
 
     /// <summary>
-    /// Calls a method and does not wait for its job, if it gives one: <see cref="WaitForJobAsync"/> does. See
-    /// <see cref="InvokeAsync"/>.
+    /// How long to wait for a job, which then goes on: the calls throw a <see cref="TimeoutException"/>. By default there is no
+    /// limit, since some jobs take hours.
+    /// </summary>
+    public TimeSpan? Limit { get; init; }
+
+    /// <summary>
+    /// Calls a method and does not wait for its job, if it gives one: <see cref="WaitAsync"/> does. See
+    /// <see cref="WmiClient.InvokeRowAsync"/> for the arguments.
     /// </summary>
     /// <exception cref="WmiMethodException">The method returned an error.</exception>
-    public async Task<WmiStartedMethod> StartMethodAsync(
+    public async Task<WmiStartedMethod> StartAsync(
         string path,
         string method,
-        IReadOnlyList<(string Name, CimValue Value)>? parameters = null,
+        IReadOnlyList<(string Name, object? Value)>? arguments = null,
         CancellationToken cancellationToken = default)
     {
-        var output = await InvokeAsync(path, method, parameters, cancellationToken).ConfigureAwait(false);
-        if (WmiMethodException.ReturnValue(output) != JobStarted)
+        var output = await client.InvokeRowAsync(path, method, arguments, cancellationToken).ConfigureAwait(false);
+        if (output.GetValue<long>("ReturnValue") != JobStarted)
         {
-            WmiMethodException.CheckCode(method, output);
-            return new(output!, null);
+            WmiMethodException.CheckRow(method, output);
+            return new(output, null);
         }
 
-        var job = output!.Get("Job") is CimValue.Reference reference
-            ? reference.Value
-            : throw new WireFormatException("a job without path");
-        return new(output, Relative(job));
+        return new(output, output.GetReference("Job") ?? throw new WireFormatException("a job without path"));
     }
 
     /// <summary>
@@ -97,14 +103,15 @@ public sealed partial class WmiClient
     /// </summary>
     /// <exception cref="WmiMethodException">The method returned an error.</exception>
     /// <exception cref="WmiJobException">The job failed.</exception>
-    public async Task<InstanceType> InvokeAndWaitAsync(
+    /// <exception cref="TimeoutException">The job goes on after <see cref="Limit"/>.</exception>
+    public async Task<WmiRow> RunAsync(
         string path,
         string method,
-        IReadOnlyList<(string Name, CimValue Value)>? parameters = null,
+        IReadOnlyList<(string Name, object? Value)>? arguments = null,
         IProgress<WmiJobStatus>? progress = null,
         CancellationToken cancellationToken = default)
     {
-        var (output, job) = await StartMethodAsync(path, method, parameters, cancellationToken).ConfigureAwait(false);
+        var (output, job) = await StartAsync(path, method, arguments, cancellationToken).ConfigureAwait(false);
         if (job is null)
         {
             return output;
@@ -112,14 +119,14 @@ public sealed partial class WmiClient
 
         try
         {
-            await WaitForJobAsync(job, progress, cancellationToken).ConfigureAwait(false);
+            await WaitAsync(job, progress, cancellationToken).ConfigureAwait(false);
             return output;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             try
             {
-                await CancelJobAsync(job, CancellationToken.None).ConfigureAwait(false);
+                await CancelAsync(job, CancellationToken.None).ConfigureAwait(false);
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
@@ -130,23 +137,25 @@ public sealed partial class WmiClient
         }
     }
 
-    public async Task<WmiJobStatus> GetJobStatusAsync(string job, CancellationToken cancellationToken = default) =>
-        WmiJobStatus.From(await GetAsync(job, cancellationToken).ConfigureAwait(false));
+    public async Task<WmiJobStatus> GetStatusAsync(string job, CancellationToken cancellationToken = default) =>
+        WmiJobStatus.From(await client.GetRowAsync(job, cancellationToken).ConfigureAwait(false));
 
     /// <summary>
-    /// Asks for the state of a job until it ends, at first four times a second and later once a second. There is no time limit:
-    /// some jobs take hours.
+    /// Asks for the state of a job until it ends, at first four times a second and later once a second.
     /// </summary>
     /// <param name="job">The path of the job.</param>
     /// <param name="progress">Gets each state.</param>
-    /// <param name="cancellationToken">Cancels the wait; the job goes on: see <see cref="CancelJobAsync"/>.</param>
+    /// <param name="cancellationToken">Cancels the wait; the job goes on: see <see cref="CancelAsync"/>.</param>
     /// <exception cref="WmiJobException">The job failed or was cancelled.</exception>
-    public async Task WaitForJobAsync(
+    /// <exception cref="TimeoutException">The job goes on after <see cref="Limit"/>.</exception>
+    public async Task WaitAsync(
         string job, IProgress<WmiJobStatus>? progress = null, CancellationToken cancellationToken = default)
     {
-        for (var pause = 250; ; pause = Math.Min(pause * 5 / 4, 1000))
+        var start = Stopwatch.GetTimestamp();
+        var pause = TimeSpan.FromMilliseconds(250);
+        while (true)
         {
-            var status = await GetJobStatusAsync(job, cancellationToken).ConfigureAwait(false);
+            var status = await GetStatusAsync(job, cancellationToken).ConfigureAwait(false);
             progress?.Report(status);
             if (status.IsSuccessful)
             {
@@ -158,33 +167,34 @@ public sealed partial class WmiClient
                 throw new WmiJobException(status);
             }
 
+            if (Limit is { } limit)
+            {
+                var left = limit - Stopwatch.GetElapsedTime(start);
+                if (left <= TimeSpan.Zero)
+                {
+                    throw new TimeoutException($"the job {job} goes on after {limit}, at {status.PercentComplete} %");
+                }
+
+                pause = pause < left ? pause : left;
+            }
+
             await Task.Delay(pause, cancellationToken).ConfigureAwait(false);
+            pause = TimeSpan.FromSeconds(Math.Min(pause.TotalSeconds * 1.25, 1));
         }
     }
 
     /// <summary>
-    /// Asks a job to end. It may refuse, or take some time: <see cref="WaitForJobAsync"/> tells.
+    /// Asks a job to end. It may refuse, or take some time: <see cref="WaitAsync"/> tells.
     /// </summary>
-    public async Task CancelJobAsync(string job, CancellationToken cancellationToken = default)
+    public async Task CancelAsync(string job, CancellationToken cancellationToken = default)
     {
         const string Method = "RequestStateChange";
         const ushort Terminate = 4;
-        var output = await InvokeAsync(
-            job, Method, [("RequestedState", new CimValue.Uint16(Terminate))], cancellationToken).ConfigureAwait(false);
-        if (WmiMethodException.ReturnValue(output) != JobStarted)
+        var output = await client.InvokeRowAsync(job, Method, [("RequestedState", Terminate)], cancellationToken)
+            .ConfigureAwait(false);
+        if (output.GetValue<long>("ReturnValue") != JobStarted)
         {
-            WmiMethodException.CheckCode(Method, output);
+            WmiMethodException.CheckRow(Method, output);
         }
-    }
-
-    /// <summary>
-    /// A path without its server and namespace, which are those of the client. The name that a server has for itself may not be
-    /// the one it was reached by.
-    /// </summary>
-    private static string Relative(string path)
-    {
-        var quote = path.IndexOfAny(['"', '\'']);
-        var colon = (quote < 0 ? path : path[..quote]).IndexOf(':', StringComparison.Ordinal);
-        return path[(colon + 1)..];
     }
 }
