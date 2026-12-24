@@ -952,7 +952,8 @@ impl Services {
             properties: output,
             ..Instance::new("__PARAMETERS", "")
         };
-        Ok(output_parameters(schema.as_ref(), &output).map(|o| self.decorate(ObjectBlock::instance(o))))
+        let output = output_parameters(&repository, &self.namespace, schema.as_ref(), &output);
+        Ok(output.map(|o| self.decorate(ObjectBlock::instance(o))))
     }
 
     /// `PutClass`: stores the class as CIM-XML, as [`Repository::add_class`] takes it.
@@ -2145,7 +2146,12 @@ fn from_wmio(unit: &EncodingUnit, namespace: &str) -> Option<Instance> {
 }
 
 /// The output parameters of a call, typed by the method's signature when known; `None` when there are none.
-fn output_parameters(method: Option<&ironwmi_wsman::MethodSchema>, output: &Instance) -> Option<InstanceType> {
+fn output_parameters(
+    repository: &Repository,
+    namespace: &str,
+    method: Option<&ironwmi_wsman::MethodSchema>,
+    output: &Instance,
+) -> Option<InstanceType> {
     let signature: Vec<(String, CimType, Vec<Qualifier>)> = match method {
         Some(method) => output_signature(method),
         None => output
@@ -2162,7 +2168,7 @@ fn output_parameters(method: Option<&ironwmi_wsman::MethodSchema>, output: &Inst
         let Some(ty) = parameters.class.property(name).map(|p| p.cim_type) else {
             continue;
         };
-        if let Some(value) = value.to_cim(ty) {
+        if let Some(value) = cim_value(repository, namespace, value, ty) {
             let _ = parameters.set(name, value);
         }
     }

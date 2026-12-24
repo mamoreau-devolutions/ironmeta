@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronWmi.Wmio;
 
@@ -17,6 +18,59 @@ public sealed record VirtualMachine(Guid Id, string Name, int State, WmiRow Row,
 
     /// <summary>The <see cref="State"/> of a machine that is off.</summary>
     public const int Off = 3;
+}
+
+/// <summary>
+/// What a list of virtual machines shows of one: <c>Msvm_SummaryInformation</c>. What a machine that is off does not have is 0 or
+/// empty.
+/// </summary>
+/// <param name="Id">The GUID: <see cref="VirtualMachine.Id"/>.</param>
+/// <param name="Name">Its name.</param>
+/// <param name="State">As <see cref="VirtualMachine.State"/>.</param>
+/// <param name="Processors">How many processors it has.</param>
+/// <param name="ProcessorLoad">Their use, in percent.</param>
+/// <param name="Memory">The memory that it has now, in MB.</param>
+/// <param name="AvailableMemory">
+/// The memory that it could still use, in percent of what it asks for; negative when it lacks some. Null without dynamic memory.
+/// </param>
+/// <param name="Uptime">How long it has run.</param>
+/// <param name="Status"><c>OperationalStatus</c>, of which the first is the whole: 2 is well.</param>
+/// <param name="StatusDescriptions">The same in the language of the server.</param>
+/// <param name="System">Its system, as the integration services name it.</param>
+/// <param name="Row">All that Hyper-V told, such as <c>CreationTime</c> and <c>Heartbeat</c>.</param>
+public sealed record VirtualMachineSummary(
+    Guid Id,
+    string Name,
+    int State,
+    int Processors,
+    int ProcessorLoad,
+    long Memory,
+    int? AvailableMemory,
+    TimeSpan Uptime,
+    IReadOnlyList<int> Status,
+    IReadOnlyList<string> StatusDescriptions,
+    string System,
+    WmiRow Row)
+{
+    internal static VirtualMachineSummary From(Guid id, WmiRow row)
+    {
+        // That of a machine without dynamic memory.
+        const int NotDynamic = int.MaxValue;
+        var available = row.GetValue<int>("MemoryAvailable");
+        return new(
+            id,
+            row.GetString("ElementName") ?? "",
+            row.GetValue<ushort>("EnabledState") ?? 0,
+            row.GetValue<ushort>("NumberOfProcessors") ?? 0,
+            row.GetValue<ushort>("ProcessorLoad") ?? 0,
+            row.GetValue<long>("MemoryUsage") ?? 0,
+            available == NotDynamic ? null : available,
+            TimeSpan.FromMilliseconds(row.GetValue<long>("UpTime") ?? 0),
+            [.. row.GetArray<ushort>("OperationalStatus").Select(s => (int)s)],
+            row.GetArray<string>("StatusDescriptions"),
+            row.GetString("GuestOperatingSystem") ?? "",
+            row);
+    }
 }
 
 /// <summary>A checkpoint of a virtual machine: <c>Msvm_VirtualSystemSettingData</c>.</summary>
@@ -68,11 +122,78 @@ public sealed class HyperVManager(IWmiRowClient client)
 
     private WmiJobs Jobs => new(client) { Limit = JobLimit };
 
-    public async Task<IReadOnlyList<VirtualMachine>> GetMachinesAsync(CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<VirtualMachine>> GetMachinesAsync(CancellationToken cancellationToken = default) =>
+        MachinesAsync("SELECT * FROM Msvm_ComputerSystem", cancellationToken);
+
+    /// <summary>The machine that has a GUID; null when the server does not have it.</summary>
+    public async Task<VirtualMachine?> FindMachineAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        var query = $"SELECT * FROM Msvm_ComputerSystem WHERE Name='{NameOf(id)}'";
+        return (await MachinesAsync(query, cancellationToken).ConfigureAwait(false)).FirstOrDefault();
+    }
+
+    /// <summary>What a list of machines shows, for all of them in one call.</summary>
+    public async Task<IReadOnlyList<VirtualMachineSummary>> GetSummariesAsync(CancellationToken cancellationToken = default)
+    {
+        const string Method = "GetSummaryInformation";
+
+        // Name, ElementName, CreationTime, NumberOfProcessors, EnabledState, ProcessorLoad, MemoryUsage, Heartbeat, Uptime,
+        // GuestOperatingSystem, OperationalStatus, StatusDescriptions, MemoryAvailable, AvailableMemoryBuffer.
+        uint[] codes = [0, 1, 2, 4, 100, 101, 103, 104, 105, 106, 110, 111, 112, 113];
+        var service = await ServiceAsync(Management, cancellationToken).ConfigureAwait(false);
+
+        // Without settings, of all machines.
+        var output = await client.InvokeRowAsync(service, Method, [("RequestedInformation", codes)], cancellationToken)
+            .ConfigureAwait(false);
+        WmiMethodException.CheckRow(Method, output);
+        var summaries = new List<VirtualMachineSummary>();
+        foreach (var row in output.GetArray<WmiRow?>("SummaryInformation"))
+        {
+            if (Guid.TryParseExact(row?.GetString("Name"), "D", out var id))
+            {
+                summaries.Add(VirtualMachineSummary.From(id, row!));
+            }
+        }
+
+        return summaries;
+    }
+
+    /// <summary>
+    /// The IP addresses of the machines that run, by <see cref="VirtualMachine.Id"/>, as their integration services tell them.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<Guid, IReadOnlyList<IPAddress>>> GetAddressesAsync(
+        CancellationToken cancellationToken = default)
+    {
+        const string Query = "SELECT InstanceID, IPAddresses FROM Msvm_GuestNetworkAdapterConfiguration";
+        var addresses = new Dictionary<Guid, IReadOnlyList<IPAddress>>();
+        await foreach (var adapter in client.QueryRowsAsync(Query, cancellationToken).ConfigureAwait(false))
+        {
+            // Microsoft:GuestNetwork\<machine>\<adapter>.
+            Guid? machine = null;
+            foreach (var part in (adapter.GetString("InstanceID") ?? "").Split('\\'))
+            {
+                machine ??= Guid.TryParseExact(part, "D", out var id) ? id : null;
+            }
+
+            if (machine is { } key)
+            {
+                addresses[key] =
+                [
+                    .. addresses.GetValueOrDefault(key) ?? [],
+                    .. adapter.GetArray<string?>("IPAddresses")
+                        .Select(text => IPAddress.TryParse(text, out var address) ? address : null)
+                        .OfType<IPAddress>(),
+                ];
+            }
+        }
+
+        return addresses;
+    }
+
+    private async Task<IReadOnlyList<VirtualMachine>> MachinesAsync(string query, CancellationToken cancellationToken)
     {
         var machines = new List<VirtualMachine>();
-        await foreach (var row in client.QueryRowsAsync("SELECT * FROM Msvm_ComputerSystem", cancellationToken)
-            .ConfigureAwait(false))
+        await foreach (var row in client.QueryRowsAsync(query, cancellationToken).ConfigureAwait(false))
         {
             // The server itself is one, whose name is no GUID.
             if (Guid.TryParseExact(row.GetString("Name"), "D", out var id))
@@ -178,7 +299,7 @@ public sealed class HyperVManager(IWmiRowClient client)
                 checkpoints.Add(new(
                     row.GetString("InstanceID") ?? "",
                     row.GetString("ElementName") ?? "",
-                    IdOf(row.GetReference("Parent")),
+                    IdOf(row.GetString("Parent")),
                     row,
                     PathOf(row)));
             }
@@ -305,7 +426,9 @@ public sealed class HyperVManager(IWmiRowClient client)
     }
 
     /// <summary>The name that Hyper-V has for a machine: its GUID in capitals.</summary>
-    private static string NameOf(VirtualMachine machine) => machine.Id.ToString("D").ToUpperInvariant();
+    private static string NameOf(VirtualMachine machine) => NameOf(machine.Id);
+
+    private static string NameOf(Guid id) => id.ToString("D").ToUpperInvariant();
 
     private static string PathOf(WmiRow row) =>
         row.Path ?? throw new WireFormatException("an instance without key");
@@ -321,17 +444,19 @@ public sealed class HyperVManager(IWmiRowClient client)
         IProgress<WmiJobStatus>? progress,
         CancellationToken cancellationToken)
     {
+        var service = await ServiceAsync(className, cancellationToken).ConfigureAwait(false);
+        return await Jobs.RunAsync(service, method, parameters, progress, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>The path of the only instance of a class.</summary>
+    private async Task<string> ServiceAsync(string className, CancellationToken cancellationToken)
+    {
         string? service = null;
-        await foreach (var instance in client.QueryRowsAsync($"SELECT * FROM {className}", cancellationToken).ConfigureAwait(false))
+        await foreach (var row in client.QueryRowsAsync($"SELECT * FROM {className}", cancellationToken).ConfigureAwait(false))
         {
-            service ??= PathOf(instance);
+            service ??= PathOf(row);
         }
 
-        return await Jobs.RunAsync(
-            service ?? throw new WireFormatException($"the server has no {className}"),
-            method,
-            parameters,
-            progress,
-            cancellationToken).ConfigureAwait(false);
+        return service ?? throw new WireFormatException($"the server has no {className}");
     }
 }

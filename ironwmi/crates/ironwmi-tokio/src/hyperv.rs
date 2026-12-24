@@ -1,5 +1,7 @@
 //! Virtual machines of Hyper-V: their state and their checkpoints.
 
+use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use ironwmi_wmio::{CimValue, PathParts};
@@ -25,6 +27,77 @@ pub struct VirtualMachine {
     pub row: Row,
     /// Its path, for other calls.
     pub path: String,
+}
+
+impl VirtualMachine {
+    fn read(row: Row) -> Result<Self> {
+        Ok(Self {
+            id: row.text("Name").to_owned(),
+            name: row.text("ElementName").to_owned(),
+            state: state(&row),
+            path: path(&row)?,
+            row,
+        })
+    }
+}
+
+/// What a list of virtual machines shows of one: `Msvm_SummaryInformation`. What a machine that is off does not have is 0 or
+/// empty.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MachineSummary {
+    /// The GUID: [`VirtualMachine::id`].
+    pub id: String,
+    pub name: String,
+    /// As [`VirtualMachine::state`].
+    pub state: u16,
+    pub processors: u16,
+    /// The use of its processors, in percent.
+    pub processor_load: u16,
+    /// The memory that it has now, in MB.
+    pub memory: u64,
+    /// The memory that it could still use, in percent of what it asks for; negative when it lacks some. None without dynamic
+    /// memory.
+    pub available_memory: Option<i32>,
+    pub uptime: Duration,
+    /// `OperationalStatus`, of which the first is the whole: 2 is well.
+    pub status: Vec<u16>,
+    /// The same in the language of the server.
+    pub status_descriptions: Vec<String>,
+    /// Its system, as the integration services name it.
+    pub system: String,
+    /// All that Hyper-V told, such as `CreationTime` and `Heartbeat`.
+    pub row: Row,
+}
+
+impl MachineSummary {
+    /// The `MemoryAvailable` of a machine without dynamic memory.
+    const NOT_DYNAMIC: i64 = i32::MAX as i64;
+
+    fn read(row: &Row) -> Self {
+        let items = |name| match row.get(name) {
+            Some(CimValue::Array(items)) => items.as_slice(),
+            _ => &[],
+        };
+        let status = items("OperationalStatus").iter();
+        let descriptions = items("StatusDescriptions").iter();
+        let available = row.get("MemoryAvailable").and_then(CimValue::as_i64);
+        Self {
+            id: row.text("Name").to_owned(),
+            name: row.text("ElementName").to_owned(),
+            state: state(row),
+            processors: row.number("NumberOfProcessors"),
+            processor_load: row.number("ProcessorLoad"),
+            memory: row.number("MemoryUsage"),
+            available_memory: available
+                .filter(|percent| *percent != Self::NOT_DYNAMIC)
+                .and_then(|percent| percent.try_into().ok()),
+            uptime: Duration::from_millis(row.number("UpTime")),
+            status: status.filter_map(|s| s.as_u64()?.try_into().ok()).collect(),
+            status_descriptions: descriptions.filter_map(|s| s.as_str().map(str::to_owned)).collect(),
+            system: row.text("GuestOperatingSystem").to_owned(),
+            row: row.clone(),
+        }
+    }
 }
 
 /// What to do with a virtual machine: the `RequestedState` of `RequestStateChange`.
@@ -155,17 +228,53 @@ impl<C: RowClient> HyperV<C> {
         let systems = self.jobs.client.rows("SELECT * FROM Msvm_ComputerSystem").await?;
         // The server itself is one, whose name is no GUID.
         let machines = systems.into_iter().filter(|system| is_guid(system.text("Name")));
-        machines
-            .map(|row| {
-                Ok(VirtualMachine {
-                    id: row.text("Name").to_owned(),
-                    name: row.text("ElementName").to_owned(),
-                    state: state(&row),
-                    path: path(&row)?,
-                    row,
-                })
-            })
-            .collect()
+        machines.map(VirtualMachine::read).collect()
+    }
+
+    /// The machine whose GUID is `id`, in any case; None when the server does not have it.
+    pub async fn machine(&mut self, id: &str) -> Result<Option<VirtualMachine>> {
+        if !is_guid(id) {
+            return Err(protocol("the identifier of a virtual machine is a GUID"));
+        }
+        let id = id.to_ascii_uppercase();
+        let query = format!("SELECT * FROM Msvm_ComputerSystem WHERE Name='{id}'");
+        let machines = self.jobs.client.rows(&query).await?;
+        machines.into_iter().next().map(VirtualMachine::read).transpose()
+    }
+
+    /// What a list of machines shows, for all of them in one call.
+    pub async fn summaries(&mut self) -> Result<Vec<MachineSummary>> {
+        const METHOD: &str = "GetSummaryInformation";
+        // Name, ElementName, CreationTime, NumberOfProcessors, EnabledState, ProcessorLoad, MemoryUsage, Heartbeat, Uptime,
+        // GuestOperatingSystem, OperationalStatus, StatusDescriptions, MemoryAvailable, AvailableMemoryBuffer.
+        let codes = [0, 1, 2, 4, 100, 101, 103, 104, 105, 106, 110, 111, 112, 113];
+        let codes = codes.map(CimValue::Uint32).to_vec();
+        // Without settings, of all machines.
+        let arguments = [("RequestedInformation", CimValue::Array(codes))];
+        let service = self.service(MANAGEMENT).await?;
+        let output = self.jobs.client.call(&service, METHOD, &arguments).await?;
+        output.check(METHOD)?;
+        let summaries = output.objects("SummaryInformation").iter();
+        Ok(summaries.map(MachineSummary::read).collect())
+    }
+
+    /// The IP addresses of the machines that run, by [`VirtualMachine::id`], as their integration services tell them.
+    pub async fn addresses(&mut self) -> Result<BTreeMap<String, Vec<IpAddr>>> {
+        let query = "SELECT InstanceID, IPAddresses FROM Msvm_GuestNetworkAdapterConfiguration";
+        let mut addresses = BTreeMap::<_, Vec<_>>::new();
+        for adapter in self.jobs.client.rows(query).await? {
+            // `Microsoft:GuestNetwork\<machine>\<adapter>`.
+            let mut parts = adapter.text("InstanceID").split('\\');
+            let Some(id) = parts.find(|part| is_guid(part)) else {
+                continue;
+            };
+            let Some(CimValue::Array(items)) = adapter.get("IPAddresses") else {
+                continue;
+            };
+            let items = items.iter().filter_map(|item| item.as_str()?.parse::<IpAddr>().ok());
+            addresses.entry(id.to_ascii_uppercase()).or_default().extend(items);
+        }
+        Ok(addresses)
     }
 
     /// Changes the state of a machine. It returns when Hyper-V has done it, which is before the system of the machine has
@@ -278,9 +387,8 @@ impl<C: RowClient> HyperV<C> {
         });
         checkpoints
             .map(|row| {
-                // A path, whose only key is the identifier.
-                let parent = row.reference("Parent");
-                let parent = parent.and_then(|path| PathParts::parse(&path)?.keys.pop());
+                // A path as text, whose only key is the identifier.
+                let parent = PathParts::parse(row.text("Parent")).and_then(|mut path| path.keys.pop());
                 Ok(Checkpoint {
                     id: row.text("InstanceID").to_owned(),
                     name: row.text("ElementName").to_owned(),
@@ -353,6 +461,13 @@ impl<C: RowClient> HyperV<C> {
             .map(drop)
     }
 
+    /// The path of the only instance of `class`.
+    async fn service(&mut self, class: &str) -> Result<String> {
+        let services = self.jobs.client.rows(&format!("SELECT * FROM {class}")).await?;
+        let service = services.first();
+        path(service.ok_or_else(|| protocol(&format!("the server has no {class}")))?)
+    }
+
     async fn call_service(
         &mut self,
         class: &str,
@@ -360,11 +475,8 @@ impl<C: RowClient> HyperV<C> {
         arguments: &[(&str, CimValue)],
         on_progress: impl FnMut(&JobStatus),
     ) -> Result<Row> {
-        let services = self.jobs.client.rows(&format!("SELECT * FROM {class}")).await?;
-        let service = services
-            .first()
-            .ok_or_else(|| protocol(&format!("the server has no {class}")))?;
-        self.jobs.run(&path(service)?, method, arguments, on_progress).await
+        let service = self.service(class).await?;
+        self.jobs.run(&service, method, arguments, on_progress).await
     }
 }
 

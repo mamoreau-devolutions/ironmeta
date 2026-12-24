@@ -9,12 +9,13 @@ use ironwmi_server::{Repository, ServerConfig, WinRmServer, WmiDcomServer};
 use ironwmi_tokio::connector::Login;
 use ironwmi_tokio::wmio::CimValue;
 use ironwmi_tokio::{
-    AuthPackage, Credentials, DcomClient, Error, JobStatus, MachineAction, MachineError, OFF, WinRmConnector,
+    AuthPackage, Credentials, DcomClient, Error, JobStatus, MachineAction, MachineError, OFF, RUNNING, WinRmConnector,
     WmiClient, WmiQueryClient, WmiTransport,
 };
 
 const NAMESPACE: &str = "root\\virtualization\\v2";
 const ID: &str = "5E8D3A5C-2B8F-4D8E-9A41-3C6D0A7B1F20";
+const OTHER: &str = "0B3F6D77-6C1E-4B57-8B6A-F2A9C1D4E8AA";
 const JOB: &str = "root\\virtualization\\v2:Msvm_ConcreteJob.InstanceID=\"J1\"";
 
 fn property(name: &str, ty: &str) -> String {
@@ -48,6 +49,16 @@ fn method(name: &str, inputs: &[(&str, &str)]) -> String {
 
 fn text(value: &str) -> Value {
     Value::Text(value.into())
+}
+
+const SUMMARY_METHOD: &str = r#"<METHOD NAME="GetSummaryInformation" TYPE="uint32">
+<PARAMETER.REFARRAY NAME="SettingData"><QUALIFIER NAME="In" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER.REFARRAY>
+<PARAMETER.ARRAY NAME="RequestedInformation" TYPE="uint32"><QUALIFIER NAME="In" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER.ARRAY>
+<PARAMETER.ARRAY NAME="SummaryInformation" TYPE="string"><QUALIFIER NAME="Out" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER><QUALIFIER NAME="EmbeddedInstance" TYPE="string"><VALUE>Msvm_SummaryInformation</VALUE></QUALIFIER></PARAMETER.ARRAY>
+</METHOD>"#;
+
+fn array(values: &[&str]) -> Value {
+    Value::Array(values.iter().map(|value| text(value)).collect())
 }
 
 fn job(state: &str, percent: &str) -> Instance {
@@ -114,7 +125,7 @@ fn repository(calls: &Calls) -> Repository {
                 property("ElementName", "string"),
                 property("VirtualSystemIdentifier", "string"),
                 property("VirtualSystemType", "string"),
-                r#"<PROPERTY.REFERENCE NAME="Parent"></PROPERTY.REFERENCE>"#.to_owned(),
+                property("Parent", "string"),
             ],
         ),
         (
@@ -139,6 +150,28 @@ fn repository(calls: &Calls) -> Repository {
             vec![
                 key("Name"),
                 method("ModifySystemSettings", &[("SystemSettings", "string")]),
+                SUMMARY_METHOD.to_owned(),
+            ],
+        ),
+        (
+            "Msvm_SummaryInformation",
+            vec![
+                property("Name", "string"),
+                property("ElementName", "string"),
+                property("EnabledState", "uint16"),
+                property("ProcessorLoad", "uint16"),
+                property("MemoryUsage", "uint64"),
+                property("MemoryAvailable", "sint32"),
+                property("UpTime", "uint64"),
+                r#"<PROPERTY.ARRAY NAME="OperationalStatus" TYPE="uint16"></PROPERTY.ARRAY>"#.to_owned(),
+                r#"<PROPERTY.ARRAY NAME="StatusDescriptions" TYPE="string"></PROPERTY.ARRAY>"#.to_owned(),
+            ],
+        ),
+        (
+            "Msvm_GuestNetworkAdapterConfiguration",
+            vec![
+                key("InstanceID"),
+                r#"<PROPERTY.ARRAY NAME="IPAddresses" TYPE="string"></PROPERTY.ARRAY>"#.to_owned(),
             ],
         ),
         (
@@ -179,7 +212,9 @@ fn repository(calls: &Calls) -> Repository {
         match parent {
             Some(id) => settings.with(
                 "Parent",
-                text(&format!("Msvm_VirtualSystemSettingData.InstanceID=\"{id}\"")),
+                text(&format!(
+                    "\\\\SRV\\{NAMESPACE}:Msvm_VirtualSystemSettingData.InstanceID=\"{id}\""
+                )),
             ),
             None => settings,
         }
@@ -276,6 +311,52 @@ fn repository(calls: &Calls) -> Repository {
                 }
                 Ok(output)
             }),
+        );
+    }
+    repository.on_method(
+        NAMESPACE,
+        "Msvm_VirtualSystemManagementService",
+        "GetSummaryInformation",
+        Box::new(|_, input| {
+            assert!(matches!(input.get("SettingData"), None | Some(Value::Null)));
+            assert!(
+                matches!(input.get("RequestedInformation"), Some(Value::Array(codes)) if codes.contains(&text("105")))
+            );
+            let summary = |id: &str, name: &str, state: &str| {
+                Instance::new("Msvm_SummaryInformation", "")
+                    .with("Name", text(id))
+                    .with("ElementName", text(name))
+                    .with("EnabledState", text(state))
+            };
+            let running = summary(ID, "web <1>", "2")
+                .with("ProcessorLoad", text("7"))
+                .with("MemoryUsage", text("4096"))
+                .with("MemoryAvailable", text("-5"))
+                .with("UpTime", text("3600000"))
+                .with("OperationalStatus", array(&["2", "32768"]))
+                .with("StatusDescriptions", array(&["Operating normally", "Merging"]));
+            let off = summary(OTHER, "db", "3").with("MemoryAvailable", text("2147483647"));
+            Ok(vec![
+                ("ReturnValue".to_owned(), text("0")),
+                (
+                    "SummaryInformation".to_owned(),
+                    Value::Array(vec![Value::Instance(running), Value::Instance(off)]),
+                ),
+            ])
+        }),
+    );
+    for (adapter, addresses) in [
+        (
+            format!("Microsoft:GuestNetwork\\{ID}\\{OTHER}"),
+            ["10.0.0.5", "fe80::1"],
+        ),
+        (format!("Microsoft:GuestNetwork\\{ID}\\A"), ["10.0.1.5", ""]),
+    ] {
+        repository.add(
+            NAMESPACE,
+            Instance::new("Msvm_GuestNetworkAdapterConfiguration", "")
+                .with("InstanceID", text(&adapter))
+                .with("IPAddresses", array(&addresses)),
         );
     }
     repository.add(NAMESPACE, job("3", "0"));
@@ -460,6 +541,43 @@ async fn a_server_without_a_restart() {
         let machine = client.hyperv().machines().await.expect("machines").remove(0);
         let error = client.hyperv().restart(&machine, false, "").await.expect_err("no");
         assert!(matches!(error, Error::Machine(MachineError::NoRestart)), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn a_list_of_machines() {
+    for transport in TRANSPORTS {
+        let (_server, mut client) = Server::start(transport, repository(&Calls::default())).await;
+        let mut hyperv = client.hyperv();
+        let summaries = hyperv.summaries().await.expect("summaries");
+        let [running, off] = summaries.as_slice() else {
+            panic!("{summaries:?}")
+        };
+        assert_eq!((running.id.as_str(), running.name.as_str()), (ID, "web <1>"));
+        assert_eq!(
+            (running.state, running.processor_load, running.memory),
+            (RUNNING, 7, 4096)
+        );
+        assert_eq!(
+            (running.uptime, running.available_memory),
+            (Duration::from_secs(3600), Some(-5))
+        );
+        assert_eq!(running.status, [2, 32768]);
+        assert_eq!(running.status_descriptions, ["Operating normally", "Merging"]);
+        assert_eq!((off.name.as_str(), off.state, off.uptime), ("db", OFF, Duration::ZERO));
+        assert_eq!((off.available_memory, off.status.len()), (None, 0));
+
+        let addresses = hyperv.addresses().await.expect("addresses");
+        let mut expected = ["10.0.0.5", "fe80::1", "10.0.1.5"].map(|a| a.parse().expect("an address"));
+        let mut found = addresses[ID].clone();
+        expected.sort();
+        found.sort();
+        assert_eq!((addresses.len(), found.as_slice()), (1, expected.as_slice()));
+
+        let machine = hyperv.machine(&ID.to_lowercase()).await.expect("machine");
+        assert_eq!(machine.expect("a machine").name, "web <1>");
+        assert!(hyperv.machine(OTHER).await.expect("machine").is_none());
+        assert!(hyperv.machine("x' OR Name<>'").await.is_err());
     }
 }
 

@@ -16,6 +16,7 @@ public class HyperVTests
 {
     private const string Namespace = @"root\virtualization\v2";
     private const string Id = "5E8D3A5C-2B8F-4D8E-9A41-3C6D0A7B1F20";
+    private const string Other = "0B3F6D77-6C1E-4B57-8B6A-F2A9C1D4E8AA";
     private const string Job = $"{Namespace}:Msvm_ConcreteJob.InstanceID=\"J1\"";
     private readonly ConcurrentQueue<string> _calls = [];
     private readonly Repository _repository = new();
@@ -41,7 +42,7 @@ public class HyperVTests
             Property("ElementName", "string"),
             Property("VirtualSystemIdentifier", "string"),
             Property("VirtualSystemType", "string"),
-            """<PROPERTY.REFERENCE NAME="Parent"></PROPERTY.REFERENCE>""");
+            Property("Parent", "string"));
         AddClass(
             "Msvm_VirtualSystemSnapshotService",
             Key("Name"),
@@ -49,7 +50,44 @@ public class HyperVTests
             Method("ApplySnapshot", ("Snapshot", "")),
             Method("DestroySnapshot", ("AffectedSnapshot", "")),
             Method("DestroySnapshotTree", ("SnapshotSettingData", "")));
-        AddClass("Msvm_VirtualSystemManagementService", Key("Name"), Method("ModifySystemSettings", ("SystemSettings", "string")));
+        AddClass("Msvm_VirtualSystemManagementService", Key("Name"), Method("ModifySystemSettings", ("SystemSettings", "string")), SummaryMethod);
+        AddClass(
+            "Msvm_SummaryInformation",
+            Property("Name", "string"),
+            Property("ElementName", "string"),
+            Property("EnabledState", "uint16"),
+            Property("ProcessorLoad", "uint16"),
+            Property("MemoryUsage", "uint64"),
+            Property("MemoryAvailable", "sint32"),
+            Property("UpTime", "uint64"),
+            ArrayOf("OperationalStatus", "uint16"),
+            ArrayOf("StatusDescriptions", "string"));
+        AddClass("Msvm_GuestNetworkAdapterConfiguration", Key("InstanceID"), ArrayOf("IPAddresses", "string"));
+        AddAdapter($@"Microsoft:GuestNetwork\{Id}\{Other}", "10.0.0.5", "fe80::1");
+        AddAdapter($@"Microsoft:GuestNetwork\{Id}\A", "10.0.1.5", "");
+        _repository.OnMethod(Namespace, "Msvm_VirtualSystemManagementService", "GetSummaryInformation", call =>
+        {
+            Assert.Null(call.Input.Text("SettingData"));
+            Assert.Contains(Value.Text("105"), Assert.IsType<Value.ArrayValue>(call.Input.Get("RequestedInformation")).Items);
+            var running = Summary(Id, "web <1>", "2")
+                .With("ProcessorLoad", Value.Text("7"))
+                .With("MemoryUsage", Value.Text("4096"))
+                .With("MemoryAvailable", Value.Text("-5"))
+                .With("UpTime", Value.Text("3600000"))
+                .With("OperationalStatus", Texts("2", "32768"))
+                .With("StatusDescriptions", Texts("Operating normally", "Merging"));
+            var off = Summary(Other, "db", "3").With("MemoryAvailable", Value.Text("2147483647"));
+            return
+            [
+                ("ReturnValue", Value.Text("0")),
+                ("SummaryInformation", new Value.ArrayValue([new Value.InstanceValue(running), new Value.InstanceValue(off)])),
+            ];
+
+            static Instance Summary(string id, string name, string state) => Instance.New("Msvm_SummaryInformation", "")
+                .With("Name", Value.Text(id))
+                .With("ElementName", Value.Text(name))
+                .With("EnabledState", Value.Text(state));
+        });
         AddClass(
             "Msvm_ConcreteJob",
             Key("InstanceID"),
@@ -90,6 +128,25 @@ public class HyperVTests
         OnMethod("Msvm_ShutdownComponent", "InitiateShutdown", "", "Force", "Reason");
         OnMethod("Msvm_ShutdownComponent", "InitiateReboot", "", "Force", "Reason");
     }
+
+    private const string SummaryMethod = """
+        <METHOD NAME="GetSummaryInformation" TYPE="uint32">
+        <PARAMETER.REFARRAY NAME="SettingData"><QUALIFIER NAME="In" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER.REFARRAY>
+        <PARAMETER.ARRAY NAME="RequestedInformation" TYPE="uint32"><QUALIFIER NAME="In" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER.ARRAY>
+        <PARAMETER.ARRAY NAME="SummaryInformation" TYPE="string"><QUALIFIER NAME="Out" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER><QUALIFIER NAME="EmbeddedInstance" TYPE="string"><VALUE>Msvm_SummaryInformation</VALUE></QUALIFIER></PARAMETER.ARRAY>
+        </METHOD>
+        """;
+
+    private static Value Texts(params string[] values) => new Value.ArrayValue([.. values.Select(Value.Text)]);
+
+    private static string ArrayOf(string name, string type) =>
+        $"""<PROPERTY.ARRAY NAME="{name}" TYPE="{type}"></PROPERTY.ARRAY>""";
+
+    private void AddAdapter(string id, params string[] addresses) => _repository.Add(
+        Namespace,
+        Instance.New("Msvm_GuestNetworkAdapterConfiguration", "")
+            .With("InstanceID", Value.Text(id))
+            .With("IPAddresses", Texts(addresses)));
 
     private static string Key(string name) =>
         $"""<PROPERTY NAME="{name}" TYPE="string"><QUALIFIER NAME="key" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PROPERTY>""";
@@ -142,7 +199,7 @@ public class HyperVTests
             .With("ElementName", Value.Text(name))
             .With("VirtualSystemIdentifier", Value.Text(Id))
             .With("VirtualSystemType", Value.Text($"Microsoft:Hyper-V:{kind}:Realized"));
-        _repository.Add(Namespace, parent is null ? settings : settings.With("Parent", Value.Text(SettingsPath(parent))));
+        _repository.Add(Namespace, parent is null ? settings : settings.With("Parent", Value.Text($@"\\SRV\{Namespace}:{SettingsPath(parent)}")));
     }
 
     private static string SettingsPath(string id) => $"Msvm_VirtualSystemSettingData.InstanceID=\"{id}\"";
@@ -349,6 +406,32 @@ public class HyperVTests
         Assert.StartsWith("ModifySystemSettings(<INSTANCE CLASSNAME=\"Msvm_VirtualSystemSettingData\">", calls[4]);
         Assert.Contains("<PROPERTY NAME=\"ElementName\" TYPE=\"string\"><VALUE>a &amp; b</VALUE></PROPERTY>", calls[4]);
         Assert.Contains("<VALUE>Microsoft:2</VALUE>", calls[4]);
+    }
+
+    [Theory]
+    [InlineData(WmiTransport.WinRm)]
+    [InlineData(WmiTransport.Dcom)]
+    public async Task AListOfMachines(WmiTransport transport)
+    {
+        await using var host = await StartAsync(transport);
+        var hyperV = host.HyperV;
+        var summaries = await hyperV.GetSummariesAsync();
+        Assert.Equal(2, summaries.Count);
+        var (running, off) = (summaries[0], summaries[1]);
+        Assert.Equal((Guid.Parse(Id), "web <1>", VirtualMachine.Running), (running.Id, running.Name, running.State));
+        Assert.Equal((7, 4096L, -5), (running.ProcessorLoad, running.Memory, running.AvailableMemory));
+        Assert.Equal(TimeSpan.FromHours(1), running.Uptime);
+        Assert.Equal([2, 32768], running.Status);
+        Assert.Equal(["Operating normally", "Merging"], running.StatusDescriptions);
+        Assert.Equal((Guid.Parse(Other), "db", VirtualMachine.Off), (off.Id, off.Name, off.State));
+        Assert.Equal((TimeSpan.Zero, (int?)null, 0), (off.Uptime, off.AvailableMemory, off.Status.Count));
+
+        var (id, addresses) = Assert.Single(await hyperV.GetAddressesAsync());
+        Assert.Equal(Guid.Parse(Id), id);
+        Assert.Equal(["10.0.0.5", "10.0.1.5", "fe80::1"], addresses.Select(a => $"{a}").Order(StringComparer.Ordinal));
+
+        Assert.Equal("web <1>", (await hyperV.FindMachineAsync(Guid.Parse(Id)))?.Name);
+        Assert.Null(await hyperV.FindMachineAsync(Guid.Parse(Other)));
     }
 
     /// <summary>The clients of one transport do too.</summary>
