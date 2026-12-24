@@ -1207,6 +1207,19 @@ name = "irongpo-core"
 version = "0.1.0"
 
 [[package]]
+name = "irongpo-tokio"
+version = "0.1.0"
+dependencies = [
+ "irongpo-core",
+ "ironldap-server",
+ "ironldap-tokio",
+ "ironsmb-server",
+ "ironsmb-tokio",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ironldap"
 version = "0.1.0"
 dependencies = [

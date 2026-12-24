@@ -11,6 +11,16 @@ pub enum Side {
     User,
 }
 
+impl Side {
+    /// The name of its folder.
+    pub const fn folder(self) -> &'static str {
+        match self {
+            Self::Machine => "Machine",
+            Self::User => "User",
+        }
+    }
+}
+
 /// None, one or both halves of a policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Sides {

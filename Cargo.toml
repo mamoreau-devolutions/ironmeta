@@ -116,6 +116,9 @@ ironrdweb-tokio = { path = "ironrdweb/crates/ironrdweb-tokio", version = "0.1.0"
 ironrdweb-server = { path = "ironrdweb/crates/ironrdweb-server", version = "0.1.0" }
 ironrdweb = { path = "ironrdweb/crates/ironrdweb", version = "0.1.0", default-features = false }
 
+# == irongpo == #
+irongpo-core = { path = "irongpo/crates/irongpo-core", version = "0.1.0" }
+
 # == ironldap, ironmsrpc, ironwmi, ironssh == #
 # Skeletons: their crates are added here once one of them depends on another.
 

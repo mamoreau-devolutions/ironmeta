@@ -4,8 +4,8 @@ A group policy is in two places: an object in the directory, and a folder in SYS
 domains and organizational units. So a client needs LDAP and SMB.
 
 ```
-irongpo-core      formats, versions, order of the policies   (here)
-irongpo-tokio     the client: ironldap-tokio + ironsmb-tokio (next)
+irongpo-core      formats, versions, order of the policies
+irongpo-tokio     the client: ironldap-tokio + ironsmb-tokio; it reads. Writing, restoring and a proxy come next
 ```
 
 The join of the two protocols belongs in `irongpo-tokio`, and nowhere else: neither ironldap nor ironsmb knows the other, and
@@ -28,6 +28,13 @@ The join of the two protocols belongs in `irongpo-tokio`, and nowhere else: neit
   without dependencies. An entry it does not know makes the result uncertain, not granted.
 - **`gPCFileSysPath` is input.** Whoever may change the object chooses where the client reads. `GpoPath` refuses names that
   lead out of the folder, and `is_in_domain` says whether the path is the usual one.
+
+- **One domain controller.** Both halves come from the one that the directory connection leads to, by the name that it gives
+  itself. DFS is asked only whether that one serves SYSVOL: its list alone would lead to any of them, with another state.
+- **The path in the directory is not followed.** It must be the usual one, and the client then reads the folder of that name
+  on the share it is connected to. It never connects to a server that a policy names.
+- **The backup format is our own**, and written so that it can be read without this library: an index in text, and the files as
+  they are. The index comes last, so that a folder without it is no backup.
 
 ## Not here
 

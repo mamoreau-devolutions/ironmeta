@@ -12,6 +12,9 @@ bytes of files in SYSVOL and the values of attributes in Active Directory.
 | `GroupPolicyContainer`, `Extensions`, `WmiFilterLink` | the object of a policy in the directory ([MS-GPOL]) |
 | `GpoLinks` | `gPLink` and `gPOptions`: order, disabled and enforced links, blocked inheritance |
 | `GpoPath` | `gPCFileSysPath`, and paths that stay in the folder of the policy |
+| `Permissions` | who has a policy, and who may read, edit or get it |
+| `RegistryPolicy::loopback` | whether a computer gives its users the policies of its own place |
+| `PolicyFiles`, `Backup` | all files of a policy, and a backup of it as a list of files |
 | `applied_policies` | which policies apply, in which order, and why the others do not |
 
 ```rust,ignore

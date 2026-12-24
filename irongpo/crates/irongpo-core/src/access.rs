@@ -73,7 +73,7 @@ pub enum Access {
     NotEvaluated,
 }
 
-const APPLY_GROUP_POLICY: Guid = Guid::new(0xEDACFD8F_FFB3_11D1_B41D_00A0C968F939);
+pub(crate) const APPLY_GROUP_POLICY: Guid = Guid::new(0xEDACFD8F_FFB3_11D1_B41D_00A0C968F939);
 
 /// Checks the access list of a security descriptor for an account with these SIDs: its own, those of its groups, and those
 /// that everybody has, such as `S-1-1-0` and `S-1-5-11`.
@@ -83,59 +83,30 @@ pub fn check_access(descriptor: &[u8], sids: &HashSet<Sid>, right: Right) -> Acc
 
 /// `None` for a descriptor that cannot be read.
 fn evaluate(descriptor: &[u8], sids: &HashSet<Sid>, right: Right) -> Option<Access> {
-    const DACL_PRESENT: u16 = 0x0004;
-    const SELF_RELATIVE: u16 = 0x8000;
     const INHERIT_ONLY: u8 = 0x08;
 
-    let [1, _, control @ ..] = descriptor.get(..20)? else {
-        return None;
-    };
-    let control = u16::from_le_bytes(*control.first_chunk()?);
-    if control & SELF_RELATIVE == 0 {
-        return None;
-    }
-    let offset = usize::try_from(u32::from_le_bytes(*descriptor.chunk_at(16)?)).ok()?;
-    if control & DACL_PRESENT == 0 || offset == 0 {
+    let (Some(list), _) = acl(descriptor)? else {
         // Without a list, everybody may do everything.
         return Some(Access::Granted);
-    }
-    let list = descriptor.get(offset..)?;
-    let size = usize::from(u16::from_le_bytes(*list.chunk_at(2)?));
-    let count = u16::from_le_bytes(*list.chunk_at(4)?);
-    let mut entries = list.get(8..size)?;
-
+    };
     // Entries that cannot be evaluated: one that may grant, and one that may deny.
     let (mut may_grant, mut may_deny) = (false, false);
-    for _ in 0..count {
-        let [kind, flags, size @ ..] = entries.get(..4)? else {
-            return None;
-        };
-        let size = usize::from(u16::from_le_bytes(*size.first_chunk()?));
-        let (entry, rest) = entries.split_at_checked(size)?;
-        entries = rest;
-        if flags & INHERIT_ONLY != 0 {
+    for entry in list {
+        let entry = entry?;
+        if entry.flags & INHERIT_ONLY != 0 {
             continue;
         }
-        let (is_grant, has_object, has_condition) = match kind {
-            0x00 => (true, false, false),
-            0x01 => (false, false, false),
-            0x05 => (true, true, false),
-            0x06 => (false, true, false),
-            0x09 => (true, false, true),
-            0x0A => (false, false, true),
-            0x0B => (true, true, true),
-            0x0C => (false, true, true),
-            // They audit, and decide nothing.
-            0x02 | 0x07 | 0x0D | 0x0F => continue,
-            _ => {
+        let Some(form) = entry.form else {
+            if !entry.is_audit() {
                 (may_grant, may_deny) = (true, true);
-                continue;
             }
+            continue;
         };
-        if !matches(entry.get(4..)?, has_object, sids, right)? {
+        let body = entry.body(form)?;
+        if !body.is_for(right) || !sids.contains(&body.sid) {
             continue;
         }
-        match (is_grant, has_condition) {
+        match (form.is_grant, form.has_condition) {
             (true, true) => may_grant = true,
             (false, true) => may_deny = true,
             (true, false) if may_deny => return Some(Access::NotEvaluated),
@@ -151,35 +122,154 @@ fn evaluate(descriptor: &[u8], sids: &HashSet<Sid>, right: Right) -> Option<Acce
     })
 }
 
-/// Whether an entry is about this right and one of these SIDs. It starts at its access mask.
-fn matches(entry: &[u8], has_object: bool, sids: &HashSet<Sid>, right: Right) -> Option<bool> {
-    const READ_PROPERTY: u32 = 0x10;
-    const CONTROL_ACCESS: u32 = 0x100;
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const GENERIC_ALL: u32 = 0x1000_0000;
+/// What the type of an entry says.
+#[derive(Clone, Copy)]
+pub(crate) struct Form {
+    pub(crate) is_grant: bool,
+    has_object: bool,
+    pub(crate) has_condition: bool,
+}
 
-    let mask = u32::from_le_bytes(*entry.first_chunk()?);
-    let mut rest = entry.get(4..)?;
-    let mut object = None;
-    if has_object {
-        let flags = u32::from_le_bytes(*rest.first_chunk()?);
-        rest = rest.get(4..)?;
-        if flags & 1 != 0 {
-            object = Some(Guid::from_le_bytes(*rest.first_chunk()?));
-            rest = rest.get(16..)?;
+/// An entry of an access list.
+pub(crate) struct Entry<'a> {
+    kind: u8,
+    pub(crate) flags: u8,
+    /// `None` for one that neither grants nor denies, or is not known.
+    pub(crate) form: Option<Form>,
+    /// From the access mask on.
+    contents: &'a [u8],
+}
+
+pub(crate) struct Body {
+    pub(crate) mask: u32,
+    pub(crate) object: Option<Guid>,
+    pub(crate) sid: Sid,
+}
+
+impl Entry<'_> {
+    /// Whether it only audits, and decides nothing.
+    pub(crate) const fn is_audit(&self) -> bool {
+        matches!(self.kind, 0x02 | 0x07 | 0x0D | 0x0F)
+    }
+
+    pub(crate) fn body(&self, form: Form) -> Option<Body> {
+        let mask = u32::from_le_bytes(*self.contents.first_chunk()?);
+        let mut rest = self.contents.get(4..)?;
+        let mut object = None;
+        if form.has_object {
+            let flags = u32::from_le_bytes(*rest.first_chunk()?);
+            rest = rest.get(4..)?;
+            if flags & 1 != 0 {
+                object = Some(Guid::from_le_bytes(*rest.first_chunk()?));
+                rest = rest.get(16..)?;
+            }
+            if flags & 2 != 0 {
+                rest = rest.get(16..)?;
+            }
         }
-        if flags & 2 != 0 {
-            rest = rest.get(16..)?;
+        let sid = Sid::from_bytes(rest)?;
+        Some(Body { mask, object, sid })
+    }
+}
+
+impl Body {
+    fn is_for(&self, right: Right) -> bool {
+        const READ_PROPERTY: u32 = 0x10;
+        const CONTROL_ACCESS: u32 = 0x100;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_ALL: u32 = 0x1000_0000;
+
+        match right {
+            // One for a property or a set of them does not make the policy readable.
+            Right::Read => self.mask & (READ_PROPERTY | GENERIC_READ | GENERIC_ALL) != 0 && self.object.is_none(),
+            Right::Apply => {
+                self.mask & (CONTROL_ACCESS | GENERIC_ALL) != 0
+                    && self.object.is_none_or(|object| object == APPLY_GROUP_POLICY)
+            }
         }
     }
-    let is_right = match right {
-        // One for a property or a set of them does not make the policy readable.
-        Right::Read => mask & (READ_PROPERTY | GENERIC_READ | GENERIC_ALL) != 0 && object.is_none(),
-        Right::Apply => {
-            mask & (CONTROL_ACCESS | GENERIC_ALL) != 0 && object.is_none_or(|object| object == APPLY_GROUP_POLICY)
+}
+
+/// The entries of an access list. One that cannot be read is `None`, and the last.
+pub(crate) struct Entries<'a> {
+    bytes: &'a [u8],
+    left: u16,
+}
+
+impl<'a> Iterator for Entries<'a> {
+    type Item = Option<Entry<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.left = self.left.checked_sub(1)?;
+        let entry = self.read();
+        if entry.is_none() {
+            self.left = 0;
         }
+        Some(entry)
+    }
+}
+
+impl<'a> Entries<'a> {
+    fn read(&mut self) -> Option<Entry<'a>> {
+        let [kind, flags, size @ ..] = *self.bytes.first_chunk::<4>()?;
+        let (entry, rest) = self.bytes.split_at_checked(usize::from(u16::from_le_bytes(size)))?;
+        self.bytes = rest;
+        let form = |is_grant, has_object, has_condition| {
+            Some(Form {
+                is_grant,
+                has_object,
+                has_condition,
+            })
+        };
+        Some(Entry {
+            kind,
+            flags,
+            form: match kind {
+                0x00 => form(true, false, false),
+                0x01 => form(false, false, false),
+                0x05 => form(true, true, false),
+                0x06 => form(false, true, false),
+                0x09 => form(true, false, true),
+                0x0A => form(false, false, true),
+                0x0B => form(true, true, true),
+                0x0C => form(false, true, true),
+                _ => None,
+            },
+            contents: entry.get(4..)?,
+        })
+    }
+}
+
+/// The access list of a self-relative security descriptor, if it has one, and its owner.
+pub(crate) fn acl(descriptor: &[u8]) -> Option<(Option<Entries<'_>>, Option<Sid>)> {
+    const DACL_PRESENT: u16 = 0x0004;
+    const SELF_RELATIVE: u16 = 0x8000;
+
+    let header = descriptor.first_chunk::<20>()?;
+    let control = u16::from_le_bytes(*header.chunk_at(2)?);
+    if header.first() != Some(&1) || control & SELF_RELATIVE == 0 {
+        return None;
+    }
+    let part = |at| {
+        let offset = usize::try_from(u32::from_le_bytes(*header.chunk_at(at)?)).ok()?;
+        Some((offset != 0).then_some(offset))
     };
-    Some(is_right && sids.contains(&Sid::from_bytes(rest)?))
+    let owner = match part(4)? {
+        Some(offset) => Some(Sid::from_bytes(descriptor.get(offset..)?)?),
+        None => None,
+    };
+    let list = match part(16)? {
+        Some(offset) if control & DACL_PRESENT != 0 => {
+            let list = descriptor.get(offset..)?;
+            let size = usize::from(u16::from_le_bytes(*list.chunk_at(2)?));
+            Some(Entries {
+                bytes: list.get(8..size)?,
+                left: u16::from_le_bytes(*list.chunk_at(4)?),
+            })
+        }
+        _ => None,
+    };
+    Some((list, owner))
 }
 
 trait Chunk {

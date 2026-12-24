@@ -58,7 +58,7 @@ impl GpoLink {
     }
 
     pub(crate) fn is_to(&self, gpo: &str) -> bool {
-        dn::normalized(&self.gpo) == dn::normalized(gpo)
+        dn::is_same_dn(&self.gpo, gpo)
     }
 }
 

@@ -88,11 +88,7 @@ impl GpoPath {
 
     /// The path below the share of a file of one side, such as [`file::REGISTRY_POLICY`].
     pub fn join_side(&self, side: Side, path: &str) -> Result<String> {
-        let folder = match side {
-            Side::Machine => "Machine",
-            Side::User => "User",
-        };
-        self.join(&format!("{folder}\\{path}"))
+        self.join(&format!("{}\\{path}", side.folder()))
     }
 }
 

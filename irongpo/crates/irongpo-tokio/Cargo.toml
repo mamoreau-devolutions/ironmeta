@@ -1,0 +1,30 @@
+[package]
+name = "irongpo-tokio"
+version = "0.1.0"
+readme = "README.md"
+description = "Reads the group policies of an Active Directory domain over LDAP and SMB, on top of Tokio"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["group-policy", "active-directory", "gpo", "sysvol", "ldap"]
+categories = ["network-programming", "asynchronous"]
+
+[lib]
+doctest = false
+
+[dependencies]
+irongpo-core = { workspace = true } # public
+ironldap-tokio = { workspace = true } # public
+ironsmb-tokio = { workspace = true, features = ["kdc-proxy"] } # public
+tokio = { workspace = true, features = ["rt", "sync"] }
+
+[dev-dependencies]
+ironldap-server = { workspace = true }
+ironsmb-server = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util"] }
+
+[lints]
+workspace = true

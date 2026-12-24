@@ -2,6 +2,7 @@
 
 mod access;
 mod applied;
+mod backup;
 mod container;
 mod dn;
 mod error;
@@ -9,7 +10,10 @@ mod gpt_ini;
 mod guid;
 mod ini;
 mod links;
+mod loopback;
 mod path;
+mod permissions;
+mod policy_files;
 mod registry_policy;
 mod scripts;
 mod security_template;
@@ -21,13 +25,18 @@ pub use applied::{
     AppliedPolicies, AppliedPolicy, Denial, Gpo, IgnoredLink, LinkIgnored, NotEvaluated, Outcome, Scope, ScopeKind,
     Target, applied_policies, scopes_of,
 };
+pub use backup::{Backup, BackupLink};
 pub use container::{ContainerFlags, Extension, Extensions, GroupPolicyContainer, WmiFilterLink, extension};
+pub use dn::{domain_of, is_same_dn};
 pub use error::{Error, Result};
 pub use gpt_ini::GptIni;
 pub use guid::Guid;
 pub use ini::{IniFile, IniItem};
 pub use links::{GpoLink, GpoLinks, blocks_inheritance};
+pub use loopback::Loopback;
 pub use path::{GpoPath, file};
+pub use permissions::{AccountPermission, PermissionEntry, PermissionLevel, Permissions};
+pub use policy_files::{PolicyFile, PolicyFiles};
 pub use registry_policy::{Instruction, RegistryEntry, RegistryPolicy, RegistryValue};
 pub use scripts::{PowerShellOrder, Script, ScriptEvent, ScriptLocation, Scripts};
 pub use security_template::{ObjectSecurity, SecurityTemplate, section};

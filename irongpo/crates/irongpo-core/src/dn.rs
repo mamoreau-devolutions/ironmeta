@@ -25,6 +25,21 @@ pub(crate) fn normalized(dn: &str) -> String {
     parts(dn).join(",").to_lowercase()
 }
 
+/// Whether two distinguished names are the same: they may differ in case and in spaces around commas.
+pub fn is_same_dn(a: &str, b: &str) -> bool {
+    normalized(a) == normalized(b)
+}
+
+/// The DNS name of the domain that an object is in: `example.com` for `OU=Staff,DC=example,DC=com`.
+pub fn domain_of(dn: &str) -> Option<String> {
+    let labels: Vec<_> = parts(dn)
+        .into_iter()
+        .filter(|part| has_type(part, "DC"))
+        .filter_map(|part| part.split_once('=').map(|(_, label)| label.trim()))
+        .collect();
+    (!labels.is_empty()).then(|| labels.join("."))
+}
+
 pub(crate) fn has_type(part: &str, kind: &str) -> bool {
     part.split_once('=')
         .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case(kind))
