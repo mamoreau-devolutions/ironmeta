@@ -19,6 +19,7 @@ public class AccountsLiveTests
         await using var rpc = await RpcConnection.ConnectAsync(
             LiveServer.Host, SecurityAccountManager.Interface, LiveServer.OptionsFor(package));
         var sam = new SamClient(rpc);
+        Assert.InRange((await sam.GetPasswordRulesAsync()).MinimumLength, 0, 256);
         await using var server = await sam.OpenServerAsync();
         var domains = await sam.GetDomainsAsync(server);
         Assert.Contains("Builtin", domains);

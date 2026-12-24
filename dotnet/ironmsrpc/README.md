@@ -242,6 +242,11 @@ Derive from `RpcFilter` for other decisions, such as rewriting a request.
 - `Accounts` checks a login with a local account and gives the SIDs of all its groups (`GetLogonIdentityAsync`). The user logs in
   to a connection of its own; another account, an administrator, reads the groups. Null for the guest, an anonymous connection
   and an account of a domain, whose groups on this computer `GetLocalGroupsAsync` gives.
+- `Accounts` changes the password of a user who knows the old one (`ChangePasswordAsync`), also one that has expired. The user does
+  not log in for it: the connection is another account's, or an anonymous one to a domain controller. Servers without the call
+  with AES are refused, unless `allowOlderServers` is true: the call with RC4 is then sent, over an encrypted connection only.
+  A refusal is a `PasswordChangeException`. For an account of a domain, the Kerberos password change is the better way when a
+  KDC is in reach.
 - `Accounts` finds the accounts of a computer by a part of their names (`FindAccountsAsync`), in its own domain and in `Builtin`,
   without the accounts of computers. A SID, or a name of another domain, needs an `LsaClient` on a connection of its own. What
   the server refuses is in the `Failures` of the result. It reads every name: a domain with many accounts is for LDAP.

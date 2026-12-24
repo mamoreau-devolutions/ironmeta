@@ -1,5 +1,6 @@
 using System.Collections.Frozen;
 using Devolutions.IronMsrpc.Connector;
+using Devolutions.IronMsrpc.Interfaces.SecurityPolicy;
 using Devolutions.IronMsrpc.Ndr;
 using Devolutions.IronMsrpc.Pdu;
 using static Devolutions.IronMsrpc.Ndr.NdrType;
@@ -281,6 +282,49 @@ public static class SecurityAccountManager
             "SamrSetInformationUser2",
             Parameters(ContextHandle.Ndr, Enum16, UserInfoBuffer.Ndr),
             Parameters(U32));
+
+    /// <summary>
+    /// <c>SamrUnicodeChangePasswordUser4</c>: a new password, encrypted under the old one. The server ignores the name of
+    /// the server.
+    /// </summary>
+    public static readonly RpcOperation<
+        (string? Server, string? User, EncryptedPassword Password), uint> ChangePasswordUser4 =
+        new(
+            Interface,
+            73,
+            "SamrUnicodeChangePasswordUser4",
+            Parameters(LsaNdr.UnicodeStringPointer, UnicodeString, EncryptedPassword.Ndr),
+            Parameters(U32));
+
+    /// <summary>
+    /// <c>SamrUnicodeChangePasswordUser2</c>: the same with RC4 and DES, for older servers. The passwords are those of a
+    /// <see cref="LegacyEncryptedPassword"/>; the last three parameters are for a LAN Manager hash.
+    /// </summary>
+    public static readonly RpcOperation<
+        (string? Server, string? User, byte[]? NewPassword, byte[]? OldHash, byte HasLm, byte[]? LmPassword,
+        byte[]? LmHash), uint> ChangePasswordUser2 =
+        new(
+            Interface,
+            55,
+            "SamrUnicodeChangePasswordUser2",
+            Parameters(
+                LsaNdr.UnicodeStringPointer,
+                UnicodeString,
+                Unique(FixedBytes(LegacyEncryptedPassword.PasswordSize)),
+                Unique(FixedBytes(LegacyEncryptedPassword.HashSize)),
+                U8,
+                Unique(FixedBytes(LegacyEncryptedPassword.PasswordSize)),
+                Unique(FixedBytes(LegacyEncryptedPassword.HashSize))),
+            Parameters(U32));
+
+    /// <summary><c>SamrGetDomainPasswordInformation</c>, which needs no handle.</summary>
+    public static readonly RpcOperation<string?, (PasswordRules Rules, uint Status)> GetPasswordRules =
+        new(
+            Interface,
+            56,
+            "SamrGetDomainPasswordInformation",
+            Parameters(LsaNdr.UnicodeStringPointer),
+            Parameters(PasswordRules.Ndr, U32));
 
     private static NdrParameters<ContextHandle> HandleRequest => Parameters(ContextHandle.Ndr);
 

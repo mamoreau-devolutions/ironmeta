@@ -172,7 +172,26 @@ public static class SamStatus
     public const uint AccessDenied = 0xC000_0022;
     public const uint UserExists = 0xC000_0063;
 
+    /// <summary>The old password is another one, or there is no such user.</summary>
+    public const uint WrongPassword = 0xC000_006A;
+
+    /// <summary>The new password has characters that it may not have.</summary>
+    public const uint IllFormedPassword = 0xC000_006B;
+
+    /// <summary>
+    /// The policy refuses the new password: its length, its characters, one of the last ones, or too soon.
+    /// </summary>
+    public const uint PasswordRestriction = 0xC000_006C;
+
+    /// <summary>The user may not change the password.</summary>
+    public const uint AccountRestriction = 0xC000_006E;
+    public const uint AccountDisabled = 0xC000_0072;
+
     /// <summary>None of the names or RIDs were found.</summary>
     public const uint NoneMapped = 0xC000_0073;
     public const uint NoSuchDomain = 0xC000_00DF;
+    public const uint AccountLockedOut = 0xC000_0234;
+    public const uint PasswordTooShort = 0xC000_025A;
+    public const uint PasswordTooRecent = 0xC000_025B;
+    public const uint PasswordInHistory = 0xC000_025C;
 }
