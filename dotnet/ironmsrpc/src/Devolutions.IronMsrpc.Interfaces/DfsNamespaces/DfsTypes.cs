@@ -9,15 +9,26 @@ namespace Devolutions.IronMsrpc.Interfaces.DfsNamespaces;
 public static class DfsStatus
 {
     public const uint Success = 0;
+
+    /// <summary>The folder or the root has no such target.</summary>
+    public const uint FileNotFound = 2;
     public const uint AccessDenied = 5;
     public const uint NotSupported = 50;
+
+    /// <summary>The folder, or its target, is already there, or folders are below its path.</summary>
     public const uint FileExists = 80;
     public const uint InvalidParameter = 87;
 
     /// <summary>What Windows 2000 answers to a level that it does not have.</summary>
     public const uint InvalidLevel = 124;
+
+    /// <summary>The namespace is already there.</summary>
+    public const uint AlreadyExists = 183;
     public const uint NoMoreItems = 259;
     public const uint NotFound = 1168;
+
+    /// <summary>The server looked for the share of the target, and there is none.</summary>
+    public const uint ShareNotFound = 2310;
 }
 
 /// <summary>

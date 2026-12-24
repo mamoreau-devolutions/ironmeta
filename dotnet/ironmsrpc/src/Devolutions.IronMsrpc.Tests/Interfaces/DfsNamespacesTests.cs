@@ -302,7 +302,7 @@ public class DfsNamespacesTests
     /// Checks what the value encodes to, and that no shorter stub is taken. A null pointer to a comment comes back as an
     /// empty one: not the same again.
     /// </summary>
-    private static void CheckStub<T>(NdrParameters<T> type, T value, string ndr20, string ndr64, bool isSameAgain = true)
+    internal static void CheckStub<T>(NdrParameters<T> type, T value, string ndr20, string ndr64, bool isSameAgain = true)
     {
         foreach (var (syntax, hex) in ((NdrSyntax, string)[])[(NdrSyntax.Ndr20, ndr20), (NdrSyntax.Ndr64, ndr64)])
         {

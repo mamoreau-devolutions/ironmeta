@@ -16,7 +16,7 @@ namespace Devolutions.IronMsrpc.Interfaces.DfsNamespaces;
 /// with <see cref="Pdu.AuthLevel.None"/>, and require the encryption of SMB for privacy.
 /// </remarks>
 /// <param name="rpc">The connection, which the client does not own.</param>
-public sealed class DfsNamespaceClient(RpcClient rpc)
+public sealed partial class DfsNamespaceClient(RpcClient rpc)
 {
     /// <summary>The server divides it by the size of a structure: some hundred entries in each page.</summary>
     private const uint PreferredLength = 0x1_0000;

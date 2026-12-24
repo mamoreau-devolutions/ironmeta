@@ -9,12 +9,21 @@ using static Devolutions.IronMsrpc.Ndr.NdrType;
 namespace Devolutions.IronMsrpc.Interfaces.DfsNamespaces;
 
 /// <summary>
-/// The operations of <c>netdfs</c> (MS-DFSNM 3.1.4) that read, on the named pipe <see cref="Pipe"/>. The statuses are
+/// The operations of <c>netdfs</c> (MS-DFSNM 3.1.4), on the named pipe <see cref="Pipe"/>. The statuses are
 /// Win32 errors (<see cref="DfsStatus"/>).
 /// </summary>
 public static class DfsNamespaceManagement
 {
     public const string Pipe = "netdfs";
+
+    /// <summary><c>Flags</c> of <see cref="Move"/>: take the place of a folder that has the new path.</summary>
+    public const uint MoveReplace = 1;
+
+    /// <summary>
+    /// <c>Flags</c> of <see cref="RemoveRootTarget"/> and <see cref="RemoveDomainRoot"/>: only from the directory, when the
+    /// server of the target is gone.
+    /// </summary>
+    public const uint RemoveForced = 0x8000_0000;
 
     public static readonly SyntaxId Interface = new("4fc742e0-4a10-11cf-8273-00aa004ae673", 3, 0);
 
@@ -72,6 +81,131 @@ public static class DfsNamespaceManagement
             "NetrDfsGetSupportedNamespaceVersion",
             Parameters(Enum16, Unique(WideString)),
             Parameters(DfsSupportedVersions.Ndr, U32));
+
+    /// <summary>
+    /// <c>NetrDfsAdd</c>: adds a folder, or a target to a folder. The flags are <see cref="DfsAddOptions"/>.
+    /// </summary>
+    public static readonly RpcOperation<
+        (string Path, string ServerName, string? ShareName, string? Comment, uint Flags), uint> Add =
+        new(
+            Interface,
+            1,
+            "NetrDfsAdd",
+            Parameters(WideString, WideString, Unique(WideString), Unique(WideString), U32),
+            Parameters(U32));
+
+    /// <summary>
+    /// <c>NetrDfsRemove</c>: removes a target from a folder, or the folder without the names of the server and the share.
+    /// </summary>
+    public static readonly RpcOperation<(string Path, string? ServerName, string? ShareName), uint> Remove =
+        new(
+            Interface,
+            2,
+            "NetrDfsRemove",
+            Parameters(WideString, Unique(WideString), Unique(WideString)),
+            Parameters(U32));
+
+    /// <summary>
+    /// <c>NetrDfsSetInfo</c>: changes a target, or the root or the folder without the names of the server and the share.
+    /// </summary>
+    public static readonly RpcOperation<
+        (string Path, string? ServerName, string? ShareName, uint Level, LeveledInfo<DfsSettings> Info), uint> SetInfo =
+        new(
+            Interface,
+            3,
+            "NetrDfsSetInfo",
+            Parameters(
+                WideString,
+                Unique(WideString),
+                Unique(WideString),
+                U32,
+                new LeveledInfoType<DfsSettings>(DfsSettings.Levels)),
+            Parameters(U32));
+
+    /// <summary>
+    /// <c>NetrDfsMove</c>: gives a folder, or all those below a path, another path in the namespace. The flags are 0 or
+    /// <see cref="MoveReplace"/>.
+    /// </summary>
+    public static readonly RpcOperation<(string Path, string NewPath, uint Flags), uint> Move =
+        new(Interface, 6, "NetrDfsMove", Parameters(WideString, WideString, U32), Parameters(U32));
+
+    /// <summary>
+    /// <c>NetrDfsAddFtRoot</c>: adds a target to the root of a domain-based namespace in Windows 2000 mode, or creates the
+    /// namespace. The domain controller is the one with the role of primary domain controller, the distinguished name that
+    /// of the object of the namespace, and the flags are 0. Give a list without targets.
+    /// </summary>
+    public static readonly RpcOperation<
+        (string ServerName, string DomainController, string RootShare, string Name,
+            (string Comment, string DistinguishedName) Texts, bool IsNew, uint Flags, DfsRootList? RootList),
+        (DfsRootList? RootList, uint Status)> AddDomainRoot =
+        new(
+            Interface,
+            10,
+            "NetrDfsAddFtRoot",
+            Parameters(
+                WideString,
+                WideString,
+                WideString,
+                WideString,
+                new StringPair(),
+                Bool,
+                U32,
+                Unique(DfsRootList.Ndr)),
+            Parameters(Unique(DfsRootList.Ndr), U32));
+
+    /// <summary>
+    /// <c>NetrDfsRemoveFtRoot</c>: removes a target from the root of a domain-based namespace in Windows 2000 mode. The
+    /// flags are 0 or <see cref="RemoveForced"/>. Give a list without targets.
+    /// </summary>
+    public static readonly RpcOperation<
+        (string ServerName, string DomainController, string RootShare, string Name, uint Flags, DfsRootList? RootList),
+        (DfsRootList? RootList, uint Status)> RemoveDomainRoot =
+        new(
+            Interface,
+            11,
+            "NetrDfsRemoveFtRoot",
+            Parameters(WideString, WideString, WideString, WideString, U32, Unique(DfsRootList.Ndr)),
+            Parameters(Unique(DfsRootList.Ndr), U32));
+
+    /// <summary><c>NetrDfsAddStdRoot</c>: creates a stand-alone namespace. The flags are 0.</summary>
+    public static readonly RpcOperation<
+        (string ServerName, string RootShare, string Comment, uint Flags), uint> AddStandaloneRoot =
+        new(
+            Interface,
+            12,
+            "NetrDfsAddStdRoot",
+            Parameters(WideString, WideString, WideString, U32),
+            Parameters(U32));
+
+    /// <summary><c>NetrDfsRemoveStdRoot</c>: removes a stand-alone namespace. The flags are 0.</summary>
+    public static readonly RpcOperation<
+        (string ServerName, string RootShare, uint Flags), uint> RemoveStandaloneRoot =
+        new(Interface, 13, "NetrDfsRemoveStdRoot", Parameters(WideString, WideString, U32), Parameters(U32));
+
+    /// <summary>
+    /// <c>NetrDfsAddRootTarget</c>: creates a namespace, or adds a target to the root of one. The version is 0 with an
+    /// existing namespace, and the flags are 0.
+    /// </summary>
+    public static readonly RpcOperation<
+        (string? Path, string? Target, uint MajorVersion, string? Comment, bool IsNew, uint Flags), uint> AddRootTarget =
+        new(
+            Interface,
+            23,
+            "NetrDfsAddRootTarget",
+            Parameters(Unique(WideString), Unique(WideString), U32, Unique(WideString), Bool, U32),
+            Parameters(U32));
+
+    /// <summary>
+    /// <c>NetrDfsRemoveRootTarget</c>: removes a target from the root of a domain-based namespace, or a stand-alone
+    /// namespace, without a target. The flags are 0 or <see cref="RemoveForced"/>.
+    /// </summary>
+    public static readonly RpcOperation<(string? Path, string? Target, uint Flags), uint> RemoveRootTarget =
+        new(
+            Interface,
+            24,
+            "NetrDfsRemoveRootTarget",
+            Parameters(Unique(WideString), Unique(WideString), U32),
+            Parameters(U32));
 
     /// <summary>
     /// The operations that read, for the rules of a proxy: also <c>NetrDfsEnum</c> and <c>NetrDfsGetDcAddress</c>, which
