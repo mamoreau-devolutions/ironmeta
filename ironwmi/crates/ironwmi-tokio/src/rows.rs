@@ -377,7 +377,13 @@ mod winrm {
         pub async fn update_row(&mut self, path: &str, properties: &[(&str, CimValue)]) -> Result<()> {
             let target = self.target(path).await?;
             let schema = self.class_schema(&target.class).await?;
-            let properties = self.values(&schema.name, &schema.properties, properties)?;
+            let mut properties = self.values(&schema.name, &schema.properties, properties)?;
+            // An array without items has no element, and the server keeps what the message does not have.
+            for (_, value) in &mut properties {
+                if matches!(value, Value::Array(items) if items.is_empty()) {
+                    *value = Value::Null;
+                }
+            }
             let request = self.put_request(&target.class, &target.selectors(), &properties);
             response::instance(&self.send_to(&target, request).await?).map_err(Error::WsMan)?;
             Ok(())

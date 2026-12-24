@@ -85,7 +85,14 @@ public sealed partial class WinRmClient
         ArgumentNullException.ThrowIfNull(properties);
         var target = await TargetAsync(path, cancellationToken).ConfigureAwait(false);
         var schema = await GetClassAsync(target.Class, cancellationToken).ConfigureAwait(false);
-        var request = PutRequest(target.Class, target.Keys, Values(schema.Name, schema.Properties, properties));
+
+        // An array without items has no element, and the server keeps what the message does not have.
+        (string Name, Value Value)[] values =
+        [
+            .. Values(schema.Name, schema.Properties, properties)
+                .Select(p => (p.Name, p.Value is Value.ArrayValue { Items.Count: 0 } ? Value.Null : p.Value)),
+        ];
+        var request = PutRequest(target.Class, target.Keys, values);
         WmiResponse.Instance(await SendToAsync(target, request, cancellationToken).ConfigureAwait(false));
     }
 

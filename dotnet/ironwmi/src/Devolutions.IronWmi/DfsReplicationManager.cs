@@ -351,7 +351,7 @@ public sealed class DfsReplicationManager(IWmiRowClient client)
         return CallAsync(
             connection.Path ?? throw new ArgumentException("the service does not know the connection", nameof(connection)),
             "ForceReplication",
-            [("Mode", mode), ("DurationInMin", checked((uint)time.TotalMinutes)), ("Bandwidth", FullBandwidth)],
+            [("Mode", mode), ("DurationInMin", checked((uint)Math.Ceiling(time.TotalMinutes))), ("Bandwidth", FullBandwidth)],
             cancellationToken);
     }
 

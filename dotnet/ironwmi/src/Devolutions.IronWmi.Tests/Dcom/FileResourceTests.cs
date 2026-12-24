@@ -146,6 +146,9 @@ public class FileResourceTests
         group = (await resources.GetFileGroupsAsync()).Single(g => g.Name == "Sounds");
         Assert.Equal(["*.mp3", "*.ogg"], group.Included);
         Assert.Equal(["alarm*"], group.Excluded);
+        await resources.ChangeFileGroupAsync(group, new() { Excluded = [] });
+        group = (await resources.GetFileGroupsAsync()).Single(g => g.Name == group.Name);
+        Assert.Empty(group.Excluded);
 
         var screen = await resources.CreateFileScreenAsync(@"E:\", new()
         {
@@ -192,7 +195,7 @@ public class FileResourceTests
         {
             Time = new DateTimeOffset(2026, 12, 24, 12, 0, 0, TimeSpan.Zero),
             DaysOfMonth = [1, -1],
-            TimeLimit = TimeSpan.FromHours(3),
+            TimeLimit = TimeSpan.FromMinutes(150),
         };
         var report = await resources.CreateReportAsync("Monthly", new()
         {
@@ -203,7 +206,7 @@ public class FileResourceTests
             Others = [("LargeFileMinimum", 1L << 30)],
         });
         Assert.Equal((2, 1, 2), (report.Folders.Count, report.Kinds.Count, report.Formats.Count));
-        Assert.Equivalent(schedule, report.Schedule, true);
+        Assert.Equivalent(schedule with { TimeLimit = TimeSpan.FromHours(3) }, report.Schedule, true);
         Assert.Equal(1UL << 30, report.Row.GetValue<ulong>("LargeFileMinimum"));
         await resources.ChangeReportAsync(report, new() { MailTo = "eve@contoso.com" });
         Assert.Equal("eve@contoso.com", (await resources.GetReportsAsync()).Single(r => r.Name == "Monthly").MailTo);
@@ -238,7 +241,7 @@ public class FileResourceTests
         await resources.ChangeSettingsAsync(settings, new()
         {
             MailServer = "smtp.contoso.com",
-            MailInterval = TimeSpan.FromMinutes(5),
+            MailInterval = TimeSpan.FromSeconds(270),
             OnDemandFolder = @"E:\Reports",
             RecordsScreenedFiles = true,
             Others = [("ReportLimitMaxFile", 50)],

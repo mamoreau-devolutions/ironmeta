@@ -114,12 +114,12 @@ public sealed record FileNotification
         properties.Add(("Type", (uint)Kind));
         if (Kind == FileNotificationKind.Command && TimeLimit is { } limit)
         {
-            properties.Add(("KillTimeOut", (int)limit.TotalMinutes));
+            properties.Add(("KillTimeOut", (int)Math.Ceiling(limit.TotalMinutes)));
         }
 
         if (Interval is { } interval)
         {
-            properties.Add(("RunLimitInterval", (int)interval.TotalMinutes));
+            properties.Add(("RunLimitInterval", (int)Math.Ceiling(interval.TotalMinutes)));
         }
 
         return properties;
@@ -1078,7 +1078,7 @@ public sealed class FileResourceManager(IWmiRowClient client)
             ],
             cancellationToken);
 
-        static int? Minutes(TimeSpan? time) => (int?)time?.TotalMinutes;
+        static int? Minutes(TimeSpan? time) => time is { } t ? (int)Math.Ceiling(t.TotalMinutes) : null;
     }
 
     /// <summary>
@@ -1175,7 +1175,7 @@ public sealed class FileResourceManager(IWmiRowClient client)
                 "MSFT_FSRMScheduledTask",
                 Given(
                     ("Time", wanted.Time),
-                    ("RunDuration", (int?)wanted.TimeLimit?.TotalHours),
+                    ("RunDuration", wanted.TimeLimit is { } limit ? (int)Math.Ceiling(limit.TotalHours) : null),
                     ("Weekly", wanted.DaysOfWeek.Count > 0 ? Codes(wanted.DaysOfWeek) : null),
                     ("Monthly", wanted.DaysOfMonth.Count > 0 ? wanted.DaysOfMonth.ToArray() : null)),
                 cancellationToken).ConfigureAwait(false);

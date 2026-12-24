@@ -560,6 +560,20 @@ async fn file_screen_changes() {
         let groups = resources.file_groups().await.expect("groups");
         let changed = groups.iter().find(|group| group.name == "Sounds").expect("the group");
         assert_eq!((changed.included.len(), changed.excluded.len()), (2, 1));
+        let none = FileGroupSettings {
+            excluded: Some(Vec::new()),
+            ..FileGroupSettings::default()
+        };
+        resources
+            .change_file_group(changed, &none)
+            .await
+            .expect("no exceptions");
+        let groups = resources.file_groups().await.expect("groups");
+        let changed = groups
+            .iter()
+            .find(|group| group.name == changed.name)
+            .expect("the group");
+        assert_eq!((changed.included.len(), changed.excluded.len()), (2, 0));
 
         let settings = FileScreenSettings {
             template: Some("No images".to_owned()),

@@ -161,7 +161,7 @@ public class DfsTests
         await Assert.ThrowsAsync<ArgumentException>(() => replication.GetVersionVectorAsync(folders[1]));
 
         await replication.ReadConfigurationAsync("dc1.contoso.com");
-        await replication.ReplicateNowAsync(connection, TimeSpan.FromHours(1));
+        await replication.ReplicateNowAsync(connection, TimeSpan.FromMinutes(59.5));
         await replication.PauseAsync(connection, TimeSpan.FromMinutes(5));
         await replication.FollowScheduleAsync(connection);
         await replication.DeleteConflictFilesAsync(folder);
