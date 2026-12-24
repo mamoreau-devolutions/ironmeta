@@ -1,0 +1,7 @@
+<Solution>
+  <Project Path="src/Devolutions.IronRdWeb.Cli/Devolutions.IronRdWeb.Cli.csproj" />
+  <Project Path="src/Devolutions.IronRdWeb.Pdu/Devolutions.IronRdWeb.Pdu.csproj" />
+  <Project Path="src/Devolutions.IronRdWeb.Server/Devolutions.IronRdWeb.Server.csproj" />
+  <Project Path="src/Devolutions.IronRdWeb/Devolutions.IronRdWeb.csproj" />
+  <Project Path="src/Devolutions.IronRdWeb.Tests/Devolutions.IronRdWeb.Tests.csproj" />
+</Solution>

@@ -11,7 +11,7 @@ dotnet/
   NuGet.config                 nuget.org, and the local feed for Devolutions.Sspi
   build-sspi.ps1               builds Devolutions.Sspi into the local feed
   common/                      shared: binary readers and writers, connections, authentication
-  <project>/                   parallel to /<project>: ironsql, ironsmb, ironldap, ironmsrpc, ironssh, ironradius, ironwmi
+  <project>/                   parallel to /<project>: ironsql, ironsmb, ironldap, ironmsrpc, ironssh, ironradius, ironrdweb, ironwmi
     Devolutions.<Project>.slnx
     README.md                  packages, state of the port, differences from Rust
     src/Devolutions.<Project>.*
