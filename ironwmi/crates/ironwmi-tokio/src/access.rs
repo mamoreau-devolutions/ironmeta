@@ -1,40 +1,58 @@
 //! A client of any transport, as jobs and Hyper-V use it.
 
 use std::future::Future;
+use std::sync::LazyLock;
 use std::time::Duration;
 
-use ironwmi_connector::NotificationQuery;
+use ironwmi_connector::{NotificationQuery, RowClient};
 use ironwmi_wmio::CimValue;
+use tokio::time::Instant;
 
+use crate::admin::is_no_method;
 use crate::client::{EventSubscription, WmiClient};
-use crate::error::Result;
+use crate::error::{Error, Result};
 #[cfg(feature = "winrm")]
 use crate::query::Client;
 use crate::row::Row;
 
-/// The objects of a namespace over DCOM or WinRM: what [`crate::Jobs`] and [`crate::HyperV`] work with. The clients are
-/// one.
-pub trait RowClient: private::Sealed + Send {
-    #[doc(hidden)]
-    fn rows(&mut self, wql: &str) -> impl Future<Output = Result<Vec<Row>>> + Send;
-    #[doc(hidden)]
-    fn row(&mut self, path: &str) -> impl Future<Output = Result<Row>> + Send;
-    #[doc(hidden)]
-    fn call(
-        &mut self,
-        path: &str,
-        method: &str,
-        arguments: &[(&str, CimValue)],
-    ) -> impl Future<Output = Result<Row>> + Send;
-    #[doc(hidden)]
-    fn text_of(&mut self, row: &Row, changes: &[(&str, CimValue)]) -> impl Future<Output = Result<String>> + Send;
-    #[doc(hidden)]
-    fn subscribe_rows(&mut self, wql: &str) -> impl Future<Output = Result<RowEvents>> + Send;
-    /// The events that come within `wait`, less than half a minute: none is not an error.
-    #[doc(hidden)]
-    fn next_rows(&mut self, events: &mut RowEvents, wait: Duration) -> impl Future<Output = Result<Vec<Row>>> + Send;
-    #[doc(hidden)]
-    fn unsubscribe_rows(&mut self, events: RowEvents) -> impl Future<Output = Result<()>> + Send;
+/// What the clients of every transport have alike.
+macro_rules! common {
+    () => {
+        type Error = Error;
+        type Events = RowEvents;
+
+        fn now() -> Duration {
+            static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+            START.elapsed()
+        }
+
+        fn sleep(time: Duration) -> impl Future<Output = ()> {
+            tokio::time::sleep(time)
+        }
+
+        fn is_no_method(error: &Error) -> bool {
+            is_no_method(error)
+        }
+
+        fn is_too_large(error: &Error) -> bool {
+            is_too_large(error)
+        }
+    };
+}
+
+#[cfg(feature = "winrm")]
+fn is_too_large(error: &Error) -> bool {
+    let Error::WsMan(ironwmi_wsman::Error::Fault(fault)) = error else {
+        return false;
+    };
+    let subcode = fault.subcode.as_deref().and_then(|code| code.rsplit(':').next());
+    subcode == Some("EncodingLimit")
+}
+
+/// DCOM has no limit.
+#[cfg(not(feature = "winrm"))]
+const fn is_too_large(_: &Error) -> bool {
+    false
 }
 
 /// A subscription to events, whatever the transport.
@@ -64,22 +82,15 @@ pub struct WinRmEvents {
     wql: String,
     lifetime_ms: Option<u32>,
     subscription: crate::WinRmSubscription,
-    since: tokio::time::Instant,
+    since: Instant,
 }
 
 /// The events of a page at most.
 const MAX_EVENTS: u32 = 100;
 
-mod private {
-    pub trait Sealed {}
-    impl Sealed for &crate::WmiClient {}
-    #[cfg(feature = "winrm")]
-    impl Sealed for &mut crate::WinRmClient {}
-    #[cfg(feature = "winrm")]
-    impl Sealed for super::InNamespace<'_> {}
-}
-
 impl RowClient for &WmiClient {
+    common!();
+
     async fn rows(&mut self, wql: &str) -> Result<Vec<Row>> {
         self.query_rows(wql).await
     }
@@ -123,7 +134,7 @@ impl RowClient for &WmiClient {
 }
 
 #[cfg(feature = "winrm")]
-fn other_transport() -> crate::Error {
+fn other_transport() -> Error {
     crate::admin::protocol("a subscription of another client")
 }
 
@@ -132,7 +143,7 @@ impl WinRmEvents {
     async fn start(client: &mut crate::WinRmClient, wql: String, lifetime_ms: Option<u32>) -> Result<Self> {
         Ok(Self {
             subscription: client.subscribe_expiring(&wql, lifetime_ms).await?,
-            since: tokio::time::Instant::now(),
+            since: Instant::now(),
             wql,
             lifetime_ms,
         })
@@ -165,6 +176,8 @@ impl WinRmEvents {
 
 #[cfg(feature = "winrm")]
 impl RowClient for &mut crate::WinRmClient {
+    common!();
+
     async fn rows(&mut self, wql: &str) -> Result<Vec<Row>> {
         self.query_rows(wql).await
     }
@@ -212,6 +225,8 @@ pub struct InNamespace<'a> {
 
 #[cfg(feature = "winrm")]
 impl RowClient for InNamespace<'_> {
+    common!();
+
     async fn rows(&mut self, wql: &str) -> Result<Vec<Row>> {
         self.client.query_in(&self.namespace, wql).await
     }
@@ -280,8 +295,8 @@ mod tests {
             let event = Instance::new("Changed", "").with("Number", Value::Text(number.to_string()));
             let repository = server.repository();
             repository.lock().expect("lock").raise_event("root\\a", event);
-            let end = tokio::time::Instant::now() + Duration::from_secs(1);
-            while let Some(wait) = end.checked_duration_since(tokio::time::Instant::now()) {
+            let end = Instant::now() + Duration::from_secs(1);
+            while let Some(wait) = end.checked_duration_since(Instant::now()) {
                 for row in events.next(&mut client, wait).await.expect("events") {
                     found.push(row.text("Number").to_owned());
                 }

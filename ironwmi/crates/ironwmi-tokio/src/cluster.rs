@@ -1,8 +1,8 @@
 //! Failover clusters (`root\MSCluster`): what the nodes and the virtual machines need to be found.
 
+use ironwmi_connector::RowClient;
 use ironwmi_wmio::CimValue;
 
-use crate::access::RowClient;
 use crate::client::WmiClient;
 use crate::error::Result;
 use crate::row::Row;
@@ -71,7 +71,7 @@ impl crate::WmiQueryClient {
     }
 }
 
-async fn read(mut client: impl RowClient) -> Result<Option<FailoverCluster>> {
+async fn read(mut client: impl RowClient<Error = crate::Error>) -> Result<Option<FailoverCluster>> {
     let clusters = client.rows("SELECT * FROM MSCluster_Cluster").await?;
     let Some(cluster) = clusters.first() else {
         return Ok(None);

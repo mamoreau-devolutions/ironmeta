@@ -12,6 +12,9 @@ for a driver that owns the DCOM objects (`ironwmi-tokio` with `ironmsrpc-tokio`)
 `SmartEnumeration` pages `IWbemWCOSmartEnum::Next` instead of step 4 when the enumerator offers
 `IWbemFetchSmartEnum`.
 
+`Jobs` and `HyperV` are the calls for methods that give a job and for virtual machines, over any `RowClient`: the clients of
+`ironwmi-tokio`, over DCOM and WinRM, and of `ironwmi-async`. `Row` is an object as every client gives it.
+
 Object calls, each a request builder and a response parser: `GetObject` (a class or an instance by path),
 `ExecMethod` (input parameters → output parameters), `PutInstance`, `DeleteInstance`, `PutClass`,
 `DeleteClass`, `OpenNamespace`, `ClassEnum` (`CreateClassEnum`), `NotificationQuery`

@@ -361,18 +361,7 @@ impl<C: Connect> WmiClient<C> {
     ) -> Result<Option<InstanceType>> {
         let class_name = path_class(path)
             .ok_or_else(|| Error::Wmi(ironwmi_connector::Error::Protocol(format!("{path} names no class"))))?;
-        let key = class_name.to_lowercase();
-        let cached = self.classes.lock().ok().and_then(|classes| classes.get(&key).cloned());
-        let class = match cached {
-            Some(class) => class,
-            None => {
-                let class = self.get_class(class_name).await?;
-                if let Ok(mut classes) = self.classes.lock() {
-                    classes.insert(key, class.clone());
-                }
-                class
-            }
-        };
+        let class = self.cached_class(class_name).await?;
         let signature = class.method(method).ok_or_else(|| {
             Error::Wmi(ironwmi_connector::Error::Protocol(format!(
                 "{class_name} has no method {method}"
@@ -394,6 +383,20 @@ impl<C: Connect> WmiClient<C> {
             None => None,
         };
         self.exec_method(path, method, input).await
+    }
+
+    /// The definition of a class, fetched once.
+    pub(crate) async fn cached_class(&self, name: &str) -> Result<ClassType> {
+        let key = name.to_lowercase();
+        let cached = self.classes.lock().ok().and_then(|classes| classes.get(&key).cloned());
+        if let Some(class) = cached {
+            return Ok(class);
+        }
+        let class = self.get_class(name).await?;
+        if let Ok(mut classes) = self.classes.lock() {
+            classes.insert(key, class.clone());
+        }
+        Ok(class)
     }
 
     /// Calls `method` on the class or instance at `path` and returns its output parameters (`ExecMethod`).

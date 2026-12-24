@@ -17,9 +17,9 @@ pub enum Error {
     /// A method ran and returned an error: `code` is its `ReturnValue`.
     Method { method: String, code: u32 },
     /// A job that a method started failed, or was cancelled.
-    Job(crate::jobs::JobStatus),
+    Job(ironwmi_connector::JobStatus),
     /// The system of a virtual machine cannot be shut down or restarted.
-    Machine(crate::hyperv::MachineError),
+    Machine(ironwmi_connector::MachineError),
     /// A socket failed (WinRM).
     Io(std::io::Error),
     /// The server did not answer a request in time.
@@ -130,11 +130,7 @@ impl fmt::Display for Error {
             Self::Wmi(e) => write!(f, "WMI: {e}"),
             Self::Property(e) => write!(f, "{e}"),
             Self::Method { method, code } => write!(f, "{method} returned {code}"),
-            Self::Job(job) => {
-                let reason = Some(job.error_description.as_str()).filter(|reason| !reason.is_empty());
-                let reason = reason.unwrap_or("the job did not complete");
-                write!(f, "{reason} (state {}, error {})", job.state, job.error_code)
-            }
+            Self::Job(job) => write!(f, "{job}"),
             Self::Machine(e) => write!(f, "{e}"),
             Self::Io(e) => write!(f, "I/O: {e}"),
             Self::Timeout(e) => write!(f, "I/O: {e}"),
@@ -190,6 +186,22 @@ impl From<ironwmi_winrm::Error> for Error {
             ironwmi_winrm::Error::WsMan(e) => Self::WsMan(e),
             ironwmi_winrm::Error::Http(e) => Self::Http(e),
             other => Self::Http(ironwmi_winrm::HttpError::with_hresult(other.to_string(), hresult)),
+        }
+    }
+}
+
+impl From<ironwmi_connector::RowError> for Error {
+    fn from(e: ironwmi_connector::RowError) -> Self {
+        use ironwmi_connector::RowError;
+
+        match e {
+            RowError::Wmi(e) => Self::Wmi(e),
+            RowError::Property(e) => Self::Property(e),
+            RowError::Method { method, code } => Self::Method { method, code },
+            RowError::Job(e) => Self::Job(e),
+            RowError::Machine(e) => Self::Machine(e),
+            RowError::Timeout(e) => Self::Timeout(e),
+            e => crate::admin::protocol(&e.to_string()),
         }
     }
 }

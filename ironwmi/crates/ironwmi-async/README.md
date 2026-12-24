@@ -12,6 +12,9 @@ native executor:
   port as channels of one JMUX WebSocket (`/jet/jmux`);
 - natively, any `Connect` that returns a futures `AsyncRead + AsyncWrite` stream, such as a TCP socket.
 
+`WmiClient::jobs` and `WmiClient::hyperv` are the helpers of `ironwmi-tokio` for methods that give a job and for the virtual
+machines of Hyper-V. They wait between their questions, so the caller names a `Clock`: `client.hyperv::<BrowserClock>()`.
+
 Keep objects alive by calling `DcomClient::ping` more often than every 6 minutes; Kerberos reaches the KDC through
 the `AsyncNetworkClient` given to the `DcomClient` (a KDC proxy in a browser).
 

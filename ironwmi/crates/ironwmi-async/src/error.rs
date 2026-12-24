@@ -14,6 +14,8 @@ pub enum Error {
     Wmi(ironwmi_connector::Error),
     /// A property of an object to send could not be set.
     Property(ironwmi_wmio::PropertyError),
+    /// A method returned an error, its job failed, or something cannot be done with a virtual machine.
+    Row(ironwmi_connector::RowError),
 }
 
 impl Error {
@@ -33,6 +35,7 @@ impl Error {
             Self::Wmi(ironwmi_connector::Error::Wbem { status, .. }) => status.0,
             Self::Wmi(_) => hresult::INVALID_DATA,
             Self::Property(_) => hresult::INVALID_ARGUMENT,
+            Self::Row(e) => e.hresult(),
         }
     }
 }
@@ -72,6 +75,7 @@ impl fmt::Display for Error {
             Self::Rpc(e) => write!(f, "DCOM: {e}"),
             Self::Wmi(e) => write!(f, "WMI: {e}"),
             Self::Property(e) => write!(f, "{e}"),
+            Self::Row(e) => write!(f, "{e}"),
         }
     }
 }
@@ -82,6 +86,7 @@ impl std::error::Error for Error {
             Self::Rpc(e) => Some(e),
             Self::Wmi(e) => Some(e),
             Self::Property(e) => Some(e),
+            Self::Row(e) => e.source(),
         }
     }
 }
