@@ -31,6 +31,9 @@ public static class RpcProxy
     /// What one side wrote last still goes to the other one, which then learns that nothing more comes. That
     /// lasts until both close the connection, as long as something moves: 5 seconds at most without anything, 30 in all
     /// (<see cref="LastWrites"/>).
+    /// <para>
+    /// Throws a <see cref="TimeoutException"/> when the client has not logged in within <see cref="Relay.LoginTimeout"/>.
+    /// </para>
     /// </remarks>
     /// <param name="client">The client's connection. Closed at the end.</param>
     /// <param name="server">The connection to the server. Closed at the end.</param>
@@ -51,7 +54,14 @@ public static class RpcProxy
         var downstream = PumpAsync(server, relay.FromServer);
         try
         {
-            var first = await Task.WhenAny(upstream, downstream).ConfigureAwait(false);
+            var late = LoginRanOutAsync();
+            var first = await Task.WhenAny(upstream, downstream, late).ConfigureAwait(false);
+            if (first == late)
+            {
+                await late.ConfigureAwait(false);
+                throw new TimeoutException("the client did not log in in time");
+            }
+
             var finishing = Task.WhenAll(FinishUpstreamAsync(), FinishDownstreamAsync());
             await LastWrites.WaitAsync(finishing, () => Interlocked.Read(ref moved), cancellationToken).ConfigureAwait(false);
             await ending.CancelAsync().ConfigureAwait(false);
@@ -67,6 +77,22 @@ public static class RpcProxy
             // The other direction fails, now that its connections are closed.
             await ((Task)Task.WhenAll(upstream, downstream))
                 .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+
+        // Ends once the time to log in is over, unless the client has.
+        async Task LoginRanOutAsync()
+        {
+            await Task.Delay(relay.LoginTimeout, relay.Clock, stop).ConfigureAwait(false);
+            bool isLoggedIn;
+            lock (relay)
+            {
+                isLoggedIn = relay.IsLoggedIn;
+            }
+
+            if (isLoggedIn)
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, stop).ConfigureAwait(false);
+            }
         }
 
         async Task FinishUpstreamAsync()
@@ -198,7 +224,8 @@ public static class RpcProxy
     /// Connects to the server at the first call, so that a client which does not authenticate cannot make the proxy
     /// authenticate. When it fails, every call faults: with <see cref="RpcStatus.NcaSUnkIf"/> when the server does not have the
     /// interface, <see cref="RpcStatus.ErrorAccessDenied"/> when it does not take the credentials, and
-    /// <see cref="RpcStatus.RpcSServerUnavailable"/> otherwise.
+    /// <see cref="RpcStatus.RpcSServerUnavailable"/> otherwise, also when it takes longer than
+    /// <see cref="RpcServerOptions.OutboundTimeout"/>.
     /// </param>
     /// <param name="options">
     /// How the client authenticates to the proxy: with <see cref="RpcServerOptions.Accounts"/>, at the
@@ -209,7 +236,7 @@ public static class RpcProxy
     /// <param name="cancellationToken">Ends the connection.</param>
     /// <returns>
     /// Ends when the client closes the connection. Throws when it ends otherwise: the client broke the protocol, or the
-    /// connection.
+    /// connection, or did not log in within <see cref="RpcServerOptions.LoginTimeout"/>.
     /// </returns>
     public static async Task TerminateAsync(
         IRpcTransport client,
@@ -222,7 +249,7 @@ public static class RpcProxy
         ArgumentNullException.ThrowIfNull(connect);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(filter);
-        await using var session = new TerminatedSession(connect, filter, options.OnFailure);
+        await using var session = new TerminatedSession(connect, filter, options);
         var server = new RpcServer([], options with { AcceptAnyInterface = true, Syntaxes = [NdrSyntax.Ndr20] })
         {
             Fallback = session,

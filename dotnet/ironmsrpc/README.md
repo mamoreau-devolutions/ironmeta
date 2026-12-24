@@ -182,6 +182,9 @@ await RpcProxy.TerminateAsync(
     cancellationToken);
 ```
 
+A client has 45 seconds to log in (`LoginTimeout` of `RpcServerOptions` and `Relay`), and the server behind a terminating
+proxy 30 seconds to bind (`OutboundTimeout`). Idle clients and long calls have no limit.
+
 Derive from `RpcFilter` for other decisions, such as rewriting a request.
 
 ## Differences from Rust

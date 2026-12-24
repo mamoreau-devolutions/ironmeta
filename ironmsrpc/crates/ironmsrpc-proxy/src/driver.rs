@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use ironmsrpc_ndr::NdrSyntax;
 use ironmsrpc_pdu::SyntaxId;
-use ironmsrpc_server::{ConnectionConfig, Event, IncomingCall, ServerConnection};
+use ironmsrpc_server::{ConnectionConfig, Event, IncomingCall, LoginTimer, ServerConnection};
 use ironmsrpc_tokio::connector::sspi::ErrorKind;
 use ironmsrpc_tokio::connector::{Binder, ConnectorError};
 use ironmsrpc_tokio::{
@@ -157,6 +157,8 @@ impl Ending {
 ///
 /// What one side wrote last still goes to the other one, which then learns that nothing more comes. That lasts
 /// until both close the connection, as long as something moves: 5 seconds at most without anything, 30 in all.
+///
+/// Fails when the client has not logged in within [`Relay::with_login_timeout`].
 pub async fn relay<C, S, F>(client: C, server: S, relay: Relay<F>) -> Result<Relay<F>, ProxyError>
 where
     C: Transport,
@@ -168,6 +170,9 @@ where
     let to_client = Side::new(client_writer);
     let to_server = Side::new(server_writer);
     let ending = Ending::new();
+    let deadline = relay
+        .login_timeout()
+        .and_then(|limit| Instant::now().checked_add(limit));
     let relay = StdMutex::new(relay);
     let process =
         |output: Result<Output, crate::relay::RelayError>| output.map_err(|e| ProxyError::Protocol(e.to_string()));
@@ -212,9 +217,19 @@ where
         to_server.close().await;
         drain(&mut server_reader, &ending).await;
     };
+    let login_ran_out = async {
+        if let Some(deadline) = deadline {
+            tokio::time::sleep_until(deadline).await;
+            if !relay.lock().unwrap_or_else(PoisonError::into_inner).is_logged_in() {
+                return;
+            }
+        }
+        core::future::pending().await
+    };
     tokio::select! {
         _ = async { tokio::join!(upstream, downstream) } => {}
         () = ending.give_up() => {}
+        () = login_ran_out => return Err(ProxyError::Protocol(LoginTimer::RAN_OUT.to_owned())),
     }
     let relay = relay.into_inner().unwrap_or_else(PoisonError::into_inner);
     let result = ending.result.into_inner().unwrap_or_else(PoisonError::into_inner);
@@ -360,6 +375,17 @@ where
     }
 }
 
+/// Waits for the server to be connected or to bind, [`ConnectionConfig::outbound_timeout`] at most.
+async fn in_time<T>(limit: Option<Duration>, binding: impl Future<Output = Result<T, u32>>) -> Result<T, u32> {
+    let Some(limit) = limit else {
+        return binding.await;
+    };
+    tokio::time::timeout(limit, binding).await.unwrap_or_else(|_| {
+        tracing::warn!(?limit, "the server did not answer the proxy in time");
+        Err(RPC_S_SERVER_UNAVAILABLE)
+    })
+}
+
 /// Terminates the client's association and makes each call again on `outbound`, which the proxy bound to the
 /// server with its own credentials. Runs until the client closes the connection.
 ///
@@ -367,6 +393,10 @@ where
 /// authenticator, it does not). The stubs are forwarded as they are, so both associations must use the same
 /// transfer syntax: the inbound side offers only NDR20 unless `inbound.syntaxes` says otherwise, and the
 /// outbound association needs a context of that syntax for each interface (bind it with `with_ndr64(false)`).
+///
+/// Fails when the client has not logged in within [`ConnectionConfig::login_timeout`]. A call faults with
+/// `RPC_S_SERVER_UNAVAILABLE` (1722) when the server does not bind its interface within
+/// [`ConnectionConfig::outbound_timeout`]; how long the server takes to answer it is not limited.
 pub async fn reoriginate<C, S, F>(
     client: C,
     outbound: &RpcClient<S>,
@@ -391,7 +421,8 @@ where
 /// server, and the outbound association is bound over `upstream`; later interfaces are added with
 /// alter_context. Build the binder with `with_ndr64(false)` unless `inbound.syntaxes` offers NDR64. If
 /// `binder_for` or the bind fails, every call faults: with `NCA_S_UNK_IF` when the server has none of the interfaces,
-/// `ERROR_ACCESS_DENIED` when it does not take the credentials, and `RPC_S_SERVER_UNAVAILABLE` (1722) otherwise.
+/// `ERROR_ACCESS_DENIED` when it does not take the credentials, and `RPC_S_SERVER_UNAVAILABLE` (1722) otherwise, also when
+/// the server does not answer within [`ConnectionConfig::outbound_timeout`].
 ///
 /// Binding at the first call rather than at the client's bind keeps a client that has not authenticated from
 /// making the proxy authenticate to the server.
@@ -436,10 +467,10 @@ where
 ///   it with NDR20 only (`with_ndr64(false)`) unless `inbound.syntaxes` offers NDR64: the stubs are forwarded as
 ///   they are. If `connect` fails, every call faults: with `NCA_S_UNK_IF` when the server has none of the
 ///   interfaces, `ERROR_ACCESS_DENIED` when it does not take the credentials, and `RPC_S_SERVER_UNAVAILABLE` (1722)
-///   otherwise.
+///   otherwise, also when it takes longer than [`ConnectionConfig::outbound_timeout`]: it is dropped then.
 ///
-/// Runs until the client closes the connection. Binding at the first call keeps a client that has not
-/// authenticated from making the proxy authenticate to the server.
+/// Runs until the client closes the connection, or fails to log in within [`ConnectionConfig::login_timeout`]. Binding
+/// at the first call keeps a client that has not authenticated from making the proxy authenticate to the server.
 pub async fn reoriginate_to<C, S, U, Fut, F>(
     client: C,
     connect: U,
@@ -476,6 +507,8 @@ where
     if inbound.syntaxes == ConnectionConfig::new(Vec::new()).syntaxes {
         inbound.syntaxes = vec![NdrSyntax::Ndr20];
     }
+    let login = LoginTimer::new(inbound.login_timeout);
+    let outbound_timeout = inbound.outbound_timeout;
     let mut connection = ServerConnection::new(Arc::new(inbound), 0x5150);
     // Every request comes fragment by fragment: one whose stub the filter does not want streams to the server.
     connection.set_streaming(Arc::new(|_, _| true));
@@ -485,12 +518,19 @@ where
     let _reading = AbortOnDrop(tokio::spawn(read_pdus(client_reader, pdus)));
     let mut inbound = Inbound {
         connection: &mut connection,
+        login: &login,
+        outbound_timeout,
         reader,
         pending: VecDeque::new(),
         waiting: 0,
         searched: 0,
     };
-    let result = serve_calls(&mut inbound, &mut writer, &mut outbound, filter).await;
+    // Boxed: it is large.
+    let serving = Box::pin(serve_calls(&mut inbound, &mut writer, &mut outbound, filter));
+    let result = tokio::select! {
+        result = serving => result,
+        () = login.ran_out() => Err(ProxyError::Protocol(LoginTimer::RAN_OUT.to_owned())),
+    };
     if !matches!(result, Ok(End::Client) | Err(ProxyError::Transport(_))) {
         // Closing at once could lose what was written last: see `drain`.
         ironmsrpc_server::end_connection(writer, &mut inbound.reader).await;
@@ -612,11 +652,19 @@ where
             let result = match stub {
                 Ok(stub) => {
                     // Not given up with the call: the next ones need it.
-                    let association = inbound.attend(outbound.association(identity.as_ref(), &interfaces));
+                    let limit = inbound.outbound_timeout;
+                    let association = outbound.association(identity.as_ref(), &interfaces);
+                    let association = inbound.attend(in_time(limit, association));
                     match association.await? {
                         Some(Ok(association)) => {
-                            let forwarded =
-                                forward(association, &call.context.interface, call.context.syntax, &info, &stub);
+                            let forwarded = forward(
+                                association,
+                                limit,
+                                &call.context.interface,
+                                call.context.syntax,
+                                &info,
+                                &stub,
+                            );
                             match inbound.attend_unless(Some(call.call_id), forwarded).await? {
                                 Attended::Done(result) => result,
                                 // Dropped, the outbound call is abandoned too.
@@ -653,7 +701,10 @@ where
         };
         let association = match denied {
             None => match inbound
-                .attend(outbound.association(identity.as_ref(), &interfaces))
+                .attend(in_time(
+                    inbound.outbound_timeout,
+                    outbound.association(identity.as_ref(), &interfaces),
+                ))
                 .await?
             {
                 Some(association) => association,
@@ -723,6 +774,9 @@ async fn read_pdus<R: TransportReader>(mut reader: R, pdus: mpsc::Sender<ironmsr
 /// What the proxy reads of the client's side of a terminated association.
 struct Inbound<'a> {
     connection: &'a mut ServerConnection,
+    login: &'a LoginTimer,
+    /// How long the server may take to bind.
+    outbound_timeout: Option<Duration>,
     reader: mpsc::Receiver<ironmsrpc_tokio::Result<Vec<u8>>>,
     /// Events read, not handled yet (those of other calls, while one goes on).
     pending: VecDeque<Event>,
@@ -775,6 +829,7 @@ impl Inbound<'_> {
             .connection
             .receive(pdu)
             .map_err(|e| ProxyError::Protocol(e.to_string()))?;
+        self.login.check(self.connection);
         for event in events {
             self.waiting += waiting_size(&event);
             self.pending.push_back(event);
@@ -907,7 +962,8 @@ impl Inbound<'_> {
         }
         // Whether the client's request was read to its end.
         let mut done = last;
-        let status = match attend!(outbound_context(outbound, &interface, call.context.syntax)) {
+        let context = outbound_context(outbound, &interface, call.context.syntax);
+        let status = match attend!(in_time(self.outbound_timeout, context)) {
             Ok(()) => match attend!(outbound.start_call(&interface, call.opnum, call.object)) {
                 Ok(mut request) => {
                     let mut sent = attend!(request.send(&call.stub));
@@ -1026,12 +1082,13 @@ async fn outbound_context<S: Transport>(
 /// Makes a call on the outbound association: its response stub, or a fault status for the client.
 async fn forward<S: Transport>(
     outbound: &RpcClient<S>,
+    limit: Option<Duration>,
     interface: &SyntaxId,
     syntax: NdrSyntax,
     info: &RequestInfo,
     stub: &[u8],
 ) -> Result<Vec<u8>, u32> {
-    outbound_context(outbound, interface, syntax).await?;
+    in_time(limit, outbound_context(outbound, interface, syntax)).await?;
     match outbound.call(interface, info.opnum, info.object, stub).await {
         Ok(response) => Ok(response),
         Err(Error::Fault { status, .. }) => Err(status),

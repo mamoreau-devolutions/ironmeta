@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use ironmsrpc_pdu::status;
@@ -235,7 +235,11 @@ impl Server {
         let (pdus, mut incoming) = mpsc::channel(STREAM_BUFFER);
         let reading = tokio::spawn(read_pdus(reader, pdus));
         let _reading = AbortOnDrop(reading);
-        let result = self.serve_calls(&mut connection, &mut writer, &mut incoming).await;
+        let login = LoginTimer::new(self.config.login_timeout);
+        let result = tokio::select! {
+            result = self.serve_calls(&mut connection, &mut writer, &mut incoming, &login) => result,
+            () = login.ran_out() => Err(ServerError::protocol(LoginTimer::RAN_OUT)),
+        };
         match result {
             Ok(End::Client) => return Ok(()),
             Err(ServerError::Io(_)) => {}
@@ -250,6 +254,7 @@ impl Server {
         connection: &mut ServerConnection,
         writer: &mut W,
         incoming: &mut mpsc::Receiver<ironmsrpc_tokio::Result<Vec<u8>>>,
+        login: &LoginTimer,
     ) -> ServerResult<End> {
         let mut pending: VecDeque<Event> = VecDeque::new();
         loop {
@@ -262,6 +267,7 @@ impl Server {
                         Some(Err(error)) => return Err(transport_error(error)),
                     };
                     pending.extend(connection.receive(&pdu)?);
+                    login.check(connection);
                     continue;
                 }
             };
@@ -487,6 +493,43 @@ impl Server {
 enum End {
     Client,
     Server,
+}
+
+/// The time a client has to log in ([`ConnectionConfig::login_timeout`]).
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct LoginTimer {
+    deadline: Option<Instant>,
+    logged_in: AtomicBool,
+}
+
+impl LoginTimer {
+    pub const RAN_OUT: &'static str = "the client did not log in in time";
+
+    pub fn new(limit: Option<Duration>) -> Self {
+        Self {
+            deadline: limit.and_then(|limit| Instant::now().checked_add(limit)),
+            logged_in: AtomicBool::new(false),
+        }
+    }
+
+    /// To call after each PDU of the client.
+    pub fn check(&self, connection: &ServerConnection) {
+        if connection.is_logged_in() {
+            self.logged_in.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Ends once the time is over, unless the client has logged in: never then.
+    pub async fn ran_out(&self) {
+        if let Some(deadline) = self.deadline {
+            tokio::time::sleep_until(deadline).await;
+            if !self.logged_in.load(Ordering::Relaxed) {
+                return;
+            }
+        }
+        core::future::pending().await
+    }
 }
 
 /// How long a client may do nothing at the end of a connection.

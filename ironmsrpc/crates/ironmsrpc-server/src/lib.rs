@@ -15,7 +15,7 @@ pub use connection::{ConnectionConfig, Event, IncomingCall, ResponseStream, Serv
 pub use driver::Server;
 #[cfg(feature = "tokio")]
 #[doc(hidden)]
-pub use driver::end_connection;
+pub use driver::{LoginTimer, end_connection};
 pub use error::{ServerError, ServerResult};
 pub use pipe::{PipeEndpoint, PipeServer};
 pub use security::{Authenticator, KerberosService, ServerSecurityProvider, SspiAcceptor, SspiAuthenticator, User};

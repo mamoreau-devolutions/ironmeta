@@ -75,6 +75,19 @@ public sealed record RpcServerOptions
     public AuthLevel MinimumAuthLevel { get; init; } = AuthLevel.None;
 
     /// <summary>
+    /// How long a client may take to bind, and to authenticate if it starts to or <see cref="MinimumAuthLevel"/> asks for it,
+    /// before the connection is closed; <see cref="Timeout.InfiniteTimeSpan"/> for no limit.
+    /// </summary>
+    public TimeSpan LoginTimeout { get; init; } = TimeSpan.FromSeconds(45);
+
+    /// <summary>
+    /// For a proxy that ends the association: how long the server behind it may take to be connected and bound, and then for
+    /// each interface bound later, before the call that waits for it fails; <see cref="Timeout.InfiniteTimeSpan"/> for no
+    /// limit.
+    /// </summary>
+    public TimeSpan OutboundTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
     /// Hears why a connection ended, when it did not end well, and of the exceptions of the services that are not faults. It
     /// must not throw.
     /// </summary>
@@ -85,6 +98,9 @@ public sealed record RpcServerOptions
     /// that much of its requests, and twice that of its answers.
     /// </summary>
     internal int MaxBuffered { get; init; } = Association.MaxStubSize;
+
+    /// <summary>Measures the time limits.</summary>
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
 
     /// <summary>The factory that authenticates the accounts, or null when there are none.</summary>
     internal static ISecurityContextFactory? FactoryFor(

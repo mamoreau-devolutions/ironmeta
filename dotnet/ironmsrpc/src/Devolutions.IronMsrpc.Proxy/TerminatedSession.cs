@@ -11,7 +11,7 @@ namespace Devolutions.IronMsrpc.Proxy;
 /// The calls of a client whose association ends at the proxy, made again on one to the server. To the client's connection it is
 /// the service of every interface: its calls come one at a time, each as a stream, and are canceled when the client leaves.
 /// </summary>
-internal sealed class TerminatedSession(ConnectServerAsync connect, RpcFilter filter, Action<Exception>? onFailure)
+internal sealed class TerminatedSession(ConnectServerAsync connect, RpcFilter filter, RpcServerOptions options)
     : IRpcService, IAsyncDisposable
 {
     private readonly CancellationTokenSource _stop = new();
@@ -54,7 +54,7 @@ internal sealed class TerminatedSession(ConnectServerAsync connect, RpcFilter fi
             var status = e is RpcException { Error: RpcError.Fault } fault ? fault.Status : RpcStatus.NcaSFaultUnspec;
             if (e is not RpcException)
             {
-                onFailure?.Invoke(e);
+                options.OnFailure?.Invoke(e);
             }
 
             filter.OnResponse(request, status, null);
@@ -178,24 +178,64 @@ internal sealed class TerminatedSession(ConnectServerAsync connect, RpcFilter fi
         {
             try
             {
-                return await connect(client, interfaces, _stop.Token).ConfigureAwait(false);
+                return await InTimeAsync(
+                    token => connect(client, interfaces, token), late => late.DisposeAsync(), _stop.Token).ConfigureAwait(false);
             }
             catch (Exception e) when (!_stop.IsCancellationRequested)
             {
-                onFailure?.Invoke(e);
+                options.OnFailure?.Invoke(e);
                 throw;
             }
         }
     }
 
+    /// <summary>
+    /// Waits for the server to be connected or to bind, <see cref="RpcServerOptions.OutboundTimeout"/> at most, whether
+    /// <paramref name="bind"/> heeds its token or not. What comes too late goes to <paramref name="drop"/>.
+    /// </summary>
+    private async Task<T> InTimeAsync<T>(
+        Func<CancellationToken, Task<T>> bind, Func<T, ValueTask> drop, CancellationToken cancellationToken)
+    {
+        using var limit = new CancellationTokenSource(options.OutboundTimeout, options.Clock);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, limit.Token);
+        var binding = bind(stop.Token);
+        try
+        {
+            return await binding.WaitAsync(stop.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+            _ = DropAsync();
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new TimeoutException("the server did not answer the proxy in time");
+        }
+
+        async Task DropAsync()
+        {
+            await ((Task)binding).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            if (binding.IsCompletedSuccessfully)
+            {
+                await drop(await binding.ConfigureAwait(false)).ConfigureAwait(false);
+            }
+        }
+    }
+
     /// <summary>Binds the interface of a call, unless it is, with the transfer syntax of its stub.</summary>
-    private static async Task BindAsync(RpcClient server, RpcCall call, CancellationToken cancellationToken)
+    private async Task BindAsync(RpcClient server, RpcCall call, CancellationToken cancellationToken)
     {
         if (!server.IsBound(call.Interface))
         {
             try
             {
-                await server.AlterContextAsync(call.Interface, ndr64: false, cancellationToken).ConfigureAwait(false);
+                await InTimeAsync(
+                    token => server.AlterContextAsync(call.Interface, ndr64: false, token),
+                    _ => ValueTask.CompletedTask,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException e)
+            {
+                options.OnFailure?.Invoke(e);
+                throw Denied(RpcStatus.RpcSServerUnavailable);
             }
             catch (RpcException e) when (e.Error != RpcError.ConnectionClosed)
             {

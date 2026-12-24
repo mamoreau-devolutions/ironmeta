@@ -19,6 +19,9 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
     /// <summary>What came and is not handled yet, in order.</summary>
     private readonly Queue<ServerEvent> _pending = new();
 
+    /// <summary>Whether the client has logged in once, for <see cref="LoginRanOutAsync"/>.</summary>
+    private volatile bool _isLoggedIn;
+
     /// <summary>The wait for the next PDU, which outlives the streaming call that started it.</summary>
     private Task<bool>? _arrival;
 
@@ -34,7 +37,7 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
         var reading = ReadAsync(stop.Token);
         try
         {
-            if (!await ServeAsync(stop.Token).ConfigureAwait(false))
+            if (!await ServeInTimeAsync(stop.Token).ConfigureAwait(false))
             {
                 await EndAsync(stop.Token).ConfigureAwait(false);
             }
@@ -124,6 +127,40 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
         }
     }
 
+    /// <summary><see cref="ServeAsync"/>, for a client that logs in in time.</summary>
+    private async Task<bool> ServeInTimeAsync(CancellationToken cancellationToken)
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var serving = ServeAsync(stop.Token);
+        var isLate = await Task.WhenAny(serving, LoginRanOutAsync(stop.Token)).ConfigureAwait(false) != serving;
+        await stop.CancelAsync().ConfigureAwait(false);
+        if (!isLate)
+        {
+            return await serving.ConfigureAwait(false);
+        }
+
+        await ((Task)serving).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        throw new TimeoutException("the client did not log in in time");
+    }
+
+    /// <summary>Ends once the time to log in is over, unless the client has: not before the token is canceled then.</summary>
+    private async Task LoginRanOutAsync(CancellationToken cancellationToken)
+    {
+        await Task.Delay(server.Options.LoginTimeout, server.Options.Clock, cancellationToken).ConfigureAwait(false);
+        if (_isLoggedIn)
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Handles a PDU.</summary>
+    private async ValueTask<IReadOnlyList<ServerEvent>> HandleAsync(byte[] pdu, CancellationToken cancellationToken)
+    {
+        var events = await connection.ReceiveAsync(pdu, cancellationToken).ConfigureAwait(false);
+        _isLoggedIn |= connection.IsLoggedIn;
+        return events;
+    }
+
     /// <summary>False when the server ended the connection, not the client.</summary>
     private async Task<bool> ServeAsync(CancellationToken cancellationToken)
     {
@@ -136,7 +173,7 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
                     return true;
                 }
 
-                foreach (var received in await connection.ReceiveAsync(pdu, cancellationToken).ConfigureAwait(false))
+                foreach (var received in await HandleAsync(pdu, cancellationToken).ConfigureAwait(false))
                 {
                     _pending.Enqueue(received);
                 }
@@ -234,7 +271,7 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
 
                 if (_incoming.Reader.TryRead(out var pdu))
                 {
-                    foreach (var received in await connection.ReceiveAsync(pdu, cancellationToken).ConfigureAwait(false))
+                    foreach (var received in await HandleAsync(pdu, cancellationToken).ConfigureAwait(false))
                     {
                         waiting += SizeOf(received);
                         isAborted |= IsAborted(received);
@@ -392,7 +429,7 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
                 }
                 else if (_incoming.Reader.TryRead(out var pdu))
                 {
-                    if (Handle(await connection.ReceiveAsync(pdu, cancellationToken).ConfigureAwait(false)))
+                    if (Handle(await HandleAsync(pdu, cancellationToken).ConfigureAwait(false)))
                     {
                         await AbandonAsync().ConfigureAwait(false);
                     }

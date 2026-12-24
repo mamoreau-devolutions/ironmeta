@@ -17,6 +17,7 @@
 //! signed request's stub ([MS-RPCE] 2.2.2.13), which goes to the server unchanged.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use ironmsrpc_core::{Decode as _, ReadCursor, encode_vec};
 use ironmsrpc_ndr::NdrSyntax;
@@ -117,6 +118,9 @@ struct Offer {
     auth: Option<(u32, AuthType, AuthLevel)>,
 }
 
+/// Default of [`Relay::login_timeout`], as that of a terminating proxy.
+const DEFAULT_LOGIN_TIMEOUT: Duration = Duration::from_secs(45);
+
 /// The relay of one connection.
 pub struct Relay<F: Filter> {
     filter: F,
@@ -137,6 +141,18 @@ pub struct Relay<F: Filter> {
     calls: HashMap<u32, CallState>,
     /// Whether to reassemble responses for [`Filter::on_response`].
     reassemble_responses: bool,
+    login: Login,
+    login_timeout: Option<Duration>,
+}
+
+/// How far the login of the client is, as far as a relay can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Login {
+    /// The server has not accepted a bind.
+    Unbound,
+    /// It has, and the client has the next leg of the authentication.
+    Answered,
+    Done,
 }
 
 impl<F: Filter> core::fmt::Debug for Relay<F> {
@@ -162,6 +178,8 @@ impl<F: Filter> Relay<F> {
             max_server_recv: DEFAULT_MAX_FRAG,
             calls: HashMap::new(),
             reassemble_responses: false,
+            login: Login::Unbound,
+            login_timeout: Some(DEFAULT_LOGIN_TIMEOUT),
         }
     }
 
@@ -171,6 +189,24 @@ impl<F: Filter> Relay<F> {
     pub fn with_response_stubs(mut self) -> Self {
         self.reassemble_responses = true;
         self
+    }
+
+    /// How long the client and the server may take, in all, until the client has bound and authenticated, before the driver
+    /// ([`relay`](crate::relay())) closes both connections: 45 seconds by default, `None` for no limit.
+    #[must_use]
+    pub fn with_login_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.login_timeout = timeout;
+        self
+    }
+
+    pub fn login_timeout(&self) -> Option<Duration> {
+        self.login_timeout
+    }
+
+    /// The server accepted a bind, and the client went on after the answer if it authenticates: its login has a leg after
+    /// that one, but for the Netlogon secure channel. Whether the server took the login shows at the calls.
+    pub fn is_logged_in(&self) -> bool {
+        self.login == Login::Done
     }
 
     pub fn filter(&self) -> &F {
@@ -268,6 +304,9 @@ impl<F: Filter> Relay<F> {
     pub fn from_client(&mut self, pdu: &[u8]) -> RelayResult<Output> {
         let decoded = Pdu::decode(&mut ReadCursor::new(pdu)).map_err(pdu_error)?;
         let call_id = decoded.call_id;
+        if self.login == Login::Answered {
+            self.login = Login::Done;
+        }
         match decoded.body {
             PduBody::Bind(ref bind) | PduBody::AlterContext(ref bind) => {
                 let alter_context = matches!(decoded.body, PduBody::AlterContext(_));
@@ -620,6 +659,10 @@ impl<F: Filter> Relay<F> {
                         (context_id, (auth_type, level))
                     });
                     if offered.bind {
+                        self.login = match auth {
+                            Some((_, (auth_type, _))) if auth_type != AuthType::NETLOGON => Login::Answered,
+                            _ => Login::Done,
+                        };
                         self.auth = auth.map(|(_, auth)| auth);
                         self.auth_contexts.clear();
                     }

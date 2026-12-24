@@ -154,6 +154,12 @@ public sealed class ServerConnection : IDisposable
     /// <summary>How the client authenticated, once it did.</summary>
     public AuthType? AuthType => _security is { Protection: not null, HasFailed: false } s ? s.AuthType : null;
 
+    /// <summary>
+    /// The client has bound, and authenticated if it started to or must: <see cref="RpcServerOptions.LoginTimeout"/> is over.
+    /// </summary>
+    public bool IsLoggedIn => _state == State.Bound
+        && (_security is null ? _options.MinimumAuthLevel == AuthLevel.None : AuthType is not null);
+
     /// <summary>The bind time features that both sides support.</summary>
     public BindTimeFeatures BindTimeFeatures { get; private set; }
 

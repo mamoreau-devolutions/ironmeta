@@ -89,6 +89,14 @@ proxy with NTLM as one of the proxy's own users while the proxy authenticates to
 `IRONMSRPC_TEST_KDC_PROXY`. With a `KerberosService` in the inbound authenticator, clients can bind to the proxy with
 Kerberos too (`live_kerberos_into_and_out_of_the_proxy`).
 
+### Time limits
+
+A client has 45 seconds to bind and authenticate (`ConnectionConfig::with_login_timeout`, and `Relay::with_login_timeout`
+for the relay, where the time of the server's answers counts too). A server has 30 seconds to be connected and bound, and
+again for each interface bound later (`ConnectionConfig::with_outbound_timeout`): then the calls that need it fault with
+`RPC_S_SERVER_UNAVAILABLE`. `None` is no limit. A client that has logged in may stay idle, and a call may take as long as
+the server needs.
+
 ### Credential injection, as a gateway does it
 
 `reoriginate_to(client, connect, inbound, filter)` is the building block for credential injection in the RDP

@@ -178,6 +178,10 @@ only speaks TCP and UDP.
   every call faults, with `NCA_S_UNK_IF` when the server has none of the interfaces, `ERROR_ACCESS_DENIED` when it
   does not take the credentials and `RPC_S_SERVER_UNAVAILABLE` otherwise. The cause goes to the log only, as it may
   name the account.
+- `ConnectionConfig::outbound_timeout` limits that connection, and each later alter_context, not the calls.
+  `ConnectionConfig::login_timeout` limits the login of the client, in `Server` and in the terminating drivers. A relay
+  sees no end of a login: it takes it for done when the server accepted a bind without authentication, or when the client
+  went on after the server's answer, as every package but Netlogon has a last leg from the client.
 - `http::HttpTransport` is RPC over HTTP v2: the OUT channel is the reading half, the IN channel the writing
   half. Through a proxy it sends `RPC_OUT_DATA` with CONN/A1 and `RPC_IN_DATA` with CONN/B1, then reads the
   HTTP 200, CONN/A3 and CONN/C2; `direct` plays the proxies' part toward the server's `ncacn_http` endpoint

@@ -64,6 +64,9 @@ public sealed class Relay
     /// that it or the filter refused does not count, or a client could pass clear stubs off as sealed ones.
     /// </summary>
     private readonly Dictionary<uint, AuthLevel> _securityContexts = [];
+
+    /// <summary>The server accepted a bind, and the client has the next leg of the authentication.</summary>
+    private bool _isLoginAnswered;
     private ushort _maxServerFragment = Bind.DefaultMaxFragment;
 
     /// <param name="filter">Decides what passes.</param>
@@ -80,6 +83,21 @@ public sealed class Relay
 
     /// <summary>The package and the level of the association, once the server accepted a bind with them.</summary>
     public (AuthType Type, AuthLevel Level)? Auth { get; private set; }
+
+    /// <summary>
+    /// How long the client and the server may take, in all, until the client has bound and authenticated, before
+    /// <see cref="RpcProxy.RelayAsync"/> closes both connections; <see cref="Timeout.InfiniteTimeSpan"/> for no limit.
+    /// </summary>
+    public TimeSpan LoginTimeout { get; init; } = TimeSpan.FromSeconds(45);
+
+    /// <summary>
+    /// The server accepted a bind, and the client went on after the answer if it authenticates: its login has a leg after that
+    /// one, but for the Netlogon secure channel. Whether the server took the login shows at the calls.
+    /// </summary>
+    public bool IsLoggedIn { get; private set; }
+
+    /// <summary>Measures <see cref="LoginTimeout"/>.</summary>
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
 
     /// <summary>The bytes of the requests held.</summary>
     internal int Held { get; private set; }
@@ -104,6 +122,7 @@ public sealed class Relay
     public RelayOutput FromClient(byte[] bytes)
     {
         var pdu = RpcPdu.Decode(bytes);
+        IsLoggedIn |= _isLoginAnswered;
         return pdu.Body switch
         {
             Bind bind => FromClient(bytes, pdu, bind),
@@ -242,6 +261,8 @@ public sealed class Relay
         if (offer.IsBind)
         {
             Auth = offer.Auth is null ? null : (offer.Auth.AuthType, level!.Value);
+            _isLoginAnswered = true;
+            IsLoggedIn |= Auth is null or { Type: AuthType.Netlogon };
             _securityContexts.Clear();
         }
 

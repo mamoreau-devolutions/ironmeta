@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ironmsrpc_connector::{MAX_STUB_SIZE, PresentationContext, ProtectedPdu};
 use ironmsrpc_core::{Decode as _, ReadCursor, Uuid, encode_vec};
@@ -52,6 +53,14 @@ pub struct ConnectionConfig {
     pub authenticator: Option<Arc<dyn Authenticator>>,
     /// Calls on an association below this level fail with `ERROR_ACCESS_DENIED`.
     pub min_auth_level: AuthLevel,
+    /// How long a client may take to bind, and to authenticate if it starts to or `min_auth_level` asks for it, before the
+    /// connection is closed: 45 seconds by default, `None` for no limit. [`PipeServer`](crate::PipeServer)
+    /// does not apply it: the SMB session has a limit of its own.
+    pub login_timeout: Option<Duration>,
+    /// For a proxy that terminates the association: how long the server behind it may take to be connected and bound, and
+    /// then for each interface bound later, before the call that waits for it fails: 30 seconds by default, `None` for no
+    /// limit.
+    pub outbound_timeout: Option<Duration>,
 }
 
 impl ConnectionConfig {
@@ -65,6 +74,8 @@ impl ConnectionConfig {
             secondary_address: String::new(),
             authenticator: None,
             min_auth_level: AuthLevel::NONE,
+            login_timeout: Some(Duration::from_secs(45)),
+            outbound_timeout: Some(Duration::from_secs(30)),
         }
     }
 
@@ -84,6 +95,20 @@ impl ConnectionConfig {
     #[must_use]
     pub fn with_min_auth_level(mut self, level: AuthLevel) -> Self {
         self.min_auth_level = level;
+        self
+    }
+
+    /// Limits the time to log in ([`login_timeout`](Self::login_timeout)).
+    #[must_use]
+    pub fn with_login_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.login_timeout = timeout;
+        self
+    }
+
+    /// Limits the time a proxy waits for the server's binds ([`outbound_timeout`](Self::outbound_timeout)).
+    #[must_use]
+    pub fn with_outbound_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.outbound_timeout = timeout;
         self
     }
 
@@ -272,6 +297,15 @@ impl ServerConnection {
             .as_ref()
             .filter(|s| s.complete && !s.failed)
             .map(|s| s.provider.auth_type())
+    }
+
+    /// The client has bound, and authenticated if it started to or must: [`ConnectionConfig::login_timeout`] is over.
+    pub fn is_logged_in(&self) -> bool {
+        self.state == State::Bound
+            && match &self.security {
+                Some(security) => security.complete && !security.failed,
+                None => self.config.min_auth_level == AuthLevel::NONE,
+            }
     }
 
     /// The bind time features both sides support.
