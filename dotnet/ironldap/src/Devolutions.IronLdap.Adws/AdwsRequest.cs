@@ -19,8 +19,8 @@ public sealed record AdwsSelection(bool IsAll, IReadOnlyList<string> Names, IRea
     public string[] ToAttributes() => IsAll ? ["*", .. Names] : [.. Names];
 }
 
-/// <summary>A request that reads the directory, as a server or a proxy receives it, and the answers.</summary>
-public abstract record AdwsRequest
+/// <summary>A request about the directory, as a server or a proxy receives it, and the answers.</summary>
+public abstract partial record AdwsRequest
 {
     private static readonly XNamespace Ad = SoapMessage.ActiveDirectory;
     private static readonly XNamespace Enumeration = AdwsProtocol.Enumeration;
@@ -39,6 +39,9 @@ public abstract record AdwsRequest
         return message.Action switch
         {
             AdwsProtocol.GetAction => ReadGet(message),
+            AdwsProtocol.PutAction => ReadPut(message),
+            AdwsProtocol.CreateAction => ReadCreate(message),
+            AdwsProtocol.DeleteAction => new Delete(ReadReference(message), AdwsProtocol.ReadControls(message.Body)),
             AdwsProtocol.EnumerateAction => ReadEnumerate(Body("Enumerate")),
             AdwsProtocol.PullAction => ReadPull(Body("Pull")),
             AdwsProtocol.ReleaseAction => new Release(ReadContext(Body("Release"))),
@@ -161,8 +164,7 @@ public abstract record AdwsRequest
 
     private static Get ReadGet(SoapMessage message)
     {
-        var reference = message.Header("objectReferenceProperty")
-            ?? throw new WireFormatException("the request does not say which object it is for");
+        var reference = ReadReference(message);
         var partial = message.Body
             .FirstOrDefault(e => e.Name == AdwsProtocol.DirectoryAccess + "BaseObjectSearchRequest");
         AdwsSelection? selection = null;
@@ -173,7 +175,7 @@ public abstract record AdwsRequest
         }
 
         return new(
-            ReadReference(reference.Value),
+            reference,
             selection,
             AdwsProtocol.ReadControls(partial?.Elements() ?? message.Body));
     }

@@ -8,7 +8,7 @@ The C# implementation of [ironldap](../../ironldap/README.md): LDAP v3 (RFC 4511
 | --- | --- | --- |
 | `Devolutions.IronLdap.Pdu` | `ironldap-core`, `ironldap-pdu` | done: BER, messages, filters, URLs, controls, SDDL |
 | `Devolutions.IronLdap.Connector` | `ironldap-connector` | done: binds, their acceptor, the SASL layer, StartTLS, rootDSE, the relay and its policy |
-| `Devolutions.IronLdap.Adws` | `ironldap-adws` | sessions, binary XML, SOAP, Get and searches; nothing that writes yet |
+| `Devolutions.IronLdap.Adws` | `ironldap-adws` | sessions, binary XML, SOAP, searches and changes |
 | `Devolutions.IronLdap` | `ironldap-tokio` | done: the clients of LDAP and of Active Directory Web Services, over TCP or any `Stream`, and the referral follower |
 | `Devolutions.IronLdap.Server` | `ironldap-server` | done: an in-memory server for tests, with Active Directory Web Services, and a KDC proxy |
 | `Devolutions.IronLdap.Proxy` | `ironldap-tokio` (`proxy`) | done: a proxy that relays binds, or ends them and binds with credentials of its own |
@@ -200,7 +200,7 @@ await using var client = await account.LogOnAsync(
 ### Active Directory Web Services
 
 `AdwsClient` (`Devolutions.IronLdap.Adws`) reads the same directory over port 9389, for a network that lets only that port
-through. It takes the searches of LDAP and gives its entries.
+through. It takes the searches and the changes of LDAP, and gives its entries.
 
 ```csharp
 await using var client = new AdwsClient(new AdwsClientOptions
@@ -216,6 +216,9 @@ await foreach (var page in client.SearchPagesAsync(request, cancellationToken: c
 ```
 
 - Every session is signed and encrypted, with NTLM or Kerberos. The credentials are those of the LDAP client.
+- `AddAsync`, `ModifyAsync`, `RenameAsync` and `DeleteAsync` change it, with the requests of LDAP. A value that cannot be text is
+  sent as bytes; write the attribute as `name;binary` when its values are bytes that could be text. Changes were tried on the
+  test server only. After an exception that is not of the server, a change may have been made: it is not sent again.
 - Unlike LDAP, the server refuses the name of an attribute that its schema does not have.
 - A refused operation throws `AdwsFaultException`, whose `Fault.DirectoryError` has the result of LDAP, and refused
   credentials `AdwsLogonException`.

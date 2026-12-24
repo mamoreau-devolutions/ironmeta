@@ -7,10 +7,10 @@ using SortKey = Devolutions.IronLdap.Pdu.SortKey;
 namespace Devolutions.IronLdap.Adws;
 
 /// <summary>
-/// The operations that read the directory, as a client sends them and reads their answers: Get (MS-WSTIM), Enumerate and Pull
-/// (MS-WSDS), with LDAP controls (MS-WSPELD). A request takes the search of LDAP, and an object is given as an entry of LDAP.
+/// The operations on the directory, as a client sends them and reads their answers: Get, Put, Create and Delete (MS-WSTIM),
+/// Enumerate and Pull (MS-WSDS), with LDAP controls (MS-WSPELD). A request takes the search or the change of LDAP, and an object is given as an entry of LDAP.
 /// </summary>
-public static class AdwsProtocol
+public static partial class AdwsProtocol
 {
     /// <summary>The attributes of the objects.</summary>
     public static readonly XNamespace Data = "http://schemas.microsoft.com/2008/1/ActiveDirectory/Data";
@@ -75,9 +75,7 @@ public static class AdwsProtocol
         var isWhole = WantsAll(attributes);
         if (!isWhole)
         {
-            message.Headers.Add(new XElement(
-                DirectoryAccess + "IdentityManagementOperation",
-                new XAttribute(SoapMessage.Soap + "mustUnderstand", "1")));
+            message.Headers.Add(IdentityOperation());
         }
 
         message.Headers.Add(new XElement(Ad + "objectReferenceProperty", Reference(reference)));

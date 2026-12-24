@@ -7,18 +7,20 @@ namespace Devolutions.IronLdap.Adws;
 
 /// <summary>
 /// A client of Active Directory Web Services: the directory over SOAP, on port 9389, for a network that lets only that port
-/// through. It takes the same searches as <see cref="LdapClient"/>, and gives the same entries.
+/// through. It takes the same searches and changes as <see cref="LdapClient"/>, and gives the same entries.
 /// </summary>
 /// <remarks>
 /// Each service has its own session, opened when it is first used, and again after one was lost. A session answers one request
 /// at a time: others wait for their turn. After an exception other than <see cref="AdwsFaultException"/>, the session is closed,
-/// and the searches in progress with it.
+/// and the searches in progress with it. A request is never sent twice: a change that ended with such an exception may have been
+/// made.
 /// </remarks>
 public sealed class AdwsClient : IAsyncDisposable
 {
     private readonly AdwsClientOptions _options;
     private readonly CapturedUser? _user;
     private readonly Slot _resource;
+    private readonly Slot _factory;
     private readonly Slot _enumeration;
     private bool _isDisposed;
 
@@ -38,6 +40,7 @@ public sealed class AdwsClient : IAsyncDisposable
 
         _options = options;
         _resource = new(options, AdwsService.Resource);
+        _factory = new(options, AdwsService.ResourceFactory);
         _enumeration = new(options, AdwsService.Enumeration);
     }
 
@@ -64,6 +67,61 @@ public sealed class AdwsClient : IAsyncDisposable
             _resource.Address, NewId(), _options.DirectoryPort, reference, attributes ?? [], controls ?? []);
         var (response, _, _) = await _resource.ExchangeAsync(request, null, cancellationToken).ConfigureAwait(false);
         return AdwsProtocol.ReadObject(response);
+    }
+
+    /// <summary>Changes the attributes of an object: all the changes, or none.</summary>
+    /// <remarks>
+    /// The web services want values as text or as bytes, as the attribute has them. An attribute is sent as bytes when one of its
+    /// values cannot be text; add <c>;binary</c> to the name of another one whose values are bytes.
+    /// </remarks>
+    /// <param name="request">The changes. The object may be a GUID.</param>
+    /// <param name="controls">The LDAP controls.</param>
+    /// <param name="cancellationToken">Gives the request up, and closes the session.</param>
+    /// <exception cref="AdwsFaultException">The server refused.</exception>
+    /// <exception cref="ArgumentException">The web services do not have one of the changes.</exception>
+    public Task ModifyAsync(
+        ModifyRequest request,
+        IReadOnlyList<Control>? controls = null,
+        CancellationToken cancellationToken = default) => ChangeAsync(
+            AdwsProtocol.Modify(_resource.Address, NewId(), _options.DirectoryPort, request, controls ?? []),
+            cancellationToken);
+
+    /// <summary>Gives an object another relative DN, or another parent.</summary>
+    /// <param name="request">
+    /// The names. The object and the parent may be GUIDs. The value of the old name is always removed:
+    /// <see cref="ModifyDnRequest.DeleteOldRdn"/> has to be set.
+    /// </param>
+    /// <param name="controls">The LDAP controls.</param>
+    /// <param name="cancellationToken">Gives the request up, and closes the session.</param>
+    /// <exception cref="AdwsFaultException">The server refused.</exception>
+    public Task RenameAsync(
+        ModifyDnRequest request,
+        IReadOnlyList<Control>? controls = null,
+        CancellationToken cancellationToken = default) => ChangeAsync(
+            AdwsProtocol.Rename(_resource.Address, NewId(), _options.DirectoryPort, request, controls ?? []),
+            cancellationToken);
+
+    /// <summary>Deletes an object, by DN or GUID.</summary>
+    /// <exception cref="AdwsFaultException">The server refused.</exception>
+    public Task DeleteAsync(
+        string reference,
+        IReadOnlyList<Control>? controls = null,
+        CancellationToken cancellationToken = default) => ChangeAsync(
+            AdwsProtocol.Delete(_resource.Address, NewId(), _options.DirectoryPort, reference, controls ?? []),
+            cancellationToken);
+
+    /// <summary>Creates an object, with values as <see cref="ModifyAsync"/> takes them, and gives its GUID.</summary>
+    /// <exception cref="AdwsFaultException">The server refused.</exception>
+    public async Task<string> AddAsync(
+        AddRequest request,
+        IReadOnlyList<Control>? controls = null,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_isDisposed, this);
+        var message = AdwsProtocol.Create(
+            _factory.Address, NewId(), _options.DirectoryPort, request, controls ?? []);
+        var (response, _, _) = await _factory.ExchangeAsync(message, null, cancellationToken).ConfigureAwait(false);
+        return AdwsProtocol.ReadCreated(response);
     }
 
     /// <summary>Gives every object of a search, within the limits of the options.</summary>
@@ -119,9 +177,17 @@ public sealed class AdwsClient : IAsyncDisposable
         {
             _isDisposed = true;
             await _resource.DisposeAsync().ConfigureAwait(false);
+            await _factory.DisposeAsync().ConfigureAwait(false);
             await _enumeration.DisposeAsync().ConfigureAwait(false);
             _user?.Dispose();
         }
+    }
+
+    private async Task ChangeAsync(SoapMessage request, CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(_isDisposed, this);
+        var (response, _, _) = await _resource.ExchangeAsync(request, null, cancellationToken).ConfigureAwait(false);
+        response.Check();
     }
 
     /// <summary>The identifier of a request, which only has to differ from the others.</summary>

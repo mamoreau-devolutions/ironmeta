@@ -170,7 +170,7 @@ public sealed record AdwsObject(SearchResultEntry Entry)
         }
     }
 
-    private static byte[] Bytes(XElement value) =>
+    internal static byte[] Bytes(XElement value) =>
         value.Attribute(SchemaInstance + "type")?.Value.Trim().Split(':')[^1] == "base64Binary"
             ? Base64(value)
             : Encoding.UTF8.GetBytes(value.Value);

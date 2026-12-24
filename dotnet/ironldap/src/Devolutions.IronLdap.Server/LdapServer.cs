@@ -128,7 +128,7 @@ public sealed class LdapServer
 
     /// <summary>
     /// Serves the connections of Active Directory Web Services of a listener, as <see cref="ListenAsync"/>. The services have
-    /// Get, Enumerate, Pull and Release, for the users of the directory with NTLM or Kerberos.
+    /// Get, Put, Create, Delete, Enumerate, Pull and Release, for the users of the directory with NTLM or Kerberos.
     /// </summary>
     /// <param name="listener">The listener, already started, which the caller still owns.</param>
     /// <param name="cancellationToken">Stops the server.</param>

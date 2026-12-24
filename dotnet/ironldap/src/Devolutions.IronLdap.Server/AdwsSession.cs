@@ -9,7 +9,7 @@ using Devolutions.IronMeta.Core;
 namespace Devolutions.IronLdap.Server;
 
 /// <summary>
-/// A connection of Active Directory Web Services. Each request becomes a search of LDAP, by <paramref name="connection"/>.
+/// A connection of Active Directory Web Services. Each request becomes one of LDAP, by <paramref name="connection"/>.
 /// </summary>
 internal sealed class AdwsSession(LdapServer server, ServerConnection connection)
 {
@@ -25,6 +25,13 @@ internal sealed class AdwsSession(LdapServer server, ServerConnection connection
 
     /// <summary>The namespace of the errors that have no namespace of their own.</summary>
     private const string Addressing = "http://schemas.xmlsoap.org/ws/2004/08/addressing";
+    private const string TransferFaultAction = "http://schemas.xmlsoap.org/ws/2004/09/transfer/fault";
+    private const string AccessFaultAction =
+        "http://schemas.microsoft.com/2006/11/IdentityManagement/DirectoryAccess/fault";
+
+    /// <summary>The namespace of WS-Management.</summary>
+    private const string Management = "http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd";
+    private const string ManagementFaultAction = "http://schemas.dmtf.org/wbem/wsman/1/wsman/fault";
     private const string EnumerationFaultAction = "http://schemas.xmlsoap.org/ws/2004/09/enumeration/fault";
 
     private static readonly AdwsSelection Whole = new(
@@ -168,7 +175,13 @@ internal sealed class AdwsSession(LdapServer server, ServerConnection connection
     private SoapMessage Run(SoapMessage message, AdwsService service)
     {
         var request = AdwsRequest.Read(message);
-        if (request is null || (request is AdwsRequest.Get ? AdwsService.Resource : AdwsService.Enumeration) != service)
+        var asked = request switch
+        {
+            AdwsRequest.Get or AdwsRequest.Put or AdwsRequest.Delete => AdwsService.Resource,
+            AdwsRequest.Create => AdwsService.ResourceFactory,
+            _ => AdwsService.Enumeration,
+        };
+        if (request is null || asked != service)
         {
             throw new Refusal(
                 Addressing,
@@ -186,6 +199,13 @@ internal sealed class AdwsSession(LdapServer server, ServerConnection connection
         {
             case AdwsRequest.Get get:
                 return Get(message, get);
+            case AdwsRequest.Put put:
+                return Put(message, put);
+            case AdwsRequest.Create create:
+                return Create(message, create);
+            case AdwsRequest.Delete delete:
+                Change(new DelRequest(DnOf(delete.Reference)), delete.Controls);
+                return AdwsRequest.Delete.Respond(message);
             case AdwsRequest.Enumerate enumerate:
                 if (_searches.Count >= MaxSearches)
                 {
@@ -218,6 +238,59 @@ internal sealed class AdwsSession(LdapServer server, ServerConnection connection
             ? objects[0] with { Controls = controls }
             : throw new LdapResultException("search", new(ResultCode.NoSuchObject, "the object cannot be read"));
         return request.Respond(message, found, SyntaxOf([found]));
+    }
+
+    private SoapMessage Put(SoapMessage message, AdwsRequest.Put request)
+    {
+        // Two operations of LDAP, of which the second one can fail.
+        if (request.NewRdn is not null && request.Changes.Count > 0)
+        {
+            throw DataRefusal("InvalidRequest", "A name and attributes cannot change together.");
+        }
+
+        var dn = DnOf(request.Reference);
+        Change(
+            request.NewRdn is { } rdn
+                ? new ModifyDnRequest(dn, rdn, true, request.NewParent is { } parent ? DnOf(parent) : null)
+                : new ModifyRequest(dn, request.Changes),
+            request.Controls);
+        return AdwsRequest.Put.Respond(message);
+    }
+
+    private SoapMessage Create(SoapMessage message, AdwsRequest.Create request)
+    {
+        // One name, which cannot bring a part of the parent with it.
+        if (DistinguishedName.Split(request.Rdn).Count != 1)
+        {
+            throw DataRefusal("InvalidRequest", "The relative name of the object is not valid.");
+        }
+
+        var dn = $"{request.Rdn},{DnOf(request.Parent)}";
+        Change(new AddRequest(dn, request.Attributes), request.Controls);
+
+        // The directory makes no GUID: an object that was given none has its DN as reference.
+        var guid = server.Access(directory => GuidOf(directory[dn]?.Values(GuidAttribute).FirstOrDefault()));
+        return AdwsRequest.Create.Respond(message, guid ?? dn);
+    }
+
+    /// <summary>Runs an operation that changes the directory.</summary>
+    private void Change(ProtocolOp operation, IReadOnlyList<Control> controls)
+    {
+        var result = connection.Handle(new LdapMessage(1, operation, controls))
+            .Select(answer => answer.ProtocolOp switch
+            {
+                AddResponse added => added.Result,
+                DelResponse deleted => deleted.Result,
+                ModifyResponse modified => modified.Result,
+                ModifyDnResponse renamed => renamed.Result,
+                _ => null,
+            })
+            .OfType<LdapResult>()
+            .FirstOrDefault() ?? throw new WireFormatException("the operation has no result");
+        if (result.ResultCode != ResultCode.Success)
+        {
+            throw new LdapResultException("change", result);
+        }
     }
 
     private SoapMessage Pull(SoapMessage message, AdwsRequest.Pull request)
@@ -353,11 +426,7 @@ internal sealed class AdwsSession(LdapServer server, ServerConnection connection
             };
         }
 
-        var subcode = result.ResultCode == ResultCode.NoSuchObject ? "DestinationUnreachable"
-            : result.ResultCode == ResultCode.InsufficientAccessRights ? "AccessDenied"
-            : result.ResultCode == ResultCode.UnwillingToPerform || result.ResultCode == ResultCode.Referral
-                ? "UnwillingToPerform"
-                : "EndpointUnavailable";
+        var (space, action, subcode) = SubcodeOf(result.ResultCode);
         var details = new AdwsDirectoryError
         {
             ResultCode = result.ResultCode,
@@ -371,9 +440,29 @@ internal sealed class AdwsSession(LdapServer server, ServerConnection connection
             Referrals = result.Referral ?? [],
         };
         var directory = new Refusal(
-            Addressing, AdwsProtocol.AddressingFaultAction, subcode, "The directory refused the operation.");
+            space, action, subcode, "The directory refused the operation.");
         directory.Fault = directory.Fault with { Detail = details.ToDetail() };
         return directory;
+    }
+
+    private static (XNamespace Namespace, string Action, string Subcode) SubcodeOf(ResultCode code)
+    {
+        bool Is(params ResultCode[] codes) => codes.Contains(code);
+        return Is(ResultCode.InsufficientAccessRights) ? (Management, ManagementFaultAction, "AccessDenied")
+            : Is(ResultCode.EntryAlreadyExists) ? (Management, ManagementFaultAction, "AlreadyExists")
+            : Is(
+                ResultCode.AttributeOrValueExists,
+                ResultCode.ConstraintViolation,
+                ResultCode.InvalidAttributeSyntax,
+                ResultCode.NoSuchAttribute,
+                ResultCode.ObjectClassViolation)
+                ? (AdwsProtocol.Transfer, TransferFaultAction, "InvalidRepresentation")
+            : Is(ResultCode.UnwillingToPerform, ResultCode.Referral, ResultCode.NotAllowedOnNonLeaf)
+                ? (AdwsProtocol.DirectoryAccess, AccessFaultAction, "UnwillingToPerform")
+            : (
+                Addressing,
+                AdwsProtocol.AddressingFaultAction,
+                Is(ResultCode.NoSuchObject) ? "DestinationUnreachable" : "EndpointUnavailable");
     }
 
     /// <summary>A search between two requests.</summary>

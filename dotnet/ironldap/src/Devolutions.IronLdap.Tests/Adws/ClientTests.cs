@@ -89,6 +89,85 @@ public class ClientTests
     }
 
     [Fact]
+    public async Task CreatesChangesAndDeletes()
+    {
+        static async Task AssertFaultAsync(string subcode, ResultCode code, Func<Task> act)
+        {
+            var fault = (await Assert.ThrowsAsync<AdwsFaultException>(act)).Fault;
+            Assert.Equal((subcode, code), (fault.Subcode, fault.DirectoryError?.ResultCode));
+        }
+
+        await using var client = new AdwsClient(Options());
+        var unit = new AddRequest($@"OU=A\, B,{Base}", [new("objectClass", "organizationalUnit")]);
+        Assert.Equal(unit.Entry, await client.AddAsync(unit));
+        var user = new AddRequest(
+            $"CN=John,{unit.Entry}",
+            [
+                new("objectClass", "top", "user"),
+                new("otherTelephone", "1", "2"),
+                new("objectGUID", [[.. Enumerable.Range(16, 16).Select(i => (byte)i)]]),
+            ]);
+        var john = await client.AddAsync(user);
+        Assert.Equal("13121110-1514-1716-1819-1a1b1c1d1e1f", john);
+        await AssertFaultAsync("AlreadyExists", ResultCode.EntryAlreadyExists, () => client.AddAsync(user));
+
+        await client.ModifyAsync(new(
+            john,
+            [
+                Change.Replace("description", "<text>\r\n & more "),
+                Change.Delete("otherTelephone", "1"),
+                Change.Add("otherTelephone", "3", "4"),
+                new(ModifyOperation.Replace, new("photo", [[0xFF, 0], "text"u8.ToArray()])),
+                Change.Add("data;binary", "text"),
+            ]));
+        var found = (await client.GetAsync(john)).Entry;
+        Assert.Equal(user.Entry, found.ObjectName);
+        Assert.Equal("<text>\r\n & more ", found.Text("description"));
+        Assert.Equal(["2", "3", "4"], found.Texts("otherTelephone"));
+        Assert.Equal("text", found.Text("data"));
+        Assert.Equal(["FF00", "74657874"], found.Attribute("photo")!.Values.Select(Convert.ToHexString));
+
+        // All of them, or none.
+        await AssertFaultAsync("InvalidRepresentation", ResultCode.NoSuchAttribute, () => client.ModifyAsync(new(
+            john, [Change.Delete("description"), Change.Delete("otherTelephone", "1")])));
+        Assert.NotNull((await client.GetAsync(john)).Entry.Attribute("description"));
+
+        await client.RenameAsync(new(john, "CN=Jack", DeleteOldRdn: true, DomainGuid));
+        Assert.Equal($"CN=Jack,{Base}", (await client.GetAsync(john)).Entry.ObjectName);
+        await client.RenameAsync(new(john, "CN=Jack", DeleteOldRdn: true, unit.Entry));
+
+        await AssertFaultAsync(
+            "UnwillingToPerform", ResultCode.NotAllowedOnNonLeaf, () => client.DeleteAsync(unit.Entry));
+        await client.DeleteAsync(unit.Entry, [Control.Create(new TreeDelete(), criticality: true)]);
+        await AssertFaultAsync("DestinationUnreachable", ResultCode.NoSuchObject, () => client.DeleteAsync(john));
+    }
+
+    /// <summary>What the web services cannot do is refused before anything is sent.</summary>
+    [Fact]
+    public async Task RefusesChangesThatOnlyLdapHas()
+    {
+        var connector = new Connector(Server());
+        await using var client = new AdwsClient(Options() with { Connector = connector });
+        foreach (var change in new[]
+        {
+            new Change(ModifyOperation.Increment, new PartialAttribute("a", "1")),
+            Change.Add("a;lang-fr", "1"),
+            Change.Add(";binary", "1"),
+        })
+        {
+            await Assert.ThrowsAsync<ArgumentException>(() => client.ModifyAsync(new(Base, [change])));
+        }
+
+        await Assert.ThrowsAsync<ArgumentException>(() => client.RenameAsync(new(Base, "DC=a", DeleteOldRdn: false)));
+        foreach (var dn in new[] { "", "CN=a", "CN=a,", ",DC=b", @"CN=a\,DC=b" })
+        {
+            await Assert.ThrowsAsync<ArgumentException>(() => client.AddAsync(new(dn, [])));
+        }
+
+        Assert.Equal(0, connector.Count);
+    }
+
+    [Fact]
     public async Task StopsAtTheLimitsOfTheClient()
     {
         foreach (var options in new[] { Options() with { MaxResults = 4 }, Options() with { MaxResultBytes = 100 } })

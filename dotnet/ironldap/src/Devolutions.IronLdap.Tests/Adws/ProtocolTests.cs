@@ -6,7 +6,7 @@ using Xunit;
 
 namespace Devolutions.IronLdap.Tests.Adws;
 
-/// <summary>The requests of the examples of MS-WSDS 4 and MS-WSTIM 4.2, and the answers, on both sides.</summary>
+/// <summary>The requests of the examples of MS-WSDS 4 and MS-WSTIM 4, and the answers, on both sides.</summary>
 public class ProtocolTests
 {
     private const string Id = "urn:uuid:e36457ff-d0f1-4c85-abe6-6cdf4bd511e9";
@@ -165,6 +165,89 @@ public class ProtocolTests
         Assert.Equal(directory, read with { Referrals = directory.Referrals });
         Assert.EndsWith("(No such object.) [0000208D: NameErr]", error.Message, StringComparison.Ordinal);
         Assert.Throws<WireFormatException>(() => SoapMessage.FromElement(new XElement(SoapMessage.Soap + "Body")));
+    }
+
+    /// <summary>The examples of MS-WSTIM 4.1 and 4.4, and what a server reads of them.</summary>
+    [Fact]
+    public void ReadsTheChanges()
+    {
+        const string Factory = "net.tcp://server01.fabrikam.com:9389/ActiveDirectoryWebServices/Windows/ResourceFactory";
+        var created = new AddRequest(
+            "CN=Sample User, CN=Users,DC=fabrikam,DC=com",
+            [
+                new("objectClass", "top"),
+                new("otherTelephone", "(425) 555-0100", "(206) 555-0100"),
+                new("OBJECTCLASS", "user"),
+            ]);
+        var message = Transfer(AdwsProtocol.Create(Factory, Id, 389, created, Controls));
+        Assert.NotNull(message.Headers.Single(e => e.Name.LocalName == "IdentityManagementOperation"));
+        var create = Assert.IsType<AdwsRequest.Create>(AdwsRequest.Read(message));
+        Assert.Equal(("CN=Sample User", "CN=Users,DC=fabrikam,DC=com"), (create.Rdn, create.Parent));
+        Assert.Equal(
+            ["objectClass: top user", "otherTelephone: (425) 555-0100 (206) 555-0100"],
+            create.Attributes.Select(a => $"{a.AttributeType}: {string.Join(' ', a.StringValues)}"));
+        AssertControls(create.Controls);
+        var response = Transfer(AdwsRequest.Create.Respond(message, Guid));
+        Assert.Equal(Guid, AdwsProtocol.ReadCreated(response));
+        Assert.Equal(AdwsProtocol.CreateAction + "Response", response.Action);
+        Assert.Equal(
+            Factory[..^7], response.Body[0].Element(SoapMessage.Addressing + "Address")?.Value);
+
+        var changes = new ModifyRequest(
+            Guid,
+            [
+                Change.Replace("description", "New description."),
+                Change.Add("otherTelephone", "(212) 555-0100"),
+                Change.Delete("info"),
+                Change.Replace("password", [0x61, 0]),
+            ]);
+        message = Transfer(AdwsProtocol.Modify(To, Id, 389, changes, Controls));
+        var put = Assert.IsType<AdwsRequest.Put>(AdwsRequest.Read(message));
+        Assert.Equal((Guid, null, null), (put.Reference, put.NewRdn, put.NewParent));
+        Assert.Equal(
+            changes.Changes.Select(c => (c.Operation, c.Modification.AttributeType, c.Modification.Values.Count)),
+            put.Changes.Select(c => (c.Operation, c.Modification.AttributeType, c.Modification.Values.Count)));
+        Assert.Equal([0x61, 0], put.Changes[3].Modification.Values[0]);
+        AssertControls(put.Controls);
+        Transfer(AdwsRequest.Put.Respond(message)).Check();
+
+        message = Transfer(AdwsProtocol.Rename(To, Id, 389, new("CN=a", "CN=b", true, "DC=c"), []));
+        put = Assert.IsType<AdwsRequest.Put>(AdwsRequest.Read(message));
+        Assert.Equal(("CN=a", "CN=b", "DC=c", 0), (put.Reference, put.NewRdn, put.NewParent, put.Changes.Count));
+
+        message = Transfer(AdwsProtocol.Delete(To, Id, 389, "CN=a", Controls));
+        var delete = Assert.IsType<AdwsRequest.Delete>(AdwsRequest.Read(message));
+        Assert.Equal("CN=a", delete.Reference);
+        AssertControls(delete.Controls);
+    }
+
+    [Theory]
+    [InlineData("replace", "addata:a", 0, true)]
+    [InlineData("delete", "addata:a", 0, true)]
+    [InlineData("replace", "ad:relativeDistinguishedName", 1, true)]
+    [InlineData("Replace", "addata:a", 1, false)]
+    [InlineData("add", "addata:a", 0, false)]
+    [InlineData("replace", "other:a", 1, false)]
+    [InlineData("replace", "addata:", 1, false)]
+    [InlineData("replace", "ad:distinguishedName", 1, false)]
+    [InlineData("replace", "ad:container-hierarchy-parent", 1, false)]
+    [InlineData("add", "ad:relativeDistinguishedName", 1, false)]
+    [InlineData("replace", "ad:relativeDistinguishedName", 0, false)]
+    [InlineData("replace", "ad:relativeDistinguishedName", 2, false)]
+    public void ReadsOnlyValidChanges(string operation, string name, int values, bool isValid)
+    {
+        var message = AdwsProtocol.Modify(To, Id, 389, new(Guid, [Change.Replace("a", [.. Enumerable.Repeat("CN=b", values)])]), []);
+        var change = message.Body[0].Elements().Single();
+        change.SetAttributeValue("Operation", operation);
+        change.Elements().First().Value = name;
+        if (isValid)
+        {
+            Assert.NotNull(AdwsRequest.Read(message));
+        }
+        else
+        {
+            Assert.Throws<WireFormatException>(() => AdwsRequest.Read(message));
+        }
     }
 
     [Theory]
