@@ -75,6 +75,7 @@ pub fn adws(data: &[u8]) {
             let _ = ironldap_adws::requests::Request::read(&message);
             let _ = ironldap_adws::operations::read_context(&message);
             let _ = ironldap_adws::operations::read_page(&message);
+            let _ = ironldap_adws::operations::read_created(&message);
             if let Err(error) = ironldap_adws::operations::read_object(&message) {
                 let _ = error.to_string();
             }

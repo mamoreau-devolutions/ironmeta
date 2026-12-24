@@ -289,7 +289,8 @@ does not read the refusals the proxy sends it, and ends when one side closes and
 4. Each message is a record with a SOAP envelope. Its new strings come before it, and later messages refer to them, so the
    messages of a session must be made and read in order (`Channel`).
 
-A session is with one service: Get goes to `Resource`, Enumerate and Pull to `Enumeration`. The context of a search belongs to
+A session is with one service: Get, Put and Delete go to `Resource`, Create to `ResourceFactory`, Enumerate and Pull to
+`Enumeration`. The context of a search belongs to
 its session. The client keeps one session of each, and drops one whose request was given up, so that a late answer does not
 go to the next request.
 
@@ -297,6 +298,10 @@ An object is given as a `SearchResultEntry`, with the values that LDAP has: a do
 the text of LDAP, and SIDs, GUIDs and security descriptors as bytes. Unlike LDAP, an attribute name that the schema
 does not have is an error, and a search has a fault for each LDAP error (`Fault::directory_error`). The DN is an attribute of
 its own there, which each request asks for.
+
+A change names each value as text or as bytes, which LDAP does not: the client sends bytes when a value cannot be text, and
+when the attribute is written with the option `;binary`. A Put that replaces the relative DN, with the parent or without it, is a
+Modify DN. The client never sends a request again by itself: after a lost answer it cannot know whether the change was made.
 
 ## The test server in `ironldap-server`
 

@@ -3,7 +3,11 @@
 #![expect(clippy::unwrap_used, reason = "test code")]
 
 use ironldap_connector::{Credentials, SspiPackage};
-use ironldap_pdu::{Filter, SearchRequest, SearchScope};
+use ironldap_pdu::ad::LDAP_SERVER_TREE_DELETE_OID;
+use ironldap_pdu::{
+    AddRequest, Change, Control, Filter, ModifyDnRequest, ModifyOperation, ModifyRequest, PartialAttribute,
+    SearchRequest, SearchScope,
+};
 use ironldap_server::{Directory, Server, ServerConfig};
 use ironldap_tokio::adws::{AdwsClient, AdwsConfig, AdwsError, Object};
 use ironldap_tokio::connector::ResultLimits;
@@ -215,6 +219,124 @@ async fn refuses() {
     other.directory_port = 3268;
     let error = AdwsClient::new(other).unwrap().get("", &[], &[]).await.unwrap_err();
     assert!(error.to_string().starts_with("InvalidInstance"), "{error}");
+}
+
+fn fault(error: &Error) -> (&str, Option<u32>) {
+    let Error::Adws(AdwsError::Fault(fault)) = error else {
+        panic!("{error:?}");
+    };
+    (
+        &fault.subcode,
+        fault.directory_error().and_then(|error| error.result_code),
+    )
+}
+
+fn change(operation: ModifyOperation, name: &str, values: &[&[u8]]) -> Change {
+    Change::new(
+        operation,
+        PartialAttribute::new(name, values.iter().map(|value| value.to_vec())),
+    )
+}
+
+#[tokio::test]
+async fn creates_changes_and_deletes() {
+    let mut client = client(PASSWORD);
+    let unit = AddRequest {
+        entry: format!("OU=A\\, B,{BASE}"),
+        attributes: vec![PartialAttribute::new("objectClass", ["organizationalUnit"])],
+    };
+    client.add(&unit, &[]).await.unwrap();
+    let guid: Vec<u8> = (16..32).collect();
+    let user = AddRequest {
+        entry: format!("CN=John,{}", unit.entry),
+        attributes: vec![
+            PartialAttribute::new("objectClass", ["top", "user"]),
+            PartialAttribute::new("otherTelephone", ["1", "2"]),
+            PartialAttribute::new("objectGUID", [guid]),
+        ],
+    };
+    let john = client.add(&user, &[]).await.unwrap();
+    assert_eq!(john, "13121110-1514-1716-1819-1a1b1c1d1e1f");
+    let error = client.add(&user, &[]).await.unwrap_err();
+    assert_eq!(fault(&error), ("AlreadyExists", Some(68)));
+
+    let mut request = ModifyRequest {
+        object: john.clone(),
+        changes: vec![
+            change(ModifyOperation::Replace, "description", &[b"<text> & more"]),
+            change(ModifyOperation::Delete, "otherTelephone", &[b"1"]),
+            change(ModifyOperation::Add, "otherTelephone", &[b"3", b"4"]),
+            change(ModifyOperation::Replace, "photo", &[&[0xFF, 0], b"text"]),
+            change(ModifyOperation::Add, "data;binary", &[b"text"]),
+        ],
+    };
+    client.modify(&request, &[]).await.unwrap();
+    let found = client.get(&john, &[], &[]).await.unwrap();
+    assert_eq!(found.entry.object_name, user.entry);
+    assert_eq!(values(&found, "description"), ["<text> & more"]);
+    assert_eq!(values(&found, "otherTelephone"), ["2", "3", "4"]);
+    assert_eq!(values(&found, "data"), ["text"]);
+    assert_eq!(
+        found.entry.attribute("photo").unwrap().values,
+        [vec![0xFF, 0], b"text".to_vec()]
+    );
+
+    // All of them, or none.
+    request.changes = vec![
+        change(ModifyOperation::Delete, "description", &[]),
+        change(ModifyOperation::Delete, "otherTelephone", &[b"1"]),
+    ];
+    let error = client.modify(&request, &[]).await.unwrap_err();
+    assert_eq!(fault(&error), ("InvalidRepresentation", Some(16)));
+    assert_eq!(client.get(&john, &[], &[]).await.unwrap(), found);
+
+    let mut name = ModifyDnRequest {
+        entry: john.clone(),
+        new_rdn: "CN=Jack".to_owned(),
+        delete_old_rdn: true,
+        new_superior: Some(GUID.to_owned()),
+    };
+    client.rename(&name, &[]).await.unwrap();
+    let found = client.get(&john, &[], &[]).await.unwrap();
+    assert_eq!(found.entry.object_name, format!("CN=Jack,{BASE}"));
+    name.new_superior = Some(unit.entry.clone());
+    client.rename(&name, &[]).await.unwrap();
+
+    let error = client.delete(&unit.entry, &[]).await.unwrap_err();
+    assert_eq!(fault(&error), ("UnwillingToPerform", Some(66)));
+    client
+        .delete(&unit.entry, &[Control::new(LDAP_SERVER_TREE_DELETE_OID, true, None)])
+        .await
+        .unwrap();
+    let error = client.delete(&john, &[]).await.unwrap_err();
+    assert_eq!(fault(&error), ("DestinationUnreachable", Some(32)));
+}
+
+/// What the web services cannot do is refused before anything is sent.
+#[tokio::test]
+async fn refuses_changes_that_only_ldap_has() {
+    let mut client = client(PASSWORD);
+    let mut request = ModifyRequest {
+        object: BASE.to_owned(),
+        changes: vec![change(ModifyOperation::Increment, "a", &[b"1"])],
+    };
+    client.modify(&request, &[]).await.unwrap_err();
+    request.changes = vec![change(ModifyOperation::Add, "a;lang-fr", &[b"1"])];
+    client.modify(&request, &[]).await.unwrap_err();
+    let name = ModifyDnRequest {
+        entry: BASE.to_owned(),
+        new_rdn: "DC=other".to_owned(),
+        delete_old_rdn: false,
+        new_superior: None,
+    };
+    client.rename(&name, &[]).await.unwrap_err();
+    let root = AddRequest {
+        entry: "DC=other".to_owned(),
+        attributes: Vec::new(),
+    };
+    client.add(&root, &[]).await.unwrap_err();
+    // Its session is still there for others.
+    client.get(BASE, &[], &[]).await.unwrap();
 }
 
 #[tokio::test]

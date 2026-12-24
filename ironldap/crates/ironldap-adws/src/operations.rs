@@ -1,7 +1,7 @@
-//! The operations that read the directory: Get ([MS-WSTIM]), Enumerate and Pull ([MS-WSDS]), with LDAP controls
-//! ([MS-WSPELD]).
+//! The operations on the directory: Get, Put, Create and Delete ([MS-WSTIM]), Enumerate and Pull ([MS-WSDS]), with LDAP
+//! controls ([MS-WSPELD]).
 //!
-//! A request takes the search of LDAP, and an object is given as an entry of LDAP, so that what `ironldap-pdu` does with
+//! A request takes the search or the change of LDAP, and an object is given as an entry of LDAP, so that what `ironldap-pdu` does with
 //! them applies here too.
 //!
 //! [MS-WSTIM]: https://learn.microsoft.com/openspecs/windows_protocols/ms-wstim/
@@ -11,16 +11,21 @@
 use core::fmt;
 
 use ironldap_core::{DecodeError, DecodeResult, EncodeError, EncodeResult};
-use ironldap_pdu::{Control, PartialAttribute, SearchRequest, SearchResultEntry, SearchScope, ValueRange};
+use ironldap_pdu::{
+    AddRequest, Control, ModifyDnRequest, ModifyOperation, ModifyRequest, PartialAttribute, SearchRequest,
+    SearchResultEntry, SearchScope, ValueRange,
+};
 
 use crate::AdwsResult;
-use crate::soap::{AD, Message};
+use crate::soap::{AD, ADDRESSING, Message};
 use crate::xml::{Element, Node, Text, XmlStr};
 
 /// The attributes of the objects.
 pub const DATA: &str = "http://schemas.microsoft.com/2008/1/ActiveDirectory/Data";
 /// WS-Enumeration.
 pub const ENUMERATION: &str = "http://schemas.xmlsoap.org/ws/2004/09/enumeration";
+/// WS-Transfer.
+pub const TRANSFER: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer";
 /// The extension of WS-Transfer for some attributes of an object.
 pub const DIRECTORY_ACCESS: &str = "http://schemas.microsoft.com/2006/11/IdentityManagement/DirectoryAccess";
 /// The language of a search, and the namespace of its elements.
@@ -31,6 +36,9 @@ pub const SELECTION: &str = "http://schemas.microsoft.com/2008/1/ActiveDirectory
 pub const ROOT_DSE: &str = "11111111-1111-1111-1111-111111111111";
 
 pub const ACTION_GET: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer/Get";
+pub const ACTION_PUT: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer/Put";
+pub const ACTION_DELETE: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer/Delete";
+pub const ACTION_CREATE: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer/Create";
 pub const ACTION_ENUMERATE: &str = "http://schemas.xmlsoap.org/ws/2004/09/enumeration/Enumerate";
 pub const ACTION_PULL: &str = "http://schemas.xmlsoap.org/ws/2004/09/enumeration/Pull";
 /// The action of the faults of Active Directory Web Services.
@@ -206,14 +214,7 @@ pub fn get(
     let mut message = Message::request(ACTION_GET, to, message_id);
     let all = wants_all(attributes);
     if !all {
-        message.headers.push(
-            element("da", DIRECTORY_ACCESS, "IdentityManagementOperation").with_attribute(
-                "s",
-                crate::soap::SOAP,
-                "mustUnderstand",
-                1_i64,
-            ),
-        );
+        message.headers.push(identity_operation());
     }
     message
         .headers
@@ -225,11 +226,8 @@ pub fn get(
         }
         return Ok(message);
     }
-    let mut request = element("da", DIRECTORY_ACCESS, "BaseObjectSearchRequest")
-        .with_attribute("", "", "Dialect", XmlStr::from_static(SELECTION))
-        .with_declaration("addata", XmlStr::from_static(DATA))
-        .with_declaration("ad", XmlStr::from_static(AD));
-    let attribute = || element("da", DIRECTORY_ACCESS, "AttributeType");
+    let mut request = identity_request("BaseObjectSearchRequest");
+    let attribute = || access("AttributeType");
     for name in SYNTHETIC {
         request = request.with_child(attribute().with_text(format!("ad:{name}")));
     }
@@ -241,6 +239,204 @@ pub fn get(
     }
     message.body.push(request);
     Ok(message)
+}
+
+fn access(name: &'static str) -> Element {
+    element("da", DIRECTORY_ACCESS, name)
+}
+
+/// The header of a request that uses the extension.
+fn identity_operation() -> Element {
+    access("IdentityManagementOperation").with_attribute("s", crate::soap::SOAP, "mustUnderstand", 1_i64)
+}
+
+fn identity_request(name: &'static str) -> Element {
+    access(name)
+        .with_attribute("", "", "Dialect", XmlStr::from_static(SELECTION))
+        .with_declaration("addata", XmlStr::from_static(DATA))
+        .with_declaration("ad", XmlStr::from_static(AD))
+}
+
+fn value(text: Text, kind: &'static str) -> Element {
+    ad("value")
+        .with_declaration("xsd", XmlStr::from_static(SCHEMA))
+        .with_attribute(
+            "xsi",
+            XmlStr::from_static(SCHEMA_INSTANCE),
+            "type",
+            XmlStr::from_static(kind),
+        )
+        .with_text(text)
+}
+
+/// Whether XML can have these bytes as text.
+fn text_of(bytes: &[u8]) -> Option<&str> {
+    let is_xml = |c: char| matches!(c, '\t' | '\n' | '\r' | ' '..='\u{FFFD}' | '\u{10000}'..);
+    core::str::from_utf8(bytes).ok().filter(|text| text.chars().all(is_xml))
+}
+
+/// Writes the name of an attribute and its values into the element of a change.
+fn attribute_values(element: Element, attribute: &PartialAttribute) -> EncodeResult<Element> {
+    let (name, is_binary) = match attribute.attr_type.split_once(';') {
+        Some((name, option)) if option.eq_ignore_ascii_case("binary") => (name, true),
+        Some(_) => return Err(invalid_request("attribute", "it has an option that only LDAP has")),
+        None => (attribute.attr_type.as_str(), false),
+    };
+    // One type for all of them, which is that of the attribute.
+    let is_binary = is_binary || attribute.values.iter().any(|value| text_of(value).is_none());
+    let mut values = access("AttributeValue");
+    for bytes in &attribute.values {
+        values = values.with_child(match text_of(bytes).filter(|_| !is_binary) {
+            Some(text) => value(text.into(), "xsd:string"),
+            None => value(bytes.clone().into(), "xsd:base64Binary"),
+        });
+    }
+    let element = element.with_child(attribute_name(access("AttributeType"), name)?);
+    Ok(if attribute.values.is_empty() {
+        element
+    } else {
+        element.with_child(values)
+    })
+}
+
+/// The same for an attribute that the web services make.
+fn synthetic_value(element: Element, name: &'static str, text: &str) -> Element {
+    element
+        .with_child(access("AttributeType").with_text(format!("ad:{name}")))
+        .with_child(access("AttributeValue").with_child(value(text.into(), "xsd:string")))
+}
+
+/// The relative DN and the DN of the parent.
+fn split_dn(dn: &str) -> EncodeResult<(&str, &str)> {
+    let (mut is_escaped, mut is_quoted) = (false, false);
+    let comma = dn.find(|c: char| {
+        let is_comma = c == ',' && !is_escaped && !is_quoted;
+        is_quoted ^= c == '"' && !is_escaped;
+        is_escaped = c == '\\' && !is_escaped;
+        is_comma
+    });
+    comma
+        .and_then(|comma| dn.split_at_checked(comma))
+        .map(|(rdn, parent)| (rdn.trim(), parent.trim_start_matches(',').trim()))
+        .filter(|(rdn, parent)| !rdn.is_empty() && !parent.is_empty())
+        .ok_or_else(|| invalid_request("object", "it has no parent"))
+}
+
+fn put(to: &str, message_id: &str, port: u16, object: &str, mut request: Element, controls: &[Control]) -> Message {
+    if !controls.is_empty() {
+        request = request.with_child(controls_element(controls));
+    }
+    let mut message = Message::request(ACTION_PUT, to, message_id);
+    message.headers.push(identity_operation());
+    message
+        .headers
+        .push(ad("objectReferenceProperty").with_text(reference(object)));
+    message.headers.push(instance(port));
+    message.body.push(request);
+    message
+}
+
+/// Changes the attributes of an object, by DN or GUID: all the changes, or none. The answer goes to [`Message::check`].
+///
+/// The web services want values as text or as bytes, as the attribute has them. An attribute is sent as bytes when one of
+/// its values cannot be text; add `;binary` to the name of another one whose values are bytes, which is not sent.
+pub fn modify(
+    to: &str,
+    message_id: &str,
+    port: u16,
+    request: &ModifyRequest,
+    controls: &[Control],
+) -> EncodeResult<Message> {
+    let mut body = identity_request("ModifyRequest");
+    for change in &request.changes {
+        let operation = match change.operation {
+            ModifyOperation::Add => "add",
+            ModifyOperation::Delete => "delete",
+            ModifyOperation::Replace => "replace",
+            _ => {
+                return Err(invalid_request(
+                    "change",
+                    "the web services do not have this kind of change",
+                ));
+            }
+        };
+        let element = access("Change").with_attribute("", "", "Operation", operation);
+        body = body.with_child(attribute_values(element, &change.modification)?);
+    }
+    Ok(put(to, message_id, port, &request.object, body, controls))
+}
+
+/// Gives an object another relative DN, or another parent, which may be a GUID. The answer goes to [`Message::check`].
+///
+/// The value of the old name is always removed: `delete_old_rdn` has to be set.
+pub fn rename(
+    to: &str,
+    message_id: &str,
+    port: u16,
+    request: &ModifyDnRequest,
+    controls: &[Control],
+) -> EncodeResult<Message> {
+    if !request.delete_old_rdn {
+        return Err(invalid_request("name", "the web services do not keep the old name"));
+    }
+    let change = || access("Change").with_attribute("", "", "Operation", "replace");
+    let mut body = identity_request("ModifyRequest");
+    if let Some(parent) = &request.new_superior {
+        body = body.with_child(synthetic_value(change(), "container-hierarchy-parent", parent));
+    }
+    body = body.with_child(synthetic_value(change(), "relativeDistinguishedName", &request.new_rdn));
+    Ok(put(to, message_id, port, &request.entry, body, controls))
+}
+
+/// Creates an object, with values as [`modify`] takes them. This is for [`Service::ResourceFactory`], and the answer goes
+/// to [`read_created`].
+pub fn create(
+    to: &str,
+    message_id: &str,
+    port: u16,
+    request: &AddRequest,
+    controls: &[Control],
+) -> EncodeResult<Message> {
+    let (rdn, parent) = split_dn(&request.entry)?;
+    let attribute = || access("AttributeTypeAndValue");
+    let mut body = identity_request("AddRequest");
+    for added in &request.attributes {
+        body = body.with_child(attribute_values(attribute(), added)?);
+    }
+    body = body
+        .with_child(synthetic_value(attribute(), "container-hierarchy-parent", parent))
+        .with_child(synthetic_value(attribute(), "relativeDistinguishedName", rdn));
+    if !controls.is_empty() {
+        body = body.with_child(controls_element(controls));
+    }
+    let mut message = Message::request(ACTION_CREATE, to, message_id);
+    message.headers.push(identity_operation());
+    message.headers.push(instance(port));
+    message.body.push(body);
+    Ok(message)
+}
+
+/// Reads the answer to [`create`]: the reference to the new object, a GUID.
+pub fn read_created(message: &Message) -> AdwsResult<String> {
+    let created = message.result(TRANSFER, "ResourceCreated")?;
+    let reference = created
+        .child(ADDRESSING, "ReferenceParameters")
+        .and_then(|parameters| parameters.child(AD, "objectReferenceProperty"))
+        .map(|reference| reference.text().trim().to_owned());
+    reference.ok_or_else(|| invalid("the reference to the new object is missing").into())
+}
+
+/// Deletes an object, by DN or GUID. The answer goes to [`Message::check`].
+pub fn delete(to: &str, message_id: &str, port: u16, object: &str, controls: &[Control]) -> Message {
+    let mut message = Message::request(ACTION_DELETE, to, message_id);
+    message
+        .headers
+        .push(ad("objectReferenceProperty").with_text(reference(object)));
+    message.headers.push(instance(port));
+    if !controls.is_empty() {
+        message.body.push(controls_element(controls));
+    }
+    message
 }
 
 /// What identifies an object, asked for with every read.
@@ -502,17 +698,6 @@ impl Object {
 
     /// The attributes alone, for the answer to a [`get`] of some attributes.
     pub fn attribute_elements(&self, syntax: impl Fn(&str) -> Syntax) -> EncodeResult<Vec<Element>> {
-        let value = |text: Text, kind: &'static str| {
-            ad("value")
-                .with_declaration("xsd", XmlStr::from_static(SCHEMA))
-                .with_attribute(
-                    "xsi",
-                    XmlStr::from_static(SCHEMA_INSTANCE),
-                    "type",
-                    XmlStr::from_static(kind),
-                )
-                .with_text(text)
-        };
         let mut elements = Vec::new();
         for (name, text) in [
             ("objectReferenceProperty", self.guid.as_deref()),
@@ -570,7 +755,7 @@ pub struct Syntax {
     pub is_binary: bool,
 }
 
-fn value_of(value: &Element) -> DecodeResult<Vec<u8>> {
+pub(crate) fn value_of(value: &Element) -> DecodeResult<Vec<u8>> {
     let kind = value
         .attribute(SCHEMA_INSTANCE, "type")
         .map(Text::to_text)

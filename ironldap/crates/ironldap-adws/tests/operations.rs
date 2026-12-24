@@ -2,16 +2,19 @@
 
 use ironldap_adws::AdwsError;
 use ironldap_adws::operations::{
-    ACTION_GET, DATA, DIRECTORY_ACCESS, ENUMERATION, Object, Page, Service, Syntax, enumerate, get, pull, read_context,
-    read_object, read_page, release,
+    ACTION_GET, DATA, DIRECTORY_ACCESS, ENUMERATION, Object, Page, Service, Syntax, create, delete, enumerate, get,
+    modify, pull, read_context, read_created, read_object, read_page, release, rename,
 };
 use ironldap_adws::requests::{
-    EnumerateRequest, GetRequest, PullRequest, Request, Selection, directory_port, enumerate_response, get_response,
-    pull_response,
+    CreateRequest, DeleteRequest, EnumerateRequest, GetRequest, NewName, PullRequest, PutRequest, Request, Selection,
+    create_response, directory_port, empty_response, enumerate_response, get_response, pull_response,
 };
 use ironldap_adws::soap::{AD, ADDRESSING, DirectoryError, Fault, Message, SOAP};
 use ironldap_adws::xml::{Element, Node};
-use ironldap_pdu::{Control, Filter, PartialAttribute, SearchRequest, SearchResultEntry, SearchScope};
+use ironldap_pdu::{
+    AddRequest, Change, Control, Filter, ModifyDnRequest, ModifyOperation, ModifyRequest, PartialAttribute,
+    SearchRequest, SearchResultEntry, SearchScope,
+};
 
 const ID: &str = "urn:uuid:e36457ff-d0f1-4c85-abe6-6cdf4bd511e9";
 const GUID: &str = "51419d0c-cadd-4b70-9c8d-8a73fdd2d32a";
@@ -365,6 +368,178 @@ fn a_server_reads_the_requests() {
         found.class.clone_from(&object.class);
         assert_eq!(found, object);
     }
+}
+
+/// The changes, as a client writes them and a server reads them.
+#[test]
+fn a_server_reads_the_changes() {
+    let read = |message: &Message| {
+        assert_eq!(directory_port(message).expect("a port"), 389);
+        // As it comes from the network.
+        let message = Message::from_element(&message.to_element()).expect("a message");
+        Request::read(&message).expect("a request").expect("a known request")
+    };
+    let controls = vec![Control::new("1.2.840.113556.1.4.619", true, None)];
+    let change = |operation, name: &str, values: &[&[u8]]| {
+        Change::new(
+            operation,
+            PartialAttribute::new(name, values.iter().map(|value| value.to_vec())),
+        )
+    };
+    let changes = vec![
+        change(ModifyOperation::Replace, "description", &["é <&>".as_bytes()]),
+        change(ModifyOperation::Add, "photo", &[&[0xFF], b"text"]),
+        change(ModifyOperation::Delete, "info", &[]),
+        change(ModifyOperation::Replace, "password", &[b"a\0"]),
+    ];
+    let mut request = ModifyRequest {
+        object: "CN=a,DC=b".to_owned(),
+        changes: changes.clone(),
+    };
+    let message = modify("to", ID, 389, &request, &controls).expect("a request");
+    let body = &message.body[0];
+    assert!(body.is(DIRECTORY_ACCESS, "ModifyRequest"), "{body:?}");
+    let types: Vec<_> = body
+        .elements()
+        .filter_map(|change| change.child(DIRECTORY_ACCESS, "AttributeValue"))
+        .flat_map(Element::elements)
+        .filter_map(|value| value.attributes.first().map(|kind| kind.value.to_text().into_owned()))
+        .collect();
+    let binary = "xsd:base64Binary";
+    assert_eq!(types, ["xsd:string", binary, binary, binary]);
+    let expected = PutRequest {
+        object: request.object.clone(),
+        changes,
+        name: None,
+        controls: controls.clone(),
+    };
+    assert_eq!(read(&message), Request::Put(expected));
+    empty_response(&message).check().expect("no fault");
+    request.changes = vec![change(ModifyOperation::Add, "data;BINARY", &[b"text"])];
+    let message = modify("to", ID, 389, &request, &[]).expect("a request");
+    let Request::Put(found) = read(&message) else {
+        panic!("another request");
+    };
+    assert_eq!(found.changes, [change(ModifyOperation::Add, "data", &[b"text"])]);
+
+    let mut name = ModifyDnRequest {
+        entry: "CN=a,DC=b".to_owned(),
+        new_rdn: "CN=c".to_owned(),
+        delete_old_rdn: true,
+        new_superior: None,
+    };
+    for parent in [None, Some("OU=d,DC=b".to_owned())] {
+        name.new_superior.clone_from(&parent);
+        let expected = PutRequest {
+            object: name.entry.clone(),
+            name: Some(NewName {
+                rdn: name.new_rdn.clone(),
+                parent,
+            }),
+            ..PutRequest::default()
+        };
+        let message = rename("to", ID, 389, &name, &[]).expect("a request");
+        assert_eq!(read(&message), Request::Put(expected));
+    }
+
+    for (entry, rdn, parent) in [
+        ("CN=a, DC=b,DC=c", "CN=a", "DC=b,DC=c"),
+        ("CN=a\\,b,DC=c", "CN=a\\,b", "DC=c"),
+        ("CN=a\\\\,DC=c", "CN=a\\\\", "DC=c"),
+        ("CN=\"a,b\",DC=c", "CN=\"a,b\"", "DC=c"),
+    ] {
+        let request = AddRequest {
+            entry: entry.to_owned(),
+            attributes: vec![
+                PartialAttribute::new("objectClass", ["top"]),
+                PartialAttribute::new("cn", ["a"]),
+                PartialAttribute::new("OBJECTCLASS", ["user"]),
+            ],
+        };
+        let to = Service::ResourceFactory.address("dc", 9389);
+        let message = create(&to, ID, 389, &request, &controls).expect("a request");
+        let expected = CreateRequest {
+            rdn: rdn.to_owned(),
+            parent: parent.to_owned(),
+            attributes: vec![
+                PartialAttribute::new("cn", ["a"]),
+                PartialAttribute::new("objectClass", ["top", "user"]),
+            ],
+            controls: controls.clone(),
+        };
+        assert_eq!(read(&message), Request::Create(expected));
+        let response = create_response(&message, 389, "a GUID");
+        assert_eq!(read_created(&response).expect("a reference"), "a GUID");
+        let address = response.body[0].child(ADDRESSING, "Address").expect("an address");
+        assert_eq!(address.text(), Service::Resource.address("dc", 9389));
+    }
+    for entry in ["", "CN=a", "CN=a,", ",DC=b", "CN=a\\,DC=b"] {
+        let request = AddRequest {
+            entry: entry.to_owned(),
+            attributes: Vec::new(),
+        };
+        create("to", ID, 389, &request, &[]).expect_err("no parent");
+    }
+
+    let message = delete("to", ID, 389, "CN=a", &controls);
+    let expected = DeleteRequest {
+        object: "CN=a".to_owned(),
+        controls,
+    };
+    assert_eq!(read(&message), Request::Delete(expected));
+}
+
+#[test]
+fn a_server_refuses_changes_that_are_not_valid() {
+    fn part(name: &'static str) -> Element {
+        Element::new("da", DIRECTORY_ACCESS, name)
+    }
+    fn change(operation: &str, name: &str, values: &[&str]) -> Element {
+        let mut all = part("AttributeValue");
+        for text in values {
+            all = all.with_child(Element::new("ad", AD, "value").with_text(*text));
+        }
+        part("Change")
+            .with_attribute("", "", "Operation", operation)
+            .with_child(part("AttributeType").with_text(name))
+            .with_child(all)
+    }
+    let read = |changes: Vec<Element>| {
+        let request = ModifyRequest {
+            object: "CN=a".to_owned(),
+            changes: Vec::new(),
+        };
+        let mut message = modify("to", ID, 389, &request, &[]).expect("a request");
+        for change in changes {
+            message.body[0] = message.body[0].clone().with_child(change);
+        }
+        Request::read(&message)
+    };
+    let rdn = "ad:relativeDistinguishedName";
+    let parent = "ad:container-hierarchy-parent";
+    read(Vec::new()).expect("no change");
+    read(vec![
+        change("replace", rdn, &["CN=b"]),
+        change("replace", parent, &["DC=c"]),
+    ])
+    .expect("a name");
+    for wrong in [
+        vec![change("Replace", "addata:a", &["b"])],
+        vec![change("add", "addata:a", &[])],
+        vec![change("replace", "other:a", &["b"])],
+        vec![change("replace", "addata:", &["b"])],
+        vec![change("replace", "ad:distinguishedName", &["CN=b"])],
+        vec![change("replace", parent, &["DC=c"])],
+        vec![change("add", rdn, &["CN=b"])],
+        vec![change("replace", rdn, &[])],
+        vec![change("replace", rdn, &["CN=b", "CN=c"])],
+        vec![change("replace", rdn, &["CN=b"]), change("replace", rdn, &["CN=c"])],
+        vec![part("Change")],
+        vec![part("Change").with_attribute("", "", "Operation", "add")],
+    ] {
+        read(wrong.clone()).expect_err(&format!("{wrong:?}"));
+    }
+    read_created(&Message::response("a", None)).expect_err("nothing created");
 }
 
 #[test]

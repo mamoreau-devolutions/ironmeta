@@ -117,7 +117,7 @@ IRONLDAP_TEST_SERVER=dc.example.test IRONLDAP_TEST_USER='EXAMPLE\alice' IRONLDAP
 | `ironldap-async` | runtime-agnostic client over `futures` I/O, for any executor and the browser: binds with signing and sealing, paged searches, writes, Active Directory helpers (DirSync, ranged retrieval, passwords) |
 | `ironldap-web` | the browser client (WebAssembly, wasm-bindgen) over Devolutions Gateway's `/jet/fwd/tcp` and `/jet/fwd/tls` WebSockets, Kerberos through a KDC proxy with `fetch` |
 | `ironldap` | meta crate: re-exports the crates above |
-| `ironldap-adws` | Active Directory Web Services (port 9389), without I/O: sessions, binary XML, SOAP, Get and searches; the client is in `ironldap-tokio` |
+| `ironldap-adws` | Active Directory Web Services (port 9389), without I/O: sessions, binary XML, SOAP, searches and changes; the client is in `ironldap-tokio` |
 | `ironldap-server` | in-memory LDAP server for end-to-end tests of clients |
 | `ironldap-fuzzing` | fuzzing oracles: decoders, controls, filters and URLs, the test server (cargo-fuzz targets in `fuzz/`) |
 | `ironldap-cli` | `ironldap` command-line client: rootDSE, who am I, LDIF searches (paged, sorted, virtual list views, DirSync, attribute scoped queries, extended DNs, change notifications, referrals followed, search statistics) and changes (all or nothing with Active Directory's batches), ranged values, passwords, TTL refresh |

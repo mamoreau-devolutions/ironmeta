@@ -1,20 +1,26 @@
 //! The other side of [`operations`](crate::operations): the requests as a server or a proxy reads them, and the answers.
 
 use ironldap_core::{DecodeError, DecodeResult, EncodeResult};
-use ironldap_pdu::{Control, Filter, SearchRequest, SearchScope, ValueRange};
+use ironldap_pdu::{
+    Change, Control, Filter, ModifyOperation, PartialAttribute, SearchRequest, SearchScope, ValueRange,
+};
 
 use crate::operations::{
-    ACTION_ENUMERATE, ACTION_GET, ACTION_PULL, ACTION_RELEASE, DATA, DIRECTORY_ACCESS, ENUMERATION, LDAP_QUERY, Object,
-    Page, ROOT_DSE, SELECTION, Syntax, controls_element, element, read_controls, wsen,
+    ACTION_CREATE, ACTION_DELETE, ACTION_ENUMERATE, ACTION_GET, ACTION_PULL, ACTION_PUT, ACTION_RELEASE, DATA,
+    DIRECTORY_ACCESS, ENUMERATION, LDAP_QUERY, Object, Page, ROOT_DSE, SELECTION, Syntax, TRANSFER, controls_element,
+    element, read_controls, value_of, wsen,
 };
-use crate::soap::{AD, Message};
+use crate::soap::{AD, ADDRESSING, Message};
 use crate::xml::{Element, Text};
 
-/// A request that reads the directory.
+/// A request about the directory.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Request {
     Get(GetRequest),
+    Put(PutRequest),
+    Create(CreateRequest),
+    Delete(DeleteRequest),
     Enumerate(EnumerateRequest),
     Pull(PullRequest),
     /// Ends the search that has this context.
@@ -39,6 +45,42 @@ pub struct GetRequest {
     pub object: String,
     /// `None` for the whole object, whose answer has another form.
     pub selection: Option<Selection>,
+    pub controls: Vec<Control>,
+}
+
+/// Changes an object.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PutRequest {
+    /// A DN or a GUID; empty for the root DSE.
+    pub object: String,
+    /// Those of its attributes.
+    pub changes: Vec<Change>,
+    /// Its new name.
+    pub name: Option<NewName>,
+    pub controls: Vec<Control>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NewName {
+    pub rdn: String,
+    /// A DN or a GUID, when it changes too.
+    pub parent: Option<String>,
+}
+
+/// Creates an object.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CreateRequest {
+    pub rdn: String,
+    /// A DN or a GUID.
+    pub parent: String,
+    pub attributes: Vec<PartialAttribute>,
+    pub controls: Vec<Control>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeleteRequest {
+    /// A DN or a GUID.
+    pub object: String,
     pub controls: Vec<Control>,
 }
 
@@ -87,6 +129,12 @@ impl Request {
         };
         Ok(Some(match message.action.as_str() {
             ACTION_GET => Self::Get(read_get(message)?),
+            ACTION_PUT => Self::Put(read_put(message, body(DIRECTORY_ACCESS, "ModifyRequest")?)?),
+            ACTION_CREATE => Self::Create(read_create(body(DIRECTORY_ACCESS, "AddRequest")?)?),
+            ACTION_DELETE => Self::Delete(DeleteRequest {
+                object: object_of(message)?,
+                controls: read_controls(&message.body)?,
+            }),
             ACTION_ENUMERATE => Self::Enumerate(read_enumerate(body(ENUMERATION, "Enumerate")?)?),
             ACTION_PULL => {
                 let pull = body(ENUMERATION, "Pull")?;
@@ -135,10 +183,132 @@ fn reference(text: &str) -> String {
     if text == ROOT_DSE { "" } else { text }.to_owned()
 }
 
+fn object_of(message: &Message) -> DecodeResult<String> {
+    let object = message.header("objectReferenceProperty");
+    object
+        .map(|object| reference(&object.text()))
+        .ok_or_else(|| invalid("it does not say which object it is for"))
+}
+
+/// Reads an attribute and its values, and `true` when it is of the directory.
+fn read_values(element: &Element, request: &Element) -> DecodeResult<(bool, PartialAttribute)> {
+    let name = element
+        .child(DIRECTORY_ACCESS, "AttributeType")
+        .ok_or_else(|| invalid("an attribute has no name"))?;
+    let (is_data, attr_type) = attribute_name(name, &[element, request])?;
+    let values = element
+        .elements()
+        .filter(|values| values.is(DIRECTORY_ACCESS, "AttributeValue"))
+        .flat_map(Element::elements)
+        .filter(|value| value.is(AD, "value"))
+        .map(value_of)
+        .collect::<DecodeResult<_>>()?;
+    Ok((is_data, PartialAttribute { attr_type, values }))
+}
+
+/// The two parts of a name, among the attributes that the web services make.
+#[derive(Default)]
+struct NameParts {
+    rdn: Option<String>,
+    parent: Option<String>,
+}
+
+impl NameParts {
+    fn read(&mut self, attribute: PartialAttribute) -> DecodeResult<()> {
+        let part = match attribute.attr_type.as_str() {
+            "relativeDistinguishedName" => &mut self.rdn,
+            "container-hierarchy-parent" => &mut self.parent,
+            _ => return Err(invalid("an attribute of the web services cannot be written")),
+        };
+        let mut values = attribute.values.into_iter();
+        let (Some(value), None, None) = (values.next(), values.next(), &part) else {
+            return Err(invalid("a part of a name has no value, or more than one"));
+        };
+        let value = String::from_utf8(value).map_err(|_| invalid("a name is not text"))?;
+        *part = Some(value.trim().to_owned()).filter(|value| !value.is_empty());
+        Ok(())
+    }
+}
+
+fn read_put(message: &Message, request: &Element) -> DecodeResult<PutRequest> {
+    check_dialect(request)?;
+    let mut changes = Vec::new();
+    let mut name = NameParts::default();
+    for element in request.elements().filter(|e| e.is(DIRECTORY_ACCESS, "Change")) {
+        let operation = element
+            .attribute("", "Operation")
+            .map(Text::to_text)
+            .unwrap_or_default();
+        let operation = match operation.trim() {
+            "add" => ModifyOperation::Add,
+            "delete" => ModifyOperation::Delete,
+            "replace" => ModifyOperation::Replace,
+            _ => return Err(invalid("a change is of an unknown kind")),
+        };
+        let (is_data, attribute) = read_values(element, request)?;
+        if is_data {
+            if operation == ModifyOperation::Add && attribute.values.is_empty() {
+                return Err(invalid("it adds no value"));
+            }
+            changes.push(Change::new(operation, attribute));
+        } else if operation == ModifyOperation::Replace {
+            name.read(attribute)?;
+        } else {
+            return Err(invalid("a name can only be replaced"));
+        }
+    }
+    let name = match name {
+        NameParts { rdn: Some(rdn), parent } => Some(NewName { rdn, parent }),
+        NameParts {
+            rdn: None,
+            parent: None,
+        } => None,
+        NameParts { .. } => return Err(invalid("another parent needs the relative name too")),
+    };
+    Ok(PutRequest {
+        object: object_of(message)?,
+        changes,
+        name,
+        controls: read_controls(request.elements())?,
+    })
+}
+
+fn read_create(request: &Element) -> DecodeResult<CreateRequest> {
+    check_dialect(request)?;
+    let mut attributes: Vec<PartialAttribute> = Vec::new();
+    let mut name = NameParts::default();
+    for element in request.elements() {
+        if !element.is(DIRECTORY_ACCESS, "AttributeTypeAndValue") {
+            continue;
+        }
+        let (is_data, attribute) = read_values(element, request)?;
+        if !is_data {
+            name.read(attribute)?;
+        } else if attribute.values.is_empty() {
+            return Err(invalid("an attribute has no value"));
+        } else {
+            attributes.push(attribute);
+        }
+    }
+    // An attribute can be there more than once, with some of its values each time.
+    attributes.sort_by_cached_key(|attribute| attribute.attr_type.to_ascii_lowercase());
+    attributes.dedup_by(|next, first| {
+        let is_same = next.attr_type.eq_ignore_ascii_case(&first.attr_type);
+        if is_same {
+            first.values.append(&mut next.values);
+        }
+        is_same
+    });
+    let missing = || invalid("it does not say the name and the parent of the object");
+    Ok(CreateRequest {
+        rdn: name.rdn.ok_or_else(missing)?,
+        parent: name.parent.ok_or_else(missing)?,
+        attributes,
+        controls: read_controls(request.elements())?,
+    })
+}
+
 fn read_get(message: &Message) -> DecodeResult<GetRequest> {
-    let object = message
-        .header("objectReferenceProperty")
-        .ok_or_else(|| invalid("it does not say which object it is for"))?;
     let partial = message
         .body
         .iter()
@@ -155,7 +325,7 @@ fn read_get(message: &Message) -> DecodeResult<GetRequest> {
         read_selection(names, &[partial])
     });
     Ok(GetRequest {
-        object: reference(&object.text()),
+        object: object_of(message)?,
         selection: selection.transpose()?,
         controls,
     })
@@ -342,7 +512,23 @@ pub fn pull_response(request: &Message, page: &Page, syntax: impl Fn(&str) -> Sy
     Ok(response(request, body))
 }
 
-/// The answer to a request that ends a search.
-pub fn release_response(request: &Message) -> Message {
+/// The answer to a [`CreateRequest`]. `object` is the reference to the new object, a GUID.
+pub fn create_response(request: &Message, port: u16, object: &str) -> Message {
+    let wsa = |name| element("wsa", ADDRESSING, name);
+    let ad = |name| element("ad", AD, name);
+    // Another service has the object.
+    let address = request.to.trim().trim_end_matches("Factory");
+    let parameters = wsa("ReferenceParameters")
+        .with_child(ad("objectReferenceProperty").with_text(object))
+        .with_child(ad("instance").with_text(format!("ldap:{port}")));
+    let created = element("wxf", TRANSFER, "ResourceCreated")
+        .with_child(wsa("Address").with_text(address))
+        .with_child(parameters);
+    response(request, created)
+}
+
+/// The answer that says nothing but that it is done: to a [`PutRequest`], to a [`DeleteRequest`], and to a request that
+/// ends a search.
+pub fn empty_response(request: &Message) -> Message {
     Message::response(format!("{}Response", request.action), request.message_id.clone())
 }

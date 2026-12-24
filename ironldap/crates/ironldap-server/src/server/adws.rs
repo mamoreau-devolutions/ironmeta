@@ -1,12 +1,14 @@
-//! Active Directory Web Services over the same directory: each request becomes a search of LDAP.
+//! Active Directory Web Services over the same directory: each request becomes one of LDAP.
 
 use std::collections::HashMap;
 use std::io;
 
-use ironldap_adws::operations::{AD_DATA_FAULT, ADDRESSING_FAULT, ENUMERATION, Object, Page, Service, Syntax};
+use ironldap_adws::operations::{
+    AD_DATA_FAULT, ADDRESSING_FAULT, DIRECTORY_ACCESS, ENUMERATION, Object, Page, Service, Syntax, TRANSFER,
+};
 use ironldap_adws::requests::{
-    EnumerateRequest, GetRequest, PullRequest, Request, Selection, directory_port, enumerate_response, get_response,
-    pull_response, release_response,
+    CreateRequest, EnumerateRequest, GetRequest, PullRequest, PutRequest, Request, Selection, create_response,
+    directory_port, empty_response, enumerate_response, get_response, pull_response,
 };
 use ironldap_adws::session::{Channel, Incoming, Progress, ServerSession, SessionLimits};
 use ironldap_adws::soap::{AD, DirectoryError, Fault, Message};
@@ -14,8 +16,8 @@ use ironldap_connector::acceptor::Acceptor;
 use ironldap_pdu::ad::guid_string;
 use ironldap_pdu::controls::{PagedResults, SortKey, SortRequest};
 use ironldap_pdu::{
-    Control, Filter, LdapMessage, LdapResult, PartialAttribute, ProtocolOp, ResultCode, SearchRequest,
-    SearchResultEntry, SearchScope, find_control,
+    AddRequest, Control, DelRequest, Filter, LdapMessage, LdapResult, ModifyDnRequest, ModifyRequest, PartialAttribute,
+    ProtocolOp, ResultCode, SearchRequest, SearchResultEntry, SearchScope, find_control,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpListener;
@@ -58,22 +60,30 @@ impl Refusal {
 
 /// The namespace of the errors that have no namespace of their own.
 const ADDRESSING: &str = "http://schemas.xmlsoap.org/ws/2004/08/addressing";
+const TRANSFER_FAULT: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer/fault";
+const DIRECTORY_ACCESS_FAULT: &str = "http://schemas.microsoft.com/2006/11/IdentityManagement/DirectoryAccess/fault";
+/// WS-Management.
+const MANAGEMENT: &str = "http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd";
+const MANAGEMENT_FAULT: &str = "http://schemas.dmtf.org/wbem/wsman/1/wsman/fault";
 const ENUMERATION_FAULT: &str = "http://schemas.xmlsoap.org/ws/2004/09/enumeration/fault";
 
 impl From<LdapResult> for Refusal {
     fn from(result: LdapResult) -> Self {
-        let subcode = match result.result_code {
-            ResultCode::NO_SUCH_OBJECT => "DestinationUnreachable",
-            ResultCode::INSUFFICIENT_ACCESS_RIGHTS => "AccessDenied",
-            ResultCode::UNWILLING_TO_PERFORM | ResultCode::REFERRAL => "UnwillingToPerform",
-            _ => "EndpointUnavailable",
+        let (namespace, action, subcode) = match result.result_code {
+            ResultCode::NO_SUCH_OBJECT => (ADDRESSING, ADDRESSING_FAULT, "DestinationUnreachable"),
+            ResultCode::INSUFFICIENT_ACCESS_RIGHTS => (MANAGEMENT, MANAGEMENT_FAULT, "AccessDenied"),
+            ResultCode::ENTRY_ALREADY_EXISTS => (MANAGEMENT, MANAGEMENT_FAULT, "AlreadyExists"),
+            ResultCode::ATTRIBUTE_OR_VALUE_EXISTS
+            | ResultCode::CONSTRAINT_VIOLATION
+            | ResultCode::INVALID_ATTRIBUTE_SYNTAX
+            | ResultCode::NO_SUCH_ATTRIBUTE
+            | ResultCode::OBJECT_CLASS_VIOLATION => (TRANSFER, TRANSFER_FAULT, "InvalidRepresentation"),
+            ResultCode::UNWILLING_TO_PERFORM | ResultCode::REFERRAL | ResultCode::NOT_ALLOWED_ON_NON_LEAF => {
+                (DIRECTORY_ACCESS, DIRECTORY_ACCESS_FAULT, "UnwillingToPerform")
+            }
+            _ => (ADDRESSING, ADDRESSING_FAULT, "EndpointUnavailable"),
         };
-        let mut refusal = Self::new(
-            ADDRESSING,
-            ADDRESSING_FAULT,
-            subcode,
-            "The directory refused the operation.",
-        );
+        let mut refusal = Self::new(namespace, action, subcode, "The directory refused the operation.");
         let error = DirectoryError {
             result_code: Some(result.result_code.0),
             win32_error: result
@@ -107,8 +117,8 @@ struct Session<'a> {
 }
 
 impl Server {
-    /// Accepts connections of Active Directory Web Services until the listener fails. It has Get, Enumerate, Pull and
-    /// Release, for the users of the directory with NTLM or Kerberos.
+    /// Accepts connections of Active Directory Web Services until the listener fails. It has Get, Put,
+    /// Create, Delete, Enumerate, Pull and Release, for the users of the directory with NTLM or Kerberos.
     pub async fn listen_adws(&self, listener: TcpListener) -> io::Result<()> {
         loop {
             let (stream, peer) = accept(&listener).await?;
@@ -216,7 +226,8 @@ impl Session<'_> {
     fn answer(&mut self, message: &Message) -> Result<Message, Refusal> {
         let request = Request::read(message).map_err(Refusal::invalid)?;
         let request = request.filter(|request| match request {
-            Request::Get(_) => self.service == Service::Resource,
+            Request::Get(_) | Request::Put(_) | Request::Delete(_) => self.service == Service::Resource,
+            Request::Create(_) => self.service == Service::ResourceFactory,
             _ => self.service == Service::Enumeration,
         });
         let request = request.ok_or_else(|| {
@@ -237,6 +248,13 @@ impl Session<'_> {
         }
         match request {
             Request::Get(request) => self.get(message, &request),
+            Request::Put(request) => self.put(message, request),
+            Request::Create(request) => self.create(message, request),
+            Request::Delete(request) => {
+                let entry = self.dn_of(&request.object)?;
+                self.change(ProtocolOp::DelRequest(DelRequest { entry }), request.controls)?;
+                Ok(empty_response(message))
+            }
             Request::Enumerate(request) => {
                 if self.searches.len() >= MAX_SEARCHES {
                     let reason = "Too many enumeration contexts open.";
@@ -267,7 +285,7 @@ impl Session<'_> {
             }
             Request::Pull(request) => self.pull(message, request),
             Request::Release(context) => match self.searches.remove(&context) {
-                Some(_) => Ok(release_response(message)),
+                Some(_) => Ok(empty_response(message)),
                 None => Err(no_context()),
             },
             _ => Err(Refusal::invalid("the server does not have this request")),
@@ -381,6 +399,72 @@ impl Session<'_> {
             syntax_of(core::slice::from_ref(&object)),
         )
         .map_err(Refusal::invalid)
+    }
+
+    /// Runs an operation that changes the directory.
+    fn change(&mut self, protocol_op: ProtocolOp, controls: Vec<Control>) -> Result<(), Refusal> {
+        let message = LdapMessage {
+            message_id: 1,
+            protocol_op,
+            controls,
+        };
+        let result = self
+            .connection
+            .handle(message)
+            .into_iter()
+            .find_map(|answer| match answer.protocol_op {
+                ProtocolOp::AddResponse(result)
+                | ProtocolOp::DelResponse(result)
+                | ProtocolOp::ModifyResponse(result)
+                | ProtocolOp::ModifyDnResponse(result) => Some(result),
+                _ => None,
+            });
+        match result {
+            Some(result) if result.result_code == ResultCode::SUCCESS => Ok(()),
+            Some(result) => Err(result.into()),
+            None => Err(Refusal::invalid("the operation has no result")),
+        }
+    }
+
+    fn put(&mut self, message: &Message, request: PutRequest) -> Result<Message, Refusal> {
+        let object = self.dn_of(&request.object)?;
+        let operation = match request.name {
+            // Two operations of LDAP, of which the second one can fail.
+            Some(_) if !request.changes.is_empty() => {
+                return Err(Refusal::invalid("a name and attributes cannot change together"));
+            }
+            Some(name) => ProtocolOp::ModifyDnRequest(ModifyDnRequest {
+                entry: object,
+                new_rdn: name.rdn,
+                delete_old_rdn: true,
+                new_superior: name.parent.map(|parent| self.dn_of(&parent)).transpose()?,
+            }),
+            None => ProtocolOp::ModifyRequest(ModifyRequest {
+                object,
+                changes: request.changes,
+            }),
+        };
+        self.change(operation, request.controls)?;
+        Ok(empty_response(message))
+    }
+
+    fn create(&mut self, message: &Message, request: CreateRequest) -> Result<Message, Refusal> {
+        // One name, which cannot bring a part of the parent with it.
+        if dn::rdns(&request.rdn).len() != 1 {
+            return Err(Refusal::invalid("the relative name of the object is not valid"));
+        }
+        let entry = format!("{},{}", request.rdn, self.dn_of(&request.parent)?);
+        let operation = AddRequest {
+            entry: entry.clone(),
+            attributes: request.attributes,
+        };
+        self.change(ProtocolOp::AddRequest(operation), request.controls)?;
+        let guid = self.connection.server.read(|directory| {
+            let created = directory.entry_by_key(&dn::normalize(&entry)?)?;
+            guid_string(created.values(GUID_ATTRIBUTE).first()?)
+        });
+        // The directory makes no GUID: an object that was given none has its DN as reference.
+        Ok(create_response(message, PORT, guid.as_deref().unwrap_or(&entry)))
     }
 
     fn pull(&mut self, message: &Message, request: PullRequest) -> Result<Message, Refusal> {

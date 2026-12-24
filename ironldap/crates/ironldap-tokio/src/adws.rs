@@ -1,7 +1,7 @@
 //! A client of Active Directory Web Services: the directory over SOAP, on port 9389, for a network that lets only that
 //! port through.
 //!
-//! It takes the same searches as the LDAP client, and gives the same entries.
+//! It takes the same searches and changes as the LDAP client, and gives the same entries.
 
 use core::fmt;
 use std::collections::hash_map::RandomState;
@@ -11,14 +11,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use ironldap_adws::operations::{Object, Page, Service};
-use ironldap_adws::operations::{enumerate, get, pull, read_context, read_object, read_page, release};
+use ironldap_adws::operations::{
+    create, delete, enumerate, get, modify, pull, read_context, read_created, read_object, read_page, release, rename,
+};
 pub use ironldap_adws::session::SessionLimits;
 use ironldap_adws::session::{Channel, ClientSession, Incoming, Progress};
 use ironldap_adws::soap::Message;
 pub use ironldap_adws::soap::{DirectoryError, Fault};
 pub use ironldap_adws::{self as protocol, AdwsError};
 use ironldap_connector::{Credentials, CurrentLogon, LimitExceeded, Negotiation, ResultLimits, SaslOptions};
-use ironldap_pdu::{Control, SearchRequest};
+use ironldap_pdu::{AddRequest, Control, ModifyDnRequest, ModifyRequest, SearchRequest};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::config::KdcProxyOptions;
@@ -77,11 +79,13 @@ impl AdwsConfig {
 }
 
 /// A client of Active Directory Web Services. Each service has its own session, opened when it is first used, and again
-/// after one was lost.
+/// after one was lost. A request is never sent twice: when a change ends with an error that is not one of the server, such
+/// as a timeout, it may have been made.
 #[derive(Debug)]
 pub struct AdwsClient {
     config: Arc<AdwsConfig>,
     resource: Option<Session>,
+    factory: Option<Session>,
     enumeration: Option<Session>,
     message_ids: MessageIds,
 }
@@ -95,6 +99,7 @@ impl AdwsClient {
         Ok(Self {
             config: Arc::new(config),
             resource: None,
+            factory: None,
             enumeration: None,
             message_ids: MessageIds::default(),
         })
@@ -111,6 +116,48 @@ impl AdwsClient {
         let request = get(&to, &id, self.config.directory_port, object, attributes, controls)?;
         let (response, _) = exchange(&self.config, Service::Resource, &mut self.resource, &request).await?;
         Ok(read_object(&response)?)
+    }
+
+    /// Changes the attributes of an object, which may be a GUID too: all the changes, or none.
+    ///
+    /// The web services want values as text or as bytes, as the attribute has them. An attribute is sent as bytes when one
+    /// of its values cannot be text; add `;binary` to the name of another one whose values are bytes.
+    pub async fn modify(&mut self, request: &ModifyRequest, controls: &[Control]) -> Result<()> {
+        let to = Service::Resource.address(&self.config.host, self.config.port);
+        let id = self.message_ids.next();
+        let request = modify(&to, &id, self.config.directory_port, request, controls)?;
+        self.change(&request).await
+    }
+
+    /// Gives an object another relative DN, or another parent, which may be a GUID. The value of the old name is always
+    /// removed: `delete_old_rdn` has to be set.
+    pub async fn rename(&mut self, request: &ModifyDnRequest, controls: &[Control]) -> Result<()> {
+        let to = Service::Resource.address(&self.config.host, self.config.port);
+        let id = self.message_ids.next();
+        let request = rename(&to, &id, self.config.directory_port, request, controls)?;
+        self.change(&request).await
+    }
+
+    /// Deletes an object, which may be a GUID too.
+    pub async fn delete(&mut self, object: &str, controls: &[Control]) -> Result<()> {
+        let to = Service::Resource.address(&self.config.host, self.config.port);
+        let id = self.message_ids.next();
+        let request = delete(&to, &id, self.config.directory_port, object, controls);
+        self.change(&request).await
+    }
+
+    async fn change(&mut self, request: &Message) -> Result<()> {
+        let (response, _) = exchange(&self.config, Service::Resource, &mut self.resource, request).await?;
+        Ok(response.check()?)
+    }
+
+    /// Creates an object, with values as [`AdwsClient::modify`] takes them, and gives its GUID.
+    pub async fn add(&mut self, request: &AddRequest, controls: &[Control]) -> Result<String> {
+        let to = Service::ResourceFactory.address(&self.config.host, self.config.port);
+        let id = self.message_ids.next();
+        let request = create(&to, &id, self.config.directory_port, request, controls)?;
+        let (response, _) = exchange(&self.config, Service::ResourceFactory, &mut self.factory, &request).await?;
+        Ok(read_created(&response)?)
     }
 
     /// Starts a search. The base, the scope, the filter and the attributes of `search` are used; the base may be a GUID

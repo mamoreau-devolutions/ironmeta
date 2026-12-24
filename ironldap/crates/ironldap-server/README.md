@@ -109,8 +109,8 @@ access control beyond "bind to write" and no persistence.
 - TLS (`Server::with_tls`, rustls on aws-lc-rs): LDAPS (`Server::listen_ldaps`) and StartTLS, with optional
   client certificates from a given CA. NTLM and Kerberos binds on TLS are checked for the client's channel
   binding to the server's certificate, as `ServerConfig::channel_binding` says (see above).
-- Active Directory Web Services over the same entries (`Server::listen_adws`): Get, Enumerate, Pull and Release, with NTLM
-  and Kerberos. Without a schema, an attribute that no object has is absent rather than refused, and the type of an
+- Active Directory Web Services over the same entries (`Server::listen_adws`): Get, Put, Create, Delete,
+  Enumerate, Pull and Release, with NTLM and Kerberos. Without a schema, an attribute that no object has is absent rather than refused, and the type of an
   attribute comes from its name or its values.
 - Unknown critical controls get `unavailableCriticalExtension`; a message that does not decode gets a Notice of
   Disconnection.
