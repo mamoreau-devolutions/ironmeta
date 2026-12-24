@@ -1314,6 +1314,7 @@ dependencies = [
 name = "ironldap-server"
 version = "0.1.0"
 dependencies = [
+ "ironldap-adws",
  "ironldap-connector",
  "ironldap-pdu",
  "ironldap-tokio",

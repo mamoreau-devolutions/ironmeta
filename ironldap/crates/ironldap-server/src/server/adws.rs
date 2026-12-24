@@ -1,0 +1,451 @@
+//! Active Directory Web Services over the same directory: each request becomes a search of LDAP.
+
+use std::collections::HashMap;
+use std::io;
+
+use ironldap_adws::operations::{AD_DATA_FAULT, ADDRESSING_FAULT, ENUMERATION, Object, Page, Service, Syntax};
+use ironldap_adws::requests::{
+    EnumerateRequest, GetRequest, PullRequest, Request, Selection, directory_port, enumerate_response, get_response,
+    pull_response, release_response,
+};
+use ironldap_adws::session::{Channel, Incoming, Progress, ServerSession, SessionLimits};
+use ironldap_adws::soap::{AD, DirectoryError, Fault, Message};
+use ironldap_connector::acceptor::Acceptor;
+use ironldap_pdu::ad::guid_string;
+use ironldap_pdu::controls::{PagedResults, SortKey, SortRequest};
+use ironldap_pdu::{
+    Control, Filter, LdapMessage, LdapResult, PartialAttribute, ProtocolOp, ResultCode, SearchRequest,
+    SearchResultEntry, SearchScope, find_control,
+};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::net::TcpListener;
+
+use super::{Connection, GUID_ATTRIBUTE, Server, accept, invalid_data};
+use crate::dn;
+
+/// The most searches of a session at once (`MaxEnumContextsPerSession`).
+const MAX_SEARCHES: usize = 5;
+/// The most objects of an answer (`MaxPullCount`).
+const MAX_COUNT: u32 = 256;
+const PORT: u16 = 389;
+
+/// A refusal, with the namespace of its error and the action of its message.
+struct Refusal {
+    fault: Box<Fault>,
+    namespace: &'static str,
+    action: &'static str,
+}
+
+impl Refusal {
+    fn new(namespace: &'static str, action: &'static str, subcode: &str, reason: impl Into<String>) -> Self {
+        let fault = Fault {
+            code: "Sender".to_owned(),
+            subcode: subcode.to_owned(),
+            reason: reason.into(),
+            detail: None,
+        };
+        Self {
+            fault: Box::new(fault),
+            namespace,
+            action,
+        }
+    }
+
+    fn invalid(reason: impl ToString) -> Self {
+        Self::new(AD, AD_DATA_FAULT, "InvalidRequest", reason.to_string())
+    }
+}
+
+/// The namespace of the errors that have no namespace of their own.
+const ADDRESSING: &str = "http://schemas.xmlsoap.org/ws/2004/08/addressing";
+const ENUMERATION_FAULT: &str = "http://schemas.xmlsoap.org/ws/2004/09/enumeration/fault";
+
+impl From<LdapResult> for Refusal {
+    fn from(result: LdapResult) -> Self {
+        let subcode = match result.result_code {
+            ResultCode::NO_SUCH_OBJECT => "DestinationUnreachable",
+            ResultCode::INSUFFICIENT_ACCESS_RIGHTS => "AccessDenied",
+            ResultCode::UNWILLING_TO_PERFORM | ResultCode::REFERRAL => "UnwillingToPerform",
+            _ => "EndpointUnavailable",
+        };
+        let mut refusal = Self::new(
+            ADDRESSING,
+            ADDRESSING_FAULT,
+            subcode,
+            "The directory refused the operation.",
+        );
+        let error = DirectoryError {
+            result_code: Some(result.result_code.0),
+            win32_error: result
+                .diagnostic_message
+                .get(..8)
+                .and_then(|code| u32::from_str_radix(code, 16).ok()),
+            message: result.result_code.to_string(),
+            diagnostic_message: result.diagnostic_message,
+            matched_dn: result.matched_dn,
+            referrals: result.referral.unwrap_or_default(),
+        };
+        refusal.fault.detail = Some(error.to_detail());
+        refusal
+    }
+}
+
+/// A search between two requests.
+struct Search {
+    request: EnumerateRequest,
+    base: String,
+    /// Where the next page starts.
+    cookie: Vec<u8>,
+}
+
+struct Session<'a> {
+    connection: Connection<'a>,
+    service: Service,
+    searches: HashMap<String, Search>,
+    /// How many searches there were, for their contexts.
+    count: u64,
+}
+
+impl Server {
+    /// Accepts connections of Active Directory Web Services until the listener fails. It has Get, Enumerate, Pull and
+    /// Release, for the users of the directory with NTLM or Kerberos.
+    pub async fn listen_adws(&self, listener: TcpListener) -> io::Result<()> {
+        loop {
+            let (stream, peer) = accept(&listener).await?;
+            let server = self.clone();
+            tokio::spawn(async move {
+                if let Err(error) = server.serve_adws(stream).await {
+                    tracing::debug!(%peer, %error, "connection ended");
+                }
+            });
+        }
+    }
+
+    /// Serves one connection of Active Directory Web Services.
+    pub async fn serve_adws<S>(&self, mut stream: S) -> io::Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let mut connection = Connection::new(self);
+        let limits = SessionLimits {
+            message: self.config.max_receive_buffer,
+            ..SessionLimits::default()
+        };
+        let acceptor = connection.new_acceptor(false).map_err(invalid_data)?;
+        let mut opening = ServerSession::new(acceptor, limits);
+        loop {
+            let progress = opening.advance();
+            // Before the client knows that it is in.
+            if connection.bound.is_none()
+                && let Some(client) = opening.client()
+            {
+                let user = connection.user_of(&client.account, &client.domain, client.package);
+                connection.bound = Some(user.map_err(invalid_data)?);
+            }
+            match progress {
+                Ok(Progress::Send(bytes)) => stream.write_all(&bytes).await?,
+                Ok(Progress::Receive) => match receive(&mut stream).await? {
+                    Some(bytes) => opening.receive(&bytes),
+                    None => return Ok(()),
+                },
+                Ok(Progress::Open) => break,
+                Err(error) => {
+                    stream
+                        .write_all(&ServerSession::refusal(&error).map_err(invalid_data)?)
+                        .await?;
+                    stream.shutdown().await?;
+                    return Err(invalid_data(error));
+                }
+            }
+        }
+        let service = Service::of_address(opening.via());
+        let mut channel = opening.into_channel().map_err(invalid_data)?;
+        let Some(service) = service else {
+            let fault = "http://schemas.microsoft.com/ws/2006/05/framing/faults/EndpointNotFound";
+            let bytes = channel.record(&ironldap_adws::framing::Record::Fault(fault));
+            stream.write_all(&bytes.map_err(invalid_data)?).await?;
+            return stream.shutdown().await;
+        };
+        let session = Session {
+            connection,
+            service,
+            searches: HashMap::new(),
+            count: 0,
+        };
+        session.run(&mut stream, channel).await
+    }
+}
+
+async fn receive<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::with_capacity(0x4000);
+    let len = stream.read_buf(&mut bytes).await?;
+    Ok((len > 0).then_some(bytes))
+}
+
+impl Session<'_> {
+    async fn run<S>(mut self, stream: &mut S, mut channel: Channel<Acceptor>) -> io::Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        loop {
+            match channel.read().map_err(invalid_data)? {
+                None => match receive(stream).await? {
+                    Some(bytes) => channel.receive(&bytes),
+                    None => return Ok(()),
+                },
+                Some(Incoming::Message(message)) => {
+                    let request = Message::from_element(&message).map_err(invalid_data)?;
+                    let response = self.answer(&request).unwrap_or_else(|refusal| {
+                        let mut message = Message::response(refusal.action, request.message_id.clone());
+                        message.body.push(refusal.fault.to_element(refusal.namespace));
+                        message
+                    });
+                    let bytes = channel.message(&response.to_element()).map_err(invalid_data)?;
+                    stream.write_all(&bytes).await?;
+                }
+                Some(Incoming::End) => {
+                    let end = channel.record(&ironldap_adws::framing::Record::End);
+                    stream.write_all(&end.map_err(invalid_data)?).await?;
+                    return stream.shutdown().await;
+                }
+                Some(other) => return Err(invalid_data(format!("unexpected in a session: {other:?}"))),
+            }
+        }
+    }
+
+    fn answer(&mut self, message: &Message) -> Result<Message, Refusal> {
+        let request = Request::read(message).map_err(Refusal::invalid)?;
+        let request = request.filter(|request| match request {
+            Request::Get(_) => self.service == Service::Resource,
+            _ => self.service == Service::Enumeration,
+        });
+        let request = request.ok_or_else(|| {
+            Refusal::new(
+                ADDRESSING,
+                ADDRESSING_FAULT,
+                "ActionNotSupported",
+                "The service does not have this action.",
+            )
+        })?;
+        if directory_port(message).map_err(Refusal::invalid)? != PORT {
+            return Err(Refusal::new(
+                AD,
+                AD_DATA_FAULT,
+                "InvalidInstance",
+                "The server has no such directory.",
+            ));
+        }
+        match request {
+            Request::Get(request) => self.get(message, &request),
+            Request::Enumerate(request) => {
+                if self.searches.len() >= MAX_SEARCHES {
+                    let reason = "Too many enumeration contexts open.";
+                    return Err(Refusal::new(
+                        AD,
+                        AD_DATA_FAULT,
+                        "EnumerationContextLimitExceeded",
+                        reason,
+                    ));
+                }
+                let base = match &request.base {
+                    Some(base) => self.dn_of(base)?,
+                    None => {
+                        let contexts = self.connection.server.read(|d| d.naming_contexts().first().cloned());
+                        contexts.unwrap_or_default()
+                    }
+                };
+                self.count += 1;
+                let context = format!("00000000-0000-0000-0000-{:012x}", self.count);
+                let response = enumerate_response(message, &context);
+                let search = Search {
+                    request,
+                    base,
+                    cookie: Vec::new(),
+                };
+                self.searches.insert(context, search);
+                Ok(response)
+            }
+            Request::Pull(request) => self.pull(message, request),
+            Request::Release(context) => match self.searches.remove(&context) {
+                Some(_) => Ok(release_response(message)),
+                None => Err(no_context()),
+            },
+            _ => Err(Refusal::invalid("the server does not have this request")),
+        }
+    }
+
+    /// The DN of an object given by its DN or its GUID.
+    fn dn_of(&self, object: &str) -> Result<String, Refusal> {
+        if object.is_empty() || object.contains('=') {
+            return Ok(object.to_owned());
+        }
+        let found = self.connection.server.read(|directory| {
+            let mut entries = directory.subtree("").map(|(_, entry)| entry);
+            let is_it = |guid: &Vec<u8>| guid_string(guid).is_some_and(|guid| guid.eq_ignore_ascii_case(object));
+            entries
+                .find(|entry| entry.values(GUID_ATTRIBUTE).iter().any(is_it))
+                .map(|entry| entry.dn.clone())
+        });
+        found.ok_or_else(|| LdapResult::new(ResultCode::NO_SUCH_OBJECT, "no object has this GUID").into())
+    }
+
+    /// Runs a search, with what the objects need besides `selection`.
+    fn search(
+        &mut self,
+        mut search: SearchRequest,
+        selection: &Selection,
+        controls: Vec<Control>,
+    ) -> Result<(Vec<Object>, Vec<Control>), Refusal> {
+        let has = |name: &str| selection.names.iter().any(|asked| asked.eq_ignore_ascii_case(name));
+        let added: Vec<&str> = [GUID_ATTRIBUTE, "objectClass"]
+            .into_iter()
+            .filter(|name| !selection.all && !has(name))
+            .collect();
+        search.attributes.extend(added.iter().map(|name| (*name).to_owned()));
+        let message = LdapMessage {
+            message_id: 1,
+            protocol_op: ProtocolOp::SearchRequest(search),
+            controls,
+        };
+        let mut objects = Vec::new();
+        for answer in self.connection.handle(message) {
+            match answer.protocol_op {
+                ProtocolOp::SearchResultEntry(entry) => objects.push(self.object(entry, selection, &added)),
+                ProtocolOp::SearchResultDone(result) => {
+                    if result.result_code != ResultCode::SUCCESS {
+                        return Err(result.into());
+                    }
+                    return Ok((objects, answer.controls));
+                }
+                _ => {}
+            }
+        }
+        Err(Refusal::invalid("the search has no result"))
+    }
+
+    fn object(&self, mut entry: SearchResultEntry, selection: &Selection, added: &[&str]) -> Object {
+        let first = |entry: &SearchResultEntry, name| entry.attribute(name).and_then(|a| a.values.first().cloned());
+        let guid = first(&entry, GUID_ATTRIBUTE).and_then(|guid| guid_string(&guid));
+        let class = entry.attribute("objectClass").and_then(|classes| classes.values.last());
+        let class = class.map_or_else(|| "top".to_owned(), |class| String::from_utf8_lossy(class).into_owned());
+        let is_added = |attribute: &PartialAttribute| added.iter().any(|n| attribute.attr_type.eq_ignore_ascii_case(n));
+        entry.attributes.retain(|attribute| !is_added(attribute));
+        let has = |name| selection.synthetic.iter().any(|asked| asked == name);
+        let rdn = dn::rdns(&entry.object_name).first().map(|rdn| (*rdn).to_owned());
+        let key = dn::normalize(&entry.object_name).unwrap_or_default();
+        let parent = has("container-hierarchy-parent").then(|| {
+            self.connection.server.read(|directory| {
+                let parent = directory.entry_by_key(dn::parent(&key)?)?;
+                guid_string(parent.values(GUID_ATTRIBUTE).first()?)
+            })
+        });
+        if !has("distinguishedName") {
+            entry.object_name = String::new();
+        }
+        Object {
+            class,
+            guid: guid.filter(|_| has("objectReferenceProperty")),
+            parent: parent.flatten(),
+            rdn: rdn.filter(|_| has("relativeDistinguishedName")),
+            entry,
+            controls: Vec::new(),
+        }
+    }
+
+    fn get(&mut self, message: &Message, request: &GetRequest) -> Result<Message, Refusal> {
+        let whole = Selection {
+            all: true,
+            names: Vec::new(),
+            synthetic: [
+                "objectReferenceProperty",
+                "container-hierarchy-parent",
+                "distinguishedName",
+                "relativeDistinguishedName",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        };
+        let selection = request.selection.as_ref().unwrap_or(&whole);
+        let base = self.dn_of(&request.object)?;
+        let mut search = SearchRequest::new(base, SearchScope::BaseObject, Filter::present("objectClass"));
+        search.attributes = selection.to_attributes();
+        let (mut objects, controls) = self.search(search, selection, request.controls.clone())?;
+        let mut object = objects
+            .pop()
+            .ok_or_else(|| LdapResult::new(ResultCode::NO_SUCH_OBJECT, "the object cannot be read"))?;
+        object.controls = controls;
+        get_response(
+            message,
+            request.selection.as_ref(),
+            &object,
+            syntax_of(core::slice::from_ref(&object)),
+        )
+        .map_err(Refusal::invalid)
+    }
+
+    fn pull(&mut self, message: &Message, request: PullRequest) -> Result<Message, Refusal> {
+        // A search that fails is over.
+        let mut search = self.searches.remove(&request.context).ok_or_else(no_context)?;
+        let mut controls = request.controls;
+        let page = PagedResults {
+            size: request.count.min(MAX_COUNT),
+            cookie: core::mem::take(&mut search.cookie),
+        };
+        controls.push(Control::from_value(&page, true).map_err(Refusal::invalid)?);
+        if let Some((attribute, ascending)) = &search.request.sort {
+            let mut key = SortKey::new(attribute.as_str());
+            key.reverse_order = !ascending;
+            let sort = SortRequest { keys: vec![key] };
+            controls.push(Control::from_value(&sort, true).map_err(Refusal::invalid)?);
+        }
+        let ldap = search.request.to_search(&search.base);
+        let (objects, mut controls) = self.search(ldap, &search.request.selection, controls)?;
+        let next = find_control::<PagedResults>(&controls).map_err(Refusal::invalid)?;
+        search.cookie = next.map(|page| page.cookie).unwrap_or_default();
+        controls.retain(|control| control.control_type != ironldap_pdu::controls::PAGED_RESULTS_OID);
+        let is_last = search.cookie.is_empty();
+        let page = Page {
+            context: (!is_last).then(|| request.context.clone()),
+            is_last,
+            controls,
+            objects,
+        };
+        if !is_last {
+            self.searches.insert(request.context, search);
+        }
+        pull_response(message, &page, syntax_of(&page.objects)).map_err(Refusal::invalid)
+    }
+}
+
+fn no_context() -> Refusal {
+    let reason = "Invalid enumeration context specified in the request.";
+    Refusal::new(ENUMERATION, ENUMERATION_FAULT, "InvalidEnumerationContext", reason)
+}
+
+/// The types of the attributes of `objects`. The directory has no schema: it is by the name, or by the values.
+fn syntax_of(objects: &[Object]) -> impl Fn(&str) -> Syntax {
+    let attributes = objects.iter().flat_map(|object| &object.entry.attributes);
+    let binary: Vec<String> = attributes
+        .filter(|attribute| {
+            attribute
+                .values
+                .iter()
+                .any(|value| core::str::from_utf8(value).is_err())
+        })
+        .map(|attribute| attribute.attr_type.to_ascii_lowercase())
+        .collect();
+    move |name| {
+        let name = name.to_ascii_lowercase();
+        let known = match name.as_str() {
+            "objectsid" | "sidhistory" => Some("SidString"),
+            "ntsecuritydescriptor" => Some("ObjectSecurityDescriptor"),
+            "objectguid" => Some("OctetString"),
+            _ => None,
+        };
+        let is_binary = known.is_some() || binary.iter().any(|other| other.split(';').next() == Some(&name));
+        Syntax {
+            name: known.unwrap_or(if is_binary { "OctetString" } else { "UnicodeString" }),
+            is_binary,
+        }
+    }
+}

@@ -15,6 +15,7 @@ categories = ["network-programming"]
 doctest = false
 
 [dependencies]
+ironldap-adws = { workspace = true } # public
 ironldap-pdu = { workspace = true } # public
 ironldap-connector = { workspace = true } # public
 sspi = { version = "0.24", default-features = false }

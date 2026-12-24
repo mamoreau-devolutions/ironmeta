@@ -1,5 +1,7 @@
 //! The server: accepts connections and answers each one's requests in order.
 
+mod adws;
+
 use std::io;
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -1295,6 +1297,37 @@ impl Connection<'_> {
         }
     }
 
+    /// The security context of a new client: SPNEGO, or raw Kerberos with `gssapi`.
+    fn new_acceptor(&self, gssapi: bool) -> sspi::Result<Acceptor> {
+        let config = &self.server.config;
+        match config.kerberos.as_ref().filter(|_| gssapi) {
+            Some(kerberos) => Acceptor::gssapi(&config.computer_name, kerberos),
+            None => Acceptor::new(
+                &config.computer_name,
+                &config.netbios_domain,
+                &self.server.read(ntlm_users),
+                config.kerberos.as_ref(),
+            ),
+        }
+    }
+
+    /// The DN of the authenticated user, or why it is refused.
+    fn user_of(&self, account: &str, domain: &str, package: AuthPackage) -> Result<String, &'static str> {
+        let service = self.server.config.kerberos.as_ref();
+        if package == AuthPackage::Kerberos && !service.is_some_and(|service| service.is_own_realm(domain)) {
+            return Err("the client is of another realm");
+        }
+        let is_it = |entry: &Entry| {
+            let names = entry.values(ACCOUNT_ATTRIBUTE);
+            names.iter().any(|name| name.eq_ignore_ascii_case(account.as_bytes()))
+        };
+        let user = self.server.read(|d| {
+            let mut entries = d.subtree("").map(|(_, entry)| entry);
+            entries.find(|entry| is_it(entry)).map(|entry| entry.dn.clone())
+        });
+        user.ok_or("the account has no entry")
+    }
+
     /// A `GSS-SPNEGO` bind, or a `GSSAPI` one (raw Kerberos, then the security layer negotiation).
     fn spnego_bind(&mut self, token: &[u8], gssapi: bool) -> BindResponse {
         let failed = |message: String| BindResponse {
@@ -1308,27 +1341,14 @@ impl Connection<'_> {
         };
         let mut acceptor = match self.negotiation.take() {
             Some((ongoing, acceptor)) if ongoing == mechanism => acceptor,
-            _ => {
-                let users = self.server.read(ntlm_users);
-                let config = &self.server.config;
-                let acceptor = match config.kerberos.as_ref().filter(|_| gssapi) {
-                    Some(kerberos) => Acceptor::gssapi(&config.computer_name, kerberos),
-                    None => Acceptor::new(
-                        &config.computer_name,
-                        &config.netbios_domain,
-                        &users,
-                        config.kerberos.as_ref(),
-                    ),
-                };
-                match acceptor {
-                    Ok(mut acceptor) => {
-                        acceptor.set_max_buffer(self.server.config.max_receive_buffer);
-                        self.check_channel_binding(&mut acceptor);
-                        acceptor
-                    }
-                    Err(error) => return failed(error.to_string()),
+            _ => match self.new_acceptor(gssapi) {
+                Ok(mut acceptor) => {
+                    acceptor.set_max_buffer(self.server.config.max_receive_buffer);
+                    self.check_channel_binding(&mut acceptor);
+                    acceptor
                 }
-            }
+                Err(error) => return failed(error.to_string()),
+            },
         };
         match acceptor.step(token) {
             Ok(AuthStep::Continue(token)) => {
@@ -1346,25 +1366,10 @@ impl Connection<'_> {
                 domain,
                 package,
             }) => {
-                let service = self.server.config.kerberos.as_ref();
-                if package == AuthPackage::Kerberos && !service.is_some_and(|service| service.is_own_realm(&domain)) {
-                    return failed(String::from("the client is of another realm"));
+                match self.user_of(&account, &domain, package) {
+                    Ok(user) => self.bound = Some(user),
+                    Err(reason) => return failed(reason.to_owned()),
                 }
-                let user = self.server.read(|d| {
-                    d.subtree("")
-                        .map(|(_, entry)| entry)
-                        .find(|entry| {
-                            entry
-                                .values(ACCOUNT_ATTRIBUTE)
-                                .iter()
-                                .any(|v| v.eq_ignore_ascii_case(account.as_bytes()))
-                        })
-                        .map(|entry| entry.dn.clone())
-                });
-                if user.is_none() {
-                    return failed(String::from("the account has no entry"));
-                }
-                self.bound = user;
                 self.next_layer = Some(Some(acceptor));
                 BindResponse {
                     result: LdapResult::success(),
