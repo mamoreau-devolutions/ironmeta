@@ -300,7 +300,7 @@ The repository's `docs/gateway-and-wasm.md` describes the routes of Devolutions 
 ## Interface crates
 
 The interface crates (`ironmsrpc-scmr`, `-samr`, `-lsa`, `-srvs`, `-wkst`, `-rrp`, `-nrpc`, `-even`, `-even6`, `-tsch`,
-`-drsr`, `-dssp`, `-tsts`, `-rprn`, `-rsp`, `-dnsp`, `-dhcpm`, `-fasp`, and `-gkdi` without a client) follow one
+`-drsr`, `-dssp`, `-tsts`, `-rprn`, `-rsp`, `-dnsp`, `-dhcpm`, `-dfsnm`, `-fasp`, and `-gkdi` without a client) follow one
 pattern. A `stubs` module holds the interface's `SyntaxId`, pipe name, opnums and constants, the
 `ndr_struct!`/`ndr_union!` types of the IDL, and for each method a request function `fn(NdrSyntax, ...) ->
 EncodeResult<Vec<u8>>` that writes each `[in]` parameter with `NdrEncoder::write_value`, and a response function that

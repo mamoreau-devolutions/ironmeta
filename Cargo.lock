@@ -1461,6 +1461,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironmsrpc-dfsnm"
+version = "0.1.0"
+dependencies = [
+ "ironmsrpc-connector",
+ "ironmsrpc-core",
+ "ironmsrpc-ndr",
+ "ironmsrpc-pdu",
+ "ironmsrpc-proxy",
+ "ironmsrpc-server",
+ "ironmsrpc-tokio",
+ "tokio",
+]
+
+[[package]]
 name = "ironmsrpc-dhcpm"
 version = "0.1.0"
 dependencies = [
