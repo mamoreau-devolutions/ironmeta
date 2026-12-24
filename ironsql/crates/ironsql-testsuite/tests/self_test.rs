@@ -317,6 +317,111 @@ async fn certificate_validation() {
     std::fs::remove_file(ca_path).unwrap();
 }
 
+/// The application answers for a certificate that does not pass, and only for one: its yes connects, however long it
+/// takes, and its no fails before anything of the login is sent.
+#[tokio::test]
+async fn certificate_question() {
+    use ironsql_tokio::{CertificateValidation, UntrustedCertificate};
+
+    let pki = pki();
+    let tls = pki.tls.clone();
+    let server = start_with(numbers(), move |c| c.tls = Some(tls));
+    let ca_path = std::env::temp_dir().join(format!("ironsql-self-test-question-{}.der", std::process::id()));
+    std::fs::write(&ca_path, &pki.ca_der).unwrap();
+
+    for mode in [EncryptionMode::On, EncryptionMode::Strict] {
+        let asked: Arc<Mutex<Vec<UntrustedCertificate>>> = Arc::default();
+        let answering = |answer: bool| {
+            let asked = Arc::clone(&asked);
+            let mut config = config(&server, mode);
+            config.trust_server_certificate = false;
+            config.server_certificate_sha256 = None;
+            config.connect_timeout = Duration::from_secs(5);
+            config.certificate_validation = Some(CertificateValidation::new(move |certificate| {
+                asked.lock().unwrap().push(certificate);
+                async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    answer
+                }
+            }));
+            config
+        };
+
+        let mut client = Client::connect(answering(true)).await.unwrap();
+        assert_eq!(scalar_i32(&mut client, "SELECT 3").await, 3);
+        let certificate = asked.lock().unwrap().pop().unwrap();
+        assert_eq!(certificate.server_name, "127.0.0.1");
+        assert_eq!(certificate.chain, [pki.leaf_der.clone(), pki.ca_der.clone()]);
+        assert!(certificate.reason.contains("UnknownIssuer"), "{}", certificate.reason);
+
+        // A partner is for a server that is lost, not for one that was refused.
+        let mut refused = answering(false);
+        refused.failover_partner = Some(address(&server));
+        let error = Client::connect(refused).await.unwrap_err();
+        assert!(error.to_string().contains("UnknownIssuer"), "{error}");
+        assert_eq!(asked.lock().unwrap().drain(..).count(), 1);
+
+        // Nothing to decide, whatever the answer would be.
+        let mut valid = answering(false);
+        valid.server_certificate = Some(ca_path.to_string_lossy().into_owned());
+        Client::connect(valid.clone()).await.unwrap();
+        let mut pinned = answering(false);
+        pinned.server_certificate_sha256 = Some(ironsql_tokio::connector::certificate::sha256(&pki.leaf_der));
+        Client::connect(pinned).await.unwrap();
+        assert!(asked.lock().unwrap().is_empty());
+
+        valid.host_name_in_certificate = Some(String::from("db.example.com"));
+        Client::connect(valid).await.unwrap_err();
+        let certificate = asked.lock().unwrap().pop().unwrap();
+        assert_eq!(certificate.server_name, "db.example.com");
+        assert!(certificate.reason.contains("db.example.com"), "{}", certificate.reason);
+    }
+    std::fs::remove_file(ca_path).unwrap();
+}
+
+/// The failover partner answers for a server that is off, silent, or the mirror; not for one that refuses the login.
+#[tokio::test]
+async fn failover_partner() {
+    let partner = start(numbers());
+    let with_partner = |server: &str| {
+        let mut config = Config::from_connection_string(&format!(
+            "Server={server};Failover Partner={};User ID=app;Password={PASSWORD};TrustServerCertificate=True",
+            address(&partner)
+        ))
+        .unwrap();
+        config.connect_timeout = Duration::from_secs(4);
+        config
+    };
+
+    let off = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = format!("localhost,{}", off.local_addr().unwrap().port());
+    let started = std::time::Instant::now();
+    let mut client = Client::connect(with_partner(&silent)).await.unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    assert_eq!(scalar_i32(&mut client, "SELECT 3").await, 3);
+    drop(off);
+    let mut client = Client::connect(with_partner(&silent)).await.unwrap();
+    assert_eq!(scalar_i32(&mut client, "SELECT 4").await, 4);
+
+    let mirror = start(
+        numbers()
+            .login(|_| LoginDecision::Reject(message_with(954, 14, "The database is acting as a mirror database."))),
+    );
+    let mut client = Client::connect(with_partner(&address(&mirror))).await.unwrap();
+    assert_eq!(scalar_i32(&mut client, "SELECT 5").await, 5);
+
+    let mut wrong = with_partner(&address(&partner));
+    wrong.credentials = Credentials::SqlServer {
+        username: String::from("app"),
+        password: String::from("wrong"),
+    };
+    wrong.failover_partner = Some(silent);
+    assert_eq!(Client::connect(wrong).await.unwrap_err().code(), Some(18456));
+
+    let error = Config::from_connection_string("Server=x;Failover Partner=x,Secr3t").unwrap_err();
+    assert!(!error.to_string().contains("Secr3t"));
+}
+
 /// A pinned certificate (SHA-256 thumbprint) is accepted without its CA or a matching host name, and nothing
 /// else is, even with `TrustServerCertificate`.
 #[tokio::test]

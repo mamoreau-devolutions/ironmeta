@@ -629,6 +629,41 @@ async fn pinned_server_certificate() {
     assert!(Client::connect(wrong).await.is_err());
 }
 
+/// The application answers for the server's certificate, which is its failover partner here: its yes connects, with
+/// either encryption, and its no does not.
+#[tokio::test]
+async fn certificate_question_and_failover_partner() {
+    use ironsql_tokio::connector::certificate::sha256;
+    use ironsql_tokio::{CertificateValidation, EncryptionMode};
+
+    let Some(lab) = Lab::get("certificate_question_and_failover_partner") else {
+        return;
+    };
+    let pin = certificate_pin(&lab).await;
+    for encryption in [EncryptionMode::On, EncryptionMode::Strict] {
+        for answer in [true, false] {
+            let asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut config = lab.config(lab.sspi(SspiPackage::Ntlm));
+            config.trust_server_certificate = false;
+            // The certificate may be valid here.
+            config.host_name_in_certificate = Some(String::from("db.example.com"));
+            config.encryption = encryption;
+            config.failover_partner = Some(lab.server.clone());
+            // Nothing listens there.
+            config.set_server("127.0.0.1,1").unwrap();
+            let seen = std::sync::Arc::clone(&asked);
+            config.certificate_validation = Some(CertificateValidation::new(move |certificate| {
+                assert_eq!(sha256(&certificate.chain[0]), pin);
+                seen.store(true, std::sync::atomic::Ordering::Relaxed);
+                core::future::ready(answer)
+            }));
+            let connected = Client::connect(config).await;
+            assert_eq!(connected.is_ok(), answer, "{encryption:?}: {:?}", connected.err());
+            assert!(asked.load(std::sync::atomic::Ordering::Relaxed));
+        }
+    }
+}
+
 /// Extended Protection set to Required on the server (`IRONSQL_LAB_EXTENDED_PROTECTION=required`), as SQL Server
 /// 2022 applies it:
 ///

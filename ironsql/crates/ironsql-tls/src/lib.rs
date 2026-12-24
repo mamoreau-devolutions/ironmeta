@@ -13,6 +13,7 @@ pub mod server;
 
 use std::io;
 
+use ironsql_connector::certificate::CertificateValidation;
 use picky::hash::HashAlgorithm;
 use picky::signature::SignatureAlgorithm;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -38,21 +39,25 @@ pub struct TlsOptions {
     /// Accept only the server certificate with this SHA-256 thumbprint, instead of validating a chain and host
     /// name; the handshake signature is still checked against that certificate's key.
     pub pinned_sha256: Option<[u8; 32]>,
+    /// Asked about a certificate that does not pass validation. The `native-tls` backend does not tell what is wrong with
+    /// a certificate, and refuses it without asking.
+    pub certificate_validation: Option<CertificateValidation>,
 }
 
 #[cfg(feature = "rustls")]
 mod backend {
     use std::io;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex, PoisonError};
 
+    use rustls::client::WebPkiServerVerifier;
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
     use rustls::crypto::{CryptoProvider, aws_lc_rs};
     use rustls::pki_types::pem::PemObject as _;
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-    use rustls::{ClientConfig, DigitallySignedStruct, NamedGroup, RootCertStore, SignatureScheme};
+    use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, NamedGroup, RootCertStore, SignatureScheme};
     use tokio::io::{AsyncRead, AsyncWrite};
 
-    use ironsql_connector::certificate::PinnedVerifier;
+    use ironsql_connector::certificate::{CertificateValidation, PinnedVerifier, UntrustedCertificate};
 
     use crate::{PreloginFramed, TDS8_ALPN, TlsOptions};
 
@@ -62,12 +67,39 @@ mod backend {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let config = client_config(options, framed.is_wrapping())?;
+        let mut config = client_config(options, framed.is_wrapping())?;
         let server_name = ServerName::try_from(options.server_name.clone())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        tokio_rustls::TlsConnector::from(Arc::new(config))
+        let Some(validation) = question(options) else {
+            return tokio_rustls::TlsConnector::from(Arc::new(config))
+                .connect(server_name, framed)
+                .await;
+        };
+
+        let verifier = Arc::new(AskingVerifier::new(options)?);
+        config
+            .dangerous()
+            .set_certificate_verifier(Arc::<AskingVerifier>::clone(&verifier));
+        let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
             .connect(server_name, framed)
-            .await
+            .await?;
+        // Nothing was sent since the handshake.
+        let refused = verifier.refused.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(certificate) = refused {
+            let reason = certificate.reason.clone();
+            if !validation.ask(certificate).await {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
+            }
+        }
+        Ok(stream)
+    }
+
+    /// Whom to ask about the certificate, unless the settings decide.
+    fn question(options: &TlsOptions) -> Option<&CertificateValidation> {
+        options
+            .certificate_validation
+            .as_ref()
+            .filter(|_| options.pinned_sha256.is_none() && !options.trust_server_certificate)
     }
 
     pub(crate) fn framed_mut<S>(stream: &mut TlsStream<S>) -> &mut PreloginFramed<S> {
@@ -117,22 +149,11 @@ mod backend {
                 .with_custom_certificate_verifier(Arc::new(NoVerifier(provider)))
                 .with_no_client_auth()
         } else {
-            let mut roots = RootCertStore::empty();
-            if !options.exclude_system_roots {
-                let native = rustls_native_certs::load_native_certs();
-                for error in &native.errors {
-                    tracing::debug!(%error, "failed to load a native root certificate");
-                }
-                roots.add_parsable_certificates(native.certs);
-            }
-
-            if let Some(ca) = &options.ca_certificate {
-                for cert in parse_certificates(ca)? {
-                    roots
-                        .add(cert)
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                }
-            }
+            // With a question, `connect` has a verifier of its own.
+            let roots = match question(options) {
+                Some(_) => RootCertStore::empty(),
+                None => root_certificates(options)?,
+            };
             builder.with_root_certificates(roots).with_no_client_auth()
         };
 
@@ -146,6 +167,26 @@ mod backend {
         Ok(config)
     }
 
+    fn root_certificates(options: &TlsOptions) -> io::Result<RootCertStore> {
+        let mut roots = RootCertStore::empty();
+        if !options.exclude_system_roots {
+            let native = rustls_native_certs::load_native_certs();
+            for error in &native.errors {
+                tracing::debug!(%error, "failed to load a native root certificate");
+            }
+            roots.add_parsable_certificates(native.certs);
+        }
+
+        if let Some(ca) = &options.ca_certificate {
+            for cert in parse_certificates(ca)? {
+                roots
+                    .add(cert)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            }
+        }
+        Ok(roots)
+    }
+
     fn parse_certificates(data: &[u8]) -> io::Result<Vec<CertificateDer<'static>>> {
         if data.starts_with(b"-----BEGIN") {
             CertificateDer::pem_slice_iter(data)
@@ -153,6 +194,86 @@ mod backend {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
         } else {
             Ok(vec![CertificateDer::from(data.to_vec())])
+        }
+    }
+
+    /// Validates the certificate, and notes one that does not pass for the question that follows the handshake. The server
+    /// must hold its key either way.
+    #[derive(Debug)]
+    struct AskingVerifier {
+        /// `None` when no root certificate is trusted.
+        validating: Option<Arc<WebPkiServerVerifier>>,
+        /// Checks the signatures with the key alone: webpki does not read all the certificates that a user may accept.
+        signatures: PinnedVerifier,
+        refused: Mutex<Option<UntrustedCertificate>>,
+    }
+
+    impl AskingVerifier {
+        fn new(options: &TlsOptions) -> io::Result<Self> {
+            let provider = provider();
+            let roots = root_certificates(options)?;
+            let validating = if roots.is_empty() {
+                None
+            } else {
+                let builder = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider));
+                Some(builder.build().map_err(io::Error::other)?)
+            };
+            Ok(Self {
+                validating,
+                signatures: PinnedVerifier::new([0; 32], provider),
+                refused: Mutex::default(),
+            })
+        }
+    }
+
+    impl ServerCertVerifier for AskingVerifier {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            intermediates: &[CertificateDer<'_>],
+            server_name: &ServerName<'_>,
+            ocsp_response: &[u8],
+            now: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            let validated = match &self.validating {
+                Some(validating) => {
+                    validating.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+                }
+                None => Err(CertificateError::UnknownIssuer.into()),
+            };
+            let error = match validated {
+                Err(error @ rustls::Error::InvalidCertificate(_)) => error,
+                other => return other,
+            };
+            let chain = core::iter::once(end_entity).chain(intermediates);
+            *self.refused.lock().unwrap_or_else(PoisonError::into_inner) = Some(UntrustedCertificate::new(
+                server_name.to_str().into_owned(),
+                chain.map(|certificate| certificate.to_vec()).collect(),
+                error.to_string(),
+            ));
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            self.signatures.verify_tls12_signature(message, cert, dss)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            self.signatures.verify_tls13_signature(message, cert, dss)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.signatures.supported_verify_schemes()
         }
     }
 

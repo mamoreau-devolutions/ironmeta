@@ -2,10 +2,12 @@
 
 use core::future::Future;
 use std::collections::HashMap;
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use ironsql_connector::certificate::CertificateValidation;
 use ironsql_connector::column_encryption::{
     ColumnEncryption, ParameterEncryption, describe_parameter_encryption, executesql_statement,
 };
@@ -24,6 +26,7 @@ use ironsql_pdu::token::{DoneStatus, EnvChange, FedAuthInfo, Token, TokenDecoder
 use ironsql_pdu::types::SqlValue;
 use tokio::io::AsyncWriteExt as _;
 
+use crate::clock::ConnectClock;
 use crate::mars::Mux;
 use crate::params::{ToSql, sp_executesql};
 use crate::prepared::{PendingPrepare, PreparedHandle};
@@ -128,17 +131,17 @@ impl Client {
         Fut: Future<Output = Result<String>>,
     {
         let timeout = config.connect_timeout;
-        with_connect_timeout(timeout, Self::connect_inner(config, &mut token_provider)).await
+        ConnectClock::run(timeout, |clock| Self::connect_inner(config, &mut token_provider, clock)).await
     }
 
-    async fn connect_inner<F, Fut>(mut config: Config, token_provider: &mut F) -> Result<Self>
+    async fn connect_inner<F, Fut>(mut config: Config, token_provider: &mut F, clock: Arc<ConnectClock>) -> Result<Self>
     where
         F: FnMut(FedAuthInfo) -> Fut,
         Fut: Future<Output = Result<String>>,
     {
         config.keep_current_user()?;
         let unrouted = Arc::new(config.clone());
-        let (io, info, config) = establish(config, token_provider, None).await?;
+        let (io, info, config) = establish(config, token_provider, None, &clock).await?;
         Self::from_established(io, info, config, unrouted)
     }
 
@@ -173,10 +176,11 @@ impl Client {
         Fut: Future<Output = Result<String>>,
     {
         config.connect_retry_count = 0;
-        let (io, info) = with_connect_timeout(
-            config.connect_timeout,
-            handshake_over(BoxedStream::new(stream), &config, &mut token_provider, None),
-        )
+        let stream = BoxedStream::new(stream);
+        let (server, provider) = (&config, &mut token_provider);
+        let (io, info) = ConnectClock::run(config.connect_timeout, |clock| async move {
+            handshake_over(stream, server, provider, None, &clock).await
+        })
         .await?;
         let unrouted = Arc::new(config.clone());
         Self::from_established(io, info, config, unrouted)
@@ -280,10 +284,10 @@ impl Client {
             }
             tracing::debug!(attempt, host = %self.unrouted.host, "reconnecting to recover the session");
             let mut token_provider = no_token_provider;
-            let established = with_connect_timeout(
-                self.config.connect_timeout,
-                establish(Config::clone(&self.unrouted), &mut token_provider, Some(&data)),
-            )
+            let (config, provider, data) = (Config::clone(&self.unrouted), &mut token_provider, &data);
+            let established = ConnectClock::run(self.config.connect_timeout, |clock| async move {
+                establish(config, provider, Some(data), &clock).await
+            })
             .await;
             let (io, info, config) = match established {
                 Ok(established) => established,
@@ -975,39 +979,72 @@ async fn within<T>(timeout: Option<Duration>, exchange: impl Future<Output = Res
     }
 }
 
-/// Runs a login within `Config::connect_timeout`; zero is no limit.
-pub(crate) fn with_connect_timeout<T>(
-    timeout: Duration,
-    login: impl Future<Output = Result<T>>,
-) -> impl Future<Output = Result<T>> {
-    // A login's future is large: boxed once here, not held by every caller's future.
-    let login = Box::pin(login);
-    async move {
-        if timeout.is_zero() {
-            return login.await;
-        }
-        tokio::time::timeout(timeout, login)
-            .await
-            .unwrap_or(Err(Error::Timeout))
-    }
-}
-
-/// Connects and logs in, following routing redirections. Returns the configuration of the server finally
-/// reached.
+/// Connects to the server, or else to its failover partner, and logs in. Returns the configuration of the server
+/// finally reached.
 pub(crate) async fn establish<F, Fut>(
     mut config: Config,
     token_provider: &mut F,
     recovery: Option<&[u8]>,
+    clock: &Arc<ConnectClock>,
 ) -> Result<(PacketIo, ConnectionResult, Config)>
 where
     F: FnMut(FedAuthInfo) -> Fut,
     Fut: Future<Output = Result<String>>,
 {
     config.keep_current_user()?;
+    let Some(partner) = config.failover_partner.take().filter(|partner| !partner.is_empty()) else {
+        return connect_to(config, token_provider, recovery, clock).await;
+    };
+    let mut partner_config = config.clone();
+    partner_config.set_server(&partner)?;
+
+    // A server that is off does not even refuse: its partner needs time too.
+    let half = config.connect_timeout / 2;
+    let provider = &mut *token_provider;
+    let first = clock
+        .run_part(half, |clock| async move {
+            connect_to(config, provider, recovery, &clock).await
+        })
+        .await;
+    match first {
+        Err(error) if is_for_the_partner(&error) => {
+            tracing::debug!(%error, host = %partner_config.host, "trying the failover partner");
+            connect_to(partner_config, token_provider, recovery, clock).await
+        }
+        other => other,
+    }
+}
+
+/// Whether the failover partner may do better: the server was not reached, or lost, or does not serve the database now.
+fn is_for_the_partner(error: &Error) -> bool {
+    /// "The database is acting as a mirror database."
+    const DATABASE_IS_MIRROR: i32 = 954;
+    match error {
+        // Not a certificate that was refused.
+        Error::Io(error) => !matches!(
+            error.kind(),
+            io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied
+        ),
+        Error::Timeout | Error::Closed => true,
+        error => error.code() == Some(DATABASE_IS_MIRROR),
+    }
+}
+
+/// Connects and logs in, following routing redirections.
+async fn connect_to<F, Fut>(
+    mut config: Config,
+    token_provider: &mut F,
+    recovery: Option<&[u8]>,
+    clock: &Arc<ConnectClock>,
+) -> Result<(PacketIo, ConnectionResult, Config)>
+where
+    F: FnMut(FedAuthInfo) -> Fut,
+    Fut: Future<Output = Result<String>>,
+{
     let mut redirections = 0u8;
     loop {
         let (stream, port) = open(&config).await?;
-        let (io, info) = handshake(stream, config.clone(), port, token_provider, recovery).await?;
+        let (io, info) = handshake(stream, config.clone(), port, token_provider, recovery, clock).await?;
 
         let Some(routing) = &info.routing else {
             return Ok((io, info, config));
@@ -1054,13 +1091,14 @@ pub(crate) async fn handshake_over<F, Fut>(
     config: &Config,
     token_provider: &mut F,
     recovery: Option<&[u8]>,
+    clock: &Arc<ConnectClock>,
 ) -> Result<(PacketIo, ConnectionResult)>
 where
     F: FnMut(FedAuthInfo) -> Fut,
     Fut: Future<Output = Result<String>>,
 {
     let port = (config.transport != SqlTransport::NamedPipe).then(|| config.port.unwrap_or(DEFAULT_PORT));
-    let (io, info) = handshake(stream, config.clone(), port, token_provider, recovery).await?;
+    let (io, info) = handshake(stream, config.clone(), port, token_provider, recovery, clock).await?;
     if let Some(routing) = &info.routing {
         return Err(Error::Protocol(format!(
             "the server routes the client to {}:{}, which needs a connection of its own",
@@ -1077,6 +1115,7 @@ pub(crate) async fn handshake<F, Fut>(
     port: Option<u16>,
     token_provider: &mut F,
     recovery: Option<&[u8]>,
+    clock: &Arc<ConnectClock>,
 ) -> Result<(PacketIo, ConnectionResult)>
 where
     F: FnMut(FedAuthInfo) -> Fut,
@@ -1094,6 +1133,13 @@ where
         exclude_system_roots: false,
         alpn_tds8: config.encryption == EncryptionMode::Strict,
         pinned_sha256: config.server_certificate_sha256,
+        certificate_validation: config.certificate_validation.clone().map(|validation| {
+            let clock = Arc::clone(clock);
+            CertificateValidation::new(move |certificate| {
+                let (clock, validation) = (Arc::clone(&clock), validation.clone());
+                async move { clock.stopped(validation.ask(certificate)).await }
+            })
+        }),
     };
 
     let (kdc_proxy_ca, kdc_proxy_exclude_system_roots) = match &config.credentials {

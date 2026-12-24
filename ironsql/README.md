@@ -38,7 +38,11 @@ sans-I/O, and the I/O layer is a thin driver on top.
   timeout) is replaced before the next request, with its database, language and SET options restored through
   session recovery (`ConnectRetryCount`, `ConnectRetryInterval`), starting again from the server named in the
   connection string when it had routed the client; `MultiSubnetFailover` connects to every
-  address of an availability group listener at once
+  address of an availability group listener at once, and `Failover Partner` is tried when the server cannot be reached or
+  is the mirror
+- **A question about the certificate**: with `Config::certificate_validation`, the application answers for a certificate
+  that does not pass validation, given its chain and what is wrong with it, while the connect timeout stops
+  (`ironsql-tokio` with rustls)
 - **Connection pooling**: `Pool` hands out connections (`Max Pool Size`, `Connection Lifetime`, idle timeout,
   optional checkout test), resets their session state between users and drops broken ones
 - **MARS** (Multiple Active Result Sets, [MC-SMP]): with `MultipleActiveResultSets=true`,

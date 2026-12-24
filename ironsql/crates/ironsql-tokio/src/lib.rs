@@ -3,6 +3,7 @@
 pub mod browser;
 mod bulk;
 mod client;
+mod clock;
 mod dns;
 mod entra;
 mod error;
@@ -28,6 +29,7 @@ pub use client::Client;
 pub use entra::{BuiltinTokenProvider, ClientCertificate, DeviceCode, DeviceCodeCallback, WorkloadIdentity};
 pub use entra::{EntraAuthenticator, EntraTokenProvider};
 pub use error::{Error, Result};
+pub use ironsql_connector::certificate::{CertificateValidation, UntrustedCertificate};
 pub use ironsql_connector::entra::{AccessToken, AuthenticationParameters, EntraCredentials, EntraMethod};
 pub use ironsql_connector::{
     ApplicationIntent, Config, ConnectionResult, Credentials, EncryptionMode, Features, NegotiatedEncryption,

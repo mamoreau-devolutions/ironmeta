@@ -4,7 +4,8 @@ use ironsql_connector::{Config, ConnectionResult};
 use ironsql_pdu::packet::{PacketHeader, PacketStatus, PacketType};
 
 use crate::Result;
-use crate::client::{establish, handshake_over, with_connect_timeout};
+use crate::client::{establish, handshake_over};
+use crate::clock::ConnectClock;
 use crate::transport::{BoxedStream, PacketIo, Stream};
 
 /// A connection to SQL Server, logged in with the configuration's credentials, that sends and receives raw TDS
@@ -51,7 +52,10 @@ impl RawConnection {
         config.mars = false;
         let timeout = config.connect_timeout;
         let mut token_provider = crate::entra::token_callback(&config, entra);
-        let (io, info, _) = with_connect_timeout(timeout, establish(config, &mut token_provider, recovery)).await?;
+        let (io, info, _) = ConnectClock::run(timeout, |clock| async move {
+            establish(config, &mut token_provider, recovery, &clock).await
+        })
+        .await?;
         Ok(Self::new(io, info))
     }
 
@@ -73,10 +77,10 @@ impl RawConnection {
     ) -> Result<Self> {
         config.mars = false;
         let mut token_provider = crate::entra::token_callback(&config, entra);
-        let (io, info) = with_connect_timeout(
-            config.connect_timeout,
-            handshake_over(BoxedStream::new(stream), &config, &mut token_provider, recovery),
-        )
+        let stream = BoxedStream::new(stream);
+        let (io, info) = ConnectClock::run(config.connect_timeout, |clock| async move {
+            handshake_over(stream, &config, &mut token_provider, recovery, &clock).await
+        })
         .await?;
         Ok(Self::new(io, info))
     }

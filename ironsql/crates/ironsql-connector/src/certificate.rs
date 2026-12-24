@@ -6,7 +6,62 @@
 //! certificate). The key is read with a minimal DER walk, which also takes the X.509 v1 certificates SQL Server
 //! generates for itself.
 
+use core::fmt;
+use core::pin::Pin;
+use std::sync::Arc;
+
 use picky::hash::HashAlgorithm;
+
+/// A server certificate that did not pass validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UntrustedCertificate {
+    /// The name the certificate should be for.
+    pub server_name: String,
+    /// What the server sent, in DER: its certificate, then those of its issuers, if any.
+    pub chain: Vec<Vec<u8>>,
+    /// What is wrong with it, in words.
+    pub reason: String,
+}
+
+impl UntrustedCertificate {
+    pub fn new(server_name: String, chain: Vec<Vec<u8>>, reason: String) -> Self {
+        Self {
+            server_name,
+            chain,
+            reason,
+        }
+    }
+}
+
+type Answer = Pin<Box<dyn Future<Output = bool> + Send>>;
+
+/// The application's answer about a server certificate that did not pass validation, such as its user's: true connects.
+///
+/// The server has proved that it holds the certificate's key when the question comes, and nothing was sent to it yet. An
+/// application that remembers a yes had better remember the [`sha256`] of the certificate, and for this server only.
+#[derive(Clone)]
+pub struct CertificateValidation(Arc<dyn Fn(UntrustedCertificate) -> Answer + Send + Sync>);
+
+impl CertificateValidation {
+    pub fn new<F, Fut>(ask: F) -> Self
+    where
+        F: Fn(UntrustedCertificate) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = bool> + Send + 'static,
+    {
+        Self(Arc::new(move |certificate| Box::pin(ask(certificate))))
+    }
+
+    pub async fn ask(&self, certificate: UntrustedCertificate) -> bool {
+        (self.0)(certificate).await
+    }
+}
+
+impl fmt::Debug for CertificateValidation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CertificateValidation")
+    }
+}
 
 /// The `tls-server-end-point` channel binding data of a server certificate (RFC 5929 section 4.1): its hash with
 /// the hash algorithm of its signature, SHA-256 when that is MD5 or SHA-1 or cannot be determined.

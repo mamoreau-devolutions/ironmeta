@@ -9,6 +9,7 @@ use ironsql_pdu::login7::AdalWorkflow;
 use crate::entra::{EntraCredentials, EntraMethod};
 use ironsql_pdu::token::RoutingInfo;
 
+use crate::certificate::CertificateValidation;
 use crate::column_encryption::ColumnEncryption;
 use crate::{ConnectorError, ConnectorResult, WindowsUser};
 
@@ -307,6 +308,11 @@ pub struct Config {
     /// and host name validation (and `TrustServerCertificate`): the server must present exactly this certificate
     /// and prove it holds its key, as a gateway logging in for a client checks the target it was given.
     pub server_certificate_sha256: Option<[u8; 32]>,
+    /// Asked about a server certificate that does not pass validation, instead of failing at once. It is not asked about
+    /// certificates that need no decision: valid, pinned, or trusted by these settings. It may take its time: the connect
+    /// timeout stops meanwhile. Only `ironsql-tokio` asks, with its rustls backend; elsewhere the connection fails, as
+    /// without this.
+    pub certificate_validation: Option<CertificateValidation>,
     pub application_name: String,
     /// Client computer name sent at login (`Workstation ID`).
     pub workstation_id: String,
@@ -331,6 +337,10 @@ pub struct Config {
     /// Tries every address of the host at once and keeps the first connection established, as for availability
     /// group listeners spanning several subnets. Otherwise the addresses are tried one after another.
     pub multi_subnet_failover: bool,
+    /// The database mirroring partner, written as in `Server`, to try when the server cannot be reached or says that it
+    /// is the mirror (`Failover Partner`). The server has half of the connect timeout then. Not over a stream of the
+    /// caller.
+    pub failover_partner: Option<String>,
     pub features: Features,
     /// Always Encrypted (`Column Encryption Setting=Enabled`): asks for column encryption at login, then decrypts
     /// encrypted columns and encrypts the parameters of encrypted columns with the column encryption keys its key
@@ -357,6 +367,7 @@ impl Default for Config {
             host_name_in_certificate: None,
             server_certificate: None,
             server_certificate_sha256: None,
+            certificate_validation: None,
             application_name: String::from("ironsql"),
             workstation_id: default_workstation_id(),
             language: None,
@@ -368,6 +379,7 @@ impl Default for Config {
             connect_retry_count: 1,
             connect_retry_interval: Duration::from_secs(10),
             multi_subnet_failover: false,
+            failover_partner: None,
             features: Features::default(),
             column_encryption: None,
             current_user: None,
@@ -431,7 +443,7 @@ impl Config {
     /// `ApplicationIntent`, `Connect Timeout`/`Connection Timeout`/`Timeout`, `Access Token`,
     /// `Network Library`/`Network`/`Net` (`dbmssocn` for TCP, `dbnmpntw` for named pipes, unless the server says
     /// which), `MultipleActiveResultSets`/`MARS Connection`, `ConnectRetryCount` (0 to 255), `ConnectRetryInterval`
-    /// (seconds, 1 to 60), `MultiSubnetFailover`.
+    /// (seconds, 1 to 60), `MultiSubnetFailover`, `Failover Partner`.
     /// Unknown keys are ignored. The last value of a key wins, whichever of its names is used, and an empty one
     /// (`Encrypt=;`) stands for the default, except for `Server Certificate SHA256`, where it is an error.
     ///
@@ -540,6 +552,12 @@ impl Config {
                     config.connect_retry_interval = Duration::from_secs(secs);
                 }
                 "multisubnetfailover" => config.multi_subnet_failover = parse_bool(&key, &value, false)?,
+                "failoverpartner" => {
+                    Self::default()
+                        .set_server(&value)
+                        .map_err(|_| ConnectorError::config("invalid Failover Partner"))?;
+                    config.failover_partner = Some(value);
+                }
                 // Not its name: it may be the end of a password with a semicolon.
                 _ => tracing::debug!("ignoring an unknown connection string key"),
             }
