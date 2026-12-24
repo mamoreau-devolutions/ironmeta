@@ -61,6 +61,7 @@ ironmsrpc-lsa = { path = "ironmsrpc/crates/ironmsrpc-lsa", version = "0.1.0", de
 ironmsrpc-samr = { path = "ironmsrpc/crates/ironmsrpc-samr", version = "0.1.0", default-features = false }
 ironmsrpc-drsr = { path = "ironmsrpc/crates/ironmsrpc-drsr", version = "0.1.0", default-features = false }
 ironmsrpc-iisa = { path = "ironmsrpc/crates/ironmsrpc-iisa", version = "0.1.0", default-features = false }
+ironmsrpc-icpr = { path = "ironmsrpc/crates/ironmsrpc-icpr", version = "0.1.0", default-features = false }
 
 # == ironssh == #
 ironssh-core = { path = "ironssh/crates/ironssh-core", version = "0.1.0" }

@@ -6,7 +6,7 @@ Certificates from a Windows CA (Active Directory Certificate Services), as `cert
 - over DCOM, where the CA also tells its properties, certificates and templates: the enrolment protocol of Windows
   ([MS-WCCE], `ICertRequestD` and `ICertRequestD2`).
 
-The administration of a CA ([MS-CSRA]) is not there: nothing here approves, refuses or revokes.
+The administration of a CA ([MS-CSRA]: approve, deny, revoke) is in [ironmsrpc-csra].
 
 ```rust,ignore
 let dcom = DcomClient::new("ca.example.com", Credentials::new(r"EXAMPLE\alice", password));
@@ -84,4 +84,5 @@ it has its own permissions, and conditions that the directory does not show.
 [MS-ICPR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-icpr/
 [MS-WCCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wcce/
 [MS-CSRA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-csra/
+[ironmsrpc-csra]: ../ironmsrpc-csra
 [ironmsrpc-proxy]: ../ironmsrpc-proxy

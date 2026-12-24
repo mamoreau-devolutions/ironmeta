@@ -1,0 +1,44 @@
+[package]
+name = "ironmsrpc-csra"
+version = "0.1.0"
+readme = "README.md"
+description = "MS-CSRA (administration of a Windows CA over DCOM): its requests and certificates page by page, approval, revocation, CRLs, templates and permissions, on top of IronMSRPC"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["msrpc", "dcom", "certificate", "administration", "protocol"]
+categories = ["network-programming"]
+
+[lib]
+doctest = false
+
+[features]
+default = ["tokio"]
+# `CaAdminClient` and `CaView`, on the DCOM client of `ironmsrpc-tokio`.
+tokio = ["dep:ironmsrpc-dcom", "dep:ironmsrpc-pdu", "dep:ironmsrpc-tokio", "dep:tokio"]
+# The administration of the CA in memory of `ironmsrpc-icpr`, for tests.
+server = ["dep:ironmsrpc-dcom", "dep:ironmsrpc-pdu", "dep:ironmsrpc-server", "ironmsrpc-icpr/server"]
+
+[dependencies]
+ironmsrpc-core = { workspace = true } # public
+ironmsrpc-ndr = { workspace = true } # public
+ironmsrpc-icpr = { workspace = true } # public
+ironmsrpc-dcom = { workspace = true, optional = true }
+ironmsrpc-pdu = { workspace = true, optional = true }
+ironmsrpc-server = { workspace = true, optional = true } # public
+ironmsrpc-tokio = { workspace = true, optional = true } # public
+tokio = { workspace = true, features = ["rt"], optional = true }
+
+[dev-dependencies]
+ironmsrpc-connector = { workspace = true }
+ironmsrpc-csra = { path = ".", features = ["server", "tokio"] }
+ironmsrpc-icpr = { workspace = true, features = ["server", "tokio"] }
+ironmsrpc-proxy = { workspace = true, features = ["tokio"] }
+ironmsrpc-server = { workspace = true, features = ["tokio"] }
+ironmsrpc-tokio = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "rt", "rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

@@ -1386,6 +1386,23 @@ name = "ironmsrpc-core"
 version = "0.1.0"
 
 [[package]]
+name = "ironmsrpc-csra"
+version = "0.1.0"
+dependencies = [
+ "ironmsrpc-connector",
+ "ironmsrpc-core",
+ "ironmsrpc-csra",
+ "ironmsrpc-dcom",
+ "ironmsrpc-icpr",
+ "ironmsrpc-ndr",
+ "ironmsrpc-pdu",
+ "ironmsrpc-proxy",
+ "ironmsrpc-server",
+ "ironmsrpc-tokio",
+ "tokio",
+]
+
+[[package]]
 name = "ironmsrpc-dcom"
 version = "0.1.0"
 dependencies = [

@@ -179,6 +179,7 @@ anything unless configured:
 | `ironmsrpc-fasp` | [MS-FASP] Windows firewall: whether it is on, the settings of its profiles, its rules with all their conditions in the structure of each version (list, add, change, enable, delete), networks, adapters and other firewalls; no IPsec rules |
 | `ironmsrpc-iisa` | [MC-IISA] over DCOM: the application pools, sites and virtual directories of IIS, the accounts that they use and their passwords, start, stop and recycle, any configuration section; a test server |
 | `ironmsrpc-icpr` | [MS-ICPR] and [MS-WCCE]: certificates from a Windows CA over RPC or DCOM, waiting requests, requests on behalf of someone, the properties and templates of the CA; the CAs and templates of a domain from entries of its directory; a test CA |
+| `ironmsrpc-csra` | [MS-CSRA] over DCOM: the administration of a Windows CA: its requests and certificates page by page, approve, deny, revoke, publish CRLs, the list of its templates, its permissions read only; no archived keys, no backup |
 | `ironmsrpc-gkdi` | [MS-GKDI] `ISDKey`: the messages of `GetKey`, for servers and proxies (the client is in [sspi-rs]) |
 | `ironmsrpc` | meta crate |
 
@@ -213,6 +214,7 @@ option.
 [MS-DHCPM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dhcpm/
 [MS-FASP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fasp/
 [MC-IISA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-iisa/
+[MS-CSRA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-csra/
 [MS-ICPR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-icpr/
 [MS-WCCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wcce/
 [MS-GKDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-gkdi/

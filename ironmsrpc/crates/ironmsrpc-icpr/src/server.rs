@@ -48,6 +48,21 @@ pub struct ReceivedRequest {
     pub summary: RequestSummary,
 }
 
+/// A request, with what became of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RequestRecord {
+    pub received: ReceivedRequest,
+    /// The PKCS #10.
+    pub request: Vec<u8>,
+    /// [`disposition`], or an error.
+    pub disposition: u32,
+    /// In DER.
+    pub certificate: Option<Vec<u8>>,
+    /// Of the certificate, in hexadecimal digits.
+    pub serial_number: Option<String>,
+}
+
 struct Template {
     name: String,
     oid: String,
@@ -60,6 +75,14 @@ struct Record {
     request: Vec<u8>,
     disposition: u32,
     certificate: Option<Vec<u8>>,
+}
+
+impl Record {
+    fn serial_number(&self) -> Option<String> {
+        let certificate = CertificateFields::read(self.certificate.as_deref()?)?;
+        let serial = der::Reader::new(certificate.serial).any()?;
+        Some(serial.content.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
 }
 
 #[derive(Default)]
@@ -113,6 +136,10 @@ impl CertificationAuthority {
         }))
     }
 
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -144,6 +171,32 @@ impl CertificationAuthority {
         state.records.values().map(|record| record.received.clone()).collect()
     }
 
+    /// The requests so far, with what became of them.
+    pub fn records(&self) -> Vec<RequestRecord> {
+        let state = self.state();
+        let records = state.records.values().map(|record| RequestRecord {
+            received: record.received.clone(),
+            request: record.request.clone(),
+            disposition: record.disposition,
+            certificate: record.certificate.clone(),
+            serial_number: record.serial_number(),
+        });
+        records.collect()
+    }
+
+    /// Has the CA issue these templates only. `false`, and no change, when it does not know one of them.
+    pub fn keep_templates(&self, names: &[&str]) -> bool {
+        let mut state = self.state();
+        let has = |name: &&str| state.templates.iter().any(|template| template.name == **name);
+        if !names.iter().all(has) {
+            return false;
+        }
+        state
+            .templates
+            .retain(|template| names.contains(&template.name.as_str()));
+        true
+    }
+
     /// Issues the certificate of a request that waits. `false` if there is none.
     pub fn approve(&self, request_id: u32) -> bool {
         self.decide(request_id, |record| {
@@ -168,6 +221,17 @@ impl CertificationAuthority {
         let record = record.filter(|record| record.disposition == disposition::ISSUED);
         record.is_some_and(|record| {
             record.disposition = disposition::REVOKED;
+            true
+        })
+    }
+
+    /// Takes a revocation back. `false` if there is none.
+    pub fn restore(&self, request_id: u32) -> bool {
+        let mut state = self.state();
+        let record = state.records.get_mut(&request_id);
+        let record = record.filter(|record| record.disposition == disposition::REVOKED);
+        record.is_some_and(|record| {
+            record.disposition = disposition::ISSUED;
             true
         })
     }
@@ -208,15 +272,19 @@ impl CertificationAuthority {
         Arc::new(Passage(Arc::clone(self)))
     }
 
-    /// A DCOM server with the class of [MS-WCCE].
-    pub fn dcom(self: &Arc<Self>) -> Arc<DcomServer> {
+    /// The class of [MS-WCCE], for a DCOM server that has others too.
+    pub fn com_class(self: &Arc<Self>) -> ComClass {
         let ca = Arc::clone(self);
-        let class = ComClass::new(
+        ComClass::new(
             CLSID_CERT_REQUEST,
             vec![IID_CERT_REQUEST, IID_CERT_REQUEST2],
             move || Arc::new(Requests(Arc::clone(&ca))),
-        );
-        DcomServer::new(vec![class])
+        )
+    }
+
+    /// A DCOM server with the class of [MS-WCCE].
+    pub fn dcom(self: &Arc<Self>) -> Arc<DcomServer> {
+        DcomServer::new(vec![self.com_class()])
     }
 
     fn check_name(&self, authority: Option<&str>) -> Result<(), u32> {
@@ -292,12 +360,8 @@ impl CertificationAuthority {
             (None, 0) | (Some(_), 1..) => return Err(status::E_INVALIDARG),
             (None, id) => state.records.get(&id),
             (Some(serial), 0) => state.records.values().find(|record| {
-                let certificate = record.certificate.as_deref().and_then(CertificateFields::read);
-                certificate.is_some_and(|certificate| {
-                    let bytes = der::Reader::new(certificate.serial).any().map(|serial| serial.content);
-                    let digits = bytes.unwrap_or_default().iter().map(|byte| format!("{byte:02x}"));
-                    digits.collect::<String>().eq_ignore_ascii_case(serial)
-                })
+                let own = record.serial_number();
+                own.is_some_and(|own| own.eq_ignore_ascii_case(serial))
             }),
         };
         let Some(record) = record else {
@@ -340,7 +404,8 @@ impl CertificationAuthority {
         }
     }
 
-    fn property(&self, id: i32, index: i32) -> Result<CertTransBlob, u32> {
+    /// A [`property`], or a status.
+    pub fn property(&self, id: i32, index: i32) -> Result<CertTransBlob, u32> {
         let text = |text: &str| Ok(CertTransBlob::from_text(text));
         match (id, index) {
             (property::CA_NAME | property::SANITIZED_CA_NAME, 0) => text(&self.name),
@@ -376,7 +441,7 @@ impl CertificationAuthority {
 }
 
 /// `CATRANSPROP` for some of the properties: the count, and the table with the names after it.
-fn property_infos() -> (u32, Vec<u8>) {
+pub fn property_infos() -> (u32, Vec<u8>) {
     const PROPERTIES: [(i32, u8, u8, &str); 3] = [
         (property::CA_NAME, 4, 0, "CA name"),
         (property::SIGNING_CERTIFICATE, 3, 1, "CA cert"),
