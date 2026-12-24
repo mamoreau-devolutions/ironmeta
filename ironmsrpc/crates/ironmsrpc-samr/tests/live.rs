@@ -1,7 +1,7 @@
 //! Live tests against a Windows server over the `samr` named pipe. They do nothing unless
 //! `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set. One
 //! creates a disabled account `irt<pid>` in the server's account domain (the domain, on a domain controller) and
-//! deletes it. Another one sets the password of the account that `IRONMSRPC_TEST_ACCOUNT` names. The others only read. The `lab` module has the variables of a gateway.
+//! deletes it, only if `IRONMSRPC_TEST_CREATE_ACCOUNTS` is 1 too. Another one sets the password of the account that `IRONMSRPC_TEST_ACCOUNT` names. The others only read. The `lab` module has the variables of a gateway.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -273,6 +273,10 @@ async fn set_a_password() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn create_and_delete_a_user() {
+    // It creates an account, so the variables of the lab alone are not enough.
+    if lab::env("IRONMSRPC_TEST_CREATE_ACCOUNTS").as_deref() != Some("1") {
+        return;
+    }
     let Some(lab) = Lab::from_env() else {
         return;
     };

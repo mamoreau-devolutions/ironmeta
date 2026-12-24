@@ -1,6 +1,7 @@
 //! Live tests against a Windows server over the `lsarpc` named pipe; the only rights they change are those of
 //! a SID of no real domain. They do nothing unless `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER`
-//! (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set. The `lab` module has the variables of a gateway.
+//! (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set, and change rights only if
+//! `IRONMSRPC_TEST_CREATE_ACCOUNTS` is 1 too. The `lab` module has the variables of a gateway.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -174,6 +175,10 @@ async fn read_policy(lsa: LsaClient<PipeTransport>, account: String) {
 /// Rights and an account object of a SID of no real domain.
 #[tokio::test(flavor = "multi_thread")]
 async fn rights_of_nobody() {
+    // It creates an account, so the variables of the lab alone are not enough.
+    if lab::env("IRONMSRPC_TEST_CREATE_ACCOUNTS").as_deref() != Some("1") {
+        return;
+    }
     let Some(lab) = Lab::from_env() else {
         return;
     };
