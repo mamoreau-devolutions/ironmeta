@@ -3,7 +3,7 @@
 use std::sync::{Arc, LazyLock};
 
 use ironmsrpc_connector::ProtectedPdu;
-use ironmsrpc_ndr::{NdrDecoder, NdrSyntax};
+use ironmsrpc_ndr::{NdrDecoder, NdrEncoder, NdrEnum, NdrSyntax, WideString};
 use ironmsrpc_nrpc::secure_channel::{Authenticator, Chain, Key};
 use ironmsrpc_nrpc::server::{NetlogonAuthenticator, TestDomainController};
 use ironmsrpc_nrpc::{
@@ -38,9 +38,14 @@ fuzz_target!(|input: &[u8]| {
         }
         1 => {
             let mut d = NdrDecoder::new(syntax, data);
-            let Ok(answer) = d.read_value::<Authenticator>() else { return };
+            let Ok(answer) = d.read_value::<Authenticator>() else {
+                return;
+            };
             drop(d.read_value::<Capabilities>());
-            assert!(!Chain::new(Key::new(KEY), [7; 8]).check_answer(&answer), "a forged answer");
+            assert!(
+                !Chain::new(Key::new(KEY), [7; 8]).check_answer(&answer),
+                "a forged answer"
+            );
         }
         // Calls without the secret, on a connection that says it is WEB1 but has no protection.
         2 => {
@@ -58,7 +63,31 @@ fuzz_target!(|input: &[u8]| {
                 auth_level: AuthLevel::PKT_INTEGRITY,
                 verified: false,
             };
-            let answer = CONTROLLER.call(&call, opnum, data);
+            // Without a valid start, next to no input gets past the names.
+            let mut stub = NdrEncoder::new(syntax);
+            if options & 8 != 0 {
+                let (server, computer) = (WideString::from("DC1"), WideString::from("WEB1"));
+                let written = match opnum {
+                    OPNUM_SERVER_REQ_CHALLENGE => stub
+                        .write_value(&Some(server))
+                        .and_then(|()| stub.write_value(&computer)),
+                    OPNUM_SERVER_AUTHENTICATE3 => stub
+                        .write_value(&Some(server))
+                        .and_then(|()| stub.write_value(&WideString::from("WEB1$")))
+                        .and_then(|()| stub.write_value(&NdrEnum(channel_type::WORKSTATION)))
+                        .and_then(|()| stub.write_value(&computer)),
+                    OPNUM_LOGON_GET_CAPABILITIES => stub
+                        .write_value(&server)
+                        .and_then(|()| stub.write_value(&Some(computer))),
+                    _ => stub
+                        .write_value(&Some(server))
+                        .and_then(|()| stub.write_value(&Some(computer))),
+                };
+                written.expect("the names encode");
+            }
+            let mut stub = stub.into_inner();
+            stub.extend(data);
+            let answer = CONTROLLER.call(&call, opnum, &stub);
             match (opnum, answer) {
                 (OPNUM_SERVER_AUTHENTICATE3, Ok(answer)) => assert!(!answer.ends_with(&[0; 4]), "authenticated"),
                 (OPNUM_LOGON_GET_CAPABILITIES | OPNUM_LOGON_SAM_LOGON_EX, answer) => {
@@ -86,7 +115,10 @@ fuzz_target!(|input: &[u8]| {
                 sign_header: options & 2 != 0,
                 seal: true,
             };
-            assert!(NetlogonSecurity::new(Key::new(KEY), false).unseal(pdu).is_err(), "a forged message");
+            assert!(
+                NetlogonSecurity::new(Key::new(KEY), false).unseal(pdu).is_err(),
+                "a forged message"
+            );
         }
     }
 });
