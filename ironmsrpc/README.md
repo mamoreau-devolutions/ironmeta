@@ -166,7 +166,7 @@ anything unless configured:
 | `ironmsrpc-srvs` | [MS-SRVS] `srvsvc`: shares (also added, with their permissions and limit of users, and deleted), server information, time of day, sessions, connections, open files, closing them |
 | `ironmsrpc-wkst` | [MS-WKST] `wkssvc`, read-only: workstation information, logged-on users, transports, join status, computer names |
 | `ironmsrpc-rrp` | [MS-RRP] `winreg`: open keys, query key information and values, enumerate subkeys and values, create, flush and delete keys, also with their subkeys, set, rename and delete values, key security, version |
-| `ironmsrpc-nrpc` | [MS-NRPC] Netlogon without a secure channel: locate a DC, the site, the domain trusts |
+| `ironmsrpc-nrpc` | [MS-NRPC] Netlogon: locate a DC, the site, the domain trusts; the secure channel of a computer (AES only), and network logons over it |
 | `ironmsrpc-even` | [MS-EVEN] `eventlog`: open a classic event log, count and read its records, write events, clear it |
 | `ironmsrpc-even6` | [MS-EVEN6] `IEventService`: query and subscribe to the event logs since Windows Vista, their events as XML, channels, publishers and rendered messages, clear and export logs |
 | `ironmsrpc-tsch` | [MS-TSCH] `ITaskSchedulerService`: folders, tasks, task XML, last run, state, planned runs; `all_tasks` in one call; register, enable, run and delete tasks, create folders; a typed task definition |
