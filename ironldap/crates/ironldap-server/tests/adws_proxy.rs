@@ -41,6 +41,10 @@ fn server() -> Server {
 
 /// A client of a proxy before `server`, all in memory.
 fn client(server: &Server, policy: Policy, password: &str, upstream_password: &str) -> AdwsClient {
+    client_as("GATE\\guest", server, policy, password, upstream_password)
+}
+
+fn client_as(name: &str, server: &Server, policy: Policy, password: &str, upstream_password: &str) -> AdwsClient {
     let server = server.clone();
     let mut upstream = AdwsConfig::new("dc.example.com", ntlm("EXAMPLE\\admin", upstream_password));
     upstream.connector = Some(Connector::new(move |_, _| {
@@ -57,7 +61,7 @@ fn client(server: &Server, policy: Policy, password: &str, upstream_password: &s
     let mut proxy = AdwsProxyConfig::new(upstream, clients).unwrap();
     proxy.policy = policy;
 
-    let mut config = AdwsConfig::new("proxy.example.com", ntlm("GATE\\guest", password));
+    let mut config = AdwsConfig::new("proxy.example.com", ntlm(name, password));
     config.connector = Some(Connector::new(move |_, _| {
         let (near, far) = tokio::io::duplex(1000);
         let proxy = proxy.clone();
@@ -188,6 +192,19 @@ async fn lets_in_only_those_who_may() {
             matches!(error, Error::Adws(AdwsError::Refused(0x8009_030C))),
             "{error:?}"
         );
+    }
+
+    // The domain is optional, but not another one.
+    for (name, may) in [
+        ("GATE\\guest", true),
+        ("guest", true),
+        ("OTHER\\guest", false),
+        ("nobody", false),
+        ("banned", false),
+        ("GATE\\banned", false),
+    ] {
+        let mut client = client_as(name, &server, Policy::default(), TOKEN, PASSWORD);
+        assert_eq!(client.get("", &[], &[]).await.is_ok(), may, "{name}");
     }
 }
 

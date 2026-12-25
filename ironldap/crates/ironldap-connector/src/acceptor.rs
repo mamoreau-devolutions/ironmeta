@@ -166,10 +166,10 @@ impl Acceptor {
         kerberos: Option<&KerberosService>,
     ) -> sspi::Result<Self> {
         // sspi-rs matches the user name and the domain exactly: each user is registered as `DOMAIN\user` and
-        // as `user`.
+        // as `user`. The first one is that of the acceptor, whose domain counts for a client that gives none: it has none.
         let mut identities = Vec::new();
         for user in users {
-            for domain in [Some(domain), None] {
+            for domain in [None, Some(domain)] {
                 identities.push(AuthIdentity {
                     username: Username::new(&user.account, domain).map_err(sspi_error)?,
                     password: user.password.clone().into(),
