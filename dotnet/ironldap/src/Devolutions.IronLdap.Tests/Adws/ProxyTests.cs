@@ -195,6 +195,7 @@ public class ProxyTests
         Assert.Equal("AccessDenied", Get(Base));
         Assert.Equal("AccessDenied", Get("03020100-0504-0706-0809-0a0b0c0d0e0f"));
         Assert.Equal("AccessDenied", Get($"<GUID=03020100050407060809>;{Sales}"));
+        Assert.Equal("AccessDenied", Get($"CN=a,<GUID=03020100050407060809> ;{Sales}"));
 
         string? Create(string entry) => Decide(
             OnlySales,

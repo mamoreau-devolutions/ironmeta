@@ -181,6 +181,10 @@ public sealed class AdwsRules
         AddressingErrors,
         AdwsProtocol.AddressingFaultAction);
 
+    /// <summary>Whether a name has the end of a GUID or of a SID in it, as in <c>&lt;GUID=...&gt;;CN=a</c>.</summary>
+    private static bool HasGuid(string name) =>
+        name.Split('>').Skip(1).Any(rest => rest.TrimStart().StartsWith(';'));
+
     private static SearchRequest Read(string target) =>
         new(target, SearchScope.BaseObject, new Filter.Present("objectClass"));
 
@@ -319,7 +323,15 @@ public sealed class AdwsRules
         // An answer does not always say of which object it is: one that is read through an attribute could be anywhere. And a
         // server goes by the GUID before a name, wherever that is.
         var isElsewhere = controls.Any(control => control.ControlType == Asq.Oid)
-            || (operation is AddRequest add && add.Entry.Contains(">;", StringComparison.Ordinal));
+            || operation switch
+            {
+                SearchRequest search => HasGuid(search.BaseObject),
+                ModifyRequest modify => HasGuid(modify.Object),
+                AddRequest add => HasGuid(add.Entry),
+                DelRequest delete => HasGuid(delete.Entry),
+                ModifyDnRequest rename => HasGuid(rename.Entry) || HasGuid(rename.NewSuperior ?? ""),
+                _ => false,
+            };
         var isUnclear = controls.Any(control =>
             control.ControlType.Length == 0 || !control.ControlType.All(c => char.IsAsciiDigit(c) || c == '.'));
         var verdict = (isElsewhere && _policy.Subtrees.Count > 0) || (isUnclear && _hasNames)
