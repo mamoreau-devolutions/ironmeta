@@ -353,6 +353,9 @@ impl<C: RowClient> HyperV<C> {
     }
 
     /// What a list of machines shows, for all of them in one call.
+    ///
+    /// They come in one answer. That of hundreds of machines has more than the 512,000 octets that a client asks for over WinRM and
+    /// that a server allows by default (`MaxEnvelopeSizekb`): it takes more in both, or DCOM.
     pub async fn summaries(&mut self) -> Result<Vec<MachineSummary>, C::Error> {
         const METHOD: &str = "GetSummaryInformation";
         // Name, ElementName, CreationTime, NumberOfProcessors, EnabledState, ProcessorLoad, MemoryUsage, Heartbeat, Uptime,

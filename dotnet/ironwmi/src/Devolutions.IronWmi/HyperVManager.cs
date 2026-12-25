@@ -200,7 +200,11 @@ public sealed class HyperVManager(IWmiRowClient client)
         return (await MachinesAsync(query, cancellationToken).ConfigureAwait(false)).FirstOrDefault();
     }
 
-    /// <summary>What a list of machines shows, for all of them in one call.</summary>
+    /// <summary>
+    /// What a list of machines shows, for all of them in one call. The answer for hundreds of machines has more than the 512,000
+    /// octets that a client asks for over WinRM (<see cref="WinRmClient.MaxEnvelopeSize"/>) and that a server allows by default
+    /// (<c>MaxEnvelopeSizekb</c>): it takes more in both, or DCOM.
+    /// </summary>
     public async Task<IReadOnlyList<VirtualMachineSummary>> GetSummariesAsync(CancellationToken cancellationToken = default)
     {
         const string Method = "GetSummaryInformation";

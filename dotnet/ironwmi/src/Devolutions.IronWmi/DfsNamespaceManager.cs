@@ -261,7 +261,10 @@ public sealed class DfsNamespaceManager(IWmiRowClient client)
     }
 
     /// <summary>
-    /// The folders of a namespace with targets, at any depth. Those that only hold others are not in the list.
+    /// The folders of a namespace with targets, at any depth. Those that only hold others are not in the list. The answer for
+    /// thousands of folders has more than the 512,000 octets that a client asks for over WinRM
+    /// (<see cref="WinRmClient.MaxEnvelopeSize"/>) and that a server allows by default (<c>MaxEnvelopeSizekb</c>): it takes more in
+    /// both, or DCOM.
     /// </summary>
     public Task<IReadOnlyList<DfsFolder>> GetFoldersAsync(DfsNamespace root, CancellationToken cancellationToken = default)
     {

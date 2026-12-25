@@ -362,6 +362,9 @@ impl<C: RowClient> DfsNamespaces<C> {
     }
 
     /// The folders of a namespace with targets, at any depth. Those that only hold others are not in the list.
+    ///
+    /// They come in one answer. That of thousands of folders has more than the 512,000 octets that a client asks for over WinRM and
+    /// that a server allows by default (`MaxEnvelopeSizekb`): it takes more in both, or DCOM.
     pub async fn folders(&mut self, namespace: &DfsNamespace) -> Result<Vec<DfsFolder>, C::Error> {
         let path = format!("{}\\*", namespace.path);
         let found = self

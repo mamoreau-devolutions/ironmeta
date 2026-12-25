@@ -148,7 +148,7 @@ Next:
 | `ironwmi-pdu` | [MS-WMI] identifiers, `WBEMSTATUS`, NDR stubs of the login, query and object calls (implemented) |
 | `ironwmi-connector` | sans-I/O login, queries, enumerator paging, object and method calls (implemented) |
 | `ironwmi-wsman` | sans-I/O [MS-WSMV] messages: envelopes, enumeration, faults, CIM instance XML (implemented) |
-| `ironwmi-cli` | `ironwmi` command-line client: query, get, call and watch over DCOM, WinRM, HTTPS or CredSSP (implemented) |
+| `ironwmi-cli` | `ironwmi` command-line client: query, get, call and watch, and what a server is and has, as text or JSON, over DCOM, WinRM, HTTPS or CredSSP (implemented) |
 | `ironwmi-fuzzing` | fuzzing oracles (objects, DCOM and WS-Man responses, the test server), run on stable in CI; cargo-fuzz targets in `fuzz/` |
 | `ironwmi-server` | in-memory WMI server for tests, over WinRM (NTLM with message encryption, transfer, enumeration with WQL, methods, events) and, with `dcom`, over DCOM (implemented) |
 | `ironwmi-proxy` | WinRM proxy building blocks: terminate, inspect and filter each request (`Policy`), forward with injected credentials (implemented; the client logs in with NTLM, Kerberos, CredSSP, Digest or, if allowed, Basic) |
