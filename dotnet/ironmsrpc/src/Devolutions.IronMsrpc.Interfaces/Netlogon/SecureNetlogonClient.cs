@@ -248,10 +248,20 @@ public sealed class SecureNetlogonClient : IAsyncDisposable
             throw new WireFormatException("the domain controller negotiated something else");
         }
 
-        var (requested, second) = await GetCapabilitiesAsync(chain, 2, cancellationToken).ConfigureAwait(false);
+        NetlogonCapabilities requested;
+        uint second;
+        try
+        {
+            (requested, second) = await GetCapabilitiesAsync(chain, 2, cancellationToken).ConfigureAwait(false);
+        }
+        catch (RpcException e) when (e is { Error: RpcError.Fault, Status: RpcStatus.NcaSFaultInvalidTag })
+        {
+            // From Windows' RPC layer: one that does not have this level, which came later.
+            return;
+        }
+
         if (second == SecureChannelService.InvalidLevel)
         {
-            // One that does not have this level, which came later.
             return;
         }
 
@@ -271,7 +281,9 @@ public sealed class SecureNetlogonClient : IAsyncDisposable
             SecureChannelService.GetCapabilities,
             (_server, _computer, authenticator, new NetlogonAuthenticator(), level),
             cancellationToken).ConfigureAwait(false);
-        return status == SecureChannelService.AccessDenied || chain.IsAnswer(answer)
+
+        // A call that was denied, or that has a wrong level, has no authenticator in its answer.
+        return status is SecureChannelService.AccessDenied or SecureChannelService.InvalidLevel || chain.IsAnswer(answer)
             ? (capabilities, status)
             : throw new WireFormatException("the authenticator of the domain controller is wrong");
     }

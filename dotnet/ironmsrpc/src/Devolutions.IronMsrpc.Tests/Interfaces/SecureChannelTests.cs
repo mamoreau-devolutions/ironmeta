@@ -292,6 +292,18 @@ public class SecureChannelTests
         await Assert.ThrowsAnyAsync<Exception>(() => ConnectAsync(forgetful, account));
     }
 
+    /// <summary>
+    /// A domain controller that only tells what was negotiated: Windows then sends a fault of its RPC layer (3.5.4.4.11, note
+    /// 207).
+    /// </summary>
+    [Fact]
+    public async Task WithoutTheSecondLevel()
+    {
+        using var account = new ComputerAccount("CONTOSO", "WEB1", Password);
+        await using var client = await ConnectAsync(new DomainController { IsOlder = true }, account);
+        Check(await client.LogOnAsync(Logon("alice")));
+    }
+
     /// <summary>What an attacker without the secret would send.</summary>
     [Fact]
     public async Task WeakRequests()
@@ -426,6 +438,11 @@ public class SecureChannelTests
                 .Serve(SecureChannelService.GetCapabilities, (call, r) =>
                 {
                     CheckCaller(call, r.Computer);
+                    if (IsOlder && r.Level == 2)
+                    {
+                        throw RpcException.Fault("NetrLogonGetCapabilities", 0x1C00_0006);
+                    }
+
                     return _chain!.Accept(r.Authenticator) is { } answer
                         ? (answer, r.Level == 1
                             ? new NetlogonCapabilities.Negotiated((NegotiateFlags)_negotiated)
@@ -450,6 +467,8 @@ public class SecureChannelTests
         public NegotiateFlags? Requested { get; init; }
 
         public bool Forgets { get; init; }
+
+        public bool IsOlder { get; init; }
 
         public Task<IRpcTransport> ConnectAsync(CancellationToken cancellationToken) => Open(_server);
 
