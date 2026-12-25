@@ -24,7 +24,7 @@ use crate::network::{FetchNetworkClient, NoBlockingNetwork};
 use crate::search::SearchOptions;
 use crate::transport::Transport;
 
-fn js_error(e: impl core::fmt::Display) -> JsValue {
+pub(crate) fn js_error(e: impl core::fmt::Display) -> JsValue {
     JsError::new(&e.to_string()).into()
 }
 
@@ -156,6 +156,37 @@ impl core::fmt::Debug for LdapOptions {
 }
 
 impl LdapOptions {
+    /// The credentials for the web services, and the server's name. What only LDAP has is refused.
+    pub(crate) fn for_adws(&self) -> Result<(Credentials, String), JsValue> {
+        if self.start_tls || self.tls == Some(true) || self.end_point_hash.is_some() {
+            return Err(js_error("the web services have no TLS: their messages are sealed"));
+        }
+        if self.mechanism.is_some() {
+            return Err(js_error("the web services have no bind mechanism: choose a package"));
+        }
+        let (Some(username), Some(password)) = (&self.username, &self.password) else {
+            return Err(js_error("the web services need credentials"));
+        };
+        let server_name = self
+            .server_name
+            .clone()
+            .ok_or_else(|| js_error("the web services need the server's name (serverName)"))?;
+        let mut credentials = Credentials::new(username.clone(), password.clone());
+        credentials.domain.clone_from(&self.domain);
+        credentials.kdc_url.clone_from(&self.kdc_proxy_url);
+        credentials.spn.clone_from(&self.spn);
+        credentials.package = self
+            .package
+            .as_deref()
+            .unwrap_or("negotiate")
+            .parse()
+            .map_err(js_error)?;
+        if credentials.package == SspiPackage::Kerberos && credentials.kdc_url.is_none() {
+            return Err(js_error("Kerberos in a browser needs a KDC proxy URL"));
+        }
+        Ok((credentials, server_name))
+    }
+
     /// The bind; `tls` when TLS protects the connection, with the server certificate's hash when that TLS is end
     /// to end (StartTLS), for the channel bindings.
     fn bind(&self, tls: bool, certificate_hash: Option<&[u8]>) -> Result<Bind, JsValue> {
@@ -779,7 +810,7 @@ impl LdapWatch {
 }
 
 /// Closes the transport, and waits for the WebSocket's close event in the background.
-async fn close(mut transport: Transport) {
+pub(crate) async fn close(mut transport: Transport) {
     let _ = AsyncWriteExt::close(&mut transport).await;
     wasm_bindgen_futures::spawn_local(finish(transport.into_socket()));
 }
@@ -799,7 +830,12 @@ fn set(object: &Object, key: &str, value: &JsValue) {
     let _ = Reflect::set(object, &JsValue::from_str(key), value);
 }
 
-fn search_request(base: String, scope: &str, filter: &str, attributes: Vec<String>) -> Result<SearchRequest, JsValue> {
+pub(crate) fn search_request(
+    base: String,
+    scope: &str,
+    filter: &str,
+    attributes: Vec<String>,
+) -> Result<SearchRequest, JsValue> {
     let scope = match scope.to_ascii_lowercase().as_str() {
         "base" => SearchScope::BaseObject,
         "one" | "onelevel" => SearchScope::SingleLevel,
@@ -904,7 +940,7 @@ fn values(value: &JsValue) -> Result<Vec<Vec<u8>>, JsValue> {
 }
 
 /// `{ dn, attributes: { name: [value, ...] } }`.
-fn entry_object(entry: &SearchResultEntry) -> JsValue {
+pub(crate) fn entry_object(entry: &SearchResultEntry) -> JsValue {
     let attributes = Object::new();
     for attribute in &entry.attributes {
         let values: Array = attribute.values.iter().map(|value| js_value(value)).collect();

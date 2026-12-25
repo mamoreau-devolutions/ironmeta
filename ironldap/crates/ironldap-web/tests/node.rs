@@ -18,7 +18,7 @@
 #![cfg(target_arch = "wasm32")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use ironldap_web::{LdapOptions, LdapSession, SearchOptions};
+use ironldap_web::{AdwsSession, LdapOptions, LdapSession, SearchOptions};
 use js_sys::{Array, Object, Reflect};
 use wasm_bindgen::{JsCast as _, JsValue};
 use wasm_bindgen_test::wasm_bindgen_test;
@@ -179,6 +179,87 @@ async fn test_server_through_jet_fwd_tcp() {
         assert_eq!(first(&root, "defaultNamingContext").as_deref(), Some(BASE));
         session.close().await.unwrap();
     }
+}
+
+/// The web services want credentials and a name, and have none of the ways of LDAP to protect a connection.
+#[wasm_bindgen_test]
+async fn web_services_check_the_options() {
+    let options = || {
+        LdapOptions::new()
+            .credentials("user".to_owned(), "password".to_owned())
+            .server_name("dc.example.com".to_owned())
+    };
+    for (options, expected) in [
+        (LdapOptions::new(), "need credentials"),
+        (
+            LdapOptions::new().credentials("user".to_owned(), "password".to_owned()),
+            "serverName",
+        ),
+        (options().start_tls(true), "no TLS"),
+        (options().tls(true), "no TLS"),
+        (options().mechanism("simple".to_owned()), "no bind mechanism"),
+        (options().package("kerberos".to_owned()), "KDC proxy"),
+    ] {
+        let url = "ws://127.0.0.1:1/".to_owned();
+        let error = AdwsSession::connect(url.clone(), url, options).await.unwrap_err();
+        let message = get(&error, "message").as_string().unwrap();
+        assert!(message.contains(expected), "{message}");
+    }
+}
+
+/// The web services of the test server, over two WebSockets.
+#[wasm_bindgen_test]
+async fn web_services_through_jet_fwd_tcp() {
+    let Some(url) = env("IRONLDAP_WEB_TEST_ADWS_URL") else {
+        return;
+    };
+    let options = |password: &str| {
+        LdapOptions::new()
+            .credentials("EXAMPLE\\admin".to_owned(), password.to_owned())
+            .package("ntlm".to_owned())
+            .server_name("localhost".to_owned())
+    };
+    assert!(
+        AdwsSession::connect(url.clone(), url.clone(), options("wrong"))
+            .await
+            .is_err()
+    );
+
+    let session = AdwsSession::connect(url.clone(), url, options("P@ssw0rd"))
+        .await
+        .expect("log on");
+    let root = session
+        .get(String::new(), vec!["defaultNamingContext".to_owned()])
+        .await;
+    assert_eq!(first(&root.unwrap(), "defaultNamingContext").as_deref(), Some(BASE));
+
+    // The session goes on after an object that is not there. Calls of the same kind wait for each other.
+    assert!(session.get(format!("CN=Nobody,{BASE}"), Vec::new()).await.is_err());
+    let search = |page_size| {
+        session.search(
+            BASE.to_owned(),
+            "sub".to_owned(),
+            "(cn=User*)".to_owned(),
+            vec!["cn".to_owned()],
+            page_size,
+        )
+    };
+    let (admin, pages, whole) = futures_util::future::join3(
+        session.get(ADMIN.to_owned(), vec!["cn".to_owned()]),
+        search(Some(2)),
+        search(None),
+    )
+    .await;
+    let admin = admin.unwrap();
+    assert_eq!(first(&admin, "cn").as_deref(), Some("Admin"));
+    assert_eq!(get(&admin, "dn").as_string().as_deref(), Some(ADMIN));
+    let names = |entries: &Array| entries.iter().map(|e| first(&e, "cn").unwrap()).collect::<Vec<_>>();
+    let (pages, whole) = (names(&pages.unwrap()), names(&whole.unwrap()));
+    assert_eq!(pages.len(), 9);
+    assert_eq!(pages, whole);
+
+    session.close().await;
+    assert!(session.get(ADMIN.to_owned(), Vec::new()).await.is_err());
 }
 
 /// `/jet/fwd/tls`: the gateway runs TLS to the server, so the session negotiates no SASL security layer (`tls` is

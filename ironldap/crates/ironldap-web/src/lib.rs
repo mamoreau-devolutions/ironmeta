@@ -1,11 +1,13 @@
 #![doc = include_str!("../README.md")]
 
+mod adws;
 mod key_exchange;
 mod network;
 mod search;
 mod session;
 mod transport;
 
+pub use adws::AdwsSession;
 pub use key_exchange::provider as tls_provider;
 pub use network::FetchNetworkClient;
 pub use search::SearchOptions;

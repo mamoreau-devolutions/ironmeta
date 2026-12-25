@@ -42,6 +42,14 @@ async fn main() {
             let ldaps = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let ldaps_address = ldaps.local_addr().unwrap();
             let other = server.clone();
+            let web_services = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let web_services_address = web_services.local_addr().unwrap();
+            let adws = server.clone();
+            tokio::spawn(async move { adws.listen_adws(web_services).await });
+            let (gateway, _) = start_gateway(web_services_address, 1000).await;
+            println!(
+                "IRONLDAP_WEB_TEST_ADWS_URL=ws://{gateway}/jet/fwd/tcp/00000000-0000-0000-0000-000000000003?token=test"
+            );
             tokio::spawn(async move { server.listen(listener).await });
             tokio::spawn(async move { other.listen_ldaps(ldaps).await });
             let (gateway, _) = start_gateway_on(ldaps_address, 1000, Route::Tls(tls_client_config(&ca))).await;

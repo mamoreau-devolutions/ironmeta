@@ -17,6 +17,7 @@ crate-type = ["cdylib", "rlib"]
 doctest = false
 
 [dependencies]
+ironldap-adws = { workspace = true }
 ironldap-async = { workspace = true, features = ["rustls"] }
 ironldap-connector = { workspace = true }
 ironldap-pdu = { workspace = true }

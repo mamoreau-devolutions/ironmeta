@@ -1370,6 +1370,7 @@ dependencies = [
  "getrandom 0.3.4",
  "getrandom 0.4.4",
  "gloo-net",
+ "ironldap-adws",
  "ironldap-async",
  "ironldap-connector",
  "ironldap-pdu",

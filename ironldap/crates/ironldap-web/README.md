@@ -67,6 +67,26 @@ bindings, over a WebSocket to [Devolutions Gateway]. It is meant to replace the 
   The page's own TLS (StartTLS) prefers the post-quantum key exchange `X25519MLKEM768`, and falls back to X25519 in
   the same round trip with a server that does not have it. `session.keyExchange` tells which one was negotiated.
 
+## Active Directory Web Services
+
+`AdwsSession` reads the directory through port 9389 of a domain controller, for a network that lets only that port
+through:
+
+```js
+const adws = await AdwsSession.connect(objectUrl, searchUrl, new LdapOptions()
+    .credentials("user@AD.EXAMPLE.COM", password)
+    .kdcProxyUrl("https://gateway/jet/KdcProxy/<token>")
+    .serverName("dc.ad.example.com"));
+const root = await adws.get("", ["defaultNamingContext"]);     // one object: a DN, a GUID or the root DSE
+const users = await adws.search(base, "sub", "(objectClass=user)", ["cn"], 100);  // every page
+await adws.close();
+```
+
+The web services want a connection for each service, so there are two WebSockets, each with a URL (and token) of its own:
+`/jet/fwd/tcp` to port 9389 of the server. They log on with Kerberos or NTLM and sign and seal every message;
+`/jet/fwd/tls`, StartTLS and the other binds are for LDAP only. The entries are those of `LdapSession`. Calls of the same
+kind wait for each other. This only reads.
+
 Build: `cargo build -p ironldap-web --target wasm32-unknown-unknown`, then `wasm-bindgen` or `wasm-pack`. The
 getrandom WebAssembly backends sspi and picky need are enabled here, not in the libraries. The native test of the
 same client through a `/jet/fwd/tcp` stand-in is in `ironldap-async/tests/gateway.rs`.
@@ -84,6 +104,8 @@ through ironldap-async's stand-in for `/jet/fwd/tcp`:
   tree delete, an extended operation, a change notification search (an add and a modify seen), concurrent calls and a close while one is in flight, a rebind (refused: anonymous, no security layer; then sealed again with Sicily), and batches (one applied, one whose failing second operation leaves the first unapplied);
 - through the stand-in's `/jet/fwd/tls` (TLS to the test server's LDAPS port): NTLM with no security layer and a
   simple bind, each with a paged search;
+- Active Directory Web Services of the test server, with NTLM: the root DSE, one object, a search of several pages, an
+  object that is not there, calls at once, a refused password;
 - StartTLS through `/jet/fwd/tcp` against the stand-in's test CA (`IRONLDAP_WEB_TEST_CA`): NTLM with channel
   bindings and a simple bind, on the `X25519MLKEM768` key exchange; a CA that issued nothing here fails the handshake;
 - against a domain controller: `GSS-SPNEGO` and `GSSAPI` with Kerberos through a KDC proxy (`fetch`), sealed, and
