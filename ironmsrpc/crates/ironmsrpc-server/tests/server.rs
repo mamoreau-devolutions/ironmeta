@@ -12,11 +12,14 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials, SspiBackend};
+use ironmsrpc_connector::{
+    AuthPackage, BindConfig, Binder, ConnectorResult, Credentials, ProtectedPdu, SecurityProvider, SecurityToken,
+    SspiBackend, SspiProvider,
+};
 use ironmsrpc_core::Uuid;
 use ironmsrpc_ndr::NdrSyntax;
 use ironmsrpc_pdu::verification::{CLIENT_SUPPORT_HEADER_SIGNING, Header2};
-use ironmsrpc_pdu::{AuthLevel, MIN_MAX_FRAG, NDR64, SyntaxId, VerificationTrailer, status};
+use ironmsrpc_pdu::{AuthLevel, AuthType, MIN_MAX_FRAG, NDR64, SyntaxId, VerificationTrailer, status};
 use ironmsrpc_server::epm::{Endpoint, EndpointMapper};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
 use ironmsrpc_tokio::http::{HttpChannels, HttpTransport, RpcProxyChannels};
@@ -1144,4 +1147,172 @@ async fn rpc_proxy_drops_a_request_without_its_body() {
     let mut rest = Vec::new();
     let closed = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut rest)).await;
     assert!(closed.is_ok(), "the proxy still waits for the body");
+}
+
+/// NTLM in SPNEGO, whose last token leaves out the `mechListMIC` and says that all is done.
+#[derive(Debug)]
+struct WithoutMic(SspiProvider);
+
+fn der(tag: u8, content: &[&[u8]]) -> Vec<u8> {
+    let content = content.concat();
+    let [high, low] = u16::try_from(content.len()).unwrap().to_be_bytes();
+    let header = match (high, low) {
+        (0, 0..=0x7F) => vec![tag, low],
+        (0, _) => vec![tag, 0x81, low],
+        _ => vec![tag, 0x82, high, low],
+    };
+    [header, content].concat()
+}
+
+impl SecurityProvider for WithoutMic {
+    fn auth_type(&self) -> AuthType {
+        AuthType::GSS_NEGOTIATE
+    }
+
+    fn step(&mut self, server_token: Option<&[u8]>) -> ConnectorResult<SecurityToken> {
+        const SPNEGO: &[u8] = &[0x06, 0x06, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x02];
+        const NTLM: &[u8] = &[0x06, 0x0A, 0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0A];
+        const ACCEPT_COMPLETED: &[u8] = &[0x0A, 0x01, 0x00];
+        let start = |token: &[u8]| token.windows(8).position(|w| w == b"NTLMSSP\0");
+        let challenge = server_token.map(|token| start(token).map(|start| &token[start..]));
+        if challenge == Some(None) {
+            // The server's last token: it accepted.
+            return Ok(SecurityToken {
+                token: Vec::new(),
+                complete: true,
+            });
+        }
+        let mut step = self.0.step(challenge.flatten())?;
+        let token = der(0xA2, &[&der(0x04, &[&step.token])]);
+        step.token = if server_token.is_none() {
+            let init = der(0x30, &[&der(0xA0, &[&der(0x30, &[NTLM])]), &token]);
+            der(0x60, &[SPNEGO, &der(0xA0, &[&init])])
+        } else {
+            step.complete = false;
+            der(0xA1, &[&der(0x30, &[&der(0xA0, &[ACCEPT_COMPLETED]), &token])])
+        };
+        Ok(step)
+    }
+
+    fn token_size(&mut self, level: AuthLevel) -> ConnectorResult<usize> {
+        self.0.token_size(level)
+    }
+
+    fn protect(&mut self, pdu: ProtectedPdu<'_>) -> ConnectorResult<()> {
+        self.0.protect(pdu)
+    }
+
+    fn unprotect(&mut self, pdu: ProtectedPdu<'_>) -> ConnectorResult<()> {
+        self.0.unprotect(pdu)
+    }
+}
+
+/// Passes PDUs on, with another authentication level in their `sec_trailer`.
+async fn rewrite_level(
+    mut from: impl tokio::io::AsyncRead + Unpin,
+    mut to: impl tokio::io::AsyncWrite + Unpin,
+    level: AuthLevel,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    loop {
+        let mut pdu = vec![0; 16];
+        from.read_exact(&mut pdu).await?;
+        let length = |at: usize| usize::from(u16::from_le_bytes([pdu[at], pdu[at + 1]]));
+        let (frag_length, auth_length) = (length(8), length(10));
+        pdu.resize(frag_length, 0);
+        from.read_exact(&mut pdu[16..]).await?;
+        if auth_length != 0 {
+            pdu[frag_length - auth_length - 8 + 1] = level.0;
+        }
+        to.write_all(&pdu).await?;
+        to.flush().await?;
+    }
+}
+
+/// A login in SPNEGO needs the password of a listed user at every level, whatever name the client gives, and also when it
+/// leaves out what SPNEGO adds.
+#[tokio::test]
+async fn every_spnego_login_proves_the_password() {
+    let mut accepted = Vec::new();
+    let clients = libraries().into_iter().map(Some).chain([None]);
+    for library in clients {
+        for level in [
+            AuthLevel::CONNECT,
+            AuthLevel::CALL,
+            AuthLevel::PKT,
+            AuthLevel::PKT_INTEGRITY,
+            AuthLevel::PKT_PRIVACY,
+        ] {
+            for user in ["/GUEST", "/guest", "EXAMPLE\\/GUEST", "GUEST", "alice", "nobody"] {
+                // The last one is that of the first user.
+                for password in ["wrong", "", "Passw0rd!"] {
+                    if user == "alice" && password == "Passw0rd!" {
+                        continue;
+                    }
+                    let server = start(ConnectionConfig::new(Vec::new()).with_authenticator(authenticator()));
+                    let mut credentials = Credentials::new(user, password);
+                    // The client would raise these two: they are written on the way.
+                    let is_rewritten = matches!(level, AuthLevel::CALL | AuthLevel::PKT);
+                    let used = if is_rewritten { AuthLevel::CONNECT } else { level };
+                    let config = BindConfig::new(vec![ECHO]).with_auth_level(used);
+                    let binder = if let Some(library) = library {
+                        credentials.package = AuthPackage::Negotiate;
+                        sspi_binder(config, &credentials.with_backend(library), "host/testserver")
+                    } else {
+                        credentials.package = AuthPackage::Ntlm;
+                        let network = ironmsrpc_tokio::default_network_client();
+                        SspiProvider::new(&credentials, "host/testserver", network)
+                            .and_then(|ntlm| Binder::with_security(config, Box::new(WithoutMic(ntlm))))
+                            .map_err(Error::from)
+                    };
+                    let Ok(binder) = binder else {
+                        continue;
+                    };
+                    let mut stream = server.connect_in_memory().into_inner();
+                    if is_rewritten {
+                        let (near, far) = tokio::io::duplex(65_536);
+                        let ((client_read, client_write), (server_read, server_write)) =
+                            (tokio::io::split(far), tokio::io::split(stream));
+                        tokio::spawn(rewrite_level(client_read, server_write, level));
+                        tokio::spawn(rewrite_level(server_read, client_write, used));
+                        stream = near;
+                    }
+                    let Ok(rpc) = RpcClient::bind(StreamTransport::new(stream), binder).await else {
+                        continue;
+                    };
+                    if let Ok(name) = rpc.call(&ECHO, OP_WHOAMI, None, b"").await {
+                        let name = String::from_utf8(name).unwrap();
+                        accepted.push(format!("{library:?} {level:?} {user} {password:?}: {name}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(accepted.is_empty(), "{accepted:#?}");
+}
+
+/// So does one to the RPC proxy.
+#[tokio::test]
+async fn every_spnego_login_to_the_proxy_proves_the_password() {
+    let server = start(ConnectionConfig::new(Vec::new()));
+    let mut accepted = Vec::new();
+    for library in libraries() {
+        for user in ["/GUEST", "GUEST", "alice"] {
+            for password in ["wrong", ""] {
+                let mut credentials = Credentials::new(user, password).with_backend(library);
+                credentials.package = AuthPackage::Negotiate;
+                let auth = ironmsrpc_tokio::http::ProxyAuth::with_credentials(
+                    credentials,
+                    "HTTP/proxy.example.com",
+                    ironmsrpc_tokio::default_network_client(),
+                );
+                let channels = RpcProxyChannels::with_authenticator(authenticator());
+                if through_proxy(&server, &channels, Some(auth)).await.is_ok() {
+                    accepted.push(format!("{library:?} {user} {password:?}"));
+                }
+            }
+        }
+    }
+    assert!(accepted.is_empty(), "{accepted:#?}");
 }

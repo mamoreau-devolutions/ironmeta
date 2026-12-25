@@ -223,12 +223,14 @@ impl Authenticator for SspiAuthenticator {
     fn acceptor(&self, auth_type: AuthType) -> Option<Box<dyn ServerSecurityProvider>> {
         let acceptor = match auth_type {
             AuthType::WINNT => SspiAcceptor::ntlm(&self.computer_name, Arc::clone(&self.users)),
-            AuthType::GSS_NEGOTIATE => SspiAcceptor::negotiate(&self.computer_name, &self.users).map(|mut acceptor| {
-                acceptor.unwrapped_ntlm = Some((self.computer_name.clone(), Arc::clone(&self.users)));
-                acceptor.kerberos = self.kerberos.clone().map(|k| (k, self.computer_name.clone()));
-                acceptor.kerberos_users = self.kerberos.clone().map(|k| (k, Arc::clone(&self.users)));
-                acceptor
-            }),
+            AuthType::GSS_NEGOTIATE => {
+                SspiAcceptor::negotiate(&self.computer_name, Arc::clone(&self.users)).map(|mut acceptor| {
+                    acceptor.unwrapped_ntlm = Some((self.computer_name.clone(), Arc::clone(&self.users)));
+                    acceptor.kerberos = self.kerberos.clone().map(|k| (k, self.computer_name.clone()));
+                    acceptor.kerberos_users = self.kerberos.clone().map(|k| (k, Arc::clone(&self.users)));
+                    acceptor
+                })
+            }
             AuthType::GSS_KERBEROS => {
                 SspiAcceptor::kerberos(&self.computer_name, self.kerberos.as_ref()?, Arc::clone(&self.users))
             }
@@ -249,8 +251,10 @@ pub struct SspiAcceptor {
     context: SspiContext,
     credentials: Option<CredentialsBuffers>,
     auth_type: AuthType,
-    /// The users of raw NTLM: its AUTHENTICATE message picks the one the credentials handle names.
+    /// The users of NTLM, raw or in SPNEGO: its AUTHENTICATE message picks the one the credentials handle names.
     ntlm_users: Option<Arc<Vec<User>>>,
+    /// The AUTHENTICATE message named one of `ntlm_users`.
+    is_ntlm_user: bool,
     /// Negotiate before its first token: the context becomes raw NTLM if the client starts with that.
     unwrapped_ntlm: Option<(String, Arc<Vec<User>>)>,
     /// SPNEGO before its first token: if the client prefers Kerberos, the context becomes SPNEGO with Kerberos.
@@ -292,6 +296,7 @@ impl SspiAcceptor {
             credentials: None,
             auth_type: AuthType::WINNT,
             ntlm_users: Some(users),
+            is_ntlm_user: false,
             unwrapped_ntlm: None,
             kerberos: None,
             kerberos_users: None,
@@ -309,6 +314,7 @@ impl SspiAcceptor {
             credentials: None,
             auth_type: AuthType::GSS_KERBEROS,
             ntlm_users: None,
+            is_ntlm_user: false,
             unwrapped_ntlm: None,
             kerberos: None,
             kerberos_users: Some((service.clone(), users)),
@@ -327,10 +333,11 @@ impl SspiAcceptor {
         );
         self.context = SspiContext::Negotiate(Negotiate::new_server_authorizing_externally(config)?);
         self.credentials = None;
+        self.ntlm_users = None;
         Ok(())
     }
 
-    fn negotiate(computer_name: &str, users: &[User]) -> ServerResult<Self> {
+    fn negotiate(computer_name: &str, users: Arc<Vec<User>>) -> ServerResult<Self> {
         // sspi-rs matches the user name and the domain exactly: each user is known as `user` and `DOMAIN\user`. The first
         // identity goes into the credentials handle, whose domain counts for a client that gives none: it has none.
         // As with raw NTLM, a name without a domain is the first user of that name, and no other.
@@ -365,7 +372,8 @@ impl SspiAcceptor {
             context,
             credentials,
             auth_type: AuthType::GSS_NEGOTIATE,
-            ntlm_users: None,
+            ntlm_users: Some(users),
+            is_ntlm_user: false,
             unwrapped_ntlm: None,
             kerberos: None,
             kerberos_users: None,
@@ -375,12 +383,23 @@ impl SspiAcceptor {
         })
     }
 
-    /// Before raw NTLM's AUTHENTICATE message: the credentials handle names the user it claims.
+    /// Before NTLM's AUTHENTICATE message, raw or in SPNEGO: the credentials handle names the user it claims.
     fn select_ntlm_user(&mut self, token: &[u8]) -> ServerResult<()> {
         let Some(users) = &self.ntlm_users else {
             return Ok(());
         };
-        let Some((name, domain)) = ntlm_authenticate_names(token) else {
+        let mut messages = token
+            .windows(NTLM_AUTHENTICATE.len())
+            .enumerate()
+            .filter(|(_, window)| *window == NTLM_AUTHENTICATE)
+            .map(|(start, _)| &token[start..]);
+        let Some(message) = messages.next() else {
+            return Ok(());
+        };
+        if messages.next().is_some() {
+            return Err(ServerError::protocol("two NTLM AUTHENTICATE messages in one token"));
+        }
+        let Some((name, domain)) = ntlm_authenticate_names(message) else {
             return Ok(());
         };
         let user = users
@@ -395,13 +414,8 @@ impl SspiAcceptor {
                 ))
             })?;
         let identity = identity(&name, Some(domain.as_str()).filter(|d| !d.is_empty()), &user.password)?;
-        self.credentials = self
-            .context
-            .acquire_credentials_handle()
-            .with_credential_use(CredentialUse::Inbound)
-            .with_auth_data(&sspi::Credentials::AuthIdentity(identity))
-            .execute(&mut self.context)?
-            .credentials_handle;
+        self.credentials = Some(CredentialsBuffers::AuthIdentity(identity.into()));
+        self.is_ntlm_user = true;
         Ok(())
     }
 
@@ -512,7 +526,17 @@ impl SspiAcceptor {
                     format!("{name}@{realm}")
                 }
                 // `DOMAIN\user`, `user@suffix` or `user`, as the client gave it.
-                None => self.context.query_context_names()?.username.inner().to_owned(),
+                None => {
+                    // The end of SPNEGO does not mean that the password was checked, nor that the name is that of a user.
+                    self.context.complete_auth_token(&mut [])?;
+                    if !self.is_ntlm_user {
+                        return Err(ServerError::Sspi(sspi::Error::new(
+                            sspi::ErrorKind::LogonDenied,
+                            "the NTLM client is none of the users",
+                        )));
+                    }
+                    self.context.query_context_names()?.username.inner().to_owned()
+                }
             });
         }
         tracing::debug!(?status, token_len = output.buffer.len(), "SSPI AcceptSecurityContext");
@@ -656,6 +680,9 @@ fn ntlm_channel_bound(token: &[u8]) -> Option<bool> {
     }
     Some(false)
 }
+
+/// The start of an NTLM AUTHENTICATE message ([MS-NLMP] 2.2.1.3).
+const NTLM_AUTHENTICATE: &[u8] = b"NTLMSSP\0\x03\0\0\0";
 
 /// The user and domain names of an NTLM AUTHENTICATE message ([MS-NLMP] 2.2.1.3), if `token` is one.
 fn ntlm_authenticate_names(token: &[u8]) -> Option<(String, String)> {
