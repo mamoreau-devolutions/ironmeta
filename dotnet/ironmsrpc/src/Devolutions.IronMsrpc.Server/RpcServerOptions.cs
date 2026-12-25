@@ -71,6 +71,13 @@ public sealed record RpcServerOptions
     /// </summary>
     public ISecurityContextFactory? SecurityContextFactory { get; init; }
 
+    /// <summary>
+    /// Creates the security contexts of the connections that authenticate with Netlogon (MS-NRPC 3.3); they are refused when
+    /// null. <see cref="ISecurityContext.ClientName"/> is the computer. The context alone decides whom it accepts: <see
+    /// cref="Accounts"/> has no part in it.
+    /// </summary>
+    public Func<ISecurityContext>? NetlogonContextFactory { get; init; }
+
     /// <summary>Calls on an association below this level fail with <see cref="RpcStatus.ErrorAccessDenied"/>.</summary>
     public AuthLevel MinimumAuthLevel { get; init; } = AuthLevel.None;
 

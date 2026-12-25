@@ -308,8 +308,14 @@ public sealed class ServerConnection : IDisposable
             || (sent.Interface == context.Interface && sent.TransferSyntax == SyntaxId.From(context.Syntax)))
         && (trailer.Header is not { } sentHeader || sentHeader == header);
 
-    private (ISecurityContext Context, ServerSecurityOptions Options)? CreateSecurityContext(AuthType authType)
+    /// <summary>The options are null for Netlogon, which has no accounts here.</summary>
+    private (ISecurityContext Context, ServerSecurityOptions? Options)? CreateSecurityContext(AuthType authType)
     {
+        if (authType == Pdu.AuthType.Netlogon)
+        {
+            return _options.NetlogonContextFactory is { } create ? (create(), null) : null;
+        }
+
         SecurityPackage? package = authType switch
         {
             Pdu.AuthType.WinNt => SecurityPackage.Ntlm,
@@ -667,7 +673,7 @@ public sealed class ServerConnection : IDisposable
 
     /// <summary>The security context of the association.</summary>
     private sealed class Security(
-        ISecurityContext context, ServerSecurityOptions options, AuthVerifier first, bool signsHeader)
+        ISecurityContext context, ServerSecurityOptions? options, AuthVerifier first, bool signsHeader)
     {
         public ISecurityContext Context => context;
 
@@ -698,7 +704,7 @@ public sealed class ServerConnection : IDisposable
                 var step = await context.StepAsync(token, cancellationToken).ConfigureAwait(false);
                 if (step.IsComplete)
                 {
-                    if (ClientAccounts.Find(context, options) is null)
+                    if (options is not null && ClientAccounts.Find(context, options) is null)
                     {
                         HasFailed = true;
                         return null;

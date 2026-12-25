@@ -86,7 +86,7 @@ internal static class TestServer
         }
     }
 
-    private static async Task ServeAsync(RpcServer server, IRpcTransport transport)
+    public static async Task ServeAsync(RpcServer server, IRpcTransport transport)
     {
         try
         {
