@@ -386,6 +386,10 @@ impl LoginAuthenticator {
         match status {
             SecurityStatus::ContinueNeeded => Ok((None, output.buffer)),
             SecurityStatus::Ok => {
+                if context.kerberos_client().is_none() {
+                    // The proof of the password: SPNEGO may end without having checked it.
+                    context.sspi.complete_auth_token(&mut [])?;
+                }
                 let identity = context.identity()?;
                 self.context = None;
                 Ok((Some(identity), output.buffer))
@@ -432,8 +436,8 @@ fn failure(number: i32, message: String) -> ServerMessage {
 struct Context {
     sspi: SspiContext,
     credentials: Option<CredentialsBuffers>,
-    /// Raw NTLM: its AUTHENTICATE message picks the user the credentials handle names.
-    raw_ntlm: bool,
+    /// NTLM, raw or inside SPNEGO: its AUTHENTICATE message picks the user the credentials handle names.
+    ntlm: bool,
 }
 
 /// The GSS-API object identifier of SPNEGO (RFC 4178), after the `0x60` application tag.
@@ -471,7 +475,7 @@ impl Context {
             return Ok(Self {
                 sspi: SspiContext::Ntlm(Ntlm::with_auth_identity(None, NtlmConfig::new(computer_name))),
                 credentials: None,
-                raw_ntlm: true,
+                ntlm: true,
             });
         }
         let spnego = token.first() == Some(&0x60) && token.windows(SPNEGO.len()).take(8).any(|w| w == SPNEGO);
@@ -483,7 +487,7 @@ impl Context {
             return Ok(Self {
                 sspi: SspiContext::Kerberos(kerberos),
                 credentials: None,
-                raw_ntlm: false,
+                ntlm: false,
             });
         }
         if prefers_kerberos(token)
@@ -498,7 +502,7 @@ impl Context {
             return Ok(Self {
                 sspi: SspiContext::Negotiate(Negotiate::new_server_authorizing_externally(config)?),
                 credentials: None,
-                raw_ntlm: false,
+                ntlm: false,
             });
         }
         // SPNEGO with NTLM: sspi-rs matches the user name and the domain exactly, so a user is known both as `user`, unless
@@ -537,28 +541,22 @@ impl Context {
         Ok(Self {
             sspi,
             credentials,
-            raw_ntlm: false,
+            ntlm: true,
         })
     }
 
-    /// Before raw NTLM's AUTHENTICATE message: the credentials handle names the user it claims.
+    /// Before NTLM's AUTHENTICATE message, raw or inside SPNEGO: the credentials handle names the user it claims.
     fn select_ntlm_user(&mut self, accounts: &Accounts, token: &[u8]) -> sspi::Result<()> {
-        if !self.raw_ntlm {
+        if !self.ntlm {
             return Ok(());
         }
-        let Some((name, domain)) = ntlm_authenticate_names(token) else {
+        let Some((name, domain)) = ntlm_authenticate(token).and_then(ntlm_authenticate_names) else {
             return Ok(());
         };
         let user = ntlm_user(&accounts.windows_users, &name, &domain)
             .ok_or_else(|| sspi::Error::new(sspi::ErrorKind::LogonDenied, format!("unknown user {domain}\\{name}")))?;
         let identity = identity(&name, Some(domain.as_str()).filter(|d| !d.is_empty()), &user.password)?;
-        self.credentials = self
-            .sspi
-            .acquire_credentials_handle()
-            .with_credential_use(CredentialUse::Inbound)
-            .with_auth_data(&sspi::Credentials::AuthIdentity(identity))
-            .execute(&mut self.sspi)?
-            .credentials_handle;
+        self.credentials = Some(CredentialsBuffers::AuthIdentity(identity.into()));
         Ok(())
     }
 
@@ -608,7 +606,6 @@ fn prefers_kerberos(token: &[u8]) -> bool {
     }
 }
 
-/// The user and domain names of an NTLM AUTHENTICATE message ([MS-NLMP] 2.2.1.3), if `token` is one.
 /// `SEC_CHANNEL_BINDINGS` with no addresses and `prefix` + `hash` as application data.
 fn sec_channel_bindings(prefix: &[u8], hash: &[u8]) -> Vec<u8> {
     const HEADER_SIZE: u32 = 32;
@@ -621,16 +618,21 @@ fn sec_channel_bindings(prefix: &[u8], hash: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The NTLM AUTHENTICATE message in `token` (raw, or inside SPNEGO), and what follows it.
+fn ntlm_authenticate(token: &[u8]) -> Option<&[u8]> {
+    const AUTHENTICATE: &[u8] = b"NTLMSSP\0\x03\0\0\0";
+    let start = token.windows(AUTHENTICATE.len()).position(|w| w == AUTHENTICATE)?;
+    token.get(start..)
+}
+
 /// For a token holding an NTLM AUTHENTICATE message (raw, or inside SPNEGO): whether its NTLMv2 response carries a
 /// channel binding (a non-zero `MsvAvChannelBindings`, [MS-NLMP] 2.2.2.1). `None` for other tokens.
 fn ntlm_authenticate_binding(token: &[u8]) -> Option<bool> {
-    const AUTHENTICATE: &[u8] = b"NTLMSSP\0\x03\0\0\0";
     const MSV_AV_EOL: u16 = 0;
     const MSV_AV_CHANNEL_BINDINGS: u16 = 0x000A;
     /// NTProofStr, then the NTLMv2_CLIENT_CHALLENGE fields before its AV pairs ([MS-NLMP] 2.2.2.7).
     const AV_PAIRS_OFFSET: usize = 16 + 28;
-    let start = token.windows(AUTHENTICATE.len()).position(|w| w == AUTHENTICATE)?;
-    let message = &token[start..];
+    let message = ntlm_authenticate(token)?;
     let u16_at = |b: &[u8], i: usize| -> Option<u16> { Some(u16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?)) };
     // NtChallengeResponseFields: length, maximum length, offset.
     let len = usize::from(u16_at(message, 20)?);
@@ -648,6 +650,7 @@ fn ntlm_authenticate_binding(token: &[u8]) -> Option<bool> {
     }
 }
 
+/// The user and domain names of an NTLM AUTHENTICATE message ([MS-NLMP] 2.2.1.3), if `token` is one.
 fn ntlm_authenticate_names(token: &[u8]) -> Option<(String, String)> {
     if token.get(..8)? != b"NTLMSSP\0" || token.get(8..12)? != [3, 0, 0, 0] {
         return None;
@@ -764,5 +767,110 @@ mod tests {
         assert!(admitted(&mut authenticator, "bob", "OTHER.COM"));
         let mut authenticator = authenticator.clone();
         assert!(!admitted(&mut authenticator, "bob", "EXAMPLE.COM"));
+    }
+
+    fn der(tag: u8, content: &[u8]) -> Vec<u8> {
+        let [high, low] = u16::try_from(content.len()).unwrap().to_be_bytes();
+        let header = match (high, low) {
+            (0, 0..=0x7F) => vec![tag, low],
+            (0, _) => vec![tag, 0x81, low],
+            _ => vec![tag, 0x82, high, low],
+        };
+        [header.as_slice(), content].concat()
+    }
+
+    /// The list of mechanisms of a client that only knows NTLM.
+    fn mechanisms() -> Vec<u8> {
+        der(
+            0x30,
+            &[0x06, 0x0A, 0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0A],
+        )
+    }
+
+    /// An SPNEGO `NegTokenInit` (RFC 4178 4.2.1).
+    fn neg_token_init(token: &[u8]) -> Vec<u8> {
+        let init = [der(0xA0, &mechanisms()), der(0xA2, &der(0x04, token))].concat();
+        der(0x60, &[SPNEGO, &der(0xA0, &der(0x30, &init))].concat())
+    }
+
+    /// An SPNEGO `NegTokenResp` (RFC 4178 4.2.2), whose state is any DER value.
+    fn neg_token_resp(state: &[u8], token: &[u8], mic: Option<&[u8]>) -> Vec<u8> {
+        let mut resp = [der(0xA0, state), der(0xA2, &der(0x04, token))].concat();
+        if let Some(mic) = mic {
+            resp.extend(der(0xA3, &der(0x04, mic)));
+        }
+        der(0xA1, &der(0x30, &resp))
+    }
+
+    fn ntlm_step(client: &mut Ntlm, credentials: &mut Option<sspi::AuthIdentityBuffers>, token: Vec<u8>) -> Vec<u8> {
+        let mut input = [SecurityBuffer::new(token, BufferType::Token)];
+        let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
+        let mut builder = client
+            .initialize_security_context()
+            .with_credentials_handle(credentials)
+            .with_context_requirements(sspi::ClientRequestFlags::ALLOCATE_MEMORY | sspi::ClientRequestFlags::INTEGRITY)
+            .with_target_data_representation(DataRepresentation::Native)
+            .with_input(&mut input)
+            .with_output(&mut output);
+        let status = client
+            .initialize_security_context_impl(&mut builder)
+            .unwrap()
+            .resolve_to_result()
+            .unwrap()
+            .status;
+        if matches!(
+            status,
+            SecurityStatus::CompleteNeeded | SecurityStatus::CompleteAndContinue
+        ) {
+            client.complete_auth_token(&mut output).unwrap();
+        }
+        let [output] = output;
+        output.buffer
+    }
+
+    /// Logs in over SPNEGO, with an NTLM client whose last message `wrap` puts in a token.
+    fn spnego_login(
+        authenticator: &mut LoginAuthenticator,
+        (user, password): (&str, &str),
+        wrap: impl Fn(&mut Ntlm, &[u8]) -> Vec<u8>,
+    ) -> LoginDecision {
+        let mut client = Ntlm::with_auth_identity(None, NtlmConfig::new(String::from("CLIENT")));
+        let user = identity(user, None, password).unwrap();
+        let mut credentials = client
+            .acquire_credentials_handle()
+            .with_credential_use(CredentialUse::Outbound)
+            .with_auth_data(&user)
+            .execute(&mut client)
+            .unwrap()
+            .credentials_handle;
+        let negotiate = ntlm_step(&mut client, &mut credentials, Vec::new());
+        let LoginDecision::SspiContinue(answer) = authenticator.sspi(&neg_token_init(&negotiate)) else {
+            panic!("no challenge");
+        };
+        let challenge = answer.windows(8).position(|w| w == b"NTLMSSP\0").unwrap();
+        let authenticate = ntlm_step(&mut client, &mut credentials, answer[challenge..].to_vec());
+        let token = wrap(&mut client, &authenticate);
+        authenticator.sspi(&token)
+    }
+
+    const ACCEPT_COMPLETED: &[u8] = &[0x0A, 0x01, 0x00];
+
+    /// Whatever its name, a client has to prove its password, also when it leaves out what SPNEGO adds.
+    #[test]
+    fn no_name_replaces_the_password() {
+        for name in ["/GUEST", "/guest", "guest", "alice"] {
+            for password in ["wrong", "", "Alice-Passw0rd"] {
+                let mut authenticator =
+                    LoginAuthenticator::new("PROXY").with_windows_user("EXAMPLE", "alice", "Alice-Passw0rd");
+                let decision = spnego_login(&mut authenticator, (name, password), |_, token| {
+                    neg_token_resp(ACCEPT_COMPLETED, token, None)
+                });
+                assert!(
+                    matches!(decision, LoginDecision::Reject(_)),
+                    "{name} {password}: {decision:?}"
+                );
+                assert_eq!(authenticator.identity(), None);
+            }
+        }
     }
 }
