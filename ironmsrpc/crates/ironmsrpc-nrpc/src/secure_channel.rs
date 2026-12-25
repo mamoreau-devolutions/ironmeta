@@ -125,6 +125,7 @@ impl Cfb8 {
     }
 
     /// With 8 bytes, twice, as the initialization vector.
+    #[cfg(any(feature = "tokio", feature = "server"))]
     pub(crate) fn twice(key: &[u8; 16], half: [u8; 8]) -> Self {
         let mut register = [0; 16];
         register.as_chunks_mut().0.fill(half);
@@ -148,6 +149,7 @@ impl Cfb8 {
         self.apply(data, true);
     }
 
+    #[cfg(any(feature = "tokio", feature = "server"))]
     pub(crate) fn decrypt(&mut self, data: &mut [u8]) {
         self.apply(data, false);
     }
@@ -162,7 +164,7 @@ pub(crate) fn hmac_sha256(key: &[u8; 16], parts: &[&[u8]]) -> [u8; 32] {
 }
 
 /// `ComputeSessionKey` with AES (3.1.4.3.1), from the hash of the password
-/// ([`password_hash`](ironmsrpc_samr::password_hash)) and both challenges.
+/// (`password_hash` of `ironmsrpc-samr`) and both challenges.
 pub fn session_key(password_hash: &Key, client: &Credential, server: &Credential) -> Key {
     let mut hash = hmac_sha256(&password_hash.0, &[client, server]);
     let mut key = Key([0; 16]);

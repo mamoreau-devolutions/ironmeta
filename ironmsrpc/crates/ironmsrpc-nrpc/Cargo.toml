@@ -17,7 +17,7 @@ doctest = false
 [features]
 default = ["tokio"]
 # `NetlogonClient`: the calls on an `ironmsrpc-tokio` connection.
-tokio = ["dep:ironmsrpc-connector", "dep:ironmsrpc-tokio", "ironmsrpc-samr/tokio"]
+tokio = ["dep:ironmsrpc-connector", "dep:ironmsrpc-samr", "dep:ironmsrpc-tokio", "ironmsrpc-samr/tokio"]
 # A domain controller in memory, for tests: secure channels and network logons.
 server = ["dep:ironmsrpc-connector", "dep:ironmsrpc-server"]
 
@@ -26,7 +26,7 @@ ironmsrpc-core = { workspace = true } # public
 ironmsrpc-ndr = { workspace = true } # public
 ironmsrpc-pdu = { workspace = true } # public
 ironmsrpc-connector = { workspace = true, optional = true } # public
-ironmsrpc-samr = { workspace = true } # public
+ironmsrpc-samr = { workspace = true, optional = true } # public
 ironmsrpc-server = { workspace = true, optional = true } # public
 ironmsrpc-tokio = { workspace = true, optional = true } # public
 # The secure channel: the RustCrypto crates that ironmsrpc-samr uses too.

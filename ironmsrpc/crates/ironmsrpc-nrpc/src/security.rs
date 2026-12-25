@@ -146,6 +146,7 @@ impl NetlogonSecurity {
 }
 
 /// The first token of the client (3.3.4.1.1). `None` for names that it cannot have.
+#[cfg(feature = "tokio")]
 pub(crate) fn negotiate_message(domain: &str, dns_domain: Option<&str>, computer: &str) -> Option<Vec<u8>> {
     let is_name = |name: &str| (1..=15).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_graphic());
     if !is_name(domain) || !is_name(computer) {

@@ -77,7 +77,7 @@ impl TestDomainController {
         self
     }
 
-    /// Adds the account of a computer (`name$`), with the [hash](ironmsrpc_samr::password_hash) of its password.
+    /// Adds the account of a computer (`name$`), with the hash of its password (`password_hash` of `ironmsrpc-samr`).
     pub fn add_account(&self, name: &str, hash: [u8; 16], rid: u32, channel_type: u16) {
         let account = Account {
             hash: Key::new(hash),
