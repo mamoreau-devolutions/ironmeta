@@ -134,12 +134,20 @@ ndr_struct! {
 }
 
 ndr_struct! {
-    /// `STRING`: bytes with their length.
-    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    /// `STRING`: bytes with their length. Here they are the responses of a login, which are not shown.
+    #[derive(Clone, PartialEq, Eq, Default)]
     pub struct CountedBytes {
         pub length: u16,
         pub maximum_length: u16,
         pub buffer: Option<ConformantVaryingArray<u8>>,
+    }
+}
+
+impl fmt::Debug for CountedBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CountedBytes")
+            .field("length", &self.length)
+            .finish_non_exhaustive()
     }
 }
 

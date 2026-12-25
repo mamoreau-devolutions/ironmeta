@@ -7,7 +7,7 @@ use ironmsrpc_samr::password_hash;
 
 use crate::secure_channel::{Authenticator, Cfb8, Chain, Key, challenge, credential, is_weak, session_key};
 use crate::security::{negotiate_message, read_negotiate_message};
-use crate::{Authenticate3, NetlogonSecurity};
+use crate::{Authenticate3, CountedBytes, LogonLevel, NetlogonSecurity, NetworkInfo};
 
 const PASSWORD: &str = concat!(
     "./,nL>OLZ6st^XKeM%.I-tE`WVjC[06?]:Qv_TnUo::Bw,g`v#JM6MqSPuU(nq4>yj[d\\+VpR_yxuc!g",
@@ -243,6 +243,20 @@ fn first_tokens() {
     assert_eq!(negotiate_message("", None, "NASKO"), None);
     assert_eq!(negotiate_message("NTDEV", None, "A name\0"), None);
     assert_eq!(negotiate_message("NTDEV", Some("corp..com"), "NASKO"), None);
+}
+
+/// A password can be guessed from the responses of a login, offline.
+#[test]
+fn responses_are_not_shown() {
+    let bytes = || CountedBytes::new(vec![0xAB; 30]).unwrap();
+    let info = NetworkInfo {
+        nt_response: bytes(),
+        lm_response: bytes(),
+        ..NetworkInfo::default()
+    };
+    let shown = format!("{:?}", LogonLevel::Network(Some(info)));
+    assert!(!shown.contains("171"), "{shown}");
+    assert!(shown.contains("length: 30"), "{shown}");
 }
 
 /// The strings are parameters of their own, each with its sizes.
