@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use ironsmb_server::{Dialect, User};
+use ironsmb_tokio::connector::SspiPackage;
 use ironsmb_tokio::pdu::NtStatus;
 use ironsmb_tokio::pdu::fscc::{OplockLevel, ShareAccess};
 use ironsmb_tokio::pdu::oplock::LeaseState;
@@ -625,6 +626,53 @@ async fn a_password_is_that_of_one_user() {
                 .await
                 .expect_err("the password of another");
             assert!(error.to_string().contains("LOGON_FAILURE"), "{error}");
+        }
+    }
+}
+
+/// A name without a domain is the first user of that name, and nobody else, with NTLM alone and inside SPNEGO.
+#[tokio::test]
+async fn a_name_without_a_domain_is_the_first_user() {
+    let fixture = Fixture::with_config(|config| ironsmb_server::ServerConfig {
+        users: vec![
+            User::new("alice", "Passw0rd!").with_domain("EXAMPLE"),
+            User::new(BOB, "first").with_domain("EXAMPLE"),
+            User::new(BOB, "second").with_domain("OTHER"),
+        ],
+        ..config
+    })
+    .await;
+    let (first, second) = (("EXAMPLE\\bob", "first"), ("OTHER\\bob", "second"));
+    for package in [SspiPackage::Ntlm, SspiPackage::Negotiate] {
+        let of = |(user, password): (&str, &str)| credentials_for(user, password).with_package(package);
+        let client = fixture.client(ClientConfig::default()).await;
+        // Who logs in, and is then also this user but not that one.
+        for (login, same, another) in [
+            ((BOB, "first"), first, second),
+            (("BOB", "first"), first, second),
+            (first, (BOB, "first"), second),
+            (second, ("other\\BOB", "second"), first),
+        ] {
+            let name = format!("{package:?} {login:?}");
+            let session = client.authenticate(&of(login)).await;
+            let session = session.unwrap_or_else(|error| panic!("{name}: {error}"));
+            let result = session.reauthenticate_with(&of(same)).await;
+            result.unwrap_or_else(|error| panic!("{name} is not {same:?}: {error}"));
+            let error = session.reauthenticate_with(&of(another)).await.expect_err(&name);
+            assert_eq!(error.status(), Some(NtStatus::ACCESS_DENIED), "{name}: {error}");
+        }
+        for login in [
+            (BOB, "second"),
+            ("EXAMPLE\\bob", "second"),
+            ("OTHER\\bob", "first"),
+            ("THIRD\\bob", "first"),
+            ("THIRD\\bob", "second"),
+            ("OTHER\\alice", "Passw0rd!"),
+            ("alice", "first"),
+        ] {
+            let name = format!("{package:?} {login:?}");
+            let error = client.authenticate(&of(login)).await.expect_err(&name);
+            assert_eq!(error.status(), Some(NtStatus::LOGON_FAILURE), "{name}: {error}");
         }
     }
 }

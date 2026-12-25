@@ -131,6 +131,58 @@ public class AnonymousTests
             () => session.ReauthenticateAsync(new SmbCredential(@"B\alice", "second") { Package = package }));
     }
 
+    /// <summary>A name without a domain is the first account of that name, and nobody else.</summary>
+    [Theory]
+    [InlineData(SecurityPackage.Negotiate)]
+    [InlineData(SecurityPackage.Ntlm)]
+    public async Task ANameWithoutADomainIsTheFirstAccount(SecurityPackage package)
+    {
+        await using var server = LocalServer.Start(
+            new(),
+            options => options with
+            {
+                Accounts =
+                [
+                    new NetworkCredential("alice", "Passw0rd!", "EXAMPLE"),
+                    new NetworkCredential("bob", "first", "EXAMPLE"),
+                    new NetworkCredential("bob", "second", "OTHER"),
+                ],
+            });
+        var client = await server.ConnectAsync();
+        SmbCredential Of((string User, string Password) login) =>
+            new(login.User, login.Password) { Package = package };
+        var first = (@"EXAMPLE\bob", "first");
+        var second = (@"OTHER\bob", "second");
+
+        // Who logs in, and is then also this account but not that one.
+        foreach (var (login, same, another) in new[]
+        {
+            (("bob", "first"), first, second),
+            (("BOB", "first"), first, second),
+            (first, ("bob", "first"), second),
+            (second, (@"other\BOB", "second"), first),
+        })
+        {
+            var session = await client.AuthenticateAsync(Of(login));
+            await session.ReauthenticateAsync(Of(same));
+            await FailsAsync(NtStatus.AccessDenied, () => session.ReauthenticateAsync(Of(another)));
+        }
+
+        foreach (var login in new[]
+        {
+            ("bob", "second"),
+            (@"EXAMPLE\bob", "second"),
+            (@"OTHER\bob", "first"),
+            (@"THIRD\bob", "first"),
+            (@"THIRD\bob", "second"),
+            (@"OTHER\alice", "Passw0rd!"),
+            ("alice", "first"),
+        })
+        {
+            await FailsAsync(NtStatus.LogonFailure, () => client.AuthenticateAsync(Of(login)));
+        }
+    }
+
     private static async Task GuestsAsync(TestServer server, Dialect dialect)
     {
         var client = await server.ConnectAsync(o => o.WithDialectRange(dialect, dialect));
