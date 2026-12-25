@@ -13,6 +13,7 @@ namespace Devolutions.IronMsrpc.Interfaces.Netlogon;
 public sealed class ComputerAccount : IDisposable
 {
     private readonly byte[] _hash;
+    private bool _isDisposed;
 
     /// <summary>The account of a member of the domain.</summary>
     /// <param name="domain">The NetBIOS name of the domain.</param>
@@ -40,9 +41,17 @@ public sealed class ComputerAccount : IDisposable
 
     public SecureChannelType ChannelType { get; init; } = SecureChannelType.Workstation;
 
-    public void Dispose() => CryptographicOperations.ZeroMemory(_hash);
+    public void Dispose()
+    {
+        _isDisposed = true;
+        CryptographicOperations.ZeroMemory(_hash);
+    }
 
-    internal byte[] SessionKey(byte[] client, byte[] server) => NetlogonCryptography.SessionKey(_hash, client, server);
+    internal byte[] SessionKey(byte[] client, byte[] server)
+    {
+        ObjectDisposedException.ThrowIf(_isDisposed, this);
+        return NetlogonCryptography.SessionKey(_hash, client, server);
+    }
 }
 
 /// <summary>

@@ -304,6 +304,17 @@ public class SecureChannelTests
         Check(await client.LogOnAsync(Logon("alice")));
     }
 
+    /// <summary>
+    /// Its secret is then zeros, which anyone knows: someone in the place of the domain controller could prove to have it.
+    /// </summary>
+    [Fact]
+    public async Task DisposedAccount()
+    {
+        var account = new ComputerAccount("CONTOSO", "WEB1", Password);
+        account.Dispose();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => ConnectAsync(new DomainController(), account));
+    }
+
     /// <summary>What an attacker without the secret would send.</summary>
     [Fact]
     public async Task WeakRequests()
