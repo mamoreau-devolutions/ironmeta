@@ -314,3 +314,50 @@ fn ntlm_signs_the_whole_pdu_and_numbers_it() {
         }
     }
 }
+
+/// The name that the server gives a client, if it lets it in.
+fn log_in(package: AuthPackage, auth_type: AuthType, user: &str, password: &str) -> Option<String> {
+    let users = vec![
+        User::new("alice", "EXAMPLE", "Passw0rd!"),
+        User::new("bob", "EXAMPLE", "first"),
+        User::new("bob", "OTHER", "second"),
+    ];
+    let mut server = SspiAuthenticator::new("TESTSERVER", users).acceptor(auth_type).unwrap();
+    let credentials = Credentials::new(user, password).with_package(package);
+    let mut client = SspiProvider::new(&credentials, "host/testserver", Arc::new(KdcClient)).unwrap();
+    let mut reply: Option<Vec<u8>> = None;
+    loop {
+        let sent = client.step(reply.as_deref()).ok()?;
+        let answer = server.accept(&sent.token).ok()?;
+        if answer.complete {
+            return server.client_name();
+        }
+        reply = Some(answer.token);
+    }
+}
+
+#[test]
+fn ntlm_clients_may_leave_their_domain_out() {
+    for (package, auth_type) in [
+        (AuthPackage::Ntlm, AuthType::WINNT),
+        (AuthPackage::Negotiate, AuthType::GSS_NEGOTIATE),
+    ] {
+        for (user, password, may) in [
+            ("EXAMPLE\\alice", "Passw0rd!", true),
+            ("alice", "Passw0rd!", true),
+            ("alice", "wrong", false),
+            ("OTHER\\alice", "Passw0rd!", false),
+            ("nobody", "Passw0rd!", false),
+            // Two users of the same name: without a domain, only the first.
+            ("EXAMPLE\\bob", "first", true),
+            ("OTHER\\bob", "second", true),
+            ("bob", "first", true),
+            ("EXAMPLE\\bob", "second", false),
+            ("OTHER\\bob", "first", false),
+            ("bob", "second", false),
+        ] {
+            let name = log_in(package, auth_type, user, password);
+            assert_eq!(name.as_deref(), may.then_some(user), "{package:?} {user} {password}");
+        }
+    }
+}

@@ -331,11 +331,20 @@ impl SspiAcceptor {
     }
 
     fn negotiate(computer_name: &str, users: &[User]) -> ServerResult<Self> {
-        // sspi-rs matches the user name and the domain exactly: each user is known as `DOMAIN\user` and `user`.
+        // sspi-rs matches the user name and the domain exactly: each user is known as `user` and `DOMAIN\user`. The first
+        // identity goes into the credentials handle, whose domain counts for a client that gives none: it has none.
+        // As with raw NTLM, a name without a domain is the first user of that name, and no other.
         let mut identities = Vec::new();
-        for user in users {
-            for domain in [Some(user.domain.as_str()).filter(|d| !d.is_empty()), None] {
-                identities.push(identity(&user.name, domain, &user.password)?);
+        for (i, user) in users.iter().enumerate() {
+            let is_first = !users
+                .iter()
+                .take(i)
+                .any(|other| other.name.eq_ignore_ascii_case(&user.name));
+            if is_first {
+                identities.push(identity(&user.name, None, &user.password)?);
+            }
+            if !user.domain.is_empty() {
+                identities.push(identity(&user.name, Some(&user.domain), &user.password)?);
             }
         }
         let config = NegotiateConfig::new(
