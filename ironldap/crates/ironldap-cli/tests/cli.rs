@@ -688,9 +688,13 @@ impl Drop for Proxy {
 
 /// Starts `ironldap proxy` in front of the test server with `extra` options; returns it and its port.
 fn start_proxy(port: u16, extra: &[&str]) -> (Proxy, u16) {
+    start_command("proxy", port, extra)
+}
+
+fn start_command(name: &str, port: u16, extra: &[&str]) -> (Proxy, u16) {
     use std::io::BufRead as _;
 
-    let mut command = args(&["proxy", &format!("ldap://127.0.0.1:{port}/"), "--listen", "127.0.0.1:0"]);
+    let mut command = args(&[name, &format!("ldap://127.0.0.1:{port}/"), "--listen", "127.0.0.1:0"]);
     command.extend(args(extra));
     let mut child = Command::new(env!("CARGO_BIN_EXE_ironldap"))
         .args(command)
@@ -832,6 +836,39 @@ async fn proxy() {
     assert_eq!(stdout(&whoami("token").await), format!("dn:CN=Admin,{BASE}\n"));
     assert!(!whoami("wrong").await.status.success());
     drop(child);
+}
+
+/// `adws-proxy`: clients log on with the token, and the proxy as the admin.
+#[tokio::test(flavor = "multi_thread")]
+async fn adws_proxy() {
+    use ironldap::connector::{Credentials, SspiPackage};
+    use ironldap::tokio::adws::{AdwsClient, AdwsConfig};
+
+    let directory = Directory::new()
+        .with_naming_context(BASE, [("objectClass", vec!["top", "domainDNS"])])
+        .with_entry(
+            format!("CN=Admin,{BASE}"),
+            [("sAMAccountName", vec!["admin"]), ("userPassword", vec![PASSWORD])],
+        );
+    let server = Server::new(directory, ServerConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { server.listen_adws(listener).await });
+
+    let options = ["-u", "EXAMPLE\\admin", "--auth", "ntlm", "--read-only"];
+    let (_child, proxy) = start_command("adws-proxy", port, &options);
+    let client = |password: &str| {
+        let credentials = Credentials::new("PROXY\\proxy", password).with_package(SspiPackage::Ntlm);
+        let mut config = AdwsConfig::new("127.0.0.1", credentials);
+        config.port = proxy;
+        AdwsClient::new(config).unwrap()
+    };
+    let mut allowed = client("token");
+    let found = allowed.get(BASE, &[], &[]).await.unwrap();
+    assert_eq!(found.entry.object_name, BASE);
+    let error = allowed.delete(BASE, &[]).await.unwrap_err();
+    assert!(error.to_string().contains("read-only"), "{error}");
+    client("wrong").get(BASE, &[], &[]).await.unwrap_err();
 }
 
 /// `modify --atomic` sends the records as one batch: a failure leaves nothing changed. `search --stats` prints how

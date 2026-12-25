@@ -25,6 +25,8 @@
   `--inject`, the proxy closes a connection whose bind set up a SASL security layer, since the layer would hide
   the messages from the rules: clients reach it over TLS, or with `--plain`. With `--proxy-cert` and
   `--proxy-key`, clients may run StartTLS to the proxy.
+- `adws-proxy`: the same for Active Directory Web Services (port 9389), with the same rules. Clients log on with NTLM as
+  `PROXY\proxy`, whose password is `$IRONLDAP_PROXY_TOKEN`, and the proxy as `-u`.
 - `check`: whether a user's password is right, through Active Directory's fast concurrent bind, which logs
   nothing in.
 

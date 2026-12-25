@@ -70,6 +70,10 @@ Commands:
                        -v logs each message. With rules, the proxy closes connections whose bind set up a SASL
                        security layer, which would hide the messages from the rules: clients use TLS (LDAPS or
                        StartTLS to the proxy) or --plain
+  adws-proxy           a proxy for Active Directory Web Services in front of the URL's server (port 9389 unless
+                       the URL has one), with --listen (127.0.0.1:9389 by default) and the rules of proxy.
+                       Clients log on with NTLM as PROXY\\proxy, whose password is $IRONLDAP_PROXY_TOKEN, and the
+                       proxy logs on to the server as -u
   check                check the password of --user with a simple bind in Active Directory's fast bind mode,
                        which logs nothing in; prints valid or invalid (and fails)
   refresh <seconds>    refresh the time to live of the URL's dynamic object (RFC 2589) and print the
@@ -482,6 +486,9 @@ async fn run(args: Args) -> Result<(), Failure> {
     if args.command == "proxy" {
         return proxy(&args).await;
     }
+    if args.command == "adws-proxy" {
+        return adws_proxy(&args).await;
+    }
     let client = Client::connect(&args.config).await.map_err(|e| e.to_string())?;
     let result = command(&client, &args).await;
     let _ = client.unbind();
@@ -546,20 +553,11 @@ async fn proxy(args: &Args) -> Result<(), Failure> {
         if matches!(args.config.auth, Auth::Anonymous) {
             return Err(Failure::from("--inject needs the proxy's own credentials (-u)"));
         }
-        let token = std::env::var("IRONLDAP_PROXY_TOKEN").map_err(|_| "--inject needs $IRONLDAP_PROXY_TOKEN")?;
-        if token.is_empty() {
-            return Err(Failure::from("$IRONLDAP_PROXY_TOKEN is empty"));
-        }
-        Some(token)
+        Some(proxy_token("--inject needs $IRONLDAP_PROXY_TOKEN")?)
     } else {
         None
     };
-    let listen = args.listen.clone().unwrap_or_else(|| String::from("127.0.0.1:3890"));
-    let listener = tokio::net::TcpListener::bind(&listen)
-        .await
-        .map_err(|e| format!("{listen}: {e}"))?;
-    let address = listener.local_addr().map_err(|e| e.to_string())?;
-    report!("listening on {address}");
+    let listener = listen(args, "127.0.0.1:3890").await?;
 
     // Traffic under a SASL security layer passes the relay unseen, rules or not: with rules, refuse it. Clients
     // then bind over TLS, or without a layer (`--plain`). Credential injection terminates binds and sees all.
@@ -568,25 +566,8 @@ async fn proxy(args: &Args) -> Result<(), Failure> {
     }
     let config = Arc::new(config);
     let (policy, verbose) = (args.policy.clone(), args.verbose);
-    let mut failures = 0;
     loop {
-        // A connection reset before it was accepted, or no file handle left for now, does not end the proxy; a
-        // listener that keeps failing does.
-        let (stream, peer) = match listener.accept().await {
-            Ok(accepted) => {
-                failures = 0;
-                accepted
-            }
-            Err(error) if failures < 100 => {
-                failures += 1;
-                eprintln!("accepting a connection: {error}");
-                tokio::time::sleep(core::time::Duration::from_millis(100)).await;
-                continue;
-            }
-            Err(error) => return Err(Failure::from(error.to_string())),
-        };
-        // The last segment of a message does not wait for the peer to acknowledge those before it.
-        let _ = stream.set_nodelay(true);
+        let (stream, peer) = accept(&listener).await?;
         let config = Arc::clone(&config);
         let token = token.clone();
         let policy = policy.clone();
@@ -628,6 +609,82 @@ async fn proxy(args: &Args) -> Result<(), Failure> {
                 eprintln!("{peer}: {error}");
             }
         });
+    }
+}
+
+/// `adws-proxy`: a proxy for Active Directory Web Services in front of the URL's server, until interrupted.
+async fn adws_proxy(args: &Args) -> Result<(), Failure> {
+    use ironldap::connector::acceptor::NtlmUser;
+    use ironldap::tokio::adws::AdwsConfig;
+    use ironldap::tokio::adws_proxy::{AdwsProxyConfig, serve};
+    use ironldap::tokio::proxy::ClientSasl;
+
+    let Auth::Sasl(credentials) = &args.config.auth else {
+        return Err(Failure::from(
+            "adws-proxy needs the proxy's own credentials (-u), for NTLM or Kerberos",
+        ));
+    };
+    let mut upstream = AdwsConfig::new(&args.config.host, credentials.clone());
+    upstream.port = args.url.port.unwrap_or(upstream.port);
+    upstream.kdc_proxy = args.config.kdc_proxy.clone();
+    let user = NtlmUser {
+        account: String::from("proxy"),
+        password: proxy_token("adws-proxy needs $IRONLDAP_PROXY_TOKEN")?,
+    };
+    let clients = ClientSasl::new("PROXY", "PROXY", vec![user]);
+    let mut config = AdwsProxyConfig::new(upstream, clients).map_err(|e| e.to_string())?;
+    config.policy = args.policy.clone();
+
+    let listener = listen(args, "127.0.0.1:9389").await?;
+    loop {
+        let (stream, peer) = accept(&listener).await?;
+        let config = config.clone();
+        tokio::spawn(async move {
+            if let Err(error) = serve(stream, &config, |_| Ok(None)).await {
+                eprintln!("{peer}: {error}");
+            }
+        });
+    }
+}
+
+/// What the clients of a proxy prove themselves with.
+fn proxy_token(needed: &str) -> Result<String, Failure> {
+    let token = std::env::var("IRONLDAP_PROXY_TOKEN").map_err(|_| needed)?;
+    if token.is_empty() {
+        return Err(Failure::from("$IRONLDAP_PROXY_TOKEN is empty"));
+    }
+    Ok(token)
+}
+
+/// Listens for the clients of a proxy, and prints where.
+async fn listen(args: &Args, default: &str) -> Result<tokio::net::TcpListener, Failure> {
+    let listen = args.listen.as_deref().unwrap_or(default);
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .map_err(|e| format!("{listen}: {e}"))?;
+    let address = listener.local_addr().map_err(|e| e.to_string())?;
+    report!("listening on {address}");
+    Ok(listener)
+}
+
+/// The next client. A connection reset before it was accepted, or no file handle left for now, does not end the proxy; a
+/// listener that keeps failing does.
+async fn accept(listener: &tokio::net::TcpListener) -> Result<(tokio::net::TcpStream, core::net::SocketAddr), Failure> {
+    let mut failures = 0;
+    loop {
+        match listener.accept().await {
+            Ok((stream, peer)) => {
+                // The last segment of a message does not wait for the peer to acknowledge those before it.
+                let _ = stream.set_nodelay(true);
+                return Ok((stream, peer));
+            }
+            Err(error) if failures < 100 => {
+                failures += 1;
+                eprintln!("accepting a connection: {error}");
+                tokio::time::sleep(core::time::Duration::from_millis(100)).await;
+            }
+            Err(error) => return Err(Failure::from(error.to_string())),
+        }
     }
 }
 
