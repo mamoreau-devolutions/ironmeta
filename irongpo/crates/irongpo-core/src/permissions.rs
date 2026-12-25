@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::access::{APPLY_GROUP_POLICY, Sid, acl};
 use crate::{Error, Guid, Result};
 
@@ -62,6 +64,19 @@ const GENERIC_ALL: u32 = 0x1000_0000;
 const CONTROL_ACCESS: u32 = 0x100;
 
 impl Permissions {
+    /// Whether another descriptor says the same. The directory puts the entries in its own order, which says nothing among those
+    /// that allow, or among those that deny.
+    pub fn is_same_as(&self, other: &Self) -> bool {
+        let runs = |permissions: &Self| -> Vec<HashSet<PermissionEntry>> {
+            let runs = permissions.entries.chunk_by(|a, b| a.is_allow == b.is_allow);
+            runs.map(|run| run.iter().cloned().collect()).collect()
+        };
+        self.owner == other.owner
+            && self.has_list == other.has_list
+            && self.unknown_entries == other.unknown_entries
+            && runs(self) == runs(other)
+    }
+
     /// Reads a security descriptor.
     pub fn parse(descriptor: &[u8]) -> Result<Self> {
         Self::read(descriptor).ok_or_else(|| Error::malformed("security descriptor", "it cannot be read"))

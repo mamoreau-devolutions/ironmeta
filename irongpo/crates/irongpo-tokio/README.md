@@ -124,7 +124,7 @@ print!("{plan}"); // also the accounts and paths that the map does not have
 ## Tests
 
 `tests/policies.rs` and `tests/changes.rs` run against the test servers of ironldap and ironsmb. `tests/live.rs` reads the policies of a real
-domain, changes nothing, and is skipped unless these are set:
+domain, changes nothing by default, and is skipped unless these are set:
 
 | Variable | |
 | --- | --- |
@@ -135,3 +135,7 @@ domain, changes nothing, and is skipped unless these are set:
 | `IRONGPO_TEST_SSPI` | `system` for the security library of Windows. |
 | `IRONGPO_TEST_KDC_URL`, `IRONGPO_TEST_KDC_PROXY_CA` | A KDC or KDC proxy, and the file of a certificate to trust for it. |
 | `IRONGPO_TEST_COMPUTER`, `IRONGPO_TEST_SITE` | A computer (`PC1$`) and a site for the policies that apply. |
+
+With `IRONGPO_TEST_WRITE`, the test `one_temporary_policy` also **writes to the domain**: it creates one policy with a random name, linked
+to nothing, changes it, restores it from a backup, and deletes it, also when it fails. It prints the identifier first, for a run that is
+stopped from outside. `IRONGPO_TEST_CHECK` can be a program that looks at the policy with other tools, and gets the identifier.

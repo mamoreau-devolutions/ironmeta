@@ -137,3 +137,29 @@ fn permissions_of_files() {
         .map(|(at, byte)| if at == 2 { 0 } else { byte });
     assert!(sysvol_descriptor(&open.collect::<Vec<_>>(), SysvolItem::Root).is_err());
 }
+
+/// The directory keeps the entries, and puts them in its own order.
+#[test]
+fn the_order_of_entries() {
+    let wanted = [
+        (1, 2, 0x20, None, GROUP),
+        (0, 2, 0x0002_0094, None, GROUP),
+        (5, 2, 0x100, Some(APPLY), GROUP),
+        (0, 2, 0x000F_00FF, None, ADMINS),
+        (5, 2, 0x100, Some(APPLY), USERS),
+        (0, 2, 0x0002_0094, None, USERS),
+    ];
+    let of = |order: &[usize]| descriptor(0, &order.iter().map(|index| wanted[*index]).collect::<Vec<_>>());
+    let stored = of(&[0, 2, 4, 3, 1, 5]);
+    assert!(is_same_security(&of(&[0, 1, 2, 3, 4, 5]), &stored));
+    // Which of them denies first is not the same.
+    assert!(!is_same_security(&of(&[1, 0, 2, 3, 4, 5]), &stored));
+    assert!(!is_same_security(&of(&[0, 1, 2, 3, 4]), &stored));
+
+    // The same permission again.
+    let stored = of(&[2, 4, 3, 1, 5]);
+    let attributes = [("nTSecurityDescriptor".to_owned(), stored)];
+    let permission = Some((PermissionLevel::Read, true));
+    let plan = Plan::set_permission("CN=x", "x", &attributes, &GROUP.parse().unwrap(), permission).unwrap();
+    assert_eq!(plan, Plan::default());
+}

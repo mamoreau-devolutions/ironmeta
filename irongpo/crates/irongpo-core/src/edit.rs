@@ -348,7 +348,7 @@ impl Plan {
             .security_descriptor
             .ok_or_else(|| Error::not_writable("permissions", "the directory does not show them to this account"))?;
         let to = set_permission(&from, account, permission)?;
-        if from == to {
+        if crate::is_same_security(&from, &to) {
             return Ok(Self::default());
         }
         let accounts = crate::Permissions::parse(&to)?.accounts();

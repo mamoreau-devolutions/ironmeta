@@ -221,7 +221,7 @@ pub fn sysvol_descriptor(policy: &[u8], item: SysvolItem) -> Result<Vec<u8>> {
 
 /// Whether two descriptors say the same. The directory may write one in another way than it got it.
 pub fn is_same_security(a: &[u8], b: &[u8]) -> bool {
-    a == b || matches!((Permissions::parse(a), Permissions::parse(b)), (Ok(a), Ok(b)) if a == b)
+    a == b || matches!((Permissions::parse(a), Permissions::parse(b)), (Ok(a), Ok(b)) if a.is_same_as(&b))
 }
 
 /// Whether the folder of a policy gives the same accounts the same rights as [`sysvol_descriptor`]. An interrupted change of
