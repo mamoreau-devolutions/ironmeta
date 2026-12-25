@@ -176,6 +176,30 @@ public class CaPermissionTests
         }
     }
 
+    /// <summary>What an entry of these kinds denies, and to whom, is not known here.</summary>
+    [Theory]
+    [InlineData(5, false)]
+    [InlineData(6, true)]
+    [InlineData(9, false)]
+    [InlineData(10, true)]
+    [InlineData(11, false)]
+    [InlineData(12, true)]
+    [InlineData(2, false)]
+    public void UncertainPermissions(byte kind, bool isUncertain)
+    {
+        CaAce[] entries = [new(Sid(7), false, CaRights.Read), new(Sid(7), true, CaRights.Administrator)];
+        var bytes = new CaPermissions(entries).Write();
+        bytes[28] = kind;
+        var permissions = CaPermissions.Read(bytes);
+        Assert.Equal(isUncertain, permissions.IsUncertain);
+        Assert.Equal(entries[1..], permissions.Entries);
+        Assert.Equal(isUncertain ? null : CaRights.Administrator, permissions.GetRights([Sid(7)]));
+
+        // It is only for what is below, and there is nothing below a CA.
+        bytes[29] = 8;
+        Assert.Equal(CaRights.Administrator, CaPermissions.Read(bytes).GetRights([Sid(7)]));
+    }
+
     [Fact]
     public void RightsOfOfficers()
     {

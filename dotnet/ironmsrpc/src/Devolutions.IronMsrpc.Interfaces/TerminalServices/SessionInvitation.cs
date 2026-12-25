@@ -13,6 +13,18 @@ namespace Devolutions.IronMsrpc.Interfaces.TerminalServices;
 /// <param name="Digest">The hash.</param>
 public sealed record SessionKeyHash(HashAlgorithmName Algorithm, ReadOnlyMemory<byte> Digest)
 {
+    /// <summary>By the bytes of the hash, not by where they are.</summary>
+    public bool Equals(SessionKeyHash? other) =>
+        other is not null && Algorithm == other.Algorithm && Digest.Span.SequenceEqual(other.Digest.Span);
+
+    public override int GetHashCode()
+    {
+        var code = new HashCode();
+        code.Add(Algorithm);
+        code.AddBytes(Digest.Span);
+        return code.ToHashCode();
+    }
+
     /// <summary>Whether this is the hash of that key. If it is not, the client must disconnect.</summary>
     public bool Matches(ReadOnlySpan<byte> publicKeyBlob)
     {

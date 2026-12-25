@@ -1,3 +1,4 @@
+using Devolutions.IronMeta.Core;
 using Devolutions.IronMsrpc.Interfaces.SecurityPolicy;
 using Devolutions.IronMsrpc.Ndr;
 
@@ -46,6 +47,11 @@ public sealed partial class SamClient
     {
         ArgumentNullException.ThrowIfNull(user);
         var (name, domain) = await user.GetUserNameAsync(cancellationToken).ConfigureAwait(false);
+        if (domain is null)
+        {
+            throw new WireFormatException("the server did not tell the domain of the user");
+        }
+
         var account = await GetAccountGroupsAsync($@"{domain}\{name}", cancellationToken).ConfigureAwait(false);
         return account?.Sid.SubAuthority is [.., GuestRid] ? null : account;
     }

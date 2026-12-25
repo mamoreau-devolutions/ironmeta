@@ -138,6 +138,22 @@ public class DfsNamespaceChangesTests
         };
         await client.SetSettingsAsync(Folder, settings);
         now = await client.GetEntryAsync(Folder, DfsDetail.FullWithSecurity);
+
+        // Nothing of these is sent: the server would get no descriptor, or 0 seconds.
+        var almost = TimeSpan.FromMilliseconds(999);
+        foreach (var refused in new Func<Task>[]
+        {
+            () => client.SetSecurityDescriptorAsync(Folder, []),
+            () => client.SetSettingsAsync(Folder, settings with { SecurityDescriptor = [] }),
+            () => client.SetTimeToLiveAsync(Folder, almost),
+            () => client.SetTimeToLiveAsync(Folder, TimeSpan.FromSeconds(-1)),
+            () => client.SetSettingsAsync(Folder, settings with { TimeToLive = almost }),
+        })
+        {
+            await Assert.ThrowsAnyAsync<ArgumentException>(refused);
+        }
+
+        Assert.Equal(TimeSpan.FromSeconds(90), (await client.GetEntryAsync(Folder)).TimeToLive);
         Assert.Equal(
             ("Third", DfsState.Online, DfsProperties.InsiteReferrals), (now.Comment, now.State, now.Properties));
         Assert.Equal(Descriptor, now.SecurityDescriptor);

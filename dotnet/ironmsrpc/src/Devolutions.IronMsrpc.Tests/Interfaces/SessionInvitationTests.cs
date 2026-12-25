@@ -100,6 +100,12 @@ public class SessionInvitationTests
         var invitation = SessionInvitation.Parse(WithA($"ID=\"i\" {Kh} KH2=\"sha384:{hash}\""));
         Assert.True(invitation.KeyHash.Matches(key));
         Assert.False(invitation.KeyHash.Matches([1, 2]));
+
+        var same = new SessionKeyHash(HashAlgorithmName.SHA384, SHA384.HashData(key));
+        Assert.Equal(same, invitation.KeyHash);
+        Assert.Equal(same.GetHashCode(), invitation.KeyHash.GetHashCode());
+        Assert.NotEqual(same, same with { Digest = SHA384.HashData([1, 2]) });
+        Assert.NotEqual(same, same with { Algorithm = HashAlgorithmName.SHA512 });
     }
 
     [Theory]

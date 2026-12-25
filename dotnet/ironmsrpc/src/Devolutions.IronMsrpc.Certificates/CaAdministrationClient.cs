@@ -574,27 +574,42 @@ public sealed class CaView : IAsyncDisposable
         return CaRowPage.ReadAll(fetched, bytes);
     }
 
-    public async ValueTask DisposeAsync()
+    /// <summary>
+    /// Closes the view, and tells when the CA did not: <see cref="DisposeAsync"/>, which does the same, does not. Does
+    /// nothing the second time.
+    /// </summary>
+    public async Task CloseAsync(CancellationToken cancellationToken = default)
     {
         try
         {
             if (_isOpen)
             {
                 _isOpen = false;
-                await _object.CallAsync(
+                var status = await _object.CallAsync(
                     CertAdminOpnum.CloseView,
                     encoder => CaAdministrationClient.WriteText(encoder, _authority),
                     d => d.ReadValue(U32),
-                    CancellationToken.None).ConfigureAwait(false);
+                    cancellationToken).ConfigureAwait(false);
+                HResult.ThrowIfFailed("ICertAdminD::CloseView", status);
             }
-        }
-        catch (Exception e) when (e is RpcException or IOException)
-        {
-            // The connection is gone, and the view with it.
         }
         finally
         {
             await _object.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Closes the view. A failure is not told, so that it hides no earlier one.</summary>
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            await CloseAsync().ConfigureAwait(false);
+        }
+        catch (Exception e) when (
+            e is RpcException or IOException or WireFormatException or ObjectDisposedException)
+        {
+            // The connection is gone, and the view with it; or the CA forgets the view later.
         }
     }
 }

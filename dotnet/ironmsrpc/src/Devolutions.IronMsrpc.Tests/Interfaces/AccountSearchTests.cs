@@ -463,6 +463,9 @@ public class AccountSearchTests
             Assert.Null(await LogInAsync(nobody));
         }
 
+        // A server that does not tell whose user it is, which is no answer to that.
+        await Assert.ThrowsAsync<WireFormatException>(() => LogInAsync("alice"));
+
         expected = [.. everyone, "S-1-5-32-546"];
         Assert.Equal(expected, Sids((await sam.GetAccountGroupsAsync("guest"))!));
         Assert.Equal(Sids(alice), Sids((await sam.GetAccountGroupsAsync(@".\alice"))!));
@@ -484,9 +487,10 @@ public class AccountSearchTests
 
         async Task<AccountGroups?> LogInAsync(string user)
         {
-            var parts = user.Split('\\');
+            var end = user.IndexOf('\\');
+            var domain = end < 0 ? null : new NamePointer { Name = user[..end] };
             var service = new RpcService(Lsa.Interface).Serve(
-                Lsa.GetUserName, (_, _) => ((string?)parts[1], (NamePointer?)new NamePointer { Name = parts[0] }, 0u));
+                Lsa.GetUserName, (_, _) => ((string?)user[(end + 1)..], domain, 0u));
             await using var connection = await TestServer.ConnectAsync(service);
             return await sam.GetLogonIdentityAsync(new LsaClient(connection));
         }

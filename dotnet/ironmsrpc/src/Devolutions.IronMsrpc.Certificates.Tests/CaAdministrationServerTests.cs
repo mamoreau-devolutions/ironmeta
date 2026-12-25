@@ -1,5 +1,6 @@
 using Devolutions.IronMsrpc.Certificates.Server;
 using Devolutions.IronMsrpc.Connector;
+using Devolutions.IronMsrpc.Dcom;
 using Devolutions.IronMsrpc.Ndr;
 using Devolutions.IronMsrpc.Pdu;
 using Devolutions.IronMsrpc.Proxy;
@@ -145,6 +146,47 @@ public sealed partial class CertificateServerTests
         await FailsAsync(CertificateStatus.InvalidArgument, other.PingAsync());
         await Assert.ThrowsAsync<ArgumentException>(
             () => CaAdministrationClient.ConnectAsync("server", new RpcConnectionOptions(), Name));
+    }
+
+    /// <summary>A CA that forgot the view: closing tells it, and disposing hides nothing with it.</summary>
+    [Fact]
+    public async Task ViewsThatDoNotClose()
+    {
+        var administration = await AdministerAsync("User");
+        await using var dcom = new DcomClient("server", DcomOptions(administration.CreateDcomServer(), null));
+        await using var client = await ConnectAsync(administration);
+        var query = (await client.GetColumnsAsync(CaTable.Requests)).Query(CaColumnName.RequestId);
+
+        await using (var view = await OpenForgottenAsync())
+        {
+            await FailsAsync(CaAdministrationStatus.InvalidHandle, view.CloseAsync());
+            await view.CloseAsync();
+        }
+
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            await using var view = await OpenForgottenAsync();
+            throw new InvalidOperationException("the first failure");
+        });
+
+        // One that the CA has.
+        var open = await client.OpenViewAsync(query);
+        await open.ReadPageAsync(1);
+        await open.CloseAsync();
+
+        async Task<CaView> OpenForgottenAsync()
+        {
+            var target = await dcom.ActivateAsync(
+                CaAdministrationServices.ClsidCertAdmin, CaAdministrationServices.IidCertAdmin2);
+            var view = new CaView(target, Name, query);
+            Assert.Single((await view.ReadPageAsync(1)).Rows);
+            var status = await target.CallAsync(
+                CertAdminOpnum.CloseView,
+                encoder => encoder.WriteValue(NdrType.Unique(NdrType.WideString), Name),
+                d => d.ReadValue(NdrType.U32));
+            Assert.Equal(0u, status);
+            return view;
+        }
     }
 
     /// <summary>The policy of a gateway for someone who looks at a CA with the account of an administrator.</summary>

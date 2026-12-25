@@ -86,9 +86,10 @@ public sealed partial class DfsNamespaceClient
         SetAsync(path, 101, new() { State = state }, cancellationToken);
 
     /// <summary>Sets how long clients keep the targets of a root or a folder, in whole seconds.</summary>
+    /// <exception cref="ArgumentException">It is negative, or less than a second and not 0.</exception>
     public Task SetTimeToLiveAsync(
         string path, TimeSpan timeToLive, CancellationToken cancellationToken = default) =>
-        SetAsync(path, 102, new() { TimeToLive = timeToLive }, cancellationToken);
+        SetAsync(path, 102, new() { TimeToLive = CheckTimeToLive(timeToLive) }, cancellationToken);
 
     /// <summary>Sets the properties of a root or a folder that are in a mask; the others stay.</summary>
     public Task SetPropertiesAsync(
@@ -103,6 +104,7 @@ public sealed partial class DfsNamespaceClient
         string folder, byte[] securityDescriptor, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(securityDescriptor);
+        CheckSecurityDescriptor(securityDescriptor);
         return SetAsync(folder, 150, new() { SecurityDescriptor = securityDescriptor }, cancellationToken);
     }
 
@@ -113,6 +115,8 @@ public sealed partial class DfsNamespaceClient
     public Task SetSettingsAsync(string path, DfsSettings settings, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(settings);
+        CheckTimeToLive(settings.TimeToLive);
+        CheckSecurityDescriptor(settings.SecurityDescriptor);
         return SetAsync(path, settings.SecurityDescriptor is null ? 105u : 107, settings, cancellationToken);
     }
 
@@ -221,6 +225,21 @@ public sealed partial class DfsNamespaceClient
         ArgumentException.ThrowIfNullOrEmpty(server);
         ArgumentException.ThrowIfNullOrEmpty(share);
         return ChangeAsync(Management.RemoveStandaloneRoot, (server, share, 0u), cancellationToken);
+    }
+
+    /// <summary>The server would get 0.</summary>
+    private static TimeSpan CheckTimeToLive(TimeSpan timeToLive) =>
+        timeToLive == TimeSpan.Zero || timeToLive >= TimeSpan.FromSeconds(1)
+            ? timeToLive
+            : throw new ArgumentOutOfRangeException(nameof(timeToLive), "a time to live of less than a second");
+
+    /// <summary>The server would get none.</summary>
+    private static void CheckSecurityDescriptor(byte[]? securityDescriptor)
+    {
+        if (securityDescriptor is [])
+        {
+            throw new ArgumentException("an empty security descriptor", nameof(securityDescriptor));
+        }
     }
 
     private static DfsState TargetState(bool isOnline) =>

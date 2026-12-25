@@ -37,7 +37,11 @@ public sealed record CaAce(RpcSid Sid, bool IsAllowed, CaRights Rights);
 /// <param name="Entries">
 /// In their order: the first about a right and an account decides. Null without a DACL, which lets everyone do everything.
 /// </param>
-public sealed record CaPermissions(IReadOnlyList<CaAce>? Entries)
+/// <param name="IsUncertain">
+/// Whether there are also entries that deny something under a condition or for an object, which are not in
+/// <paramref name="Entries"/>. A CA should have none.
+/// </param>
+public sealed record CaPermissions(IReadOnlyList<CaAce>? Entries, bool IsUncertain = false)
 {
     /// <summary>Reads a self-relative security descriptor.</summary>
     /// <exception cref="WireFormatException">It is malformed.</exception>
@@ -50,12 +54,20 @@ public sealed record CaPermissions(IReadOnlyList<CaAce>? Entries)
         }
 
         var entries = new List<CaAce>();
+        var isUncertain = false;
         for (; count > 0; count--)
         {
             var ace = SecurityDescriptor.TakeAce(ref aces);
 
-            // A CA has none of the others: conditions, objects and audits.
-            if (ace[0] <= 1 && (ace[1] & inheritOnly) == 0)
+            if ((ace[1] & inheritOnly) != 0)
+            {
+                continue;
+            }
+
+            // ACCESS_DENIED_OBJECT_ACE, ACCESS_DENIED_CALLBACK_ACE and ACCESS_DENIED_CALLBACK_OBJECT_ACE. Without the
+            // others, which allow or audit, nobody gets too many rights.
+            isUncertain |= ace[0] is 6 or 10 or 12;
+            if (ace[0] <= 1)
             {
                 var rights = (CaRights)BinaryPrimitives.ReadUInt32LittleEndian(ace[4..]);
                 var sid = ace[8..];
@@ -63,15 +75,23 @@ public sealed record CaPermissions(IReadOnlyList<CaAce>? Entries)
             }
         }
 
-        return new(entries);
+        return new(entries, isUncertain);
     }
 
     /// <summary>
     /// What an account may do: <paramref name="sids"/> are its own and those of its groups, <c>S-1-1-0</c> and
     /// <c>S-1-5-11</c> among them.
     /// </summary>
-    public CaRights GetRights(IReadOnlyCollection<RpcSid> sids)
+    /// <returns>
+    /// Null when it <see cref="IsUncertain"/>: the account may have fewer rights than the entries say.
+    /// </returns>
+    public CaRights? GetRights(IReadOnlyCollection<RpcSid> sids)
     {
+        if (IsUncertain)
+        {
+            return null;
+        }
+
         if (Entries is null)
         {
             return (CaRights)uint.MaxValue;
