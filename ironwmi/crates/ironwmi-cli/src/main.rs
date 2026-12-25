@@ -231,6 +231,16 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         return Err("--password needs --user".to_owned());
     }
     let own_namespace = server::namespace(&command);
+    let rest: Vec<_> = positional.collect();
+    let most = match command.as_str() {
+        "query" | "get" | "watch" | "associators" | "references" | "delete" | "classes" | "class" => 1,
+        "identify" => 0,
+        _ if own_namespace.is_some() => 0,
+        _ => usize::MAX,
+    };
+    if rest.len() > most {
+        return Err("too many arguments: one with spaces needs quotes".to_owned());
+    }
     if json && own_namespace.is_none() {
         return Err("--json is for the commands from overview to machines".to_owned());
     }
@@ -249,7 +259,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     Ok(Args {
         command,
         host,
-        rest: positional.collect(),
+        rest,
         namespace,
         credentials,
         transport,
@@ -1126,6 +1136,14 @@ mod tests {
             (
                 "--json is for the commands from overview to machines",
                 &["query", "h", "-u", "u", "-p", "p", "--json"],
+            ),
+            (
+                "too many arguments: one with spaces needs quotes",
+                &["query", "h", "SELECT", "*", "-u", "u", "-p", "p"],
+            ),
+            (
+                "too many arguments: one with spaces needs quotes",
+                &["shares", "h", "secret", "-u", "u", "-p", "p"],
             ),
         ] {
             let error = match parse_args(args.iter().copied().map(String::from)) {

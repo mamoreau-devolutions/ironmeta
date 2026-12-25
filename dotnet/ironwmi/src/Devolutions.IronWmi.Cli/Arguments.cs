@@ -390,6 +390,18 @@ internal sealed class Arguments
         }
 
         Rest = _positional[2..];
+        var most = Command switch
+        {
+            "query" or "get" or "watch" or "associators" or "references" or "delete" or "classes" or "class" => 1,
+            "identify" => 0,
+            _ when ServerReport.Namespace(Command) is not null => 0,
+            _ => int.MaxValue,
+        };
+        if (Rest.Count > most)
+        {
+            throw new UsageException("too many arguments: one with spaces needs quotes");
+        }
+
         if (Command == "identify")
         {
             Transport = Transport == Transport.Dcom ? Transport.WinRm : Transport;

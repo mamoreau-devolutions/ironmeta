@@ -119,6 +119,8 @@ public class ArgumentsTests
     [InlineData("unknown option -p...", "query", "h", "-p=secret")]
     [InlineData("expected name=value", "query", "h", "--context", "secret")]
     [InlineData("unknown command", "-u", "u", "-p", "my", "secret", "query", "h")]
+    [InlineData("too many arguments: one with spaces needs quotes", "query", "h", "secret", "*", "-u", "u", "-p", "p")]
+    [InlineData("too many arguments: one with spaces needs quotes", "shares", "h", "secret", "-u", "u", "-p", "p")]
     public async Task ErrorsDoNotShowWhatWasMistyped(string error, params string[] args)
     {
         var outcome = await RunAsync(args, password: null);
