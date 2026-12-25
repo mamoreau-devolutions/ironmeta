@@ -4,11 +4,14 @@
 
 use ironldap_connector::{Direction, Policy, Verdict};
 use ironldap_core::{DecodeError, DecodeResult};
+use ironldap_pdu::ad::Asq;
+use ironldap_pdu::controls::{SortKey, SortRequest};
 use ironldap_pdu::{
-    AddRequest, Change, DelRequest, Filter, LdapMessage, LdapResult, ModifyDnRequest, ModifyOperation, ModifyRequest,
-    PartialAttribute, ProtocolOp, ResultCode, SearchRequest, SearchScope,
+    AddRequest, Change, Control, DelRequest, Filter, LdapMessage, LdapResult, ModifyDnRequest, ModifyOperation,
+    ModifyRequest, PartialAttribute, ProtocolOp, ResultCode, SearchRequest, SearchResultEntry, SearchScope,
 };
 
+use crate::AdwsResult;
 use crate::actions::{
     Action, ActionError, CUSTOM_ACTIONS, ChangeOptionalFeature, ChangePassword, GetAuthorizationGroups,
     GetDirectGroups, GetDomain, GetDomainControllers, GetForest, GetGroupMembers, GetVersion, MoveOperationMasterRole,
@@ -16,12 +19,12 @@ use crate::actions::{
 };
 use crate::operations::{
     ACTION_CREATE, ACTION_DELETE, ACTION_ENUMERATE, ACTION_GET, ACTION_PULL, ACTION_PUT, ACTION_RELEASE, AD_DATA_FAULT,
-    ADDRESSING_FAULT, Service,
+    ADDRESSING_FAULT, DATA, DIRECTORY_ACCESS, ENUMERATION, LDAP_QUERY, Object, Service, value_of,
 };
-use crate::requests::Request;
+use crate::requests::{CreateRequest, DeleteRequest, GetRequest, PullRequest, PutRequest, Request};
+use crate::shape;
 use crate::soap::{AD, ADDRESSING, DirectoryError, Fault, Message, SOAP};
 use crate::xml::{Element, Node};
-use crate::{AdwsError, AdwsResult};
 
 /// The namespace of the error for an action that a service does not have.
 const ADDRESSING_ERRORS: &str = "http://schemas.xmlsoap.org/ws/2004/08/addressing";
@@ -48,35 +51,36 @@ pub struct Rules {
 
 impl Rules {
     /// `to` is the address of `service` at the server ([`Service::address`]).
-    ///
-    /// The policy may be read-only and deny operations. One with rules on names, attributes or controls is refused: they are
-    /// not applied to these messages.
-    pub fn new(policy: Policy, service: Service, to: impl Into<String>) -> AdwsResult<Self> {
-        Self::check(&policy)?;
-        Ok(Self {
+    pub fn new(policy: Policy, service: Service, to: impl Into<String>) -> Self {
+        Self {
             policy,
             service,
             to: to.into(),
-        })
+        }
     }
 
-    /// Fails for a policy with rules that [`Rules`] does not have.
-    pub fn check(policy: &Policy) -> AdwsResult<()> {
-        if policy.subtrees.is_empty() && policy.hidden_attributes.is_empty() && policy.denied_controls.is_empty() {
-            Ok(())
-        } else {
-            Err(AdwsError::protocol(
-                "the proxy has no rules on names, attributes and controls for the web services",
-            ))
-        }
+    /// There are rules on what a request names, not only on what it does.
+    fn has_names(&self) -> bool {
+        self.filters() || !self.policy.denied_controls.is_empty()
+    }
+
+    /// There are rules on what an answer may have.
+    fn filters(&self) -> bool {
+        !(self.policy.subtrees.is_empty() && self.policy.hidden_attributes.is_empty())
     }
 
     /// Decides on a request. An error means that the envelope has no single action, address or body: end the session.
     pub fn request(&self, envelope: Element) -> AdwsResult<Decision> {
-        let envelope = self.readdress(envelope)?;
+        let mut envelope = self.readdress(envelope)?;
         let message = Message::from_element(&envelope)?;
-        let refusal = match self.service {
-            Service::AccountManagement | Service::TopologyManagement => self.custom_action(&message),
+        let shape = if self.has_names() {
+            shape::check(&envelope).and_then(|()| write_filter(&mut envelope))
+        } else {
+            Ok(())
+        };
+        let refusal = match (shape, self.service) {
+            (Err(error), _) => Some(not_valid(&error)),
+            (Ok(()), Service::AccountManagement | Service::TopologyManagement) => self.custom_action(&message),
             _ => self.operation(&message),
         };
         Ok(match refusal {
@@ -87,6 +91,148 @@ impl Rules {
                 Decision::Refuse(answer.to_element())
             }
         })
+    }
+
+    /// The answer of the server without what the client may not see. An error means that the proxy cannot read it: end the
+    /// session.
+    pub fn answer(&self, mut envelope: Element) -> AdwsResult<Element> {
+        if !self.filters() {
+            return Ok(envelope);
+        }
+        let body = child_mut(&mut envelope, SOAP, "Body")?;
+        for element in elements_mut(body) {
+            if element.is(SOAP, "Fault") {
+                self.clean_fault(element);
+            } else if element.is(ENUMERATION, "PullResponse") {
+                for items in elements_mut(element).filter(|items| items.is(ENUMERATION, "Items")) {
+                    self.clean_objects(items)?;
+                }
+            } else if element.is(DIRECTORY_ACCESS, "BaseObjectSearchResponse") {
+                for attribute in elements_mut(element).filter(|part| part.is(DIRECTORY_ACCESS, "PartialAttribute")) {
+                    self.clean_attributes(attribute)?;
+                }
+            } else if element.namespace == CUSTOM_ACTIONS {
+                self.clean_principals(element);
+            }
+        }
+        // The object of a Get is in the body itself.
+        if self.service == Service::Resource && body.elements().any(|element| element.namespace == DATA) {
+            self.clean_objects(body)?;
+        }
+        Ok(envelope)
+    }
+
+    fn clean_objects(&self, items: &mut Element) -> DecodeResult<()> {
+        let mut result = Ok(());
+        items.children.retain_mut(|node| match node {
+            Node::Element(object) if object.namespace == DATA => match self.clean_object(object) {
+                Ok(is_visible) => is_visible,
+                Err(error) => {
+                    result = Err(error);
+                    false
+                }
+            },
+            _ => true,
+        });
+        result
+    }
+
+    /// Gives whether the client may see the object at all.
+    fn clean_object(&self, object: &mut Element) -> DecodeResult<bool> {
+        let name = Object::from_element(object)?.entry.object_name;
+        let entry = SearchResultEntry {
+            object_name: name,
+            attributes: Vec::new(),
+        };
+        if self.see(entry).is_none() {
+            return Ok(false);
+        }
+        self.clean_attributes(object)?;
+        Ok(true)
+    }
+
+    fn clean_attributes(&self, parent: &mut Element) -> DecodeResult<()> {
+        let mut kept = Vec::with_capacity(parent.children.len());
+        for node in parent.children.drain(..) {
+            let Node::Element(mut element) = node else {
+                kept.push(node);
+                continue;
+            };
+            if element.namespace == DATA {
+                // Alone, to know which values are left of it.
+                let mut alone = Element::new("", DATA, "top");
+                alone.children.push(Node::Element(element.clone()));
+                let mut seen = self.see(Object::from_element(&alone)?.entry);
+                let Some(attribute) = seen.as_mut().and_then(|entry| entry.attributes.pop()) else {
+                    continue;
+                };
+                let mut result = Ok(());
+                element.children.retain(|node| match node {
+                    Node::Element(value) => match value_of(value) {
+                        Ok(value) => attribute.values.contains(&value),
+                        Err(error) => {
+                            result = Err(error);
+                            false
+                        }
+                    },
+                    _ => true,
+                });
+                result?;
+            }
+            kept.push(Node::Element(element));
+        }
+        parent.children = kept;
+        Ok(())
+    }
+
+    /// What the client may see of an entry.
+    fn see(&self, entry: SearchResultEntry) -> Option<SearchResultEntry> {
+        let message = LdapMessage {
+            message_id: 1,
+            protocol_op: ProtocolOp::SearchResultEntry(entry),
+            controls: Vec::new(),
+        };
+        let message = match self.policy.check(Direction::ServerToClient, &message) {
+            Verdict::Forward => message,
+            Verdict::Rewrite(message) => message,
+            _ => return None,
+        };
+        match message.protocol_op {
+            ProtocolOp::SearchResultEntry(entry) => Some(entry),
+            _ => None,
+        }
+    }
+
+    /// Removes the members and the groups that are elsewhere.
+    fn clean_principals(&self, element: &mut Element) {
+        if self.policy.subtrees.is_empty() {
+            return;
+        }
+        element.children.retain_mut(|node| {
+            let Node::Element(child) = node else {
+                return true;
+            };
+            let dn = child.child(CUSTOM_ACTIONS, "DistinguishedName");
+            if dn.is_some_and(|dn| !self.policy.in_subtrees(dn.text().trim())) {
+                return false;
+            }
+            self.clean_principals(child);
+            true
+        });
+    }
+
+    /// The texts of a server can name any object, such as the nearest one that exists: only the codes of its error are left.
+    fn clean_fault(&self, element: &mut Element) {
+        if self.policy.subtrees.is_empty() {
+            return;
+        }
+        for name in ["MatchedDN", "Referral", "ExtendedErrorMessage", "Error", "ShortError"] {
+            let is_it = |node: &Node| matches!(node, Node::Element(child) if child.name.as_str() == name);
+            element.children.retain(|node| !is_it(node));
+        }
+        for child in elements_mut(element) {
+            self.clean_fault(child);
+        }
     }
 
     /// Gives the envelope the address of the server. What it says must not depend on who reads it, so there is one of each.
@@ -122,12 +268,12 @@ impl Rules {
         let requests = match Request::read(message) {
             Ok(Some(request)) => ldap_requests(request),
             Ok(None) => return Some(no_action()),
-            Err(error) => {
-                let fault = sender("InvalidRequest", error.to_string());
-                return Some((fault, AD, AD_DATA_FAULT));
-            }
+            Err(error) => return Some(not_valid(&error)),
         };
-        let error = requests.into_iter().find_map(|request| self.refuses(request))?;
+        let (requests, controls) = requests;
+        let error = requests
+            .into_iter()
+            .find_map(|request| self.refuses(request, controls.clone()))?;
         let mut fault = sender("AccessDenied", "The proxy refused the operation.");
         fault.detail = Some(error.to_detail());
         Some((fault, MANAGEMENT, MANAGEMENT_FAULT))
@@ -136,13 +282,21 @@ impl Rules {
     fn custom_action(&self, message: &Message) -> Option<Refusal> {
         // What each action does, in LDAP.
         let found = self
-            .action(message, |action: GetGroupMembers| read(action.group))
-            .or_else(|| self.action(message, |action: GetDirectGroups| read(action.principal)))
-            .or_else(|| self.action(message, |action: GetAuthorizationGroups| read(action.principal)))
-            .or_else(|| self.action(message, |_: TranslateNames| read(String::new())))
-            .or_else(|| self.action(message, |_: GetDomain| read(String::new())))
-            .or_else(|| self.action(message, |_: GetForest| read(String::new())))
-            .or_else(|| self.action(message, |_: GetDomainControllers| read(String::new())))
+            .action(message, |action: GetGroupMembers| read_links(action.group, "member"))
+            .or_else(|| {
+                self.action(message, |action: GetDirectGroups| {
+                    read_links(action.principal, "memberOf")
+                })
+            })
+            .or_else(|| {
+                self.action(message, |action: GetAuthorizationGroups| {
+                    read_links(action.principal, "memberOf")
+                })
+            })
+            .or_else(|| self.action(message, |_: TranslateNames| read_all()))
+            .or_else(|| self.action(message, |_: GetDomain| read_all()))
+            .or_else(|| self.action(message, |_: GetForest| read_all()))
+            .or_else(|| self.action(message, |_: GetDomainControllers| read_all()))
             .or_else(|| self.action(message, |_: GetVersion| read(String::new())))
             .or_else(|| self.action(message, |action: SetPassword| write(action.account, "unicodePwd")))
             .or_else(|| self.action(message, |action: ChangePassword| write(action.account, "unicodePwd")))
@@ -168,22 +322,34 @@ impl Rules {
             return Some(None);
         }
         let error = match A::from_message(message) {
-            Ok(action) => self.refuses(to_ldap(action?)).map(ActionError::Directory),
+            Ok(action) => self.refuses(to_ldap(action?), Vec::new()).map(ActionError::Directory),
             Err(error) => Some(ActionError::Other(error.to_string())),
         };
         Some(error.map(|error| (A::fault(&error), CUSTOM_ACTIONS, AD_DATA_FAULT)))
     }
 
-    fn refuses(&self, protocol_op: ProtocolOp) -> Option<DirectoryError> {
+    fn refuses(&self, protocol_op: ProtocolOp, controls: Vec<Control>) -> Option<DirectoryError> {
+        // An answer does not always say of which object it is: one that is read through an attribute could be anywhere. And a
+        // server goes by the GUID before a name, wherever that is.
+        let is_elsewhere = controls.iter().any(Control::is::<Asq>)
+            || matches!(&protocol_op, ProtocolOp::AddRequest(add) if add.entry.contains(">;"));
         let message = LdapMessage {
             message_id: 1,
             protocol_op,
-            controls: Vec::new(),
+            controls,
         };
-        let result = match self.policy.check(Direction::ClientToServer, &message) {
+        let is_oid = |oid: &str| !oid.is_empty() && oid.chars().all(|c| c.is_ascii_digit() || c == '.');
+        let verdict = if self.has_names() && !message.controls.iter().all(|control| is_oid(&control.control_type))
+            || is_elsewhere && !self.policy.subtrees.is_empty()
+        {
+            Verdict::Drop
+        } else {
+            self.policy.check(Direction::ClientToServer, &message)
+        };
+        let result = match verdict {
             Verdict::Forward => return None,
             Verdict::Deny(result) => result,
-            // It cannot be told to the server.
+            // Also for a control that LDAP would go without.
             _ => LdapResult::new(ResultCode::INSUFFICIENT_ACCESS_RIGHTS, "the proxy does not allow this"),
         };
         Some(DirectoryError {
@@ -212,9 +378,30 @@ fn sender(subcode: &str, reason: impl Into<String>) -> Fault {
     }
 }
 
-/// What the request does, in LDAP. A page or the end of a search says nothing more than the search did.
-fn ldap_requests(request: Request) -> Vec<ProtocolOp> {
-    match request {
+fn not_valid(error: &DecodeError) -> Refusal {
+    (sender("InvalidRequest", error.to_string()), AD, AD_DATA_FAULT)
+}
+
+/// What the request does, in LDAP, and its controls. A page says nothing more than the search did, but for its controls.
+fn ldap_requests(request: Request) -> (Vec<ProtocolOp>, Vec<Control>) {
+    let controls = match &request {
+        Request::Get(GetRequest { controls, .. })
+        | Request::Put(PutRequest { controls, .. })
+        | Request::Create(CreateRequest { controls, .. })
+        | Request::Delete(DeleteRequest { controls, .. })
+        | Request::Pull(PullRequest { controls, .. }) => controls.clone(),
+        Request::Enumerate(request) => {
+            let key = request.sort.iter().map(|(name, _)| SortKey::new(name.as_str()));
+            let keys: Vec<_> = key.collect();
+            // One without an identifier is refused.
+            let sort = (!keys.is_empty()).then(|| {
+                Control::from_value(&SortRequest { keys }, false).unwrap_or_else(|_| Control::new("", true, None))
+            });
+            sort.into_iter().collect()
+        }
+        Request::Release(_) => Vec::new(),
+    };
+    let requests = match request {
         Request::Get(request) => vec![read(request.object)],
         Request::Put(request) => {
             let rename = request.name.map(|name| {
@@ -242,8 +429,47 @@ fn ldap_requests(request: Request) -> Vec<ProtocolOp> {
             let base = request.base.clone().unwrap_or_default();
             vec![ProtocolOp::SearchRequest(request.to_search(&base))]
         }
-        Request::Pull(_) | Request::Release(_) => Vec::new(),
-    }
+        Request::Pull(_) => vec![read(String::new())],
+        Request::Release(_) => Vec::new(),
+    };
+    (requests, controls)
+}
+
+/// The groups or the members of an object, with what the answer says of each.
+fn read_links(object: String, links: &str) -> ProtocolOp {
+    let names = [
+        links,
+        "name",
+        "objectClass",
+        "objectGUID",
+        "objectSid",
+        "sAMAccountName",
+        "groupType",
+    ];
+    let filter = Filter::And(names.into_iter().map(|name| Filter::Present(name.to_owned())).collect());
+    ProtocolOp::SearchRequest(SearchRequest::new(object, SearchScope::BaseObject, filter))
+}
+
+/// What can say anything of any part of the directory: `anr` is refused as soon as an attribute is hidden.
+fn read_all() -> ProtocolOp {
+    let filter = Filter::Present("anr".to_owned());
+    ProtocolOp::SearchRequest(SearchRequest::new("", SearchScope::WholeSubtree, filter))
+}
+
+/// Writes the filter of a search as the proxy has read it.
+fn write_filter(envelope: &mut Element) -> DecodeResult<()> {
+    let body = child_mut(envelope, SOAP, "Body")?;
+    let Ok(search) = child_mut(body, ENUMERATION, "Enumerate") else {
+        return Ok(());
+    };
+    let Ok(filter) = child_mut(search, ENUMERATION, "Filter") else {
+        return Ok(());
+    };
+    let text = child_mut(child_mut(filter, LDAP_QUERY, "LdapQuery")?, LDAP_QUERY, "Filter")?;
+    let filter = Filter::parse(text.text().trim()).map_err(|error| invalid(error.to_string()))?;
+    text.children.clear();
+    *text = text.clone().with_text(filter.to_string());
+    Ok(())
 }
 
 fn read(object: String) -> ProtocolOp {
@@ -266,12 +492,15 @@ fn single(parent: &Element, namespace: &str, name: &str) -> DecodeResult<()> {
     }
 }
 
-fn child_mut<'a>(parent: &'a mut Element, namespace: &str, name: &str) -> DecodeResult<&'a mut Element> {
-    let mut children = parent.children.iter_mut().filter_map(|node| match node {
+fn elements_mut(parent: &mut Element) -> impl Iterator<Item = &mut Element> {
+    parent.children.iter_mut().filter_map(|node| match node {
         Node::Element(element) => Some(element),
         _ => None,
-    });
-    children
+    })
+}
+
+fn child_mut<'a>(parent: &'a mut Element, namespace: &str, name: &str) -> DecodeResult<&'a mut Element> {
+    elements_mut(parent)
         .find(|child| child.is(namespace, name))
         .ok_or_else(|| invalid(format!("it has no {name}")))
 }
@@ -283,7 +512,7 @@ fn invalid(reason: impl Into<String>) -> DecodeError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::operations;
+    use crate::{AdwsError, operations};
 
     const TO: &str = "net.tcp://dc.example.com:9389/x";
     const DN: &str = "CN=a,DC=example,DC=com";
@@ -296,7 +525,7 @@ mod tests {
     }
 
     fn decide(policy: &Policy, service: Service, message: &Message) -> Decision {
-        let rules = Rules::new(policy.clone(), service, "net.tcp://real:9389/x").unwrap();
+        let rules = Rules::new(policy.clone(), service, "net.tcp://real:9389/x");
         rules.request(message.to_element()).unwrap()
     }
 
@@ -383,7 +612,7 @@ mod tests {
 
     #[test]
     fn an_envelope_says_one_thing() {
-        let rules = Rules::new(Policy::default(), Service::Resource, TO).unwrap();
+        let rules = Rules::new(Policy::default(), Service::Resource, TO);
         let get = operations::get(TO, "1", 389, DN, &[], &[]).unwrap().to_element();
         let delete = operations::delete(TO, "1", 389, DN, &[]).to_element();
 
@@ -403,12 +632,100 @@ mod tests {
         rules.request(get).unwrap();
     }
 
-    #[test]
-    fn rules_that_are_not_applied_are_refused() {
-        let policy = Policy {
-            subtrees: vec![DN.to_owned()],
+    /// Only `OU=Sales`, without `member` and the back links.
+    fn sales() -> Policy {
+        Policy {
+            subtrees: vec![SALES.to_owned()],
+            hidden_attributes: vec!["member".to_owned()],
+            denied_controls: vec!["1.2.3".to_owned()],
             ..Policy::default()
+        }
+    }
+
+    const SALES: &str = "OU=Sales,DC=example,DC=com";
+
+    #[test]
+    fn requests_name_only_what_they_may() {
+        let get = |dn: &str, controls: &[Control]| {
+            let names = ["cn".to_owned()];
+            let message = operations::get(TO, "1", 389, dn, &names, controls).unwrap();
+            subcode(decide(&sales(), Service::Resource, &message))
         };
-        Rules::new(policy, Service::Resource, TO).unwrap_err();
+        let denied = Some("AccessDenied".to_owned());
+        assert_eq!(get("", &[]), None);
+        assert_eq!(get(SALES, &[]), None);
+        assert_eq!(get(SALES, &[Control::new("1.2.4", false, None)]), None);
+        assert_eq!(get(SALES, &[Control::new("1.2.3", false, None)]), denied);
+        assert_eq!(get(SALES, &[Control::new(" 1.2.3", false, None)]), denied);
+        assert_eq!(get(DN, &[]), denied);
+        assert_eq!(get("03020100-0504-0706-0809-0a0b0c0d0e0f", &[]), denied);
+        assert_eq!(get(&format!("<GUID=03020100050407060809>;{SALES}"), &[]), denied);
+
+        let create = |entry: &str| {
+            let request = AddRequest {
+                entry: entry.to_owned(),
+                attributes: vec![PartialAttribute::new("objectClass", ["group"])],
+            };
+            let message = operations::create(TO, "1", 389, &request, &[]).unwrap();
+            subcode(decide(&sales(), Service::ResourceFactory, &message))
+        };
+        assert_eq!(create(&format!("CN=a,{SALES}")), None);
+        assert_eq!(create(DN), denied);
+        assert_eq!(create(&format!("CN=a,<GUID=03020100050407060809>;{SALES}")), denied);
+
+        for (service, message) in [
+            action::<GetGroupMembers>(),
+            action::<TranslateNames>(),
+            action::<GetDomain>(),
+            action::<GetForest>(),
+            action::<GetDomainControllers>(),
+            action::<MoveOperationMasterRole>(),
+        ] {
+            assert!(subcode(decide(&sales(), service, &message)).is_some(), "{message:?}");
+        }
+        let (service, message) = action::<GetVersion>();
+        assert_eq!(subcode(decide(&sales(), service, &message)), None);
+    }
+
+    #[test]
+    fn a_request_has_one_meaning() {
+        let request = SearchRequest::new(
+            SALES,
+            SearchScope::WholeSubtree,
+            Filter::parse("(&(cn=a)(objectClass=*))").unwrap(),
+        );
+        let message = operations::enumerate(TO, "1", 389, &request, Some(("cn", true))).unwrap();
+        let decide = |message: &Message| subcode(decide(&sales(), Service::Enumeration, message));
+        let invalid = Some("InvalidRequest".to_owned());
+        assert_eq!(decide(&message), None);
+
+        let mut two = message.clone();
+        two.body.push(message.body[0].clone());
+        assert_eq!(decide(&two), invalid);
+
+        let mut two = message.clone();
+        let filter = message.body[0].child(ENUMERATION, "Filter").unwrap().clone();
+        two.body[0].children.push(Node::Element(filter));
+        assert_eq!(decide(&two), invalid);
+
+        let mut two = message.clone();
+        two.headers.push(message.headers[0].clone());
+        assert_eq!(decide(&two), invalid);
+
+        let mut other = message.clone();
+        other.body[0]
+            .children
+            .push(Node::Element(Element::new("x", "urn:x", "Other")));
+        assert_eq!(decide(&other), invalid);
+
+        let mut prefix = message;
+        prefix.body[0] = prefix.body[0].clone().with_declaration("addata", AD);
+        assert_eq!(decide(&prefix), invalid);
+
+        let by_hidden = SearchRequest::new(SALES, SearchScope::WholeSubtree, Filter::parse("(member=*)").unwrap());
+        let by_hidden = operations::enumerate(TO, "1", 389, &by_hidden, None).unwrap();
+        assert_eq!(decide(&by_hidden).as_deref(), Some("AccessDenied"));
+        let sorted = operations::enumerate(TO, "1", 389, &request, Some(("memberOf", true))).unwrap();
+        assert_eq!(decide(&sorted).as_deref(), Some("AccessDenied"));
     }
 }

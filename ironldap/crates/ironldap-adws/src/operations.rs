@@ -633,7 +633,7 @@ impl fmt::Debug for Object {
 }
 
 impl Object {
-    fn from_element(element: &Element) -> DecodeResult<Self> {
+    pub(crate) fn from_element(element: &Element) -> DecodeResult<Self> {
         let mut object = Self {
             class: element.name.to_string(),
             ..Self::default()

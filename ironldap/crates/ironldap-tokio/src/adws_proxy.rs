@@ -35,7 +35,7 @@ pub struct AdwsProxyConfig {
     pub upstream: AdwsConfig,
     /// Who may log on to the proxy.
     pub clients: ClientSasl,
-    /// What they may do: everything by default. Rules on names, attributes and controls are refused for now.
+    /// What they may do: everything by default.
     pub policy: Policy,
     /// What a client may send in one message.
     pub message_limits: SessionLimits,
@@ -71,7 +71,6 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     F: FnOnce(&ClientIdentity) -> core::result::Result<Option<Credentials>, LdapResult> + Send,
 {
-    Rules::check(&config.policy)?;
     let mut opening = ServerSession::new(acceptor(config)?, config.message_limits);
     let (identity, last) = match within(config.init_recv_timeout, log_on(&mut client, &mut opening, config)).await {
         Ok(client) => client,
@@ -102,7 +101,7 @@ where
         return refuse(&mut client, &channel.record(&Record::Fault(NOT_FOUND))?).await;
     };
     let address = service.address(&config.upstream.host, config.upstream.port);
-    let rules = Rules::new(config.policy.clone(), service, address)?;
+    let rules = Rules::new(config.policy.clone(), service, address);
     tracing::debug!(?service, ?identity, "ADWS session through the proxy");
     loop {
         match within(config.max_idle_time, next(&mut client, &mut channel)).await? {
@@ -113,7 +112,8 @@ where
                         answer
                     }
                     Decision::Forward(envelope) => {
-                        within(config.upstream.operation_timeout, session.relay(&envelope)).await?
+                        let answer = within(config.upstream.operation_timeout, session.relay(&envelope)).await?;
+                        rules.answer(answer)?
                     }
                 };
                 let bytes = channel.message(&answer)?;

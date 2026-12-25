@@ -97,7 +97,8 @@ The Tokio LDAP client on top of `ironldap-connector`:
   or the LDAPS handshake over it as configured, and `Client::connect_over` does the same for a client.
 - `adws_proxy::serve`: a proxy for one connection of Active Directory Web Services. The client logs on to the proxy (NTLM, or
   Kerberos for a service key), which has a session and credentials of its own at the server. Envelopes go on as they are, but
-  for the address of the server; a read-only `Policy` refuses changes, and an unknown action is always refused.
+  for the address of the server; a `Policy` applies as to LDAP (reading only, names,
+  attributes, controls), and an unknown action is always refused.
 - `adws::AdwsClient`: Active Directory Web Services (port 9389), for a network that lets only that port through. It reads
   objects and searches with the same filters and entries as LDAP, with NTLM or Kerberos, and it
   creates, changes, renames and deletes objects with the requests of LDAP. Changes were tried on the test server only.

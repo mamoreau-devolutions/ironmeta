@@ -319,7 +319,12 @@ LDAP requests that do the same (a custom action that changes something is a modi
 What goes on is the client's envelope with another `To`, not one written again: declarations and headers stay. It must have one
 header, body, action and address, so that the server cannot read another request in it than the proxy did.
 
-Rules on names, attributes and controls are not applied to these messages yet, so a policy that has some is an error.
+With rules on names, attributes or controls, a request must also have a known shape (`shape.rs`): no element that the proxy
+does not know there, none twice, one meaning for each prefix. Its filter goes on as the proxy has read it. Objects are named by
+their DN then: a GUID could be anywhere, and so could what an attribute scoped query gives. A denied control is always refused,
+critical or not. The domain, the forest, domain controllers and translated names are refused, as they can say anything of any
+part. Answers lose the objects, attributes, values, members and groups that the client may not see, and errors lose their texts,
+which can name other objects.
 
 ## The test server in `ironldap-server`
 

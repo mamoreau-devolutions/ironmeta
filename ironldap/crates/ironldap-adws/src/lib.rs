@@ -10,6 +10,7 @@ pub mod operations;
 pub mod proxy;
 pub mod requests;
 pub mod session;
+mod shape;
 pub mod soap;
 mod value;
 pub mod xml;

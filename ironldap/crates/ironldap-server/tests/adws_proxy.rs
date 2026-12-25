@@ -190,3 +190,100 @@ async fn lets_in_only_those_who_may() {
         );
     }
 }
+
+#[tokio::test]
+async fn shows_only_what_the_policy_allows() {
+    let server = server();
+    let mut admin = client(&server, Policy::default(), TOKEN, PASSWORD);
+    let sales = format!("OU=Sales,{BASE}");
+    let (alice, bob, boss) = (
+        format!("CN=Alice,{sales}"),
+        format!("CN=Bob,{BASE}"),
+        format!("CN=Boss,{BASE}"),
+    );
+    let add = |dn: &str, attributes: &[(&str, &[&str])]| AddRequest {
+        entry: dn.to_owned(),
+        attributes: attributes
+            .iter()
+            .map(|(name, values)| PartialAttribute::new(*name, values.iter().copied()))
+            .collect(),
+    };
+    for request in [
+        add(&sales, &[("objectClass", &["organizationalUnit"])]),
+        add(
+            &bob,
+            &[
+                ("objectClass", &["user"]),
+                ("objectSid", &["b"]),
+                ("objectGUID", &["0123456789abcdeb"]),
+            ],
+        ),
+        add(
+            &alice,
+            &[
+                ("objectClass", &["user"]),
+                ("objectSid", &["a"]),
+                ("objectGUID", &["0123456789abcdea"]),
+                ("cn", &["Alice"]),
+                ("telephoneNumber", &["555"]),
+                ("manager", &[&boss]),
+                ("seeAlso", &[&boss, &sales]),
+            ],
+        ),
+        add(
+            &format!("CN=Team,{sales}"),
+            &[
+                ("objectClass", &["group"]),
+                ("objectSid", &["t"]),
+                ("member", &[&alice, &bob]),
+            ],
+        ),
+    ] {
+        admin.add(&request, &[]).await.unwrap();
+    }
+
+    let policy = Policy {
+        subtrees: vec![sales.clone()],
+        hidden_attributes: vec!["telephoneNumber".to_owned()],
+        ..Policy::default()
+    };
+    let mut client = client(&server, policy, TOKEN, PASSWORD);
+    let seen = |object: &ironldap_tokio::adws::Object| {
+        let entry = &object.entry;
+        assert_eq!(entry.object_name, alice);
+        assert_eq!(entry.attribute("cn").unwrap().values, [b"Alice".to_vec()]);
+        assert_eq!(entry.attribute("seeAlso").unwrap().values, [sales.clone().into_bytes()]);
+        assert!(entry.attribute("telephoneNumber").is_none());
+        assert!(entry.attribute("manager").is_none());
+    };
+    seen(&client.get(&alice, &[], &[]).await.unwrap());
+    let one = client
+        .get(&alice, &["telephoneNumber".to_owned(), "cn".to_owned()], &[])
+        .await;
+    assert_eq!(one.unwrap().entry.attributes.len(), 1);
+    let mut request = users();
+    assert_eq!(
+        refusal(client.search(&request, None, Vec::new()).await.map(|_| ())).0,
+        Some(50)
+    );
+    request.base_object = sales.clone();
+    let search = client.search(&request, None, Vec::new()).await.unwrap();
+    let found = search.collect().await.unwrap();
+    assert_eq!(found.len(), 1);
+    seen(&found[0]);
+
+    let members = client
+        .group_members(BASE, &format!("CN=Team,{sales}"), false)
+        .await
+        .unwrap();
+    assert_eq!(members.iter().map(|member| &member.dn).collect::<Vec<_>>(), [&alice]);
+    assert_eq!(refusal(client.get(&bob, &[], &[]).await).0, Some(50));
+    assert_eq!(refusal(client.delete(&bob, &[]).await).0, Some(50));
+    assert_eq!(refusal(client.direct_groups(BASE, &bob).await).0, Some(50));
+    assert_eq!(refusal(client.domain().await).0, Some(50));
+
+    // A refusal of the server says nothing of what is around.
+    let error = client.get(&format!("CN=Gone,{sales}"), &[], &[]).await.unwrap_err();
+    assert!(!format!("{error:?}").contains("best match"), "{error:?}");
+    client.delete(&alice, &[]).await.unwrap();
+}
