@@ -214,6 +214,39 @@ async fn weak_requests_are_refused() {
     assert_eq!(status_of::<u32>(refused), status::ERROR_ACCESS_DENIED);
 }
 
+/// A domain controller that only tells what was negotiated, not what the client had asked for.
+struct Older(Arc<TestDomainController>);
+
+impl Service for Older {
+    fn interface(&self) -> SyntaxId {
+        NETLOGON
+    }
+
+    fn call(&self, call: &CallInfo<'_>, opnum: u16, stub: &[u8]) -> std::result::Result<Vec<u8>, u32> {
+        if opnum == OPNUM_LOGON_GET_CAPABILITIES && stub.ends_with(&[2, 0, 0, 0]) {
+            // nca_s_fault_invalid_tag
+            return Err(0x1C00_0006);
+        }
+        self.0.call(call, opnum, stub)
+    }
+}
+
+/// Windows then sends a fault of its RPC layer ([MS-NRPC] 3.5.4.4.11, note 207).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_domain_controller_without_the_second_level() {
+    let controller = Arc::new(TestDomainController::new(check_logon));
+    controller.add_account("WEB1$", password_hash(PASSWORD), 1500, channel_type::WORKSTATION);
+    let authenticator = Arc::new(NetlogonAuthenticator(Arc::clone(&controller)));
+    let config = ConnectionConfig::new(Vec::new()).with_authenticator(authenticator);
+    let server = Server::new(Services::new(vec![Arc::new(Older(controller))]), config);
+    let account = ComputerAccount::new("CONTOSO", "WEB1", PASSWORD);
+    let channel = open(&server).await.secure_channel("DC1", &account).await.unwrap();
+    let mut client = SecureNetlogonClient::connect(server.connect_in_memory(), channel)
+        .await
+        .unwrap();
+    client.network_logon(&logon("alice")).await.unwrap();
+}
+
 /// Someone who has the place of the domain controller, without the secret.
 struct Impostor {
     challenge: [u8; 8],

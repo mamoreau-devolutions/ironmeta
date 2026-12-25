@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ironmsrpc_connector::{BindConfig, Binder};
 use ironmsrpc_ndr::{NdrDecoder, NdrEncoder, NdrEnum, RpcSid, RpcUnicodeString, WideString};
-use ironmsrpc_pdu::AuthLevel;
+use ironmsrpc_pdu::{AuthLevel, status};
 use ironmsrpc_samr::{AccountGroups, password_hash};
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
@@ -280,11 +280,17 @@ impl<T: Transport> SecureNetlogonClient<T> {
         match client.capabilities(&mut chain, 2).await {
             Ok(Capabilities::Requested(negotiate::OFFERED)) => {}
             Ok(_) => return Err(protocol("the domain controller was asked for something else")),
-            // One that does not have this level, which came later.
-            Err(Error::Status {
-                status: nt_status::INVALID_LEVEL,
-                ..
-            }) => {}
+            // One that does not have this level, which came later. The fault is that of Windows' RPC layer.
+            Err(
+                Error::Status {
+                    status: nt_status::INVALID_LEVEL,
+                    ..
+                }
+                | Error::Fault {
+                    status: status::NCA_S_FAULT_INVALID_TAG,
+                    ..
+                },
+            ) => {}
             Err(e) => return Err(e),
         }
         Ok(client)
@@ -323,7 +329,8 @@ impl<T: Transport> SecureNetlogonClient<T> {
         let answer: Authenticator = d.read_value()?;
         let capabilities: Capabilities = d.read_value()?;
         let status: u32 = d.read_value()?;
-        if status == nt_status::ACCESS_DENIED {
+        // Then there is no authenticator.
+        if matches!(status, nt_status::ACCESS_DENIED | nt_status::INVALID_LEVEL) {
             check(OPERATION, status)?;
         }
         if !chain.check_answer(&answer) {
