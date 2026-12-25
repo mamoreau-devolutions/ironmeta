@@ -5,7 +5,7 @@ use ironmsrpc_connector::ProtectedPdu;
 use ironmsrpc_ndr::{NdrEnum, NdrSyntax, WideString};
 use ironmsrpc_samr::password_hash;
 
-use crate::secure_channel::{Authenticator, Chain, Key, challenge, credential, is_weak, session_key};
+use crate::secure_channel::{Authenticator, Cfb8, Chain, Key, challenge, credential, is_weak, session_key};
 use crate::security::{negotiate_message, read_negotiate_message};
 use crate::{Authenticate3, NetlogonSecurity};
 
@@ -113,6 +113,27 @@ fn values_of_the_signature() {
         assert_eq!(parts.token[32..], [0; 24]);
         server.unseal(parts.pdu(sign_header)).unwrap();
         assert_eq!(parts.body, hex(MESSAGE));
+    }
+}
+
+/// Each side has one sequence number, for what it sends and what it receives (3.3.4.2.1 to 3.3.4.2.4).
+#[test]
+fn sequence_numbers() {
+    let (mut client, mut server) = sides();
+    for number in 0..6 {
+        let from_client = number % 2 == 0;
+        let (sender, receiver) = if from_client {
+            (&mut client, &mut server)
+        } else {
+            (&mut server, &mut client)
+        };
+        let mut parts = Parts::new();
+        sender.seal(parts.pdu(true)).unwrap().unwrap();
+        let mut sequence: [u8; 8] = parts.token[8..16].try_into().unwrap();
+        let checksum = parts.token[16..24].try_into().unwrap();
+        Cfb8::twice(&password_hash("test"), checksum).decrypt(&mut sequence);
+        assert_eq!(sequence, [0, 0, 0, number, if from_client { 0x80 } else { 0 }, 0, 0, 0]);
+        receiver.unseal(parts.pdu(true)).unwrap();
     }
 }
 

@@ -19,13 +19,13 @@ const UTF8_COMPUTER: u32 = 0x10;
 /// The size of the signature, with the 24 reserved bytes that Windows sends.
 pub(crate) const TOKEN_SIZE: usize = 56;
 
-/// The signing and sealing of one connection.
+/// The signing and sealing of one connection. Its calls must run one at a time: each side has one sequence number, for what
+/// it sends and what it receives, so that they only agree when requests and responses alternate.
 pub struct NetlogonSecurity {
     key: Key,
     sealing_key: Key,
     is_client: bool,
-    sent: u64,
-    received: u64,
+    next: u64,
 }
 
 impl fmt::Debug for NetlogonSecurity {
@@ -64,8 +64,7 @@ impl NetlogonSecurity {
             key: session_key,
             sealing_key,
             is_client,
-            sent: 0,
-            received: 0,
+            next: 0,
         }
     }
 
@@ -102,8 +101,8 @@ impl NetlogonSecurity {
             return Err("Netlogon without packet privacy");
         }
         let checksum = self.checksum(&confounder, &pdu);
-        let sequence = Self::sequence(self.sent, self.is_client);
-        self.sent = self.sent.checked_add(1).ok_or("no sequence number is left")?;
+        let sequence = Self::sequence(self.next, self.is_client);
+        self.next = self.next.checked_add(1).ok_or("no sequence number is left")?;
         pdu.token.fill(0);
         let token = parts(pdu.token).ok_or("the token is too short")?;
         *token.algorithms = ALGORITHMS;
@@ -128,11 +127,11 @@ impl NetlogonSecurity {
             return Err("another algorithm than HMAC-SHA256 and AES");
         }
         Cfb8::twice(self.key.as_bytes(), *token.checksum).decrypt(token.sequence);
-        let sequence = Self::sequence(self.received, !self.is_client);
+        let sequence = Self::sequence(self.next, !self.is_client);
         if !same(token.sequence, &sequence) {
             return Err("a message out of sequence");
         }
-        self.received = self.received.checked_add(1).ok_or("no sequence number is left")?;
+        self.next = self.next.checked_add(1).ok_or("no sequence number is left")?;
         let mut sealing = Cfb8::twice(self.sealing_key.as_bytes(), sequence);
         sealing.decrypt(token.confounder);
         let (confounder, checksum) = (*token.confounder, *token.checksum);

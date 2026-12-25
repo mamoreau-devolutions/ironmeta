@@ -268,7 +268,7 @@ impl<T: Transport> SecureNetlogonClient<T> {
         };
         let config = BindConfig::new(vec![NETLOGON]).with_auth_level(AuthLevel::PKT_PRIVACY);
         let rpc = RpcClient::bind(transport, Binder::with_security(config, Box::new(provider))?).await?;
-        let client = Self {
+        let mut client = Self {
             rpc,
             server,
             computer: account.computer,
@@ -290,8 +290,9 @@ impl<T: Transport> SecureNetlogonClient<T> {
         Ok(client)
     }
 
-    pub fn rpc(&self) -> &RpcClient<T> {
-        &self.rpc
+    /// Its calls must run one at a time, and to their end: see [`NetlogonSecurity`].
+    pub fn rpc(&mut self) -> &mut RpcClient<T> {
+        &mut self.rpc
     }
 
     pub fn into_rpc(self) -> RpcClient<T> {
@@ -299,7 +300,7 @@ impl<T: Transport> SecureNetlogonClient<T> {
     }
 
     /// `NetrLogonGetCapabilities`.
-    async fn capabilities(&self, chain: &mut Chain, level: u32) -> Result<Capabilities> {
+    async fn capabilities(&mut self, chain: &mut Chain, level: u32) -> Result<Capabilities> {
         const OPERATION: &str = "NetrLogonGetCapabilities";
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -338,7 +339,9 @@ impl<T: Transport> SecureNetlogonClient<T> {
     ///
     /// [`Error::Status`] for a refused login, such as [`nt_status::WRONG_PASSWORD`]. [`Error::Protocol`] for a response of
     /// NTLMv1, which is not sent.
-    pub async fn network_logon(&self, logon: &NetworkLogon) -> Result<LoggedIn> {
+    ///
+    /// After a call that was abandoned, the connection is of no more use.
+    pub async fn network_logon(&mut self, logon: &NetworkLogon) -> Result<LoggedIn> {
         if logon.nt_response.len() <= NTLM_V1_RESPONSE {
             return Err(protocol("not a response of NTLMv2"));
         }

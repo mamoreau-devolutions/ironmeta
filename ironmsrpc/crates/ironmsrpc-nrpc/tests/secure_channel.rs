@@ -97,7 +97,7 @@ async fn groups_of_a_network_logon() {
         let channel = open(&server).await.secure_channel("DC1", &account).await.unwrap();
         assert_eq!(channel.account_rid(), 1500);
         assert!(!format!("{channel:?}").contains(PASSWORD));
-        let client = SecureNetlogonClient::connect(server.connect_in_memory(), channel)
+        let mut client = SecureNetlogonClient::connect(server.connect_in_memory(), channel)
             .await
             .unwrap();
 
