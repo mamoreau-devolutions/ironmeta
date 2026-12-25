@@ -7,10 +7,13 @@
 
 use std::collections::HashMap;
 
-use ironldap_connector::{Credentials, SspiBackend, SspiPackage};
-use ironldap_pdu::{Filter, SearchRequest, SearchScope, ValueRange};
+use ironldap_connector::acceptor::NtlmUser;
+use ironldap_connector::{Credentials, Policy, SspiBackend, SspiPackage};
+use ironldap_pdu::{Filter, ResultCode, SearchRequest, SearchScope, ValueRange};
 use ironldap_tokio::adws::{ActionError, AdwsClient, AdwsConfig, AdwsError, GroupKind, NameFormat, Object};
-use ironldap_tokio::{Auth, Client, ClientConfig, Error};
+use ironldap_tokio::adws_proxy::{AdwsProxyConfig, serve};
+use ironldap_tokio::proxy::ClientSasl;
+use ironldap_tokio::{Auth, Client, ClientConfig, Connector, Error};
 
 fn config(package: SspiPackage) -> Option<AdwsConfig> {
     let variable = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
@@ -295,4 +298,95 @@ async fn runs_custom_actions() {
     };
     assert_eq!(fault.subcode, "GetADGroupMemberFault");
     assert!(matches!(fault.action_error(), Some(ActionError::Other(_))), "{fault:?}");
+}
+
+/// A client of a proxy, in memory, before the server of `upstream`.
+fn through_proxy(upstream: &AdwsConfig, policy: Policy) -> AdwsClient {
+    let user = NtlmUser {
+        account: "guest".to_owned(),
+        password: "token-1".to_owned(),
+    };
+    let mut proxy = AdwsProxyConfig::new(upstream.clone(), ClientSasl::new("PROXY", "GATE", vec![user])).unwrap();
+    proxy.policy = policy;
+    let credentials = Credentials::new("GATE\\guest", "token-1").with_package(SspiPackage::Ntlm);
+    let mut config = AdwsConfig::new("proxy.example.com", credentials);
+    config.connector = Some(Connector::new(move |_, _| {
+        let (near, far) = tokio::io::duplex(1000);
+        let proxy = proxy.clone();
+        tokio::spawn(async move { serve(far, &proxy, |_| Ok(None)).await });
+        async { Ok(near) }
+    }));
+    AdwsClient::new(config).unwrap()
+}
+
+async fn find(client: &mut AdwsClient, request: &SearchRequest) -> Vec<Object> {
+    let search = client.search(request, Some(("cn", true)), Vec::new()).await.unwrap();
+    search.with_page_size(10).collect().await.unwrap()
+}
+
+/// The proxy in front of the domain controller. Nothing here asks for a change.
+#[tokio::test]
+async fn reads_through_the_proxy() {
+    fn dns(objects: &[Object]) -> Vec<&str> {
+        let mut dns: Vec<_> = objects.iter().map(|object| object.entry.object_name.as_str()).collect();
+        dns.sort_unstable();
+        dns
+    }
+
+    let Some(config) = config(SspiPackage::Ntlm) else {
+        return;
+    };
+    let mut direct = AdwsClient::new(config.clone()).unwrap();
+    let domain = naming_context(&mut direct).await;
+    let users = format!("CN=Users,{domain}");
+    let groups = SearchRequest::new(
+        users.clone(),
+        SearchScope::WholeSubtree,
+        Filter::parse("(objectClass=group)").unwrap(),
+    );
+    let expected = find(&mut direct, &groups).await;
+    assert!(
+        expected
+            .iter()
+            .any(|object| object.entry.attribute("description").is_some())
+    );
+
+    let read_only = Policy {
+        read_only: true,
+        ..Policy::default()
+    };
+    let mut client = through_proxy(&config, read_only.clone());
+    assert_eq!(dns(&find(&mut client, &groups).await), dns(&expected));
+    assert!(!client.domain_controllers().await.unwrap().is_empty());
+
+    let policy = Policy {
+        subtrees: vec![users.clone()],
+        hidden_attributes: vec!["description".to_owned()],
+        ..read_only
+    };
+    let mut client = through_proxy(&config, policy);
+    let found = find(&mut client, &groups).await;
+    assert_eq!(dns(&found), dns(&expected));
+    let mut links = 0;
+    for object in &found {
+        assert!(object.entry.attribute("description").is_none());
+        for name in ["member", "memberOf"] {
+            for value in object
+                .entry
+                .attribute(name)
+                .map_or(&[][..], |attribute| &attribute.values)
+            {
+                assert!(String::from_utf8_lossy(value).ends_with(&users));
+                links += 1;
+            }
+        }
+    }
+    assert!(links > 0);
+
+    let Err(Error::Adws(AdwsError::Fault(fault))) = client.get(&domain, &[], &[]).await else {
+        panic!("the domain is not in the policy");
+    };
+    let error = fault.directory_error().unwrap();
+    assert_eq!(error.result_code, Some(ResultCode::INSUFFICIENT_ACCESS_RIGHTS.0));
+    client.domain().await.unwrap_err();
 }
