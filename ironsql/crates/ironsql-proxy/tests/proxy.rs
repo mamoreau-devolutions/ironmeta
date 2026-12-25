@@ -1071,8 +1071,8 @@ async fn terminate_maps_verified_clients_to_server_credentials() {
     }
 }
 
-/// NTLM inside SPNEGO: a client may leave its domain out, but not give another one, and two users of the same name are not
-/// taken for each other.
+/// NTLM, raw or inside SPNEGO: a client may leave its domain out, but not give another one, and two users of the same name
+/// are not taken for each other. Without a domain, the name is that of the first one, or of the one without a domain.
 #[tokio::test]
 async fn terminate_tells_windows_users_by_their_domain() {
     use ironsql_proxy::LoginAuthenticator;
@@ -1094,7 +1094,9 @@ async fn terminate_tells_windows_users_by_their_domain() {
     let authenticator = LoginAuthenticator::new("PROXY")
         .with_windows_user("ONE", "alice", "Passw0rd-1")
         .with_windows_user("TWO", "alice", "Passw0rd-2")
-        .with_windows_user("TWO", "bob", "Passw0rd-3");
+        .with_windows_user("TWO", "bob", "Passw0rd-3")
+        .with_windows_user("ONE", "carol", "Passw0rd-4")
+        .with_windows_user("", "carol", "Passw0rd-5");
 
     let mut listener = MemoryListener::bind();
     let proxy = format!("127.0.0.1,{}", listener.address().port());
@@ -1109,33 +1111,39 @@ async fn terminate_tells_windows_users_by_their_domain() {
     });
 
     let mut wrong = Vec::new();
-    for (username, password, domain) in [
-        ("ONE\\alice", "Passw0rd-1", Some(Some("ONE"))),
-        ("TWO\\alice", "Passw0rd-2", Some(Some("TWO"))),
-        ("TWO\\bob", "Passw0rd-3", Some(Some("TWO"))),
-        ("bob", "Passw0rd-3", Some(None)),
-        ("alice", "Passw0rd-1", Some(None)),
-        ("ONE\\alice", "Passw0rd-2", None),
-        ("TWO\\alice", "Passw0rd-1", None),
-        ("ONE\\bob", "Passw0rd-3", None),
-        ("OTHER\\alice", "Passw0rd-1", None),
-        ("OTHER\\bob", "Passw0rd-3", None),
-        ("bob", "Passw0rd-1", None),
-        ("nobody", "Passw0rd-1", None),
-        ("ONE\\nobody", "Passw0rd-1", None),
-    ] {
-        let mut config = client_config(&proxy, EncryptionMode::On, "", "");
-        config.credentials = Credentials::Sspi(SspiCredentials {
-            package: SspiPackage::Negotiate,
-            backend: SspiBackend::Portable,
-            username: username.to_owned(),
-            password: password.to_owned(),
-            ..SspiCredentials::default()
-        });
-        let connected = connect(config).await.is_ok();
-        let client = seen.lock().unwrap().pop();
-        if connected != domain.is_some() || client.as_ref().map(Option::as_deref) != domain {
-            wrong.push((username, password, connected, client));
+    for package in [SspiPackage::Ntlm, SspiPackage::Negotiate] {
+        for (username, password, domain) in [
+            ("ONE\\alice", "Passw0rd-1", Some(Some("ONE"))),
+            ("TWO\\alice", "Passw0rd-2", Some(Some("TWO"))),
+            ("TWO\\bob", "Passw0rd-3", Some(Some("TWO"))),
+            ("bob", "Passw0rd-3", Some(None)),
+            ("alice", "Passw0rd-1", Some(None)),
+            ("ONE\\carol", "Passw0rd-4", Some(Some("ONE"))),
+            ("carol", "Passw0rd-5", Some(None)),
+            ("alice", "Passw0rd-2", None),
+            ("carol", "Passw0rd-4", None),
+            ("ONE\\alice", "Passw0rd-2", None),
+            ("TWO\\alice", "Passw0rd-1", None),
+            ("ONE\\bob", "Passw0rd-3", None),
+            ("OTHER\\alice", "Passw0rd-1", None),
+            ("OTHER\\bob", "Passw0rd-3", None),
+            ("bob", "Passw0rd-1", None),
+            ("nobody", "Passw0rd-1", None),
+            ("ONE\\nobody", "Passw0rd-1", None),
+        ] {
+            let mut config = client_config(&proxy, EncryptionMode::On, "", "");
+            config.credentials = Credentials::Sspi(SspiCredentials {
+                package,
+                backend: SspiBackend::Portable,
+                username: username.to_owned(),
+                password: password.to_owned(),
+                ..SspiCredentials::default()
+            });
+            let connected = connect(config).await.is_ok();
+            let client = seen.lock().unwrap().pop();
+            if connected != domain.is_some() || client.as_ref().map(Option::as_deref) != domain {
+                wrong.push((package, username, password, connected, client));
+            }
         }
     }
     assert!(wrong.is_empty(), "{wrong:?}");

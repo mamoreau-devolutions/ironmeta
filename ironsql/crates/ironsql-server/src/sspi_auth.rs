@@ -218,7 +218,8 @@ impl LoginAuthenticator {
 
     /// Accepts the Windows user `domain\name`, over NTLM with `password`, and over Kerberos when [`with_kerberos`] is
     /// set, whatever the password here. An empty `domain` matches any over NTLM, and only the service's own realm over
-    /// Kerberos.
+    /// Kerberos. An NTLM client may leave its domain out: it is then the user without a domain, or else the first one of
+    /// that name.
     ///
     /// [`with_kerberos`]: LoginAuthenticator::with_kerberos
     #[must_use]
@@ -446,6 +447,15 @@ fn identity(user: &str, domain: Option<&str>, password: &str) -> sspi::Result<Au
     })
 }
 
+/// The user that the names of an NTLM client mean. A name without a domain is one user only, whose password the client must
+/// know: the one without a domain, or else the first of that name.
+fn ntlm_user<'a>(users: &'a [User], name: &str, domain: &str) -> Option<&'a User> {
+    let named = || users.iter().filter(|user| user.name.eq_ignore_ascii_case(name));
+    named()
+        .find(|user| user.domain.eq_ignore_ascii_case(domain))
+        .or_else(|| named().find(|user| user.domain.is_empty() || domain.is_empty()))
+}
+
 fn no_kerberos() -> sspi::Error {
     sspi::Error::new(
         sspi::ErrorKind::UnknownCredentials,
@@ -491,14 +501,19 @@ impl Context {
                 raw_ntlm: false,
             });
         }
-        // SPNEGO with NTLM: sspi-rs matches the user name and the domain exactly, so each user is known both as
-        // `DOMAIN\user` and as `user`. The first one is also in the credentials handle, whose domain counts for a client that
-        // gives none: it has none.
+        // SPNEGO with NTLM: sspi-rs matches the user name and the domain exactly, so a user is known both as `user`, unless
+        // that name means another one, and as `DOMAIN\user`. Those without
+        // a domain come first: the first identity is also in the credentials handle, whose domain counts for a client that
+        // gives none.
+        let users = &accounts.windows_users;
         let mut identities = Vec::new();
-        for user in &accounts.windows_users {
-            for domain in [None, Some(user.domain.as_str()).filter(|d| !d.is_empty())] {
-                identities.push(identity(&user.name, domain, &user.password)?);
+        for user in users {
+            if ntlm_user(users, &user.name, "").is_some_and(|other| core::ptr::eq(other, user)) {
+                identities.push(identity(&user.name, None, &user.password)?);
             }
+        }
+        for user in users.iter().filter(|user| !user.domain.is_empty()) {
+            identities.push(identity(&user.name, Some(&user.domain), &user.password)?);
         }
         if identities.is_empty() {
             return Err(sspi::Error::new(
@@ -534,12 +549,7 @@ impl Context {
         let Some((name, domain)) = ntlm_authenticate_names(token) else {
             return Ok(());
         };
-        let user = accounts
-            .windows_users
-            .iter()
-            .find(|u| {
-                u.name.eq_ignore_ascii_case(&name) && (u.domain.is_empty() || u.domain.eq_ignore_ascii_case(&domain))
-            })
+        let user = ntlm_user(&accounts.windows_users, &name, &domain)
             .ok_or_else(|| sspi::Error::new(sspi::ErrorKind::LogonDenied, format!("unknown user {domain}\\{name}")))?;
         let identity = identity(&name, Some(domain.as_str()).filter(|d| !d.is_empty()), &user.password)?;
         self.credentials = self
