@@ -114,3 +114,24 @@ async fn an_altered_length_is_refused() {
     alters.store(false, Ordering::SeqCst);
     assert_eq!(client.query("SELECT * FROM Win32_Process").await.unwrap().len(), 2);
 }
+
+/// The domain of an account may be left out, but it is not another one.
+#[tokio::test(flavor = "multi_thread")]
+async fn accounts_with_and_without_a_domain() {
+    let _limit = loopback::TimeLimit::start();
+    let config = ServerConfig::with_user("alice", "s3cret!").with_credssp(certificate());
+    let server = WinRmServer::start(config, Repository::new()).await.unwrap();
+    for (user, may) in [
+        ("alice", true),
+        ("TEST\\alice", true),
+        ("OTHER\\alice", false),
+        ("nobody", false),
+        ("TEST\\nobody", false),
+    ] {
+        let client = WinRmConnector::credssp(&server.address().to_string(), Credentials::new(user, "s3cret!"))
+            .allow_ntlm_delegation()
+            .connect(NAMESPACE)
+            .await;
+        assert_eq!(client.is_ok(), may, "{user}: {:?}", client.err());
+    }
+}

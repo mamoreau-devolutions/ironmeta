@@ -1510,3 +1510,25 @@ async fn creating_an_object_does_not_wait_for_ever() {
     assert!(matches!(result, Ok(Err(Error::Timeout(_)))), "{result:?}");
     assert_eq!(answers.load(Ordering::SeqCst), 0);
 }
+
+/// The domain of an account may be left out, but it is not another one, with and without SPNEGO.
+#[tokio::test(flavor = "multi_thread")]
+async fn accounts_with_and_without_a_domain() {
+    let server = WmiDcomServer::start(ServerConfig::with_user("alice", "s3cret!"), repository())
+        .await
+        .expect("server");
+    for package in [AuthPackage::Negotiate, AuthPackage::Ntlm] {
+        for (user, may) in [
+            ("alice", true),
+            ("TEST\\alice", true),
+            ("OTHER\\alice", false),
+            ("nobody", false),
+            ("TEST\\nobody", false),
+        ] {
+            let credentials = Credentials::new(user, "s3cret!").with_package(package);
+            let dcom = DcomClient::new("127.0.0.1", credentials).with_connector(server.connector());
+            let client = WmiClient::connect_with(dcom, Login::new(NAMESPACE)).await;
+            assert_eq!(client.is_ok(), may, "{user} with {package:?}: {:?}", client.err());
+        }
+    }
+}

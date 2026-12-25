@@ -1016,3 +1016,22 @@ async fn every_subscription_gets_each_event_once() {
     raise("two.exe");
     assert_eq!(late.next_events(&mut c, 10, 100).await.expect("pull").len(), 1);
 }
+
+/// The domain of an account may be left out, but it is not another one, with and without SPNEGO.
+#[tokio::test(flavor = "multi_thread")]
+async fn accounts_with_and_without_a_domain() {
+    let server = server().await;
+    for package in [AuthPackage::Negotiate, AuthPackage::Ntlm] {
+        for (user, may) in [
+            ("alice", true),
+            ("TEST\\alice", true),
+            ("OTHER\\alice", false),
+            ("nobody", false),
+            ("TEST\\nobody", false),
+        ] {
+            let credentials = Credentials::new(user, "s3cret!").with_package(package);
+            let client = WinRmClient::connect(&server.address().to_string(), credentials, NAMESPACE).await;
+            assert_eq!(client.is_ok(), may, "{user} with {package:?}: {:?}", client.err());
+        }
+    }
+}
