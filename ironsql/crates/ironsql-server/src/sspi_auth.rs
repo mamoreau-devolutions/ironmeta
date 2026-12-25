@@ -302,13 +302,13 @@ impl LoginAuthenticator {
             .accounts
             .sql_logins
             .iter()
-            .any(|login| login.name.eq_ignore_ascii_case(username) && login.password == password);
-        if !known {
+            .find(|login| login.name.eq_ignore_ascii_case(username) && login.password == password);
+        let Some(login) = known else {
             return LoginDecision::Reject(failure(18456, format!("Login failed for user '{username}'.")));
-        }
+        };
         self.identity = Some(ClientIdentity {
             method: AuthMethod::SqlServer,
-            name: username.to_owned(),
+            name: login.name.clone(),
             domain: None,
         });
         LoginDecision::Accept
@@ -440,6 +440,28 @@ struct Context {
     credentials: Option<CredentialsBuffers>,
     /// NTLM, raw or inside SPNEGO: its AUTHENTICATE message picks the user the credentials handle names.
     ntlm: bool,
+    /// The user that message picked.
+    user: Option<User>,
+}
+
+impl User {
+    /// Who the NTLM client that proved to be this user is, `domain` being the one it gave: named as the account is, since
+    /// what depends on the identity must not depend on how the client writes it.
+    fn ntlm_identity(&self, domain: Option<&str>) -> ClientIdentity {
+        let (name, own) = if !self.domain.is_empty() {
+            (self.name.as_str(), Some(self.domain.as_str()))
+        } else {
+            match self.name.rsplit_once('@') {
+                Some((name, suffix)) if !name.is_empty() => (name, Some(suffix)),
+                _ => (self.name.as_str(), None),
+            }
+        };
+        ClientIdentity {
+            method: AuthMethod::Ntlm,
+            name: name.to_owned(),
+            domain: own.or(domain).filter(|d| !d.is_empty()).map(str::to_owned),
+        }
+    }
 }
 
 /// The GSS-API object identifier of SPNEGO (RFC 4178), after the `0x60` application tag.
@@ -478,6 +500,7 @@ impl Context {
                 sspi: SspiContext::Ntlm(Ntlm::with_auth_identity(None, NtlmConfig::new(computer_name))),
                 credentials: None,
                 ntlm: true,
+                user: None,
             });
         }
         let spnego = token.first() == Some(&0x60) && token.windows(SPNEGO.len()).take(8).any(|w| w == SPNEGO);
@@ -490,6 +513,7 @@ impl Context {
                 sspi: SspiContext::Kerberos(kerberos),
                 credentials: None,
                 ntlm: false,
+                user: None,
             });
         }
         if prefers_kerberos(token)
@@ -505,6 +529,7 @@ impl Context {
                 sspi: SspiContext::Negotiate(Negotiate::new_server_authorizing_externally(config)?),
                 credentials: None,
                 ntlm: false,
+                user: None,
             });
         }
         // SPNEGO with NTLM: sspi-rs matches the user name and the domain exactly, so a user is known both as `user`, unless
@@ -544,6 +569,7 @@ impl Context {
             sspi,
             credentials,
             ntlm: true,
+            user: None,
         })
     }
 
@@ -559,6 +585,7 @@ impl Context {
             .ok_or_else(|| sspi::Error::new(sspi::ErrorKind::LogonDenied, format!("unknown user {domain}\\{name}")))?;
         let identity = identity(&name, Some(domain.as_str()).filter(|d| !d.is_empty()), &user.password)?;
         self.credentials = Some(CredentialsBuffers::AuthIdentity(identity.into()));
+        self.user = Some(user.clone());
         Ok(())
     }
 
@@ -580,16 +607,15 @@ impl Context {
             });
         }
         let names = self.sspi.query_context_names()?;
-        // `DOMAIN\user` or `user@suffix`, as the client gave it.
-        let (name, domain) = match names.username.parts() {
-            sspi::UsernameParts::UserPrincipalName(upn) => (upn.account_name(), Some(upn.suffix())),
-            sspi::UsernameParts::DownLevelLogonName(name) => (name.account_name(), name.netbios_domain()),
+        let domain = match names.username.parts() {
+            sspi::UsernameParts::UserPrincipalName(upn) => Some(upn.suffix()),
+            sspi::UsernameParts::DownLevelLogonName(name) => name.netbios_domain(),
         };
-        Ok(ClientIdentity {
-            method: AuthMethod::Ntlm,
-            name: name.to_owned(),
-            domain: domain.filter(|d| !d.is_empty()).map(str::to_owned),
-        })
+        let user = self
+            .user
+            .as_ref()
+            .ok_or_else(|| sspi::Error::new(sspi::ErrorKind::LogonDenied, "the client named no user"))?;
+        Ok(user.ntlm_identity(domain))
     }
 }
 

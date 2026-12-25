@@ -67,36 +67,51 @@ public class LoginAuthenticatorTests
             ],
             SecurityContextFactory = SspiSecurityContextFactory.Instance,
         };
-        (string Domain, string User, string Password, bool May)[] cases =
+        // Who the client is: the account, however it wrote the name.
+        (string Domain, string User, string Password, string? Identity)[] cases =
         [
-            ("ONE", "alice", "Passw0rd-1", true),
-            ("TWO", "alice", "Passw0rd-2", true),
-            ("TWO", "bob", "Passw0rd-3", true),
-            ("ONE", "carol", "Passw0rd-4", true),
-            ("", "alice", "Passw0rd-1", true),
-            ("", "bob", "Passw0rd-3", true),
-            ("", "carol", "Passw0rd-5", true),
-            ("", "alice", "Passw0rd-2", false),
-            ("", "carol", "Passw0rd-4", false),
-            ("ONE", "alice", "Passw0rd-2", false),
-            ("TWO", "alice", "Passw0rd-1", false),
-            ("ONE", "bob", "Passw0rd-3", false),
-            ("OTHER", "alice", "Passw0rd-1", false),
-            ("OTHER", "bob", "Passw0rd-3", false),
-            ("", "bob", "Passw0rd-1", false),
-            ("", "nobody", "Passw0rd-1", false),
+            ("ONE", "alice", "Passw0rd-1", @"ONE\alice"),
+            ("TWO", "alice", "Passw0rd-2", @"TWO\alice"),
+            ("two", "ALICE", "Passw0rd-2", @"TWO\alice"),
+            ("TWO", "bob", "Passw0rd-3", @"TWO\bob"),
+            ("ONE", "carol", "Passw0rd-4", @"ONE\carol"),
+            ("", "alice", "Passw0rd-1", @"ONE\alice"),
+            ("", "BOB", "Passw0rd-3", @"TWO\bob"),
+            ("", "Carol", "Passw0rd-5", "carol"),
+            ("", "alice", "Passw0rd-2", null),
+            ("", "carol", "Passw0rd-4", null),
+            ("ONE", "alice", "Passw0rd-2", null),
+            ("TWO", "alice", "Passw0rd-1", null),
+            ("ONE", "bob", "Passw0rd-3", null),
+            ("OTHER", "alice", "Passw0rd-1", null),
+            ("OTHER", "bob", "Passw0rd-3", null),
+            ("", "bob", "Passw0rd-1", null),
+            ("", "nobody", "Passw0rd-1", null),
         ];
         var wrong = new List<string>();
-        foreach (var (domain, user, password, may) in cases)
+        foreach (var (domain, user, password, expected) in cases)
         {
             var identity = await LogInAsync(accounts, package, new NetworkCredential(user, password, domain));
-            if (identity != (may ? new ClientIdentity(LoginMethod.Ntlm, user, domain.Length == 0 ? null : domain) : null))
+            var name = identity is { Domain: { } its } ? $@"{its}\{identity.Name}" : identity?.Name;
+            if (name != expected)
             {
                 wrong.Add($@"{domain}\{user} {password}: {identity}");
             }
         }
 
         Assert.Empty(wrong);
+    }
+
+    [Fact]
+    public async Task Names_a_sql_login_as_the_server_does()
+    {
+        using var authenticator = new LoginAuthenticator(new LoginAccounts
+        {
+            SqlLogins = [new NetworkCredential("carol", "Passw0rd-1")],
+        });
+        var request = new LoginRequest(new Login7(), new LoginCredentials.SqlLogin("CAROL", "Passw0rd-1"));
+        Assert.IsType<LoginDecision.Accept>(await authenticator.AuthenticateAsync(request));
+        Assert.Equal(new ClientIdentity(LoginMethod.SqlServer, "carol"), authenticator.Identity);
     }
 
     private static async Task<ClientIdentity?> LogInAsync(

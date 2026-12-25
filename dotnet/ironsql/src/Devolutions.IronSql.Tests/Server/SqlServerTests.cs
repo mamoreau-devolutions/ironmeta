@@ -531,7 +531,7 @@ public class SqlServerTests
 
         using var client = await TestTdsClient.ConnectAsync(server, As("app", "secret"));
         await client.BatchAsync("x");
-        Assert.Equal(new ClientIdentity(LoginMethod.SqlServer, "app"), identity);
+        Assert.Equal(new ClientIdentity(LoginMethod.SqlServer, "App"), identity);
         foreach (var config in new[] { As("app", "Secret"), As("app", ""), As("other", "secret") })
         {
             var exception = await Assert.ThrowsAsync<SqlLoginException>(

@@ -175,10 +175,12 @@ pub trait Authenticator {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientIdentity {
     pub method: AuthMethod,
-    /// The login name (SQL Server authentication), or the account name (Windows authentication).
+    /// The login name (SQL Server authentication), or the account name (Windows authentication). `LoginAuthenticator`
+    /// names a login and an NTLM client as its own list does, and a Kerberos client as its ticket does, whose case may be
+    /// that the client chose: compare without it.
     pub name: String,
-    /// The domain as the NTLM client gave it, or the Kerberos realm; `None` for SQL Server authentication and for
-    /// NTLM clients that sent none.
+    /// The domain of the account, or the Kerberos realm; `None` for SQL Server authentication. For an NTLM account without a
+    /// domain, it is what the client gave, if anything, which proves nothing.
     pub domain: Option<String>,
 }
 

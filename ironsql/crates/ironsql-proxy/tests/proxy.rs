@@ -1033,12 +1033,20 @@ async fn terminate_maps_verified_clients_to_server_credentials() {
             AuthMethod::SqlServer,
             "carol",
         )];
+        // However the client writes its name, the identity is the account.
+        cases.push((
+            client_config(&proxy, mode, "CAROL", "Carol-Passw0rd"),
+            AuthMethod::SqlServer,
+            "carol",
+        ));
         for package in [SspiPackage::Ntlm, SspiPackage::Negotiate] {
-            cases.push((
-                windows(package, "EXAMPLE\\alice", "Alice-Passw0rd", mode),
-                AuthMethod::Ntlm,
-                "alice",
-            ));
+            for name in ["EXAMPLE\\alice", "example\\ALICE", "Alice"] {
+                cases.push((
+                    windows(package, name, "Alice-Passw0rd", mode),
+                    AuthMethod::Ntlm,
+                    "alice",
+                ));
+            }
         }
         for (config, method, name) in cases {
             seen.lock().unwrap().clear();
@@ -1058,6 +1066,8 @@ async fn terminate_maps_verified_clients_to_server_credentials() {
 
         let refused = [
             (windows(SspiPackage::Ntlm, "EXAMPLE\\bob", "Bob-Passw0rd", mode), 18456),
+            (windows(SspiPackage::Ntlm, "BOB", "Bob-Passw0rd", mode), 18456),
+            (windows(SspiPackage::Negotiate, "BOB", "Bob-Passw0rd", mode), 18456),
             (windows(SspiPackage::Ntlm, "EXAMPLE\\alice", "wrong", mode), 18452),
             (windows(SspiPackage::Negotiate, "EXAMPLE\\mallory", "x", mode), 18452),
             (client_config(&proxy, mode, "carol", "wrong"), 18456),
@@ -1116,8 +1126,8 @@ async fn terminate_tells_windows_users_by_their_domain() {
             ("ONE\\alice", "Passw0rd-1", Some(Some("ONE"))),
             ("TWO\\alice", "Passw0rd-2", Some(Some("TWO"))),
             ("TWO\\bob", "Passw0rd-3", Some(Some("TWO"))),
-            ("bob", "Passw0rd-3", Some(None)),
-            ("alice", "Passw0rd-1", Some(None)),
+            ("bob", "Passw0rd-3", Some(Some("TWO"))),
+            ("alice", "Passw0rd-1", Some(Some("ONE"))),
             ("ONE\\carol", "Passw0rd-4", Some(Some("ONE"))),
             ("carol", "Passw0rd-5", Some(None)),
             ("alice", "Passw0rd-2", None),

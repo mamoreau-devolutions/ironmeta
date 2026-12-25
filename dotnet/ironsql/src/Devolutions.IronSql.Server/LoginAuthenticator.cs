@@ -15,10 +15,14 @@ public enum LoginMethod
 }
 
 /// <summary>A client whose identity was verified.</summary>
-/// <param name="Name">The login (SQL Server authentication) or the account (Windows authentication).</param>
+/// <param name="Name">
+/// The login (SQL Server authentication) or the account (Windows authentication). <see cref="LoginAuthenticator"/> names a login
+/// and an NTLM client as <see cref="LoginAccounts"/> does, and a Kerberos client as its ticket does, whose case may be that the
+/// client chose: compare without it.
+/// </param>
 /// <param name="Domain">
-/// The domain as the NTLM client named it, if it did, or the realm of the Kerberos client. A name alone does not tell who a
-/// Windows client is.
+/// The domain of the NTLM client's account, or the realm of the Kerberos client. For an account without a domain, it is what the
+/// client gave, if anything, which proves nothing. A name alone does not tell who a Windows client is.
 /// </param>
 public sealed record ClientIdentity(LoginMethod Method, string Name, string? Domain = null);
 
@@ -135,15 +139,15 @@ public sealed class LoginAuthenticator(LoginAccounts accounts) : ILoginAuthentic
 
     private LoginDecision SqlLogin(LoginCredentials.SqlLogin login)
     {
-        var known = accounts.SqlLogins.Any(account =>
+        var known = accounts.SqlLogins.FirstOrDefault(account =>
             account.UserName.Equals(login.UserName, StringComparison.OrdinalIgnoreCase) &&
             IsPassword(account.Password, login.Password));
-        if (!known)
+        if (known is null)
         {
             return new LoginDecision.Reject(18456, $"Login failed for user '{login.UserName}'.");
         }
 
-        Identity = new ClientIdentity(LoginMethod.SqlServer, login.UserName);
+        Identity = new ClientIdentity(LoginMethod.SqlServer, known.UserName);
         return new LoginDecision.Accept();
     }
 
@@ -177,8 +181,18 @@ public sealed class LoginAuthenticator(LoginAccounts accounts) : ILoginAuthentic
             }
 
             var identity = IdentityOf(_context);
+            var account = ClientAccounts.Find(_context, _options);
+            if (identity.Method == LoginMethod.Ntlm && account is not null)
+            {
+                // Named as the account is: what depends on the identity must not depend on how the client writes it.
+                var (name, domain) = account.Domain.Length > 0
+                    ? (account.UserName, account.Domain)
+                    : Split(account.UserName);
+                identity = identity with { Name = name, Domain = domain ?? identity.Domain };
+            }
+
             var isKnown = identity.Method != LoginMethod.Kerberos
-                || ClientAccounts.Find(_context, _options) is not null
+                || account is not null
                 || accounts.Kerberos?.Accepts?.Invoke(identity) == true;
             Dispose();
             if (!isKnown)
@@ -220,15 +234,21 @@ public sealed class LoginAuthenticator(LoginAccounts accounts) : ILoginAuthentic
     {
         var method = context.PackageName == "Kerberos" ? LoginMethod.Kerberos : LoginMethod.Ntlm;
         var name = context.ClientName ?? "";
-        var separator = method == LoginMethod.Kerberos ? -1 : name.IndexOf('\\');
-        if (separator >= 0)
-        {
-            return new ClientIdentity(method, name[(separator + 1)..], separator > 0 ? name[..separator] : null);
-        }
+        var (user, domain) = method == LoginMethod.Kerberos ? SplitPrincipal(name) : Split(name);
+        return new ClientIdentity(method, user, domain);
+    }
 
-        separator = name.LastIndexOf('@');
-        return separator > 0
-            ? new ClientIdentity(method, name[..separator], name[(separator + 1)..])
-            : new ClientIdentity(method, name);
+    private static (string User, string? Domain) Split(string name)
+    {
+        var separator = name.IndexOf('\\');
+        return separator < 0
+            ? SplitPrincipal(name)
+            : (name[(separator + 1)..], separator > 0 ? name[..separator] : null);
+    }
+
+    private static (string User, string? Domain) SplitPrincipal(string name)
+    {
+        var separator = name.LastIndexOf('@');
+        return separator > 0 ? (name[..separator], name[(separator + 1)..]) : (name, null);
     }
 }
