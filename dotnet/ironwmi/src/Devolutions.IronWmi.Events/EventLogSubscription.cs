@@ -260,7 +260,7 @@ public sealed class EventLogSubscription(
         foreach (var record in records)
         {
             var value = record.Decode();
-            bookmark = bookmark.After(PositionOf(value, value.Channel));
+            bookmark = bookmark.After(PositionOf(connection.Query, record, value));
             items.Add(new EventLogItem.Event(value, bookmark));
         }
 
@@ -329,6 +329,7 @@ public sealed class EventLogSubscription(
             var same = await FirstAsync(
                 client, channel, $"*[System[EventRecordID={record}]]", EventQueryFlags.OldestFirst, cancellationToken)
                 .ConfigureAwait(false);
+            same = same?.Record == record ? same : null;
             if (same is not null && (time.Length == 0 || same.Time == time))
             {
                 continue;
@@ -346,6 +347,16 @@ public sealed class EventLogSubscription(
                 }
 
                 positions[i] = new EventPosition(channel, before, "");
+                continue;
+            }
+
+            // One that another computer sent has another number in it, but its time is the same.
+            var sameTime = $"*[System[TimeCreated[@SystemTime='{time}']]]";
+            if (same is null
+                && time.Length > 0
+                && await FirstAsync(client, channel, sameTime, EventQueryFlags.OldestFirst, cancellationToken)
+                    .ConfigureAwait(false) is not null)
+            {
                 continue;
             }
 
@@ -370,15 +381,26 @@ public sealed class EventLogSubscription(
                 await using (opened.ConfigureAwait(false))
                 {
                     var records = await opened.NextAsync(1, Lookup, token).ConfigureAwait(false);
-                    return records.Count == 0 ? null : PositionOf(records[0].Decode(), channel);
+                    return records.Count == 0
+                        ? null
+                        : PositionOf(opened, records[0], records[0].Decode()) with { Channel = channel };
                 }
             },
             cancellationToken);
 
-    private static EventPosition PositionOf(WindowsEvent value, string channel) => new(
-        channel,
-        value.RecordId ?? 0,
-        value.Element.Element("System")?.Element("TimeCreated")?.Attribute("SystemTime") ?? "");
+    /// <summary>
+    /// Where a query is after an event. An event that another computer sent has the channel and the number of that computer in
+    /// it, so they come from the record ([MS-EVEN6] 2.2.17).
+    /// </summary>
+    private static EventPosition PositionOf(RemoteEventQuery query, EventRecord record, WindowsEvent value)
+    {
+        var time = value.Element.Element("System")?.Element("TimeCreated")?.Attribute("SystemTime") ?? "";
+        return record.Channel < query.Channels.Count
+            && query.Channels[(int)record.Channel].Name is { } channel
+            && record.RecordNumbers.ElementAtOrDefault((int)record.Channel) is var number and not 0
+            ? new(channel, number, time)
+            : new(value.Channel, value.RecordId ?? 0, time);
+    }
 
     private sealed record Connection(RpcClient Rpc, WindowsEventClient Client, RemoteEventQuery Query)
     {

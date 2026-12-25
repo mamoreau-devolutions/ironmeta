@@ -301,7 +301,7 @@ impl<T: Transport> LogSubscription<T> {
         let mut position = self.position.clone().unwrap_or_default();
         for record in &records {
             let (xml, system) = decode(record)?;
-            position.advance(position_of(&system));
+            position.advance(position_of(&connection.query, record, &system));
             self.items.push_back(LogItem::Event(Box::new(LogEvent {
                 xml,
                 system,
@@ -319,10 +319,18 @@ fn decode(record: &EventRecord) -> Result<(XmlElement, EventSystem)> {
     Ok((xml, system))
 }
 
-fn position_of(system: &EventSystem) -> Position {
+/// Where `query` is after an event. An event that another computer sent has the channel and the number of that computer in
+/// it, so they come from the record ([MS-EVEN6] 2.2.17).
+fn position_of(query: &LogQuery, record: &EventRecord, system: &EventSystem) -> Position {
+    let index = usize::try_from(record.channel).unwrap_or(usize::MAX);
+    let place = query.channels.get(index).zip(record.record_numbers.get(index));
+    let (channel, number) = match place {
+        Some((channel, number)) if *number != 0 => (&channel.name, *number),
+        _ => (&system.channel, system.record_id.unwrap_or_default()),
+    };
     Position {
-        channel: system.channel.clone(),
-        record: system.record_id.unwrap_or_default(),
+        channel: channel.clone(),
+        record: number,
         time: system.time_created.clone().unwrap_or_default(),
     }
 }
@@ -337,20 +345,17 @@ async fn first<T: Transport>(
     let looking = async {
         let query = client.query(Some(channel), query, flags).await?;
         let records = client.next(&query, 1, LOOKUP_MS).await?;
-        client.close_query(query).await?;
-        Ok::<_, RpcError>(records)
-    };
-    let records = limited(LIMIT, "reading a log", looking).await?;
-    records
-        .first()
-        .map(|record| {
+        let position = records.first().map(|record| {
             let (_, system) = decode(record)?;
             Ok(Position {
                 channel: channel.to_owned(),
-                ..position_of(&system)
+                ..position_of(&query, record, &system)
             })
-        })
-        .transpose()
+        });
+        client.close_query(query).await?;
+        Ok::<_, RpcError>(position)
+    };
+    limited(LIMIT, "reading a log", looking).await?.transpose()
 }
 
 /// The position after the newest event of each channel of `query`.
@@ -372,7 +377,8 @@ async fn losses<T: Transport>(client: &EventServiceClient<T>, position: &mut Boo
     let mut is_renumbered = false;
     for at in position.positions.iter_mut().filter(|p| p.record != 0) {
         let same = format!("*[System[EventRecordID={}]]", at.record);
-        if let Some(found) = first(client, &at.channel, &same, query_flags::OLDEST_FIRST).await? {
+        let found = first(client, &at.channel, &same, query_flags::OLDEST_FIRST).await?;
+        if let Some(found) = found.filter(|found| found.record == at.record) {
             if at.time.is_empty() || found.time == at.time {
                 continue;
             }
@@ -390,6 +396,15 @@ async fn losses<T: Transport>(client: &EventServiceClient<T>, position: &mut Boo
                 }
                 at.record = before;
                 at.time.clear();
+                continue;
+            }
+            // One that another computer sent has another number in it, but its time is the same.
+            let same = format!("*[System[TimeCreated[@SystemTime='{}']]]", at.time);
+            if !at.time.is_empty()
+                && first(client, &at.channel, &same, query_flags::OLDEST_FIRST)
+                    .await?
+                    .is_some()
+            {
                 continue;
             }
         }

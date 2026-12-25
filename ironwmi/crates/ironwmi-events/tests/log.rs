@@ -87,7 +87,21 @@ fn element(tag: &str, attribute: Option<(&str, &str)>, content: &[u8]) -> Vec<u8
     bytes
 }
 
-fn record(channel: &str, (id, time, level): Event) -> Vec<u8> {
+/// The log of the events that other computers send: in them are the log and the number that they had there.
+const FORWARDED: &str = "ForwardedEvents";
+
+/// The channel and the number that are in an event of `channel`.
+fn origin(channel: &str, id: u64) -> (&str, u64) {
+    if channel == FORWARDED {
+        ("Security", id + 1000)
+    } else {
+        (channel, id)
+    }
+}
+
+/// An event of the channel at `index`, and the last record of each channel.
+fn record(channel: &str, (id, time, level): Event, index: usize, numbers: &[u64]) -> Vec<u8> {
+    let (channel, id) = origin(channel, id);
     let system = [
         element("Level", None, &text(&level.to_string())),
         element("TimeCreated", Some(("SystemTime", &format!("T{time}"))), &[]),
@@ -99,18 +113,23 @@ fn record(channel: &str, (id, time, level): Event) -> Vec<u8> {
     xml.push(0);
     let len = u32::try_from(xml.len()).unwrap();
     let mut bytes = Vec::new();
-    for field in [len + 24 + 32, 16, 16, len + 24, len] {
+    let count = u32::try_from(numbers.len()).unwrap();
+    for field in [len + 24 + 24 + 8 * count, 16, 16, len + 24, len] {
         bytes.extend(u32::to_le_bytes(field));
     }
     bytes.extend(xml);
-    for field in [0, 32, 24, 1, 0, 0, 24] {
+    for field in [0, 24 + 8 * count, 24, count, u32::try_from(index).unwrap(), 0, 24] {
         bytes.extend(u32::to_le_bytes(field));
     }
-    bytes.extend(id.to_le_bytes());
+    bytes.extend(numbers.iter().flat_map(|number| number.to_le_bytes()));
     bytes
 }
 
-fn selects(query: &str, (id, _, level): Event) -> bool {
+fn selects(channel: &str, query: &str, (id, time, level): Event) -> bool {
+    if let Some(wanted) = query.strip_prefix("*[System[TimeCreated[@SystemTime='") {
+        return wanted == format!("T{time}']]]");
+    }
+    let (_, id) = origin(channel, id);
     let number = |prefix: &str| query.strip_prefix(prefix)?.strip_suffix("]]")?.parse::<u64>().ok();
     match (number("*[System[EventRecordID="), number("*[System[Level=")) {
         (Some(wanted), _) => id == wanted,
@@ -170,15 +189,19 @@ impl Logs {
         let open = self.open.iter_mut().find(|o| o.handles[0] == handle)?;
         self.asks += 1;
         let mut records = Vec::new();
-        for (channel, query, last) in &mut open.channels {
-            let mut events: Vec<Event> = self.events[channel.as_str()].clone();
-            events.retain(|e| selects(query, *e) && e.0 > *last);
+        for index in 0..open.channels.len() {
+            let (channel, query, last) = open.channels[index].clone();
+            let mut events: Vec<Event> = self.events[&channel].clone();
+            events.retain(|e| selects(&channel, &query, *e) && e.0 > last);
             if open.newest_first {
                 events.reverse();
             }
             events.truncate(count - records.len());
-            *last = events.last().map_or(*last, |e| e.0);
-            records.extend(events.into_iter().map(|e| record(channel, e)));
+            for event in events {
+                open.channels[index].2 = event.0;
+                let numbers: Vec<u64> = open.channels.iter().map(|c| c.2).collect();
+                records.push(record(&channel, event, index, &numbers));
+            }
         }
         if open.is_subscription && !records.is_empty() {
             self.reads.push(records.len());
@@ -472,6 +495,42 @@ async fn what_the_log_lost() {
     assert_eq!(item(&mut events).await, lost(LossReason::Cleared, 4, None));
     log.write("System", 1..=1);
     assert_eq!(ids(&mut events, 1).await, [1]);
+}
+
+/// The position is the one in the log that is read, not that of the log that the event comes from.
+#[tokio::test]
+async fn forwarded_events() {
+    let log = EventLog::new(&[FORWARDED]);
+    log.write(FORWARDED, 1..=3);
+    let mut events = log.subscribe(LogSource::channel(FORWARDED, "*"), Start::Oldest);
+    assert_eq!(ids(&mut events, 3).await, [1001, 1002, 1003]);
+    assert_eq!(events.bookmark().unwrap().to_string(), "1|ForwardedEvents|3|T3");
+    log.cut();
+    log.write(FORWARDED, 4..=4);
+    assert_eq!(ids(&mut events, 1).await, [1004]);
+
+    let lost = |reason, first, last| {
+        LogItem::Lost(LogLoss {
+            channel: FORWARDED.to_owned(),
+            reason,
+            first,
+            last,
+        })
+    };
+    let replace = |new: Vec<Event>| {
+        log.cut();
+        log.0.lock().unwrap().events.insert(FORWARDED.to_owned(), new);
+    };
+    replace(vec![(8, 8, 4)]);
+    assert_eq!(item(&mut events).await, lost(LossReason::Overwritten, 5, Some(7)));
+    assert_eq!(ids(&mut events, 1).await, [1008]);
+    replace(vec![(1, 20, 4)]);
+    assert_eq!(item(&mut events).await, lost(LossReason::Cleared, 9, None));
+    assert_eq!(ids(&mut events, 1).await, [1001]);
+
+    let mut events = log.subscribe(LogSource::channel(FORWARDED, "*"), Start::Now);
+    silence(&mut events).await;
+    assert_eq!(events.bookmark().unwrap().to_string(), "1|ForwardedEvents|1|T20");
 }
 
 #[tokio::test]

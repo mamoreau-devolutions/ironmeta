@@ -19,6 +19,11 @@ internal readonly record struct LoggedEvent(ulong Id, ulong Time, byte Level = 4
 /// <summary>An event log service in memory, whose connections the tests end.</summary>
 internal sealed partial class EventLogServer(params string[] channels)
 {
+    /// <summary>
+    /// The log of the events that other computers send: in them are the log and the number that they had there.
+    /// </summary>
+    public const string Forwarded = "ForwardedEvents";
+
     private const uint ContextMismatch = 0x1C00_001A;
 
     private readonly Lock _lock = new();
@@ -174,13 +179,13 @@ internal sealed partial class EventLogServer(params string[] channels)
         {
             var open = _open.Find(o => o.Handle.Uuid == handle.Uuid) ?? throw RpcException.Fault("next", ContextMismatch);
             var records = new List<byte[]>();
-            foreach (var place in open.Places)
+            foreach (var (index, place) in open.Places.Select((p, i) => (i, p)))
             {
-                var events = _events[place.Channel].Where(e => Selects(place.Query, e) && e.Id > place.Last);
+                var events = _events[place.Channel].Where(e => Selects(place, e) && e.Id > place.Last);
                 foreach (var logged in (open.IsNewestFirst ? events.Reverse() : events).Take(count - records.Count).ToList())
                 {
                     place.Last = logged.Id;
-                    records.Add(Record(place.Channel, logged));
+                    records.Add(Record(place.Channel, logged, index, [.. open.Places.Select(p => p.Last)]));
                 }
             }
 
@@ -204,29 +209,45 @@ internal sealed partial class EventLogServer(params string[] channels)
 
     private ContextHandle NewHandle() => new(0, new Guid(++_handles, 0, 0, new byte[8]));
 
-    private static bool Selects(string query, LoggedEvent logged)
+    /// <summary>The channel and the number that are in an event of a channel.</summary>
+    private static (string Channel, ulong Id) Origin(string channel, ulong id) =>
+        channel == Forwarded ? ("Security", id + 1000) : (channel, id);
+
+    private static bool Selects(Place place, LoggedEvent logged)
     {
-        var match = Condition().Match(query);
-        return !match.Success
-            || (match.Groups[1].Value == "Level" ? logged.Level : logged.Id).ToString(CultureInfo.InvariantCulture)
-                == match.Groups[2].Value;
+        var match = Condition().Match(place.Query);
+        return match.Groups[1].Value switch
+        {
+            "" => true,
+            "Level=" => match.Groups[2].Value == $"{logged.Level}",
+            "EventRecordID=" => match.Groups[2].Value == $"{Origin(place.Channel, logged.Id).Id}",
+            _ => match.Groups[2].Value == $"{logged.Time}",
+        };
     }
 
-    private static byte[] Record(string channel, LoggedEvent logged)
+    /// <param name="channel">Its channel.</param>
+    /// <param name="logged">The event.</param>
+    /// <param name="index">The place of the channel in the query.</param>
+    /// <param name="numbers">The last record of each channel.</param>
+    private static byte[] Record(string channel, LoggedEvent logged, int index, ulong[] numbers)
     {
+        var origin = Origin(channel, logged.Id);
+        var bookmark = 24 + (8 * numbers.Length);
         byte[] system =
         [
             .. Element("Level", Text($"{logged.Level}")),
             .. Element("TimeCreated", [], ("SystemTime", $"T{logged.Time}")),
-            .. Element("EventRecordID", Text($"{logged.Id}")),
-            .. Element("Channel", Text(channel)),
+            .. Element("EventRecordID", Text($"{origin.Id}")),
+            .. Element("Channel", Text(origin.Channel)),
         ];
         byte[] xml = [0x0F, 1, 1, 0, .. Element("Event", Element("System", system)), 0];
         var size = xml.Length;
         return
         [
-            .. Numbers(size + 24 + 32, 16, 16, size + 24, size), .. xml, .. Numbers(0, 32, 24, 1, 0, 0, 24),
-            .. BitConverter.GetBytes(logged.Id),
+            .. Numbers(size + 24 + bookmark, 16, 16, size + 24, size),
+            .. xml,
+            .. Numbers(0, bookmark, 24, numbers.Length, index, 0, 24),
+            .. numbers.SelectMany(BitConverter.GetBytes),
         ];
     }
 
@@ -258,7 +279,7 @@ internal sealed partial class EventLogServer(params string[] channels)
     [GeneratedRegex("Channel='([^']*)' RecordId='([^']*)'")]
     private static partial Regex BookmarkElement();
 
-    [GeneratedRegex(@"^\*\[System\[(EventRecordID|Level)=(\d+)\]\]$")]
+    [GeneratedRegex(@"^\*\[System\[(EventRecordID=|Level=|TimeCreated\[@SystemTime='T)(\d+)(?:'\])?\]\]$")]
     private static partial Regex Condition();
 
     /// <summary>A channel of an open query, and the last record that it gave.</summary>

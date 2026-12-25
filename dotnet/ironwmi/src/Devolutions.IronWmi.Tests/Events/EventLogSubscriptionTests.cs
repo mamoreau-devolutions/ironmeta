@@ -129,6 +129,39 @@ public class EventLogSubscriptionTests
         await ExpectAsync(events, 1);
     }
 
+    /// <summary>The position is the one in the log that is read, not that of the log that the event comes from.</summary>
+    [Fact]
+    public async Task ForwardedEvents()
+    {
+        const string Forwarded = EventLogServer.Forwarded;
+        var log = new EventLogServer(Forwarded);
+        log.Write(Forwarded, 1, 3);
+        var source = new EventLogSource(Forwarded, "*");
+        var subscription = Subscribe(log, source, EventLogStart.Oldest);
+        await using (var events = Read(subscription))
+        {
+            await ExpectAsync(events, 1001, 1002, 1003);
+            Assert.Equal("1|ForwardedEvents|3|T3", subscription.Bookmark!.ToString());
+            log.Cut();
+            log.Write(Forwarded, 4, 4);
+            await ExpectAsync(events, 1004);
+
+            log.Replace(Forwarded, new LoggedEvent(8, 8));
+            Assert.Equal(new EventLogItem.Lost(Forwarded, EventLossReason.Overwritten, 5, 7), await events.NextAsync());
+            await ExpectAsync(events, 1008);
+            log.Replace(Forwarded, new LoggedEvent(1, 20));
+            Assert.Equal(new EventLogItem.Lost(Forwarded, EventLossReason.Cleared, 9, null), await events.NextAsync());
+            await ExpectAsync(events, 1001);
+        }
+
+        subscription = Subscribe(log, source);
+        await using (var events = Read(subscription))
+        {
+            await events.SilenceAsync(isReady: () => subscription.Bookmark is not null);
+            Assert.Equal("1|ForwardedEvents|1|T20", subscription.Bookmark!.ToString());
+        }
+    }
+
     [Fact]
     public async Task AQueryOfTwoChannels()
     {
