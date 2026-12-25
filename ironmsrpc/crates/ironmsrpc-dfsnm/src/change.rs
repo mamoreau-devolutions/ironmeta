@@ -2,7 +2,7 @@
 
 use core::time::Duration;
 
-use crate::entry::{TargetPriority, VolumeState};
+use crate::entry::{Checked, TargetPriority, VolumeState};
 use crate::structures::{
     Info, Info100, Info101, Info102, Info103, Info104, Info105, Info106, Info107, Info150, count_of, target_state,
 };
@@ -43,7 +43,7 @@ pub enum Change {
     Comment(String),
     /// Level 101.
     State(VolumeState),
-    /// Level 102, in whole seconds.
+    /// Level 102, in whole seconds: less than one, but not 0, is refused.
     TimeToLive(Duration),
     /// Level 103.
     Properties(PropertyChange),
@@ -51,7 +51,8 @@ pub enum Change {
     Settings(Settings),
     /// Level 107: the settings, and a security descriptor as in [`SecurityDescriptor`](Self::SecurityDescriptor).
     SettingsWithSecurity(Settings, Vec<u8>),
-    /// Level 150: who sees a folder with access-based enumeration. Self-relative ([MS-DTYP] 2.4.6), with only a DACL.
+    /// Level 150: who sees a folder with access-based enumeration. Self-relative ([MS-DTYP] 2.4.6), with only a DACL,
+    /// and not empty.
     /// Not for a root, nor in a domain-based namespace in Windows 2000 mode.
     SecurityDescriptor(Vec<u8>),
 }
@@ -65,6 +66,28 @@ pub enum TargetChange {
     Priority(TargetPriority),
     /// Level 106.
     OnlineAndPriority(bool, TargetPriority),
+}
+
+impl Change {
+    /// What is refused here, because the server would get something else than what was asked for.
+    pub(crate) fn check(&self) -> Checked<()> {
+        let time_to_live = match self {
+            Self::TimeToLive(time_to_live) => Some(*time_to_live),
+            Self::Settings(settings) | Self::SettingsWithSecurity(settings, _) => Some(settings.time_to_live),
+            _ => None,
+        };
+        if time_to_live.is_some_and(|time| !time.is_zero() && time < Duration::from_secs(1)) {
+            return Err("a time to live of less than a second");
+        }
+        match self {
+            Self::SecurityDescriptor(descriptor) | Self::SettingsWithSecurity(_, descriptor)
+                if descriptor.is_empty() =>
+            {
+                Err("an empty security descriptor")
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Above 136 years there is only the highest number.

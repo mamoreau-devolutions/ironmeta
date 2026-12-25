@@ -408,9 +408,12 @@ impl Service for Policy {
                 true
             }
             ironmsrpc_lsa::OPNUM_GET_USER_NAME => {
-                let (domain, user) = self.0.split_once('\\').unwrap();
+                let (domain, user) = self
+                    .0
+                    .split_once('\\')
+                    .map_or((None, self.0), |(domain, user)| (Some(domain), user));
                 e.write_value(&Some(RpcUnicodeString::from(user))).unwrap();
-                e.write_value(&Some(Some(RpcUnicodeString::from(domain)))).unwrap();
+                e.write_value(&Some(domain.map(RpcUnicodeString::from))).unwrap();
                 true
             }
             ironmsrpc_lsa::OPNUM_LOOKUP_NAMES3 => {
@@ -859,6 +862,9 @@ async fn groups_of_a_login() {
     ] {
         assert_eq!(log_in(nobody).await, None, "{nobody}");
     }
+    // A server that does not tell whose user it is, which is no answer to that.
+    let lsa = LsaClient::new(connect(Arc::new(Policy("alice"))).await);
+    assert!(matches!(sam.logon_identity(&lsa).await, Err(Error::Protocol(_))));
     let guest = sam.account_groups("guest").await.unwrap().unwrap();
     assert_eq!(sids(&guest), [everyone.as_slice(), &["S-1-5-32-546"]].concat());
     assert_eq!(sam.account_groups(r".\alice").await.unwrap(), Some(alice));

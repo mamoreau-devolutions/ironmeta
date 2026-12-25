@@ -901,6 +901,22 @@ async fn changes_folders_and_targets() {
         };
         dfs.change(&folder, Change::Settings(settings.clone())).await.unwrap();
         let now = entry().await;
+        // Nothing of these is sent: the server would get no descriptor, or 0 seconds.
+        let short = Settings {
+            time_to_live: Duration::from_millis(999),
+            ..settings.clone()
+        };
+        for refused in [
+            Change::SecurityDescriptor(Vec::new()),
+            Change::SettingsWithSecurity(settings.clone(), Vec::new()),
+            Change::TimeToLive(Duration::from_nanos(1)),
+            Change::Settings(short.clone()),
+            Change::SettingsWithSecurity(short, vec![1, 0]),
+        ] {
+            let result = dfs.change(&folder, refused).await;
+            assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+        }
+        assert_eq!(entry().await, now);
         assert_eq!(
             (now.state, now.properties),
             (Some(VolumeState::Online), Some(property::INSITE_REFERRALS))

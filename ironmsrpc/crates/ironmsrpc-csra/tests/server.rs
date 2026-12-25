@@ -274,6 +274,7 @@ async fn settings() {
             allowed: true,
             rights: ALL,
         }]),
+        is_uncertain: false,
     };
     lab.administration.show_permissions(&permissions);
     assert_eq!(client.permissions().await.unwrap(), permissions);

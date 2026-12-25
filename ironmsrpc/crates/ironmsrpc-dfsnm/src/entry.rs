@@ -109,6 +109,8 @@ pub enum PriorityClass {
     SiteCostNormal,
     SiteCostLow,
     GlobalLow,
+    /// A number that the specification does not have.
+    Other(u32),
 }
 
 /// The place of a target among the others.
@@ -120,17 +122,16 @@ pub struct TargetPriority {
 }
 
 impl TargetPriority {
-    /// `None` for a class that the specification does not have.
-    fn read(info: TargetPriorityInfo) -> Option<Self> {
+    fn read(info: TargetPriorityInfo) -> Self {
         let class = match info.class {
             0 => PriorityClass::SiteCostNormal,
             1 => PriorityClass::GlobalHigh,
             2 => PriorityClass::SiteCostHigh,
             3 => PriorityClass::SiteCostLow,
             4 => PriorityClass::GlobalLow,
-            _ => return None,
+            other => PriorityClass::Other(other),
         };
-        Some(Self { class, rank: info.rank })
+        Self { class, rank: info.rank }
     }
 
     pub(crate) fn write(self) -> TargetPriorityInfo {
@@ -141,6 +142,7 @@ impl TargetPriority {
                 PriorityClass::SiteCostHigh => 2,
                 PriorityClass::SiteCostLow => 3,
                 PriorityClass::GlobalLow => 4,
+                PriorityClass::Other(other) => other,
             },
             rank: self.rank,
             reserved: 0,
@@ -290,7 +292,7 @@ impl ReadTarget<StorageInfo1> for Target {
             server: text(info.server_name, "a target without a server")?,
             share: text(info.share_name, "a target without a share")?,
             state: info.state,
-            priority: TargetPriority::read(info.priority),
+            priority: Some(TargetPriority::read(info.priority)),
         })
     }
 }

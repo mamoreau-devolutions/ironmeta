@@ -48,6 +48,9 @@ pub struct CaPermissions {
     /// In their order: the first about a right and an account decides. `None` without a DACL, which lets everyone do
     /// everything.
     pub entries: Option<Vec<CaAce>>,
+    /// Whether there are also entries that deny something under a condition or for an object, which are not in `entries`.
+    /// A CA should have none.
+    pub is_uncertain: bool,
 }
 
 impl CaPermissions {
@@ -55,32 +58,49 @@ impl CaPermissions {
     pub fn from_security_descriptor(descriptor: &[u8]) -> Option<Self> {
         const INHERIT_ONLY: u8 = 0x08;
         let Some(aces) = dacl(descriptor)? else {
-            return Some(Self { entries: None });
+            return Some(Self {
+                entries: None,
+                is_uncertain: false,
+            });
         };
         let mut entries = Vec::new();
+        let mut is_uncertain = false;
         for ace in aces {
-            let allowed = match ace.kind {
-                0 => true,
-                1 => false,
-                // Conditions, objects and audits: a CA has none of them.
-                _ => continue,
-            };
             if ace.flags & INHERIT_ONLY != 0 {
                 continue;
             }
+            let allowed = match ace.kind {
+                0 => true,
+                1 => false,
+                // ACCESS_DENIED_OBJECT_ACE, ACCESS_DENIED_CALLBACK_ACE and ACCESS_DENIED_CALLBACK_OBJECT_ACE
+                6 | 10 | 12 => {
+                    is_uncertain = true;
+                    continue;
+                }
+                // Without the others, which allow or audit, nobody gets too many rights.
+                _ => continue,
+            };
             entries.push(CaAce {
                 sid: RpcSid::from_bytes(ace.body)?,
                 allowed,
                 rights: CaRights(ace.mask),
             });
         }
-        Some(Self { entries: Some(entries) })
+        Some(Self {
+            entries: Some(entries),
+            is_uncertain,
+        })
     }
 
     /// What an account may do: `sids` are its own and those of its groups, `S-1-1-0` and `S-1-5-11` among them.
-    pub fn rights_of(&self, sids: &[RpcSid]) -> CaRights {
+    ///
+    /// `None` when it [is uncertain](Self::is_uncertain): the account may have fewer rights than the entries say.
+    pub fn rights_of(&self, sids: &[RpcSid]) -> Option<CaRights> {
+        if self.is_uncertain {
+            return None;
+        }
         let Some(entries) = &self.entries else {
-            return CaRights(u32::MAX);
+            return Some(CaRights(u32::MAX));
         };
         let (mut allowed, mut denied) = (0, 0);
         for entry in entries.iter().filter(|entry| sids.contains(&entry.sid)) {
@@ -90,7 +110,7 @@ impl CaPermissions {
                 denied |= entry.rights.0 & !allowed;
             }
         }
-        CaRights(allowed)
+        Some(CaRights(allowed))
     }
 }
 

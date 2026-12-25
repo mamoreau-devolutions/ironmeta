@@ -186,7 +186,15 @@ fn entries_that_do_not_fit_together() {
     info.state = 7;
     let entry = Entry::try_from(info).unwrap();
     assert_eq!((entry.state, entry.kind), (Some(VolumeState::Other(7)), None));
-    assert_eq!(entry.targets.unwrap()[0].priority, None);
+    let other = TargetPriority {
+        class: PriorityClass::Other(u32::MAX),
+        rank: 0,
+    };
+    assert_eq!(entry.targets.unwrap()[0].priority, Some(other));
+    let Info::Level104(Some(written)) = Info::from(TargetChange::Priority(other)) else {
+        panic!();
+    };
+    assert_eq!(written.priority.class, u32::MAX);
 }
 
 /// Any answer cut short, or with another byte somewhere, gives an error or an entry, and no panic.

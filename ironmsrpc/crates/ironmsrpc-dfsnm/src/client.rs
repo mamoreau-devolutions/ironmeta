@@ -315,7 +315,13 @@ impl<T: Transport> DfsClient<T> {
     }
 
     /// Changes a root or a folder.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Protocol`] for an empty security descriptor and for a time to live under a second, which is not 0: nothing
+    /// is sent.
     pub async fn change(&self, path: &str, change: Change) -> Result<()> {
+        change.check().map_err(|what| Error::Protocol(what.to_owned()))?;
         self.set(path, None, change.into()).await
     }
 

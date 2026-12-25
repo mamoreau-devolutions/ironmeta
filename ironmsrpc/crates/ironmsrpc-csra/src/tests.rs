@@ -234,12 +234,38 @@ fn permissions() {
     let permissions = CaPermissions::from_security_descriptor(&bytes).unwrap();
     assert_eq!(
         permissions.rights_of(&[sid(7)]),
-        CaRights::ADMINISTRATOR | CaRights::READ
+        Some(CaRights::ADMINISTRATOR | CaRights::READ)
     );
-    assert_eq!(permissions.rights_of(&[sid(8)]), CaRights::ENROLL);
-    assert_eq!(permissions.rights_of(&[sid(9)]), CaRights::default());
+    assert_eq!(permissions.rights_of(&[sid(8)]), Some(CaRights::ENROLL));
+    assert_eq!(permissions.rights_of(&[sid(9)]), Some(CaRights::default()));
     for length in 0..bytes.len() {
         assert_eq!(CaPermissions::from_security_descriptor(&bytes[..length]), None);
+    }
+}
+
+/// What an entry of these kinds denies, and to whom, is not known here.
+#[test]
+fn uncertain_permissions() {
+    for (kind, is_uncertain) in [
+        (5, false),
+        (6, true),
+        (9, false),
+        (10, true),
+        (11, false),
+        (12, true),
+        (2, false),
+    ] {
+        let mut bytes = descriptor(&[(kind, 1, sid_bytes(7)), (0, 1, sid_bytes(7))]);
+        let permissions = CaPermissions::from_security_descriptor(&bytes).unwrap();
+        assert_eq!(permissions.is_uncertain, is_uncertain, "{kind}");
+        assert_eq!(permissions.entries.as_ref().unwrap().len(), 1);
+        let rights = (!is_uncertain).then_some(CaRights::ADMINISTRATOR);
+        assert_eq!(permissions.rights_of(&[sid(7)]), rights, "{kind}");
+
+        // It is only for what is below, and there is nothing below a CA.
+        bytes[29] = 8;
+        let permissions = CaPermissions::from_security_descriptor(&bytes).unwrap();
+        assert_eq!(permissions.rights_of(&[sid(7)]), Some(CaRights::ADMINISTRATOR));
     }
 }
 

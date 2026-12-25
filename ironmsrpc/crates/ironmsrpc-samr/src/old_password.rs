@@ -226,6 +226,14 @@ mod tests {
         assert_eq!(hex(&block), "c23413a8a1e7665f");
     }
 
+    /// The features of the crates: without them this does not compile.
+    #[test]
+    fn keys_are_cleared() {
+        fn check<T: des::cipher::zeroize::ZeroizeOnDrop>() {}
+        check::<Des>();
+        check::<aes::Aes256>();
+    }
+
     #[test]
     fn both_ways() {
         let longest = "x".repeat(MAX_PASSWORD);

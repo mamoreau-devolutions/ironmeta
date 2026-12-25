@@ -100,3 +100,15 @@ pub fn decrypt_secret(encrypted: &[u8], session_key: &[u8; 16]) -> Option<Vec<u8
     let length = usize::try_from(u32::from_le_bytes(*length)).ok()?;
     (u32::from_le_bytes(*version) == 1).then(|| secret.get(..length).map(<[u8]>::to_vec))?
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The feature of the crate: without it this does not compile.
+    #[test]
+    fn keys_are_cleared() {
+        fn check<T: des::cipher::zeroize::ZeroizeOnDrop>() {}
+        check::<Des>();
+    }
+}
