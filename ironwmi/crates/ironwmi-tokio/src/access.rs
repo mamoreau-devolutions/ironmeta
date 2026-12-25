@@ -337,7 +337,7 @@ mod tests {
     use super::*;
     use crate::{AuthPackage, Credentials, WinRmConnector};
 
-    /// A subscription whose server ends it after two seconds gives the events of six.
+    /// A subscription whose server ends it after four seconds gives the events of six.
     #[tokio::test]
     async fn a_subscription_follows_another() {
         let mut repository = Repository::new();
@@ -351,7 +351,7 @@ mod tests {
         let mut client = connector.connect("root\\a").await.expect("connect");
 
         let wql = "SELECT * FROM Changed".to_owned();
-        let mut events = WinRmEvents::start(&mut client, wql, Some(2000))
+        let mut events = WinRmEvents::start(&mut client, wql, Some(4000))
             .await
             .expect("subscribe");
         let mut found = Vec::new();
@@ -379,7 +379,7 @@ mod tests {
             let repository = server.repository();
             repository.lock().expect("lock").raise_event("root\\a", event);
         }
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        tokio::time::sleep(Duration::from_millis(2100)).await;
         found.clear();
         for _ in 0..3 {
             let rows = events.next(&mut client, wait).await.expect("events");
@@ -389,7 +389,7 @@ mod tests {
         assert!(missing.is_empty(), "{missing:?}");
 
         // The server ended it while nobody read: what came since then is lost.
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        tokio::time::sleep(Duration::from_millis(4500)).await;
         assert!(events.next(&mut client, wait).await.is_err());
         client.unsubscribe(events.subscription).await.expect("unsubscribe");
     }
