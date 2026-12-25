@@ -146,6 +146,55 @@ public class RpcServerTests
         Assert.Equal([1], await CallAsync(rpc, EchoService.Echo, [1]));
     }
 
+    /// <summary>
+    /// The domain, the user, the password, and whether the server takes them. Of the two users named bob, one without a domain
+    /// is the first.
+    /// </summary>
+    public static TheoryData<string, string, string, bool> Logins => new()
+    {
+        { "EXAMPLE", "alice", "Passw0rd!", true },
+        { "", "alice", "Passw0rd!", true },
+        { "", "alice", "wrong", false },
+        { "OTHER", "alice", "Passw0rd!", false },
+        { "", "nobody", "Passw0rd!", false },
+        { "EXAMPLE", "bob", "first", true },
+        { "OTHER", "bob", "second", true },
+        { "", "bob", "first", true },
+        { "EXAMPLE", "bob", "second", false },
+        { "OTHER", "bob", "first", false },
+        { "", "bob", "second", false },
+    };
+
+    [Theory]
+    [MemberData(nameof(Logins))]
+    public async Task NtlmClientsMayLeaveTheirDomainOut(string domain, string user, string password, bool isTaken)
+    {
+        var options = Authenticating with
+        {
+            Accounts = [EchoService.Alice, new("bob", "first", "EXAMPLE"), new("bob", "second", "OTHER")],
+        };
+        var expected = domain.Length == 0 ? user : $@"{domain}\{user}";
+        foreach (var package in new[] { SecurityPackage.Ntlm, SecurityPackage.Negotiate })
+        {
+            var binder = TestServer.Authenticated(
+                new BindConfig(EchoService.First), package, new NetworkCredential(user, password, domain));
+            if (isTaken)
+            {
+                Assert.Equal(expected, await WhoAmIAsync(binder), ignoreCase: true);
+            }
+            else
+            {
+                await Assert.ThrowsAsync<RpcException>(() => WhoAmIAsync(binder));
+            }
+        }
+
+        async Task<string> WhoAmIAsync(Binder binder)
+        {
+            await using var rpc = await TestServer.ConnectAsync(new RpcServer([_echo], options), binder);
+            return Encoding.UTF8.GetString(await CallAsync(rpc, EchoService.WhoAmI));
+        }
+    }
+
     /// <summary>Which calls carry a verification trailer that the server checks.</summary>
     [Theory]
     [InlineData(AuthLevel.PacketPrivacy, true, new byte[] { 1, 0, 1, 0 })]
