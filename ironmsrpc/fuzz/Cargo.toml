@@ -29,7 +29,7 @@ ironmsrpc-even = { path = "../crates/ironmsrpc-even" }
 ironmsrpc-even6 = { path = "../crates/ironmsrpc-even6" }
 ironmsrpc-gkdi = { path = "../crates/ironmsrpc-gkdi" }
 ironmsrpc-lsa = { path = "../crates/ironmsrpc-lsa" }
-ironmsrpc-nrpc = { path = "../crates/ironmsrpc-nrpc" }
+ironmsrpc-nrpc = { path = "../crates/ironmsrpc-nrpc", features = ["server", "tokio"] }
 ironmsrpc-rprn = { path = "../crates/ironmsrpc-rprn" }
 ironmsrpc-rrp = { path = "../crates/ironmsrpc-rrp" }
 ironmsrpc-samr = { path = "../crates/ironmsrpc-samr" }
@@ -77,6 +77,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "netlogon"
+path = "fuzz_targets/netlogon.rs"
+test = false
+doc = false
+bench = false
+
 # As in the root Cargo.toml: keep the revision equal.
 [patch.crates-io]
-sspi = { git = "https://github.com/Devolutions/sspi-rs.git", rev = "d6b37b56981207803832aa77050e92285109436a" }
+sspi = { git = "https://github.com/Devolutions/sspi-rs.git", rev = "9096e37fd66555ea369cc99ed167c6d5df01b93f" }

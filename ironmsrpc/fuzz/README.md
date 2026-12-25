@@ -8,6 +8,7 @@ cargo-fuzz targets (nightly toolchain, Linux), outside the workspace:
 | `dcom` | object references, activation, OXID resolver and `IRemUnknown` messages; the first byte picks the decoder |
 | `stubs` | the response decoders of the interface crates, in NDR20 and NDR64; the first byte picks the decoder |
 | `server` | a hostile client of `ServerConnection` |
+| `netlogon` | the secure channel of Netlogon against someone without the secret: calls, first tokens, forged messages and answers |
 | `bypass` | the relay of `ironmsrpc-proxy` in front of the server: a call the server takes is one the filter was shown (interface, operation, object, stub, protection) and allowed |
 
 ```sh
