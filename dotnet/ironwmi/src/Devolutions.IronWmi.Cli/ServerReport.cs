@@ -31,10 +31,10 @@ internal static class ServerReport
     };
 
     /// <summary>
-    /// The largest answer to ask for over WinRM, in octets: the default, or more for the list of all features, which has some
-    /// 700,000 on a Windows Server. The server has a limit of its own.
+    /// The largest answer to ask for over WinRM, in octets: the default, or more for a command that gets a whole list in one
+    /// answer. That of all features of a Windows Server has some 700,000. The server has a limit of its own.
     /// </summary>
-    public static uint MaxEnvelopeSize(string command) => command == "features" ? 4 * 1024 * 1024 : 512_000U;
+    public static uint MaxEnvelopeSize(string command) => command is "features" or "dfs" or "machines" ? 4 * 1024 * 1024 : 512_000U;
 
     /// <summary>Reads what a command shows, with a client on its namespace.</summary>
     public static async Task<IReadOnlyList<Section>> ReadAsync(

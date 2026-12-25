@@ -437,6 +437,7 @@ fn repository() -> Repository {
         "MemoryUsage:uint64",
         "UpTime:uint64",
         "GuestOperatingSystem:string",
+        "StatusDescriptions:string[]",
     ];
     add_class(r, ns, "Msvm_SummaryInformation", &summary, &[]);
     let output = ["SummaryInformation:string<Msvm_SummaryInformation>[]"];
@@ -461,7 +462,9 @@ fn repository() -> Repository {
             ("UpTime", "90500"),
             ("GuestOperatingSystem", "Linux"),
         ],
-    );
+    )
+    // As many machines have.
+    .with("StatusDescriptions", texts(&[&"x".repeat(600_000)]));
     let output = "SummaryInformation";
     on(r, ns, service, "GetSummaryInformation", output, objects(vec![machine]));
     let adapter = ["*InstanceID:string", "IPAddresses:string[]"];

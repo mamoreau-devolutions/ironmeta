@@ -393,6 +393,7 @@ public class ServerReportTests
             [
                 "Name:string", "ElementName:string", "EnabledState:uint16", "NumberOfProcessors:uint16",
                 "ProcessorLoad:uint16", "MemoryUsage:uint64", "UpTime:uint64", "GuestOperatingSystem:string",
+                "StatusDescriptions:string[]",
             ]);
         classes.AddClass(
             Service,
@@ -415,7 +416,10 @@ public class ServerReportTests
                     ("ProcessorLoad", "7"),
                     ("MemoryUsage", "2048"),
                     ("UpTime", "90500"),
-                    ("GuestOperatingSystem", "Linux")),
+                    ("GuestOperatingSystem", "Linux"))
+
+                    // As many machines have.
+                    .With("StatusDescriptions", Of(new[] { new string('x', 600_000) })),
             }));
         Add(
             Ns,

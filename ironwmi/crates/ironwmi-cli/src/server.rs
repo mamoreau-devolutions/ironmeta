@@ -24,10 +24,10 @@ pub(crate) fn namespace(command: &str) -> Option<&'static str> {
     })
 }
 
-/// The largest answer to ask for over WinRM, in octets, for a command that needs more than the default: the list of all features
-/// of a Windows Server has some 700,000. The server has a limit of its own.
+/// The largest answer to ask for over WinRM, in octets, for a command that gets a whole list in one answer: that of all features
+/// of a Windows Server has some 700,000, more than the default. The server has a limit of its own.
 pub(crate) fn max_envelope_size(command: &str) -> Option<u32> {
-    (command == "features").then_some(4 * 1024 * 1024)
+    matches!(command, "features" | "dfs" | "machines").then_some(4 * 1024 * 1024)
 }
 
 /// A list of objects of one kind.
