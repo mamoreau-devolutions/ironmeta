@@ -41,11 +41,19 @@ internal sealed class Arguments
           class <name>                      print the properties and methods of a class
           identify                          ask a WinRM server what it is (WS-Management Identify); without -u,
                                             unauthenticated, which tells only the stack version
+          overview                          print what a server is, its services that should run, and its updates
+          shares                            print the SMB shares
+          features                          print the roles and features of a Windows Server, installed or not
+          disks                             print the disks, partitions and volumes
+          dfs                               print the namespaces of DFS, with their folders and targets
+          replication                       print the state of DFS replication, its folders and connections
+          resources                         print the quotas, file screens, file groups and storage reports
+          machines                          print the virtual machines of a Hyper-V host
 
         Options:
           -u, --user <user>          DOMAIN\user, user@REALM or user; none for the current user, with --sspi system
           -p, --password <pass>      password (default: $IRONWMI_PASSWORD, which is not used without -u)
-          -n, --namespace <ns>       WMI namespace (default: root\cimv2)
+          -n, --namespace <ns>       WMI namespace (default: root\cimv2, or that of what overview to machines print)
           -t, --transport <t>        dcom (default), winrm (HTTP, port 5985, message encryption), https (port 5986)
                                      or credssp (HTTP with CredSSP, which gives the password to the server)
               --allow-ntlm-delegation  credssp: give the password after NTLM too, which does not prove the name
@@ -60,6 +68,7 @@ internal sealed class Arguments
               --insecure             HTTPS: accept any server certificate
               --count <n>            watch: stop after n events
               --shallow              classes: only the immediate subclasses
+              --json                 overview to machines: print one line of JSON
               --timeout <seconds>    WinRM: the operation timeout the server applies (default 60)
               --context <n=v>        a WMI context property sent with every call (repeatable), such as a provider's
                                      option; values as for call (integers fit in 32 bits). An IWbemContext over
@@ -78,6 +87,7 @@ internal sealed class Arguments
 
     private readonly List<string> _positional = [];
     private readonly List<(string Name, ContextValue Value)> _context = [];
+    private string? _namespace;
     private string? _user;
     private string? _password;
 
@@ -92,7 +102,7 @@ internal sealed class Arguments
     /// <summary>The arguments after the host.</summary>
     public IReadOnlyList<string> Rest { get; private set; } = [];
 
-    public string Namespace { get; private set; } = "root\\cimv2";
+    public string Namespace => _namespace ?? ServerReport.Namespace(Command) ?? "root\\cimv2";
 
     /// <summary>Null for <c>identify</c> without credentials.</summary>
     public NetworkCredential? Credential { get; private set; }
@@ -129,6 +139,9 @@ internal sealed class Arguments
 
     /// <summary>For <c>classes</c>: only the immediate subclasses.</summary>
     public bool IsShallow { get; private set; }
+
+    /// <summary>For the commands of <see cref="ServerReport"/>: JSON instead of text.</summary>
+    public bool IsJson { get; private set; }
 
     /// <summary>The WMI context of every call.</summary>
     public IReadOnlyList<(string Name, ContextValue Value)> Context => _context;
@@ -206,7 +219,7 @@ internal sealed class Arguments
                 _password = value();
                 break;
             case "-n" or "--namespace":
-                Namespace = value();
+                _namespace = value();
                 break;
             case "-t" or "--transport":
                 Transport = Syntax.ToLower(value()) switch
@@ -276,6 +289,9 @@ internal sealed class Arguments
                 break;
             case "--shallow":
                 IsShallow = true;
+                break;
+            case "--json":
+                IsJson = true;
                 break;
             case "--context":
                 AddContext(value());
@@ -366,6 +382,11 @@ internal sealed class Arguments
         if (_user is "")
         {
             throw new UsageException("--user is empty");
+        }
+
+        if (IsJson && ServerReport.Namespace(Command) is null)
+        {
+            throw new UsageException("--json is for the commands from overview to machines");
         }
 
         Rest = _positional[2..];

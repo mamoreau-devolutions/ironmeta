@@ -126,7 +126,7 @@ internal sealed class Tool
     {
         try
         {
-            if (!Commands.Contains(args.Command))
+            if (!Commands.Contains(args.Command) && ServerReport.Namespace(args.Command) is null)
             {
                 throw new ToolException("unknown command");
             }
@@ -214,8 +214,12 @@ internal sealed class Tool
             case "class":
                 Print(await session.GetClassAsync(args.Argument(0, "a class"), cancellationToken));
                 break;
-            default:
+            case "identify":
                 Print(await session.IdentifyAsync(cancellationToken));
+                break;
+            default:
+                var sections = await ServerReport.ReadAsync(args.Command, session.Rows, cancellationToken);
+                Print((args.IsJson ? ServerReport.Json(sections) : ServerReport.Text(sections)).TrimEnd('\n'));
                 break;
         }
     }

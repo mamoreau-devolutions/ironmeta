@@ -16,6 +16,8 @@ internal sealed class DcomSession : Session
         _client = client;
     }
 
+    public override IWmiRowClient Rows => _client;
+
     public static new async Task<Session> ConnectAsync(Tool tool, Arguments args, CancellationToken cancellationToken) =>
         new DcomSession(tool, await WmiClient.ConnectAsync(Connections.Dcom(args, tool.Error), cancellationToken));
 

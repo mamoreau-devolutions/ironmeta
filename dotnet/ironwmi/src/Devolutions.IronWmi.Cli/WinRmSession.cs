@@ -20,6 +20,8 @@ internal sealed class WinRmSession : Session
         _client = client;
     }
 
+    public override IWmiRowClient Rows => _client;
+
     public static new async Task<Session> ConnectAsync(Tool tool, Arguments args, CancellationToken cancellationToken)
     {
         var client = new WinRmClient(Connections.WinRm(args, tool.Error), args.Namespace)

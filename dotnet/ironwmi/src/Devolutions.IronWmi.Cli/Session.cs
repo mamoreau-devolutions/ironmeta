@@ -17,6 +17,9 @@ internal abstract class Session : IAsyncDisposable
             _ => await WinRmSession.ConnectAsync(tool, args, cancellationToken),
         };
 
+    /// <summary>The objects of the namespace, for <see cref="ServerReport"/>.</summary>
+    public abstract IWmiRowClient Rows { get; }
+
     public abstract Task QueryAsync(string wql, CancellationToken cancellationToken);
 
     public abstract Task GetAsync(string path, CancellationToken cancellationToken);

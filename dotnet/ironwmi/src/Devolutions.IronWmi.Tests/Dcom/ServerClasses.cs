@@ -11,9 +11,9 @@ namespace Devolutions.IronWmi.Tests.Dcom;
 /// The classes of a test server, written in short: <c>name:uint32</c>, <c>*name:string</c> for a key, <c>name:string[]</c> for
 /// an array, <c>name:reference</c>, and <c>name:string&lt;Class&gt;</c> for an embedded object.
 /// </summary>
-internal sealed class ServerClasses(string ns)
+internal sealed class ServerClasses(string ns, Repository? repository = null)
 {
-    public Repository Repository { get; } = new();
+    public Repository Repository { get; } = repository ?? new();
 
     public ConcurrentQueue<string> Calls { get; } = [];
 

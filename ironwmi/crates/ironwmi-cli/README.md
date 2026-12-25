@@ -16,6 +16,8 @@ ironwmi delete server.example.com 'Win32_Environment.Name="Example",UserName="<S
 ironwmi identify server.example.com
 ironwmi classes server.example.com CIM_LogicalDisk --shallow -u 'EXAMPLE\alice'
 ironwmi class server.example.com Win32_Process -u 'EXAMPLE\alice' -t winrm
+ironwmi overview server.example.com -u 'EXAMPLE\alice'
+ironwmi disks server.example.com --json -u 'EXAMPLE\alice' -t winrm
 ironwmi query server.example.com "SELECT * FROM Win32_Bios" -u alice@EXAMPLE.COM --auth kerberos -t winrm --kdc https://gateway.example.com/KdcProxy --kdc-ca ca.pem
 ironwmi associators server.example.com 'Win32_Service.Name="Winmgmt"' --assoc-class Win32_DependentService --role Dependent -u 'EXAMPLE\alice' -t winrm
 ironwmi call server.example.com StdRegProv EnumKey hDefKey=2147483650 "sSubKeyName='SOFTWARE'" -n root\default --arch 32 -u 'EXAMPLE\alice'
@@ -34,6 +36,12 @@ association filter over WinRM.
 `classes` lists the classes of the namespace, or the subclasses of one (`--shallow`: only the immediate
 ones), over DCOM only, as WS-Management does not enumerate WMI classes. Over DCOM, `host:port` names the
 endpoint mapper's port.
+
+`overview`, `shares`, `features`, `disks`, `dfs`, `replication`, `resources` and `machines` print what a server is and
+has, and change nothing. Each is on the namespace of what it reads, unless `-n` gives another. With `--json` the output is one
+line: an object with an array for each kind of object, such as `disks`, `partitions` and `volumes`. Sizes are in bytes
+unless their name says otherwise (`memoryMegabytes`; the staging folders of `replication`, in megabytes too), and
+durations in seconds. Over WinRM, a server refuses the answer to `features` unless its `MaxEnvelopeSizekb` is raised: use DCOM.
 
 `--context name=value` (repeatable) sends a WMI context property with every call, a provider's option:
 an `IWbemContext` over DCOM, a typed `wmi:` option over WinRM, which Windows turns into the same context. An array is `@('51433','51434')`, as the `LocalPort` of a new `MSFT_NetFirewallRule`.

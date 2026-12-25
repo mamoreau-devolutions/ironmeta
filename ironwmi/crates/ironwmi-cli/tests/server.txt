@@ -1,0 +1,179 @@
+$ overview
+server FS01
+  name = FS01
+  domain = contoso.com
+  isInDomain = true
+  system = Windows Server
+  version = 10.0.26100
+  manufacturer = Contoso
+  model = Model "9"
+  processors = 8
+  memory = 4294967296
+  freeMemory = 1048576
+  started = 2026-12-24T09:00:00Z
+  uptime = 5400
+  restartReasons = {components}
+  pendingFileChanges = 1
+service Spooler
+  name = Spooler
+  displayName = Print Spooler
+  state = Stopped
+  isDelayed = false
+  isTriggered = false
+  exitCode = 5
+update KB1
+  id = KB1
+  kind = Update
+  installedOn = 9/5/2026
+  installedBy = CONTOSO\bob
+$ overview --json
+{"servers":[{"name":"FS01","domain":"contoso.com","isInDomain":true,"system":"Windows Server","version":"10.0.26100","manufacturer":"Contoso","model":"Model \"9\"","processors":8,"memory":4294967296,"freeMemory":1048576,"started":"2026-12-24T09:00:00Z","uptime":5400,"restartReasons":["components"],"pendingFileChanges":1}],"stoppedServices":[{"name":"Spooler","displayName":"Print Spooler","state":"Stopped","isDelayed":false,"isTriggered":false,"exitCode":5}],"updates":[{"id":"KB1","kind":"Update","installedOn":"9/5/2026","installedBy":"CONTOSO\\bob"}]}
+$ shares
+share Données
+  name = Données
+  scope = *
+  folder = D:\Data
+  description = All
+  isSpecial = false
+  isTemporary = false
+  isEncrypted = true
+  hidesUnreadable = true
+  userLimit = 10
+  currentUsers = 2
+$ shares --json
+{"shares":[{"name":"Données","scope":"*","folder":"D:\\Data","description":"All","isSpecial":false,"isTemporary":false,"isEncrypted":true,"hidesUnreadable":true,"userLimit":10,"currentUsers":2}]}
+$ features
+feature Web-Server
+  name = Web-Server
+  displayName = Web Server (IIS)
+  kind = role
+  state = installed
+  parent = NULL
+  isConfigurationNeeded = true
+feature Web-Ftp
+  name = Web-Ftp
+  displayName = FTP Server
+  kind = roleService
+  state = filesRemoved
+  parent = Web-Server
+  isConfigurationNeeded = false
+$ features --json
+{"features":[{"name":"Web-Server","displayName":"Web Server (IIS)","kind":"role","state":"installed","parent":null,"isConfigurationNeeded":true},{"name":"Web-Ftp","displayName":"FTP Server","kind":"roleService","state":"filesRemoved","parent":"Web-Server","isConfigurationNeeded":false}]}
+$ disks
+disk 0
+  number = 0
+  name = Virtual HD
+  serialNumber = S1
+  size = 137438953472
+  largestFreeExtent = 1048576
+  partitionStyle = gpt
+  isOffline = false
+  isReadOnly = false
+  isBoot = true
+  isSystem = false
+  health = healthy
+partition 1 of disk 0
+  disk = 0
+  number = 1
+  driveLetter = C
+  offset = 1048576
+  size = 137436856320
+  isBoot = false
+  isSystem = false
+  isHidden = false
+  isReadOnly = false
+  volume = \\?\Volume{1}\
+volume \\?\Volume{1}\
+  name = \\?\Volume{1}\
+  driveLetter = NULL
+  label = 
+  fileSystem = NTFS
+  size = 137436852224
+  free = 1000
+  health = warning
+$ disks --json
+{"disks":[{"number":0,"name":"Virtual HD","serialNumber":"S1","size":137438953472,"largestFreeExtent":1048576,"partitionStyle":"gpt","isOffline":false,"isReadOnly":false,"isBoot":true,"isSystem":false,"health":"healthy"}],"partitions":[{"disk":0,"number":1,"driveLetter":"C","offset":1048576,"size":137436856320,"isBoot":false,"isSystem":false,"isHidden":false,"isReadOnly":false,"volume":"\\\\?\\Volume{1}\\"}],"volumes":[{"name":"\\\\?\\Volume{1}\\","driveLetter":null,"label":"","fileSystem":"NTFS","size":137436852224,"free":1000,"health":"warning"}]}
+$ dfs
+namespace \\contoso.com\files
+  path = \\contoso.com\files
+  kind = domainV2
+  description = Files
+  isOnline = true
+  hidesUnreadable = false
+  administrators = {}
+$ dfs --json
+{"namespaces":[{"path":"\\\\contoso.com\\files","kind":"domainV2","description":"Files","isOnline":true,"hidesUnreadable":false,"administrators":[]}],"folders":[],"targets":[]}
+$ replication
+service DFSR
+  state = running
+  started = 2026-12-24T10:00:00Z
+  lastPoll = NULL
+  error = 0
+folder Data
+  name = Data
+  id = F1
+  group = G1
+  folder = D:\Data
+  state = normal
+  isEnabled = true
+  isReadOnly = false
+  isPrimary = true
+  stagingUse = 12
+  stagingLimit = 4096
+  error = 0
+connection FS02
+  partner = FS02
+  id = C1
+  group = G1
+  isInbound = true
+  isEnabled = true
+  state = NULL
+  lastSuccess = NULL
+  error = 0
+$ replication --json
+{"services":[{"state":"running","started":"2026-12-24T10:00:00Z","lastPoll":null,"error":0}],"folders":[{"name":"Data","id":"F1","group":"G1","folder":"D:\\Data","state":"normal","isEnabled":true,"isReadOnly":false,"isPrimary":true,"stagingUse":12,"stagingLimit":4096,"error":0}],"connections":[{"partner":"FS02","id":"C1","group":"G1","isInbound":true,"isEnabled":true,"state":null,"lastSuccess":null,"error":0}]}
+$ resources
+quota D:\Home
+  path = D:\Home
+  description = 
+  limit = 5368709120
+  usage = 1024
+  peakUsage = 2048
+  isSoft = false
+  isDisabled = false
+  template = Home
+  matchesTemplate = true
+file screen D:\Home
+  path = D:\Home
+  description = 
+  groups = {Audio, Video}
+  isActive = true
+  template = 
+  matchesTemplate = false
+file group Audio
+  name = Audio
+  description = 
+  included = {*.mp3, *.wav}
+  excluded = {}
+report Large
+  name = Large
+  folders = {D:\, E:\}
+  state = idle
+  lastRun = 2026-12-01T00:00:00Z
+  lastFolder = 
+  lastError = 
+$ resources --json
+{"quotas":[{"path":"D:\\Home","description":"","limit":5368709120,"usage":1024,"peakUsage":2048,"isSoft":false,"isDisabled":false,"template":"Home","matchesTemplate":true}],"fileScreens":[{"path":"D:\\Home","description":"","groups":["Audio","Video"],"isActive":true,"template":"","matchesTemplate":false}],"fileGroups":[{"name":"Audio","description":"","included":["*.mp3","*.wav"],"excluded":[]}],"reports":[{"name":"Large","folders":["D:\\","E:\\"],"state":"idle","lastRun":"2026-12-01T00:00:00Z","lastFolder":"","lastError":""}]}
+$ machines
+machine web
+  name = web
+  id = 0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0
+  state = running
+  processors = 4
+  processorLoad = 7
+  memoryMegabytes = 2048
+  uptime = 90
+  system = Linux
+  addresses = {10.0.0.5, fe80::1}
+$ machines --json
+{"machines":[{"name":"web","id":"0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0","state":"running","processors":4,"processorLoad":7,"memoryMegabytes":2048,"uptime":90,"system":"Linux","addresses":["10.0.0.5","fe80::1"]}]}

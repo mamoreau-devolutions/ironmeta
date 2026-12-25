@@ -2,6 +2,8 @@
 
 #![expect(clippy::print_stdout, clippy::print_stderr, reason = "command-line tool")]
 
+mod server;
+
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -33,11 +35,19 @@ Commands:
   class <name>                      print the properties and methods of a class
   identify                          ask a WinRM server what it is (WS-Management Identify); without -u,
                                     unauthenticated, which tells only the stack version
+  overview                          print what a server is, its services that should run, and its updates
+  shares                            print the SMB shares
+  features                          print the roles and features of a Windows Server, installed or not
+  disks                             print the disks, partitions and volumes
+  dfs                               print the namespaces of DFS, with their folders and targets
+  replication                       print the state of DFS replication, its folders and connections
+  resources                         print the quotas, file screens, file groups and storage reports
+  machines                          print the virtual machines of a Hyper-V host
 
 Options:
   -u, --user <user>          DOMAIN\\user, user@REALM or user; none for the current user, with --sspi system
   -p, --password <pass>      password (default: $IRONWMI_PASSWORD, which is not used without -u)
-  -n, --namespace <ns>       WMI namespace (default: root\\cimv2)
+  -n, --namespace <ns>       WMI namespace (default: root\\cimv2, or that of what overview to machines print)
   -t, --transport <t>        dcom (default), winrm (HTTP, port 5985, message encryption), https (port 5986)
                              or credssp (HTTP with CredSSP, which delegates the credentials)
       --allow-ntlm-delegation  credssp: delegate the credentials after NTLM too, which does not prove the
@@ -52,6 +62,7 @@ Options:
       --insecure             HTTPS: accept any server certificate
       --count <n>            watch: stop after n events
       --shallow              classes: only the immediate subclasses
+      --json                 overview to machines: print one line of JSON
       --timeout <seconds>    WinRM: the operation timeout the server applies (default 60)
       --context <n=v>        a WMI context property sent with every call (repeatable), such as a provider's
                              option; values as for call (integers fit in 32 bits). An IWbemContext over
@@ -96,6 +107,8 @@ struct Args {
     association: AssociationFilter,
     /// classes: only the immediate subclasses.
     shallow: bool,
+    /// overview to machines: JSON instead of text.
+    json: bool,
     /// The WMI context of every call.
     context: Vec<(String, ContextValue)>,
     verbose: bool,
@@ -105,7 +118,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut positional = Vec::new();
     let mut user = None;
     let mut password = None;
-    let mut namespace = "root\\cimv2".to_owned();
+    let mut namespace = None;
     let mut transport = Transport::Dcom;
     let mut package = AuthPackage::Negotiate;
     let mut backend = SspiBackend::Auto;
@@ -119,6 +132,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut association = AssociationFilter::default();
     let mut verbose = false;
     let mut shallow = false;
+    let mut json = false;
     let mut context: Vec<(String, ContextValue)> = Vec::new();
     let mut set = |name: &str, value: ContextValue| {
         context.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
@@ -130,7 +144,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         match arg.as_str() {
             "-u" | "--user" => user = Some(value(&arg)?),
             "-p" | "--password" => password = Some(value(&arg)?),
-            "-n" | "--namespace" => namespace = value(&arg)?,
+            "-n" | "--namespace" => namespace = Some(value(&arg)?),
             "-t" | "--transport" => {
                 transport = match value(&arg)?.to_ascii_lowercase().as_str() {
                     "dcom" => Transport::Dcom,
@@ -183,6 +197,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             }
             "-v" | "--verbose" => verbose = true,
             "--shallow" => shallow = true,
+            "--json" => json = true,
             "--context" => {
                 let (name, value) = parse_argument(&value(&arg)?)?;
                 set(&name, context_value(&name, value)?);
@@ -215,6 +230,11 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     if user.is_none() && password.is_some() {
         return Err("--password needs --user".to_owned());
     }
+    let own_namespace = server::namespace(&command);
+    if json && own_namespace.is_none() {
+        return Err("--json is for the commands from overview to machines".to_owned());
+    }
+    let namespace = namespace.unwrap_or_else(|| own_namespace.unwrap_or("root\\cimv2").to_owned());
     let password = password.or_else(|| std::env::var("IRONWMI_PASSWORD").ok());
     let credentials = match user {
         Some(user) if user.is_empty() => return Err("--user is empty".to_owned()),
@@ -242,6 +262,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         anonymous,
         association,
         shallow,
+        json,
         context,
         verbose,
     })
@@ -691,7 +712,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             | "delete"
             | "classes"
             | "class"
-    ) {
+    ) && server::namespace(&args.command).is_none()
+    {
         return Err("unknown command".into());
     }
     if args.anonymous {
@@ -911,7 +933,20 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         ("class", Client::WinRm(client)) => print_schema(&client.class_schema(argument(&args, 0, "a class")?).await?),
         ("identify", Client::WinRm(client)) => print_identity(&client.identify().await?),
         ("identify", Client::Dcom(_)) => unreachable!("identify uses WinRM"),
-        _ => unreachable!("checked above"),
+        (command, client) => {
+            let sections = match client {
+                Client::Dcom(client) => server::read(command, &**client).await?,
+                Client::WinRm(client) => server::read(command, &mut **client).await?,
+            };
+            print!(
+                "{}",
+                if args.json {
+                    server::json(&sections)
+                } else {
+                    server::text(&sections)
+                }
+            );
+        }
     }
     match client {
         Client::Dcom(client) => client.close().await?,
@@ -1084,6 +1119,10 @@ mod tests {
             ("unknown option --frobnicate", &["query", "h", "--frobnicate"]),
             ("expected name=value", &["query", "h", "--context", "secret"]),
             ("unknown command", &["-u", "u", "-p", "my", "secret", "query", "h"]),
+            (
+                "--json is for the commands from overview to machines",
+                &["query", "h", "-u", "u", "-p", "p", "--json"],
+            ),
         ] {
             let error = match parse_args(args.iter().copied().map(String::from)) {
                 Ok(args) => run(args).await.expect_err("a wrong command line").to_string(),
