@@ -64,10 +64,15 @@ public sealed class SecureNetlogonClient : IAsyncDisposable
     private readonly string _computer;
     private readonly NegotiateFlags _flags;
 
+    /// <summary>One call at a time: see <see cref="NetlogonSecurityContext"/>.</summary>
+    private readonly SemaphoreSlim _turn = new(1);
+
     private SecureNetlogonClient(RpcClient rpc, string server, string computer, NegotiateFlags flags) =>
         (Rpc, _server, _computer, _flags) = (rpc, server, computer, flags);
 
-    /// <summary>The protected connection, which this client owns.</summary>
+    /// <summary>
+    /// The protected connection, which this client owns. Its calls must run one at a time, and to their end.
+    /// </summary>
     public RpcClient Rpc { get; }
 
     /// <summary>
@@ -121,7 +126,8 @@ public sealed class SecureNetlogonClient : IAsyncDisposable
 
     /// <summary>
     /// Has the domain controller check an NTLM login (<c>NetrLogonSamLogonEx</c>), of its domain or of one that it trusts. A
-    /// refused login throws an <see cref="RpcException"/> with its <c>NTSTATUS</c>.
+    /// refused login throws an <see cref="RpcException"/> with its <c>NTSTATUS</c>. Logins at the same time take turns; after
+    /// one that was canceled while it ran, the connection is of no more use.
     /// </summary>
     /// <exception cref="ArgumentException">The response is one of NTLMv1, which is not sent.</exception>
     public async Task<NetworkLogonResult> LogOnAsync(NetworkLogon logon, CancellationToken cancellationToken = default)
@@ -153,16 +159,28 @@ public sealed class SecureNetlogonClient : IAsyncDisposable
             ? (6, new LogonLevel.NetworkTransitive(info))
             : (2, new LogonLevel.Network(info));
         var operation = SecureChannelService.LogOn;
-        var (validation, _, _, status) = await Rpc.CallAsync(
-            operation, (_server, _computer, level.Class, level.Level, LogonValidation.Level, 0u), cancellationToken)
-            .ConfigureAwait(false);
-        RpcException.ThrowIfFailed(operation.Name, status);
-        return validation is LogonValidationBuffer.Sam4 { Value: { } user }
-            ? user.ToResult()
-            : throw new WireFormatException($"{operation.Name} returned nothing");
+        await _turn.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var (validation, _, _, status) = await Rpc.CallAsync(
+                operation, (_server, _computer, level.Class, level.Level, LogonValidation.Level, 0u), cancellationToken)
+                .ConfigureAwait(false);
+            RpcException.ThrowIfFailed(operation.Name, status);
+            return validation is LogonValidationBuffer.Sam4 { Value: { } user }
+                ? user.ToResult()
+                : throw new WireFormatException($"{operation.Name} returned nothing");
+        }
+        finally
+        {
+            _turn.Release();
+        }
     }
 
-    public ValueTask DisposeAsync() => Rpc.DisposeAsync();
+    public async ValueTask DisposeAsync()
+    {
+        await Rpc.DisposeAsync().ConfigureAwait(false);
+        _turn.Dispose();
+    }
 
     private static async Task<(byte[] Key, byte[] Credential, NegotiateFlags Flags)> NegotiateAsync(
         string server,

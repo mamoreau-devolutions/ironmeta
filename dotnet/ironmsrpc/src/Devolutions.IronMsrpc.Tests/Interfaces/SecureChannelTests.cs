@@ -81,6 +81,27 @@ public class SecureChannelTests
         Assert.Equal(Hex(Message), body);
     }
 
+    /// <summary>
+    /// Each side has one sequence number, for what it sends and what it receives (3.3.4.2.1 to 3.3.4.2.4).
+    /// </summary>
+    [Fact]
+    public void SequenceNumbers()
+    {
+        using var client = Client();
+        using var server = Server();
+        for (byte number = 0; number < 6; number++)
+        {
+            var isFromClient = number % 2 == 0;
+            var (sender, receiver) = isFromClient ? (client, server) : (server, client);
+            var body = Hex(Message);
+            var token = sender.Seal(Header, body, Trailer);
+            var sequence = token[8..16];
+            NetlogonCryptography.Decrypt(TestKey, [.. token[16..24], .. token[16..24]], sequence);
+            Assert.Equal([0, 0, 0, number, (byte)(isFromClient ? 0x80 : 0), 0, 0, 0], sequence);
+            receiver.Unseal(Header, body, Trailer, token);
+        }
+    }
+
     /// <summary>A changed, repeated or reflected message, and the forms without AES or sealing.</summary>
     [Fact]
     public void RefusedMessages()
@@ -239,6 +260,9 @@ public class SecureChannelTests
         var guest = await client.LogOnAsync(Logon("guest"));
         Assert.True(guest.IsGuest);
         Assert.DoesNotContain(new RpcSid(5, 11), guest.Account.GroupSids);
+
+        // At the same time: they take turns.
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(async _ => Check(await client.LogOnAsync(Logon("alice")))));
 
         await FailsAsync(NoSuchUser, () => client.LogOnAsync(Logon("nobody")));
         await FailsAsync(WrongPassword, () => client.LogOnAsync(Logon("alice", challenge: [8, 8, 8, 8, 8, 8, 8, 8])));

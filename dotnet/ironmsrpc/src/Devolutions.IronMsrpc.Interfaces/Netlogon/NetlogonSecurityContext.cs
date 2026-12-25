@@ -7,7 +7,9 @@ using Devolutions.IronMeta.Security;
 namespace Devolutions.IronMsrpc.Interfaces.Netlogon;
 
 /// <summary>
-/// Netlogon as the security provider of a connection (MS-NRPC 3.3), only with packet privacy, AES and HMAC-SHA256.
+/// Netlogon as the security provider of a connection (MS-NRPC 3.3), only with packet privacy, AES and HMAC-SHA256. The calls
+/// of the connection must run one at a time: each side has one sequence number, for what it sends and what it receives, so
+/// that they only agree when requests and responses alternate.
 /// </summary>
 internal sealed class NetlogonSecurityContext : ISecurityContext
 {
@@ -30,8 +32,7 @@ internal sealed class NetlogonSecurityContext : ISecurityContext
     private readonly byte[]? _message;
     private byte[]? _key;
     private byte[] _sealingKey = [];
-    private ulong _sent;
-    private ulong _received;
+    private ulong _next;
 
     /// <summary>The side that opens the connection. The context wipes its copy of the key.</summary>
     /// <param name="message">What <see cref="NegotiateMessage"/> returned.</param>
@@ -170,7 +171,7 @@ internal sealed class NetlogonSecurityContext : ISecurityContext
         var token = new byte[TokenSize];
         Algorithms.CopyTo(token, 0);
         var checksum = Checksum(confounder, signedPrefix, data, signedSuffix);
-        var sequence = Sequence(checked(_sent++), _isClient);
+        var sequence = Sequence(checked(_next++), _isClient);
         checksum.CopyTo(token, 16);
         sequence.CopyTo(token, 8);
         NetlogonCryptography.Encrypt(Key, [.. checksum, .. checksum], token.AsSpan(8, 8));
@@ -195,7 +196,7 @@ internal sealed class NetlogonSecurityContext : ISecurityContext
         var checksum = token[16..24];
         var received = token[8..16].ToArray();
         NetlogonCryptography.Decrypt(Key, [.. checksum, .. checksum], received);
-        var sequence = Sequence(_received, !_isClient);
+        var sequence = Sequence(_next, !_isClient);
         if (!CryptographicOperations.FixedTimeEquals(received, sequence))
         {
             throw Altered("a message out of sequence");
@@ -203,7 +204,7 @@ internal sealed class NetlogonSecurityContext : ISecurityContext
 
         checked
         {
-            _received++;
+            _next++;
         }
 
         var sealedConfounder = token[24..32];
