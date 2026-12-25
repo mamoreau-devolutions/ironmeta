@@ -30,6 +30,12 @@ internal static class ServerReport
         _ => null,
     };
 
+    /// <summary>
+    /// The largest answer to ask for over WinRM, in octets: the default, or more for the list of all features, which has some
+    /// 700,000 on a Windows Server. The server has a limit of its own.
+    /// </summary>
+    public static uint MaxEnvelopeSize(string command) => command == "features" ? 4 * 1024 * 1024 : 512_000U;
+
     /// <summary>Reads what a command shows, with a client on its namespace.</summary>
     public static async Task<IReadOnlyList<Section>> ReadAsync(
         string command, IWmiRowClient client, CancellationToken cancellationToken) => command switch

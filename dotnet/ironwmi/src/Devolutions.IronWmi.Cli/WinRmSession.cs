@@ -29,6 +29,7 @@ internal sealed class WinRmSession : Session
             OperationTimeout = args.Timeout is not { } seconds ? TimeSpan.FromMinutes(1)
                 : seconds < MaxOperationTimeout.TotalSeconds ? TimeSpan.FromSeconds((long)seconds)
                 : MaxOperationTimeout,
+            MaxEnvelopeSize = ServerReport.MaxEnvelopeSize(args.Command),
             ContextOptions = Connections.Context(args) is { } context ? WinRmClient.OptionsOf(context) : [],
         };
         try

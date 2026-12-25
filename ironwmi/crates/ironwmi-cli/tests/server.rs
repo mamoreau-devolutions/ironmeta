@@ -156,6 +156,7 @@ fn repository() -> Repository {
         "FeatureType:uint8",
         "Installed:uint8",
         "ParentName:string",
+        "Description:string",
         "ConfigurationStatus:uint8",
         "Descriptor:string<MSFT_ServerManagerServerComponentDescriptor_Web_Server>",
     ];
@@ -186,7 +187,8 @@ fn repository() -> Repository {
     };
     let features = vec![
         feature("Web-Server", "Web Server (IIS)", "0", "1", ""),
-        feature("Web-Ftp", "FTP Server", "1", "5", "Web-Server"),
+        // More than the 512,000 octets that an answer over WinRM has by default, as on Windows.
+        feature("Web-Ftp", "FTP Server", "1", "5", "Web-Server").with("Description", text(&"x".repeat(600_000))),
     ];
     let run = move |_: Option<&Instance>, _: &Instance| {
         let state = object("MSFT_ServerManagerRequestState", &[("RequestState", "1")]);

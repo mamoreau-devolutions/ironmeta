@@ -41,7 +41,8 @@ endpoint mapper's port.
 has, and change nothing. Each is on the namespace of what it reads, unless `-n` gives another. With `--json` the output is one
 line: an object with an array for each kind of object, such as `disks`, `partitions` and `volumes`. Sizes are in bytes
 unless their name says otherwise (`memoryMegabytes`; the staging folders of `replication`, in megabytes too), and
-durations in seconds. Over WinRM, a server refuses the answer to `features` unless its `MaxEnvelopeSizekb` is raised: use DCOM.
+durations in seconds. Over WinRM, a server refuses the answer to `features` unless its `MaxEnvelopeSizekb`, 500 by default, is
+1000 or more: else use DCOM.
 
 `--context name=value` (repeatable) sends a WMI context property with every call, a provider's option:
 an `IWbemContext` over DCOM, a typed `wmi:` option over WinRM, which Windows turns into the same context. An array is `@('51433','51434')`, as the `LocalPort` of a new `MSFT_NetFirewallRule`.

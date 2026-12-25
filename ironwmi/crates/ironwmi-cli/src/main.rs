@@ -669,6 +669,10 @@ async fn connect(args: &Args) -> Result<Client, Box<dyn std::error::Error>> {
                 }
                 _ => WinRmConnector::http(&args.host, credentials),
             };
+            let connector = match server::max_envelope_size(&args.command) {
+                Some(octets) => connector.with_max_envelope_size(octets),
+                None => connector,
+            };
             Client::WinRm(Box::new(
                 connector.with_kdc_proxy(kdc_proxy).connect(&args.namespace).await?,
             ))

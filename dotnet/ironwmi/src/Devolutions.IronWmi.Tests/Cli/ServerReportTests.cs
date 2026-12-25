@@ -191,7 +191,7 @@ public class ServerReportTests
             Component,
             [
                 "UniqueName:string", "DisplayName:string", "FeatureType:uint8", "Installed:uint8", "ParentName:string",
-                "ConfigurationStatus:uint8", $"Descriptor:string<{Descriptor}>",
+                "Description:string", "ConfigurationStatus:uint8", $"Descriptor:string<{Descriptor}>",
             ]);
         classes.AddClass(
             "MSFT_ServerManagerDeploymentTasks",
@@ -208,7 +208,10 @@ public class ServerReportTests
             ("ServerComponents", new[]
             {
                 Feature("Web-Server", "Web Server (IIS)", "0", "1", ""),
-                Feature("Web-Ftp", "FTP Server", "1", "5", "Web-Server"),
+
+                // More than the 512,000 octets that an answer over WinRM has by default, as on Windows.
+                Feature("Web-Ftp", "FTP Server", "1", "5", "Web-Server")
+                    .With("Description", Value.Text(new string('x', 600_000))),
             }),
             ("EnumerationState", new Value.InstanceValue(New("MSFT_ServerManagerRequestState", ("RequestState", "1")))));
 
