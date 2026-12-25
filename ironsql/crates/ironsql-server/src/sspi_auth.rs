@@ -492,10 +492,11 @@ impl Context {
             });
         }
         // SPNEGO with NTLM: sspi-rs matches the user name and the domain exactly, so each user is known both as
-        // `DOMAIN\user` and as `user`.
+        // `DOMAIN\user` and as `user`. The first one is also in the credentials handle, whose domain counts for a client that
+        // gives none: it has none.
         let mut identities = Vec::new();
         for user in &accounts.windows_users {
-            for domain in [Some(user.domain.as_str()).filter(|d| !d.is_empty()), None] {
+            for domain in [None, Some(user.domain.as_str()).filter(|d| !d.is_empty())] {
                 identities.push(identity(&user.name, domain, &user.password)?);
             }
         }

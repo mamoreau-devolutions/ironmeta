@@ -1071,6 +1071,76 @@ async fn terminate_maps_verified_clients_to_server_credentials() {
     }
 }
 
+/// NTLM inside SPNEGO: a client may leave its domain out, but not give another one, and two users of the same name are not
+/// taken for each other.
+#[tokio::test]
+async fn terminate_tells_windows_users_by_their_domain() {
+    use ironsql_proxy::LoginAuthenticator;
+    use ironsql_tokio::{SspiBackend, SspiCredentials, SspiPackage};
+
+    let server = server(Echo::default());
+    let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+    let mapped = Arc::clone(&seen);
+    let upstream_config = client_config(&address(&server), EncryptionMode::On, SERVER_USER, SERVER_PASSWORD);
+    let config = TerminateConfig::new(upstream_config)
+        .with_tls(tls())
+        .with_credentials_for(move |identity, _request| {
+            mapped.lock().unwrap().push(identity.domain.clone());
+            Some(Credentials::SqlServer {
+                username: SERVER_USER.to_owned(),
+                password: SERVER_PASSWORD.to_owned(),
+            })
+        });
+    let authenticator = LoginAuthenticator::new("PROXY")
+        .with_windows_user("ONE", "alice", "Passw0rd-1")
+        .with_windows_user("TWO", "alice", "Passw0rd-2")
+        .with_windows_user("TWO", "bob", "Passw0rd-3");
+
+    let mut listener = MemoryListener::bind();
+    let proxy = format!("127.0.0.1,{}", listener.address().port());
+    tokio::spawn(async move {
+        loop {
+            let client = listener.accept().await;
+            let (config, authenticator) = (config.clone(), authenticator.clone());
+            tokio::spawn(async move {
+                let _ = terminate(client, &config, authenticator, ForwardAll).await;
+            });
+        }
+    });
+
+    let mut wrong = Vec::new();
+    for (username, password, domain) in [
+        ("ONE\\alice", "Passw0rd-1", Some(Some("ONE"))),
+        ("TWO\\alice", "Passw0rd-2", Some(Some("TWO"))),
+        ("TWO\\bob", "Passw0rd-3", Some(Some("TWO"))),
+        ("bob", "Passw0rd-3", Some(None)),
+        ("alice", "Passw0rd-1", Some(None)),
+        ("ONE\\alice", "Passw0rd-2", None),
+        ("TWO\\alice", "Passw0rd-1", None),
+        ("ONE\\bob", "Passw0rd-3", None),
+        ("OTHER\\alice", "Passw0rd-1", None),
+        ("OTHER\\bob", "Passw0rd-3", None),
+        ("bob", "Passw0rd-1", None),
+        ("nobody", "Passw0rd-1", None),
+        ("ONE\\nobody", "Passw0rd-1", None),
+    ] {
+        let mut config = client_config(&proxy, EncryptionMode::On, "", "");
+        config.credentials = Credentials::Sspi(SspiCredentials {
+            package: SspiPackage::Negotiate,
+            backend: SspiBackend::Portable,
+            username: username.to_owned(),
+            password: password.to_owned(),
+            ..SspiCredentials::default()
+        });
+        let connected = connect(config).await.is_ok();
+        let client = seen.lock().unwrap().pop();
+        if connected != domain.is_some() || client.as_ref().map(Option::as_deref) != domain {
+            wrong.push((username, password, connected, client));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
 /// Kerberos into the proxy, against the lab's KDC: skipped unless `IRONSQL_PROXY_TEST_SPN` (a test SPN such as
 /// `MSSQLSvc/proxy.example.com:1433`, registered on the account of `RDP_USERNAME`, which allows AES tickets),
 /// `RDP_USERNAME` (`DOMAIN\user`), `RDP_PASSWORD` and `IRONSQL_PROXY_TEST_REALM` are set. The client asks for a
