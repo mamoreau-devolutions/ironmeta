@@ -348,7 +348,9 @@ impl LoginAuthenticator {
         };
         let context = self.context.insert(context);
         context.select_ntlm_user(&accounts, token)?;
-        if accounts.require_channel_binding && ntlm_authenticate_binding(token) == Some(false) {
+        if accounts.require_channel_binding
+            && ntlm_authenticate(token)?.is_some_and(|message| ntlm_authenticate_binding(message) != Some(true))
+        {
             return Err(sspi::Error::new(
                 sspi::ErrorKind::BadBindings,
                 "the NTLM login has no channel binding, which is required",
@@ -550,7 +552,7 @@ impl Context {
         if !self.ntlm {
             return Ok(());
         }
-        let Some((name, domain)) = ntlm_authenticate(token).and_then(ntlm_authenticate_names) else {
+        let Some((name, domain)) = ntlm_authenticate(token)?.and_then(ntlm_authenticate_names) else {
             return Ok(());
         };
         let user = ntlm_user(&accounts.windows_users, &name, &domain)
@@ -618,21 +620,31 @@ fn sec_channel_bindings(prefix: &[u8], hash: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The NTLM AUTHENTICATE message in `token` (raw, or inside SPNEGO), and what follows it.
-fn ntlm_authenticate(token: &[u8]) -> Option<&[u8]> {
+/// The NTLM AUTHENTICATE message in `token` (raw, or inside SPNEGO), and what follows it. With two of them, it would not be
+/// known which one the login is.
+fn ntlm_authenticate(token: &[u8]) -> sspi::Result<Option<&[u8]>> {
     const AUTHENTICATE: &[u8] = b"NTLMSSP\0\x03\0\0\0";
-    let start = token.windows(AUTHENTICATE.len()).position(|w| w == AUTHENTICATE)?;
-    token.get(start..)
+    let mut found = token
+        .windows(AUTHENTICATE.len())
+        .enumerate()
+        .filter(|(_, w)| *w == AUTHENTICATE);
+    let start = found.next().map(|(start, _)| start);
+    if found.next().is_some() {
+        return Err(sspi::Error::new(
+            sspi::ErrorKind::InvalidToken,
+            "more than one NTLM AUTHENTICATE message",
+        ));
+    }
+    Ok(start.and_then(|start| token.get(start..)))
 }
 
-/// For a token holding an NTLM AUTHENTICATE message (raw, or inside SPNEGO): whether its NTLMv2 response carries a
-/// channel binding (a non-zero `MsvAvChannelBindings`, [MS-NLMP] 2.2.2.1). `None` for other tokens.
-fn ntlm_authenticate_binding(token: &[u8]) -> Option<bool> {
+/// Whether the NTLMv2 response of an NTLM AUTHENTICATE message carries a channel binding (a non-zero
+/// `MsvAvChannelBindings`, [MS-NLMP] 2.2.2.1). `None` when it is malformed.
+fn ntlm_authenticate_binding(message: &[u8]) -> Option<bool> {
     const MSV_AV_EOL: u16 = 0;
     const MSV_AV_CHANNEL_BINDINGS: u16 = 0x000A;
     /// NTProofStr, then the NTLMv2_CLIENT_CHALLENGE fields before its AV pairs ([MS-NLMP] 2.2.2.7).
     const AV_PAIRS_OFFSET: usize = 16 + 28;
-    let message = ntlm_authenticate(token)?;
     let u16_at = |b: &[u8], i: usize| -> Option<u16> { Some(u16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?)) };
     // NtChallengeResponseFields: length, maximum length, offset.
     let len = usize::from(u16_at(message, 20)?);
@@ -853,6 +865,16 @@ mod tests {
         authenticator.sspi(&token)
     }
 
+    fn mech_list_mic(client: &mut Ntlm) -> Vec<u8> {
+        let (mut list, mut mic) = (mechanisms(), vec![0; 16]);
+        let mut message = [
+            sspi::SecurityBufferRef::data_buf(&mut list),
+            sspi::SecurityBufferRef::token_buf(&mut mic),
+        ];
+        client.make_signature(0, &mut message, 0).unwrap();
+        mic
+    }
+
     const ACCEPT_COMPLETED: &[u8] = &[0x0A, 0x01, 0x00];
 
     /// Whatever its name, a client has to prove its password, also when it leaves out what SPNEGO adds.
@@ -871,6 +893,40 @@ mod tests {
                 );
                 assert_eq!(authenticator.identity(), None);
             }
+        }
+    }
+
+    /// The channel binding that counts is that of the message that logs in, not of another one in the same token.
+    #[test]
+    fn a_required_channel_binding_is_that_of_the_login() {
+        let mut decoy = b"NTLMSSP\0\x03\0\0\0".to_vec();
+        decoy.extend([0; 8]);
+        decoy.extend([68, 0, 68, 0, 64, 0, 0, 0]);
+        decoy.extend([0; 8]);
+        decoy.extend([10, 0, 10, 0, 132, 0, 0, 0]);
+        decoy.extend([0; 20 + 44]);
+        decoy.extend([0x0A, 0, 16, 0]);
+        decoy.extend([1; 16]);
+        decoy.extend([0; 4]);
+        decoy.extend(b"a\0l\0i\0c\0e\0");
+        let states = [
+            (ACCEPT_COMPLETED.to_vec(), false, true),
+            (ACCEPT_COMPLETED.to_vec(), true, false),
+            (der(0x04, &decoy), true, false),
+        ];
+        for (state, require, accepted) in states {
+            let mut authenticator = LoginAuthenticator::new("PROXY")
+                .with_windows_user("EXAMPLE", "alice", "Alice-Passw0rd")
+                .with_channel_binding(b"certificate", require);
+            let decision = spnego_login(&mut authenticator, ("alice", "Alice-Passw0rd"), |client, token| {
+                let mic = mech_list_mic(client);
+                neg_token_resp(&state, token, Some(&mic))
+            });
+            assert_eq!(
+                matches!(decision, LoginDecision::AcceptWithToken(_)),
+                accepted,
+                "{decision:?}"
+            );
         }
     }
 }
