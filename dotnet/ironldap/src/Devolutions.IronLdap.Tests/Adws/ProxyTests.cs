@@ -96,6 +96,21 @@ public class ProxyTests
         }
     }
 
+    /// <summary>The domain is optional, but not another one.</summary>
+    [Theory]
+    [InlineData("guest", "GATE", true)]
+    [InlineData("guest", "", true)]
+    [InlineData("guest", "OTHER", false)]
+    [InlineData("nobody", "", false)]
+    [InlineData("banned", "", false)]
+    public async Task NamesOfClients(string account, string domain, bool may)
+    {
+        var upstream = ClientTests.OptionsOf(TestForest.Create());
+        await using var client = ClientOf(upstream, new Policy(), account, domain: domain);
+        var error = await Record.ExceptionAsync(() => client.GetAsync(""));
+        Assert.Equal(may ? null : typeof(AdwsLogonException), error?.GetType());
+    }
+
     [Fact]
     public async Task ShowsOnlyWhatThePolicyAllows()
     {
@@ -293,7 +308,8 @@ public class ProxyTests
         AdwsClientOptions upstream,
         Policy policy,
         string account = "guest",
-        string password = Token)
+        string password = Token,
+        string domain = "GATE")
     {
         var proxy = new AdwsProxy(new()
         {
@@ -314,7 +330,7 @@ public class ProxyTests
             ServerName = "proxy.example.com",
             Credentials = new LdapCredentials
             {
-                Credential = new NetworkCredential(account, password, "GATE"),
+                Credential = new NetworkCredential(account, password, domain),
                 Package = SecurityPackage.Ntlm,
             },
             Connector = new ProxyConnector(proxy),
