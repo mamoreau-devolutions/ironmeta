@@ -260,6 +260,12 @@ public sealed class AdwsServerOpening : AdwsOpening
     public AcceptedClient? Client { get; private set; }
 
     /// <summary>
+    /// Whether <see cref="Client"/> is one of the accounts of the acceptor. A Kerberos ticket proves who a client is, not that
+    /// it may come in.
+    /// </summary>
+    public bool HasAccount => _acceptor.ClientAccount is not null;
+
+    /// <summary>
     /// What tells a client that its authentication failed with <paramref name="error"/>; empty for another error.
     /// </summary>
     public static byte[] Refusal(Exception error) => error is AuthenticationException and not AdwsLogonException

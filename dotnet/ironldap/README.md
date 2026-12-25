@@ -232,6 +232,8 @@ await foreach (var page in client.SearchPagesAsync(request, cancellationToken: c
   `GetOptionalFeaturesAsync` is a search, which `LdapClient` has too.
 - `SetPasswordAsync` and `ChangePasswordAsync` are for passwords. `TransferOperationMasterRoleForGoodAsync`,
   `SeizeOperationMasterRoleForGoodAsync` and `EnableOptionalFeatureForGoodAsync` cannot be taken back lightly.
+- `AdwsProxy` (in `Devolutions.IronLdap.Proxy`) serves one connection of a client, with credentials of its own at the server.
+  The `Policy` of the LDAP proxy applies; an action that it does not know is always refused.
 - A refused operation throws `AdwsFaultException`, whose `Fault.DirectoryError` has the result of LDAP, and refused
   credentials `AdwsLogonException`.
 - The binary XML is that of .NET (`XmlDictionaryReader`), with limits on the depth, the strings and the size.

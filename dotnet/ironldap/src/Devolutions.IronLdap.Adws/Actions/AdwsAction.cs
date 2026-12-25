@@ -18,7 +18,7 @@ public abstract class AdwsAction : AdwsContract
     /// <summary>The last part of its URI.</summary>
     internal abstract string Name { get; }
 
-    private string Uri => $"{Namespace}/{Service}/{Name}";
+    internal string Uri => $"{Namespace}/{Service}/{Name}";
 
     /// <summary>The message for a server.</summary>
     /// <param name="to">The address of the service.</param>

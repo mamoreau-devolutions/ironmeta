@@ -1,3 +1,4 @@
+using System.Xml.Linq;
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
@@ -98,13 +99,37 @@ internal sealed class AdwsSession : IAsyncDisposable
         TimeSpan? limit,
         CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(request);
+        var (envelope, size) = await ExchangeAsync(request.ToElement(), limit, cancellationToken).ConfigureAwait(false);
+        var isDone = false;
+        try
+        {
+            var response = SoapMessage.FromElement(envelope);
+            isDone = response.RelatesTo == request.MessageId;
+            return isDone ? (response, size) : throw new WireFormatException("an answer is not for the request");
+        }
+        finally
+        {
+            if (!isDone)
+            {
+                await DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>As the other one, for an envelope: gives the answer as it is.</summary>
+    public async Task<(XElement Response, long Size)> ExchangeAsync(
+        XElement request,
+        TimeSpan? limit,
+        CancellationToken cancellationToken)
+    {
         using var timeout = new ConnectTimeout(limit ?? Timeout.InfiniteTimeSpan, cancellationToken);
         var isDone = false;
         try
         {
             // Some streams do not cancel their reads.
             await using var closing = timeout.Token.Register(_stream.Dispose).ConfigureAwait(false);
-            var bytes = _channel.Message(request.ToElement());
+            var bytes = _channel.Message(request);
             await _stream.WriteAsync(bytes, timeout.Token).ConfigureAwait(false);
             await _stream.FlushAsync(timeout.Token).ConfigureAwait(false);
             long size = 0;
@@ -118,13 +143,13 @@ internal sealed class AdwsSession : IAsyncDisposable
 
             var response = incoming.Record.Type switch
             {
-                FramingRecordType.SizedEnvelope => SoapMessage.FromElement(incoming.Message!),
+                FramingRecordType.SizedEnvelope => incoming.Message!,
                 FramingRecordType.Fault => throw new AdwsSessionException(incoming.Record.Text),
                 FramingRecordType.End => throw new LdapConnectionClosedException("the server ended the session"),
                 _ => throw new WireFormatException($"unexpected record {incoming.Record.Type}"),
             };
-            isDone = response.RelatesTo == request.MessageId;
-            return isDone ? (response, size) : throw new WireFormatException("an answer is not for the request");
+            isDone = true;
+            return (response, size);
         }
         catch (Exception e) when (IsLoss(e) && timeout.Token.IsCancellationRequested)
         {
