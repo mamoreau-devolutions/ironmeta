@@ -2,7 +2,7 @@
 name = "ironmsrpc-nrpc"
 version = "0.1.0"
 readme = "README.md"
-description = "MS-NRPC (Netlogon): DC location, site and domain trusts on top of IronMSRPC"
+description = "MS-NRPC (Netlogon): DC location, domain trusts, secure channel and network logons on top of IronMSRPC"
 edition.workspace = true
 rust-version = "1.88"
 license.workspace = true
@@ -17,15 +17,26 @@ doctest = false
 [features]
 default = ["tokio"]
 # `NetlogonClient`: the calls on an `ironmsrpc-tokio` connection.
-tokio = ["dep:ironmsrpc-tokio"]
+tokio = ["dep:ironmsrpc-connector", "dep:ironmsrpc-tokio", "ironmsrpc-samr/tokio"]
+# A domain controller in memory, for tests: secure channels and network logons.
+server = ["dep:ironmsrpc-connector", "dep:ironmsrpc-server"]
 
 [dependencies]
 ironmsrpc-core = { workspace = true } # public
 ironmsrpc-ndr = { workspace = true } # public
 ironmsrpc-pdu = { workspace = true } # public
+ironmsrpc-connector = { workspace = true, optional = true } # public
+ironmsrpc-samr = { workspace = true } # public
+ironmsrpc-server = { workspace = true, optional = true } # public
 ironmsrpc-tokio = { workspace = true, optional = true } # public
+# The secure channel: the RustCrypto crates that ironmsrpc-samr uses too.
+aes = { version = "0.9", features = ["zeroize"] }
+hmac = { version = "0.13", features = ["zeroize"] }
+sha2 = { version = "0.11", features = ["zeroize"] }
+getrandom = "0.3"
 
 [dev-dependencies]
+ironmsrpc-nrpc = { path = ".", features = ["server", "tokio"] }
 ironmsrpc-connector = { workspace = true }
 ironmsrpc-server = { workspace = true, features = ["tokio"] }
 ironmsrpc-tokio = { workspace = true, features = ["smb"] }

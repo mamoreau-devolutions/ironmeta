@@ -22,7 +22,7 @@ pub use client::{DisplayPages, SamClient};
 pub use ironmsrpc_ndr::{RpcSid, RpcUnicodeString};
 #[cfg(feature = "tokio")]
 pub use logon::AccountGroups;
-pub use old_password::{EncryptedUserPassword, LegacyEncryptedPassword};
+pub use old_password::{EncryptedUserPassword, LegacyEncryptedPassword, password_hash};
 pub use password::{EncryptedPassword, UserPassword};
 #[cfg(feature = "tokio")]
 pub use search::{AccountKinds, AccountSearch, AccountSearchFailure, FoundAccount};

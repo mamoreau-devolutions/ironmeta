@@ -30,6 +30,12 @@ fn nt_hash(password: &str) -> NtHash {
     Wiped(Md4::digest(&utf16(password).0).into())
 }
 
+/// The hash of a password that Active Directory keeps (`NTOWFv1`, MD4): the shared secret of a Netlogon secure channel
+/// ([MS-NRPC] 3.1.4.3.1). Whoever has it needs no password.
+pub fn password_hash(password: &str) -> [u8; 16] {
+    nt_hash(password).0
+}
+
 /// PBKDF2 with HMAC-SHA512 ([RFC 8018] 5.2), for a key of 16 bytes, which its first block has.
 fn pbkdf2(password: &[u8], salt: &[u8], iterations: u32) -> Wiped<[u8; 16]> {
     let keyed =
