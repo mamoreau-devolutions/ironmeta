@@ -23,3 +23,5 @@ The oracles are used by:
 | `policy` | A message (the first byte picks the direction) through a proxy `Policy` with every kind of rule: a rewrite keeps the message ID, encodes, and passes the policy when checked again |
 | `server` | A client's bytes to the in-memory test server, which must answer or close without hanging |
 | `client` | A server's bytes to the async client while four handles on its connection run requests at once (one read late, past a small unread limit): every request must end, without panic or hang |
+| `adws` | What Active Directory Web Services send: frames, then two messages of one session, whose documents must survive a round trip |
+| `adws_proxy` | A message of the web services (the first byte picks the service) through the rules of the proxy, as a request and as an answer: what goes on must pass again, unchanged, once written and read |

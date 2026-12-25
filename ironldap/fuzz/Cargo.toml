@@ -67,3 +67,10 @@ path = "fuzz_targets/adws.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "adws_proxy"
+path = "fuzz_targets/adws_proxy.rs"
+test = false
+doc = false
+bench = false

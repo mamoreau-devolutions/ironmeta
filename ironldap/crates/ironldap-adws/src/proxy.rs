@@ -332,7 +332,16 @@ impl Rules {
         // An answer does not always say of which object it is: one that is read through an attribute could be anywhere. And a
         // server goes by the GUID before a name, wherever that is.
         let is_elsewhere = controls.iter().any(Control::is::<Asq>)
-            || matches!(&protocol_op, ProtocolOp::AddRequest(add) if add.entry.contains(">;"));
+            || match &protocol_op {
+                ProtocolOp::SearchRequest(search) => has_guid(&search.base_object),
+                ProtocolOp::ModifyRequest(modify) => has_guid(&modify.object),
+                ProtocolOp::AddRequest(add) => has_guid(&add.entry),
+                ProtocolOp::DelRequest(delete) => has_guid(&delete.entry),
+                ProtocolOp::ModifyDnRequest(rename) => {
+                    has_guid(&rename.entry) || rename.new_superior.as_deref().is_some_and(has_guid)
+                }
+                _ => false,
+            };
         let message = LdapMessage {
             message_id: 1,
             protocol_op,
@@ -454,6 +463,11 @@ fn read_links(object: String, links: &str) -> ProtocolOp {
 fn read_all() -> ProtocolOp {
     let filter = Filter::Present("anr".to_owned());
     ProtocolOp::SearchRequest(SearchRequest::new("", SearchScope::WholeSubtree, filter))
+}
+
+/// Whether a name has the end of a GUID or of a SID in it, as in `<GUID=...>;CN=a`.
+fn has_guid(name: &str) -> bool {
+    name.split('>').skip(1).any(|rest| rest.trim_start().starts_with(';'))
 }
 
 /// Writes the filter of a search as the proxy has read it.
@@ -660,6 +674,7 @@ mod tests {
         assert_eq!(get(DN, &[]), denied);
         assert_eq!(get("03020100-0504-0706-0809-0a0b0c0d0e0f", &[]), denied);
         assert_eq!(get(&format!("<GUID=03020100050407060809>;{SALES}"), &[]), denied);
+        assert_eq!(get(&format!("CN=a,<GUID=03020100050407060809> ;{SALES}"), &[]), denied);
 
         let create = |entry: &str| {
             let request = AddRequest {

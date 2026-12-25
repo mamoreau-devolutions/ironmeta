@@ -5,5 +5,5 @@ nightly toolchain and live outside the main workspace.
 
 ```sh
 cd ironldap/fuzz
-cargo +nightly fuzz run message      # or controls, text, policy, server, client, adws
+cargo +nightly fuzz run message      # or controls, text, policy, server, client, adws, adws_proxy
 ```

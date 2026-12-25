@@ -93,6 +93,97 @@ pub fn adws(data: &[u8]) {
     }
 }
 
+/// A message through the rules of a proxy for the web services, as a request and as an answer. The first byte picks the
+/// service and whether the policy only reads. What goes on must be allowed again once the server has read it, and stay as it is.
+pub fn adws_proxy(data: &[u8]) {
+    use ironldap_adws::binary::{Limits, ReceivedStrings, SentStrings, decode_message, encode_message};
+    use ironldap_adws::operations::Service;
+    use ironldap_adws::proxy::{Decision, Rules};
+    use ironldap_adws::xml::Element;
+    use ironldap_connector::Policy;
+
+    const SERVICES: [Service; 5] = [
+        Service::Resource,
+        Service::ResourceFactory,
+        Service::Enumeration,
+        Service::AccountManagement,
+        Service::TopologyManagement,
+    ];
+
+    fn sent(document: &Element) -> Element {
+        let bytes = encode_message(document, &mut SentStrings::default())
+            .unwrap_or_else(|error| panic!("what the proxy sends cannot be written: {error}"));
+        decode_message(&bytes, &mut ReceivedStrings::default(), &Limits::default())
+            .unwrap_or_else(|error| panic!("what the proxy sends cannot be read: {error}"))
+    }
+
+    let Some((&kind, data)) = data.split_first() else {
+        return;
+    };
+    let Ok(document) = decode_message(data, &mut ReceivedStrings::default(), &Limits::default()) else {
+        return;
+    };
+    let read_only = kind & 0x80 != 0;
+    let policy = Policy {
+        read_only,
+        subtrees: vec!["OU=Sales,DC=example,DC=com".to_owned()],
+        hidden_attributes: vec!["member".to_owned()],
+        denied_controls: vec!["1.2.3".to_owned()],
+        ..Policy::default()
+    };
+    let service = SERVICES[usize::from(kind & 0x7f) % SERVICES.len()];
+    let rules = Rules::new(policy, service, "net.tcp://real:9389/x");
+
+    match rules.request(document.clone()) {
+        Ok(Decision::Forward(request)) => {
+            let request = sent(&request);
+            check_names(&request);
+            if read_only {
+                let message = ironldap_adws::soap::Message::from_element(&request)
+                    .unwrap_or_else(|error| panic!("the server cannot read the request: {error}"));
+                let name = message.action.rsplit('/').next().unwrap_or_default();
+                let reads = ["Get", "Enumerate", "Pull", "Release"].contains(&name) || name.starts_with("Get");
+                assert!(reads, "{name} went through a policy that only reads");
+            }
+            match rules.request(request.clone()) {
+                Ok(Decision::Forward(again)) => {
+                    assert_eq!(again.to_xml(), request.to_xml(), "the request changed the second time");
+                }
+                other => panic!("the server reads a request that the policy refuses: {other:?}"),
+            }
+        }
+        Ok(Decision::Refuse(answer)) => {
+            sent(&answer);
+        }
+        Err(_) => {}
+    }
+    if let Ok(answer) = rules.answer(document) {
+        let answer = sent(&answer);
+        let again = rules
+            .answer(answer.clone())
+            .unwrap_or_else(|error| panic!("an answer cannot be read the second time: {error}"));
+        assert_eq!(again.to_xml(), answer.to_xml(), "the answer changed the second time");
+    }
+}
+
+/// No part that names an object, or an attribute to write, compare or sort by, has one that the policy of [`adws_proxy`]
+/// refuses, however the proxy reads it. A request may ask for a hidden attribute: the answer goes without it.
+fn check_names(element: &ironldap_adws::xml::Element) {
+    let text = element.text();
+    let text = text.trim().to_ascii_lowercase();
+    let is_refused = match element.name.as_str() {
+        "objectReferenceProperty" | "BaseObject" => text == "dc=example,dc=com" || text.contains("<guid="),
+        "SortingProperty" => text.rsplit(':').next() == Some("member"),
+        "Filter" => text.contains("(member=") || text.contains("(memberof="),
+        "Change" | "AttributeTypeAndValue" => element
+            .elements()
+            .any(|child| child.name == "AttributeType" && child.text().trim().eq_ignore_ascii_case("addata:member")),
+        _ => false,
+    };
+    assert!(!is_refused, "the policy refuses {text} in {}", element.name);
+    element.elements().for_each(check_names);
+}
+
 /// Reads the message as a request and as an answer.
 fn custom_action<A: ironldap_adws::actions::Action>(message: &ironldap_adws::soap::Message) {
     let _ = ironldap_adws::actions::directory_port(message);

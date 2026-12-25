@@ -929,3 +929,150 @@ fn adws() {
     let seeds = vec![session, preamble("net.tcp://server/").unwrap(), frames, data];
     run("adws", &seeds, iterations(), ironldap_fuzzing::adws);
 }
+
+#[test]
+fn adws_proxy() {
+    use ironldap_adws::actions::{Action, GetGroupMembers, GetVersion, SetPassword};
+    use ironldap_adws::binary::{SentStrings, encode_message};
+    use ironldap_adws::operations;
+    use ironldap_adws::soap::{AD, Message};
+    use ironldap_adws::xml::Element;
+
+    const TO: &str = "net.tcp://proxy:9389/x";
+    const SALES: &str = "OU=Sales,DC=example,DC=com";
+    let filter = Filter::parse("(&(cn=a)(objectClass=*))").unwrap();
+    let search = SearchRequest::new(SALES, SearchScope::WholeSubtree, filter);
+    let controls = [Control::new("1.2.4", false, None)];
+    let group = AddRequest {
+        entry: format!("CN=a,{SALES}"),
+        attributes: vec![PartialAttribute::new("objectClass", ["group"])],
+    };
+    let change = ModifyRequest {
+        object: SALES.to_owned(),
+        changes: vec![Change::new(
+            ModifyOperation::Replace,
+            PartialAttribute::new("description", ["one"]),
+        )],
+    };
+    let members = GetGroupMembers {
+        group: SALES.to_owned(),
+        ..GetGroupMembers::default()
+    };
+    let password = SetPassword {
+        account: SALES.to_owned(),
+        ..SetPassword::default()
+    };
+    // An answer with two objects, of which one is elsewhere.
+    let data = "http://schemas.microsoft.com/2008/1/ActiveDirectory/Data";
+    let value = |text: &str| Element::new("ad", AD, "value").with_text(text);
+    let object = |dn: &str| {
+        Element::new("addata", data, "group")
+            .with_child(Element::new("ad", AD, "distinguishedName").with_child(value(dn)))
+            .with_child(Element::new("addata", data, "member").with_child(value(dn)))
+            .with_child(
+                Element::new("addata", data, "seeAlso")
+                    .with_child(value(dn))
+                    .with_child(value("CN=b")),
+            )
+    };
+    let enumeration = "http://schemas.xmlsoap.org/ws/2004/09/enumeration";
+    let mut page = Message::response("urn:page", Some("1".to_owned()));
+    page.body.push(
+        Element::new("e", enumeration, "PullResponse").with_child(
+            Element::new("e", enumeration, "Items")
+                .with_child(object(SALES))
+                .with_child(object("DC=example,DC=com")),
+        ),
+    );
+
+    let messages = [
+        (
+            0,
+            operations::get(TO, "1", 389, SALES, &["cn".to_owned()], &controls).unwrap(),
+        ),
+        (0, operations::get(TO, "1", 389, SALES, &[], &[]).unwrap()),
+        (0, operations::modify(TO, "1", 389, &change, &[]).unwrap()),
+        (0, operations::delete(TO, "1", 389, SALES, &controls)),
+        (1, operations::create(TO, "1", 389, &group, &[]).unwrap()),
+        (
+            2,
+            operations::enumerate(TO, "1", 389, &search, Some(("cn", true))).unwrap(),
+        ),
+        (2, operations::pull(TO, "1", 389, "a", 10, &controls).unwrap()),
+        (2, operations::release(TO, "1", 389, "a")),
+        (3, members.to_message(TO, "1", 389)),
+        (3, password.to_message(TO, "1", 389)),
+        (4, GetVersion::default().to_message(TO, "1", 389)),
+        (0, page),
+    ];
+    let mut rng = Rng(0x1d4f_00d5_eed5);
+    let documents = messages.map(|(service, message)| (service, message.to_element()));
+    let mut seeds = Vec::new();
+    for round in 0..iterations() {
+        let (service, mut document) = documents[round % documents.len()].clone();
+        for _ in 0..(round / documents.len()).min(1 + rng.below(3)) {
+            edit(&mut rng, &mut document);
+        }
+        let Ok(bytes) = encode_message(&document, &mut SentStrings::default()) else {
+            continue;
+        };
+        let read_only = if rng.below(2) == 0 { 0x80 } else { 0 };
+        seeds.push([&[service | read_only], bytes.as_slice()].concat());
+    }
+    run("adws_proxy", &seeds, iterations(), ironldap_fuzzing::adws_proxy);
+}
+
+/// Changes one element of a document: its text, or its children.
+fn edit(rng: &mut Rng, document: &mut ironldap_adws::xml::Element) {
+    use ironldap_adws::xml::Node;
+
+    const TEXTS: [&str; 14] = [
+        "",
+        "OU=Sales,DC=example,DC=com",
+        "ou=sales, dc=example, dc=com",
+        "DC=example,DC=com",
+        "CN=a,<GUID=03020100050407060809>;OU=Sales,DC=example,DC=com",
+        "member",
+        "addata:member",
+        "ad:member",
+        "addata:MEMBER",
+        "addata:cn",
+        "(member=*)",
+        "(!(memberOf=a))",
+        "1.2.3",
+        "http://schemas.xmlsoap.org/ws/2004/09/transfer/Delete",
+    ];
+    let mut element = document;
+    // Goes down to one of the elements.
+    while rng.below(6) != 0 {
+        let children: Vec<_> = (0..element.children.len())
+            .filter(|at| matches!(element.children[*at], Node::Element(_)))
+            .collect();
+        if children.is_empty() {
+            break;
+        }
+        let at = children[rng.below(children.len())];
+        let Node::Element(child) = &mut element.children[at] else {
+            unreachable!()
+        };
+        element = child;
+    }
+    let count = element.children.len();
+    match rng.below(5) {
+        0 if count > 0 => {
+            let copy = element.children[rng.below(count)].clone();
+            element.children.insert(rng.below(count + 1), copy);
+        }
+        1 if count > 0 => {
+            element.children.remove(rng.below(count));
+        }
+        2 if count > 0 => {
+            let last = element.children.len() - 1;
+            element.children.swap(rng.below(count), last);
+        }
+        _ => {
+            element.children.clear();
+            *element = element.clone().with_text(TEXTS[rng.below(TEXTS.len())]);
+        }
+    }
+}
