@@ -19,6 +19,7 @@ pub use ironldap_adws::actions::{
     ActionError, DomainControllerInfo, DomainInfo, ForestInfo, GroupInfo, GroupKind, GroupScope, NameFormat,
     OperationMasterRole, PrincipalInfo, TranslatedName,
 };
+use ironldap_adws::framing::Record;
 pub use ironldap_adws::operations::{Object, Page, Service};
 use ironldap_adws::operations::{
     create, delete, enumerate, get, modify, pull, read_context, read_created, read_object, read_page, release, rename,
@@ -27,6 +28,7 @@ pub use ironldap_adws::session::SessionLimits;
 use ironldap_adws::session::{Channel, ClientSession, Incoming, Progress};
 use ironldap_adws::soap::Message;
 pub use ironldap_adws::soap::{DirectoryError, Fault};
+use ironldap_adws::xml::Element;
 pub use ironldap_adws::{self as protocol, AdwsError};
 use ironldap_connector::{Credentials, CurrentLogon, LimitExceeded, Negotiation, ResultLimits, SaslOptions};
 use ironldap_pdu::ad::OptionalFeature;
@@ -468,7 +470,7 @@ impl AdwsSearch<'_> {
 }
 
 /// An open session with one service.
-struct Session {
+pub(crate) struct Session {
     stream: BoxedStream,
     channel: Channel<Negotiation>,
 }
@@ -516,7 +518,7 @@ async fn within<T>(limit: Option<Duration>, work: impl Future<Output = Result<T>
 }
 
 impl Session {
-    async fn open(config: &Arc<AdwsConfig>, service: Service) -> Result<Self> {
+    pub(crate) async fn open(config: &Arc<AdwsConfig>, service: Service) -> Result<Self> {
         let mut stream = open_to(config.connector.as_ref(), &config.host, config.port).await?;
         let network = Arc::new(KdcNetworkClient::new(config.kdc_proxy.clone()));
         let settings = Arc::clone(config);
@@ -559,7 +561,30 @@ impl Session {
 
     async fn exchange(&mut self, request: &Message) -> Result<(Message, usize)> {
         tracing::debug!(action = %request.action, "ADWS request");
-        let bytes = self.channel.message(&request.to_element())?;
+        let (answer, size) = self.exchange_envelopes(&request.to_element()).await?;
+        let answer = Message::from_element(&answer).map_err(AdwsError::from)?;
+        if answer.relates_to != request.message_id {
+            return Err(Error::Protocol("an answer is not for the request".to_owned()));
+        }
+        Ok((answer, size))
+    }
+
+    /// Sends the request of a client of the proxy, and gives the answer as it is.
+    pub(crate) async fn relay(&mut self, request: &Element) -> Result<Element> {
+        Ok(self.exchange_envelopes(request).await?.0)
+    }
+
+    /// Tells the server that nothing more comes. It may be gone already.
+    pub(crate) async fn end(&mut self) {
+        if let Ok(end) = self.channel.record(&Record::End)
+            && let Err(error) = self.stream.write_all(&end).await
+        {
+            tracing::debug!(%error, "ADWS session closed before its end");
+        }
+    }
+
+    async fn exchange_envelopes(&mut self, request: &Element) -> Result<(Element, usize)> {
+        let bytes = self.channel.message(request)?;
         self.stream.write_all(&bytes).await?;
         let mut size = 0;
         loop {
@@ -569,13 +594,7 @@ impl Session {
                     size += bytes.len();
                     self.channel.receive(&bytes);
                 }
-                Some(Incoming::Message(message)) => {
-                    let message = Message::from_element(&message).map_err(AdwsError::from)?;
-                    if message.relates_to != request.message_id {
-                        return Err(Error::Protocol("an answer is not for the request".to_owned()));
-                    }
-                    return Ok((message, size));
-                }
+                Some(Incoming::Message(message)) => return Ok((message, size)),
                 Some(Incoming::Fault(uri)) => return Err(AdwsError::Framing(uri).into()),
                 Some(Incoming::End) => return Err(Error::Closed("the server ended the session".to_owned())),
                 Some(other) => return Err(Error::Protocol(format!("unexpected in a session: {other:?}"))),

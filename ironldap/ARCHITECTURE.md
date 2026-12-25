@@ -308,6 +308,19 @@ The custom actions (`ironldap_adws::actions`) go to `AccountManagement` and `Top
 protocol. They name the directory of the server in a header of their own, and their faults have another form
 (`Fault::action_error`). Optional features are not among them: they are entries of the configuration, which a search reads.
 
+### Its proxy
+
+`ironldap_adws::proxy::Rules` decides on each request, `ironldap_tokio::adws_proxy` moves the bytes. There is one session to
+the server for each session of a client, to the same service, opened once the client is known and before it is let in: a server
+that does not accept the proxy's credentials is a refused logon.
+
+An action that the proxy does not know is refused, whatever the policy. With a policy, a request is read and checked as the
+LDAP requests that do the same (a custom action that changes something is a modify), and one that cannot be read is refused.
+What goes on is the client's envelope with another `To`, not one written again: declarations and headers stay. It must have one
+header, body, action and address, so that the server cannot read another request in it than the proxy did.
+
+Rules on names, attributes and controls are not applied to these messages yet, so a policy that has some is an error.
+
 ## The test server in `ironldap-server`
 
 The directory is a `BTreeMap` from normalized DN (RDNs lower-cased, spaces dropped) to the entry, shared by

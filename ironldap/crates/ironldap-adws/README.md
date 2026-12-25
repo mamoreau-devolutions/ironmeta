@@ -15,6 +15,7 @@ Active Directory Web Services (TCP port 9389), without I/O. The client is `ironl
   [MS-WSPELD], [MS-WSTIM]).
 - `actions`: the custom actions ([MS-ADCAP]): members of a group, groups of an account, names in another form,
   the domain, the forest, domain controllers, passwords, operation master roles, optional features. `Action` is for a client, and for a server too.
+- `proxy`: `Rules`, what a proxy lets through by the rules of a `Policy`: reading only, denied operations.
 - `requests`: Get, Put and the others for a server or a proxy: what a request asks for, and the answers.
 
 What comes from the network is bounded: the size of a message, the depth and the number of nodes of a document, the

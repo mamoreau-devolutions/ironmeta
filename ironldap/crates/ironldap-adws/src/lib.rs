@@ -7,6 +7,7 @@ mod error;
 pub mod framing;
 pub mod negotiate;
 pub mod operations;
+pub mod proxy;
 pub mod requests;
 pub mod session;
 pub mod soap;

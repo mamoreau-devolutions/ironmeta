@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 pub mod adws;
+pub mod adws_proxy;
 mod client;
 mod config;
 mod connection;
