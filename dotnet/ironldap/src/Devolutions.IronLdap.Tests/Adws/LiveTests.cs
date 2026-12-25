@@ -180,6 +180,41 @@ public class LiveTests
         Assert.True(error.Fault.ActionError is { Message.Length: > 0, DirectoryError: null });
     }
 
+    /// <summary>The proxy in front of the domain controller. Nothing here asks for a change.</summary>
+    [SkippableFact]
+    public async Task ReadsThroughTheProxy()
+    {
+        var options = Options();
+        await using var direct = new AdwsClient(options);
+        var domain = (await direct.GetAsync("")).Entry.FirstText("defaultNamingContext")!;
+        var users = $"CN=Users,{domain}";
+        var groups = new SearchRequest(users, SearchScope.WholeSubtree, Filter.Parse("(objectClass=group)"));
+        var expected = await direct.SearchAsync(groups);
+
+        await using var reader = ProxyTests.ClientOf(options, new Policy { ReadOnly = true });
+        var same = await reader.SearchAsync(groups, new() { PageSize = 10 });
+        Assert.Equal(expected.Select(o => o.Entry.ObjectName).Order(), same.Select(o => o.Entry.ObjectName).Order());
+        Assert.NotEmpty(await reader.GetDomainControllersAsync());
+
+        var policy = new Policy { ReadOnly = true, Subtrees = [users], HiddenAttributes = ["description"] };
+        await using var client = ProxyTests.ClientOf(options, policy);
+        var found = await client.SearchAsync(groups, new() { Sort = new SortKey("cn"), PageSize = 10 });
+        Assert.Equal(expected.Count, found.Count);
+        Assert.Contains(expected, o => o.Entry.Has("description"));
+        Assert.DoesNotContain(found, o => o.Entry.Has("description"));
+        var links = found.SelectMany(o => o.Entry.Texts("memberOf").Concat(o.Entry.Texts("member"))).ToList();
+        Assert.NotEmpty(links);
+        Assert.All(links, dn => Assert.EndsWith(users, dn, StringComparison.OrdinalIgnoreCase));
+        Assert.NotEmpty(await client.GetGroupMembersAsync(domain, $"CN=Domain Admins,{users}", false));
+
+        Func<Task>[] refused = [() => client.GetAsync(domain), () => client.GetDomainAsync()];
+        foreach (var request in refused)
+        {
+            var fault = (await Assert.ThrowsAsync<AdwsFaultException>(request)).Fault;
+            Assert.Equal(ResultCode.InsufficientAccessRights, fault.DirectoryError?.ResultCode);
+        }
+    }
+
     private static AdwsClientOptions Options(
         SecurityPackage package = SecurityPackage.Ntlm,
         SecurityBackend backend = SecurityBackend.Portable)

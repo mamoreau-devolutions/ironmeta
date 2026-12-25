@@ -284,11 +284,19 @@ public class ProxyTests
         Policy policy,
         string account = "guest",
         string password = Token,
-        string upstreamPassword = TestServer.Password)
+        string upstreamPassword = TestServer.Password) =>
+        ClientOf(ClientTests.OptionsOf(directory, upstreamPassword), policy, account, password);
+
+    /// <summary>A client of a proxy before a server, with the credentials of the proxy.</summary>
+    internal static AdwsClient ClientOf(
+        AdwsClientOptions upstream,
+        Policy policy,
+        string account = "guest",
+        string password = Token)
     {
         var proxy = new AdwsProxy(new()
         {
-            Upstream = ClientTests.OptionsOf(directory, upstreamPassword),
+            Upstream = upstream,
             ClientAccounts = [new("guest", Token, "GATE"), new("banned", Token, "GATE")],
             NetBiosDomainName = "GATE",
             Policy = policy,
