@@ -84,6 +84,9 @@ pub struct LogLoss {
 #[non_exhaustive]
 pub enum LossReason {
     /// The log deleted its oldest events. Not all of them were ones that the query selects.
+    ///
+    /// While it is connected, a subscription only knows this for the query `*` of one channel: with another, the numbers of the
+    /// events that it does not select are missing too.
     Overwritten,
     /// The log was cleared or made again. The subscription goes on from its oldest event.
     Cleared,
@@ -299,6 +302,13 @@ impl<T: Transport> LogSubscription<T> {
         }
         connection.quiet_since = Instant::now();
         let mut position = self.position.clone().unwrap_or_default();
+        let LogSource { channel, query } = &self.source;
+        if channel.is_some() && query.trim() == "*" {
+            let (_, system) = decode(&records[0])?;
+            let new = position_of(&connection.query, &records[0], &system);
+            let loss = skipped(&connection.client, &position, &new).await?;
+            self.items.extend(loss.map(LogItem::Lost));
+        }
         for record in &records {
             let (xml, system) = decode(record)?;
             position.advance(position_of(&connection.query, record, &system));
@@ -356,6 +366,31 @@ async fn first<T: Transport>(
         Ok::<_, RpcError>(position)
     };
     limited(LIMIT, "reading a log", looking).await?.transpose()
+}
+
+/// What the log deleted before the server read it for the subscription: the records between `position` and `new`, the first
+/// event of an answer to a query that selects all of them. [MS-EVEN6] 3.1.4.8 promises an error for these only to a
+/// subscription that asks for it.
+async fn skipped<T: Transport>(
+    client: &EventServiceClient<T>,
+    position: &Bookmark,
+    new: &Position,
+) -> Result<Option<LogLoss>> {
+    let at = position.positions.iter().find(|p| p.channel == new.channel);
+    let Some(next) = at.filter(|at| at.record != 0).map(|at| at.record + 1) else {
+        return Ok(None);
+    };
+    if new.record <= next {
+        return Ok(None);
+    }
+    let oldest = first(client, &new.channel, "*", query_flags::OLDEST_FIRST).await?;
+    let loss = oldest.filter(|oldest| oldest.record > next).map(|oldest| LogLoss {
+        channel: new.channel.clone(),
+        reason: LossReason::Overwritten,
+        first: next,
+        last: Some(oldest.record.min(new.record) - 1),
+    });
+    Ok(loss)
 }
 
 /// The position after the newest event of each channel of `query`.

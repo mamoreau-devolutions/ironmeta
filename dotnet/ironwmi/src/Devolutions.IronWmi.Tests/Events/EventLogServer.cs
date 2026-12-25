@@ -62,6 +62,15 @@ internal sealed partial class EventLogServer(params string[] channels)
         }
     }
 
+    /// <summary>Deletes the events of a channel.</summary>
+    public void Clear(string channel)
+    {
+        lock (_lock)
+        {
+            _events[channel] = [];
+        }
+    }
+
     /// <summary>Ends all the connections, and gives a channel other events.</summary>
     public void Replace(string channel, params LoggedEvent[] events)
     {

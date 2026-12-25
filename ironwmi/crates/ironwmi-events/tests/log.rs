@@ -497,6 +497,38 @@ async fn what_the_log_lost() {
     assert_eq!(ids(&mut events, 1).await, [1]);
 }
 
+/// A connected subscription goes on with what the log has: the numbers tell what it does not.
+#[tokio::test]
+async fn what_the_log_lost_while_connected() {
+    // With another query, the others may be ones that it does not select.
+    for (query, is_known) in [("*", true), ("*[System[Level=4]]", false)] {
+        let log = EventLog::new(&["System"]);
+        let replace = |ids| {
+            log.0.lock().unwrap().events.insert("System".to_owned(), Vec::new());
+            log.write("System", ids);
+        };
+        replace(1..=2);
+        let mut events = log.subscribe(LogSource::channel("System", query), Start::Oldest);
+        assert_eq!(ids(&mut events, 2).await, [1, 2]);
+        // The next one is there.
+        replace(3..=4);
+        assert_eq!(ids(&mut events, 2).await, [3, 4]);
+        // It is not.
+        replace(8..=9);
+        if is_known {
+            let lost = LogLoss {
+                channel: "System".to_owned(),
+                reason: LossReason::Overwritten,
+                first: 5,
+                last: Some(7),
+            };
+            assert_eq!(item(&mut events).await, LogItem::Lost(lost));
+        }
+        assert_eq!(ids(&mut events, 2).await, [8, 9]);
+        assert_eq!(log.0.lock().unwrap().connects, 1);
+    }
+}
+
 /// The position is the one in the log that is read, not that of the log that the event comes from.
 #[tokio::test]
 async fn forwarded_events() {

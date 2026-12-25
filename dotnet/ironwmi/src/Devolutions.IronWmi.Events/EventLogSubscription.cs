@@ -39,7 +39,11 @@ public abstract record EventLogStart
 /// <summary>Why events of a log are missing.</summary>
 public enum EventLossReason
 {
-    /// <summary>The log deleted its oldest events. Not all of them were ones that the query selects.</summary>
+    /// <summary>
+    /// The log deleted its oldest events. Not all of them were ones that the query selects. While it is connected, a subscription
+    /// only knows this for the query <c>*</c> of one channel: with another, the numbers of the events that it does not select are
+    /// missing too.
+    /// </summary>
     Overwritten,
 
     /// <summary>The log was cleared or made again. The subscription goes on from its oldest event.</summary>
@@ -256,7 +260,18 @@ public sealed class EventLogSubscription(
         }
 
         var bookmark = Bookmark!;
-        var items = new List<EventLogItem>(records.Count);
+        var items = new List<EventLogItem>(records.Count + 1);
+        if (_source.Channel is not null
+            && _source.Query.Trim() == "*"
+            && await FindSkippedAsync(
+                connection.Client,
+                bookmark,
+                PositionOf(connection.Query, records[0], records[0].Decode()),
+                cancellationToken).ConfigureAwait(false) is { } loss)
+        {
+            items.Add(loss);
+        }
+
         foreach (var record in records)
         {
             var value = record.Decode();
@@ -366,6 +381,28 @@ public sealed class EventLogSubscription(
         }
 
         return (new EventBookmark(positions), losses, isRenumbered);
+    }
+
+    /// <summary>
+    /// What the log deleted before the server read it for the subscription: the records between the position and the first event
+    /// of an answer to a query that selects all of them. [MS-EVEN6] 3.1.4.8 promises an error for these only to a subscription
+    /// that asks for it.
+    /// </summary>
+    private static async Task<EventLogItem?> FindSkippedAsync(
+        WindowsEventClient client, EventBookmark bookmark, EventPosition first, CancellationToken cancellationToken)
+    {
+        var next = (bookmark.Positions.FirstOrDefault(p => p.Channel == first.Channel)?.Record ?? 0) + 1;
+        if (next == 1 || first.Record <= next)
+        {
+            return null;
+        }
+
+        var oldest = await FirstAsync(client, first.Channel, "*", EventQueryFlags.OldestFirst, cancellationToken)
+            .ConfigureAwait(false);
+        return oldest?.Record > next
+            ? new EventLogItem.Lost(
+                first.Channel, EventLossReason.Overwritten, next, Math.Min(oldest.Record, first.Record) - 1)
+            : null;
     }
 
     /// <summary>The first event of a channel that a query selects.</summary>

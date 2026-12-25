@@ -129,6 +129,34 @@ public class EventLogSubscriptionTests
         await ExpectAsync(events, 1);
     }
 
+    /// <summary>A connected subscription goes on with what the log has: the numbers tell what it does not.</summary>
+    [Theory]
+    [InlineData("*", true)]
+    [InlineData("*[System[Level=4]]", false)]
+    public async Task WhatTheLogLostWhileConnected(string query, bool isKnown)
+    {
+        var log = new EventLogServer("System");
+        log.Write("System", 1, 2);
+        await using var events = Read(Subscribe(log, new EventLogSource("System", query), EventLogStart.Oldest));
+        await ExpectAsync(events, 1, 2);
+
+        // The next one is there.
+        log.Clear("System");
+        log.Write("System", 3, 4);
+        await ExpectAsync(events, 3, 4);
+
+        // It is not. With another query, the others may be ones that it does not select.
+        log.Clear("System");
+        log.Write("System", 8, 9);
+        if (isKnown)
+        {
+            Assert.Equal(new EventLogItem.Lost("System", EventLossReason.Overwritten, 5, 7), await events.NextAsync());
+        }
+
+        await ExpectAsync(events, 8, 9);
+        Assert.Equal(1, log.Connects);
+    }
+
     /// <summary>The position is the one in the log that is read, not that of the log that the event comes from.</summary>
     [Fact]
     public async Task ForwardedEvents()

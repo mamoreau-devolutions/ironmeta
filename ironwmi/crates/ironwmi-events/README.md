@@ -37,6 +37,9 @@ server needs its rules "Remote Event Log Management".
   the event is missed.
 - **What the server no longer has is said.** `LogItem::Lost` tells the records that the log deleted, or that it was cleared or
   made again. The bookmark has the time of its event, so a log that starts its numbers again is noticed.
+  While it is connected, a subscription notices deleted records by a jump in the numbers, for the query `*` of one channel only:
+  with another query, the events that it does not select leave jumps too. A caller of such a query has to read faster than the
+  log fills up.
 - **A slow caller costs no memory.** A batch (100 events) is read when the caller asks for the first one of it. The rest stays
   in the log of the server.
 - **No account is locked.** Only what can pass is tried again: a server or a domain controller that is not reachable, is
