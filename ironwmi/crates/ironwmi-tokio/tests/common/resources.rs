@@ -239,7 +239,12 @@ fn thresholds() -> Value {
     ];
     let actions = vec![object("MSFT_FSRMAction", &event), mail()];
     let threshold = |percentage: &str| object("MSFT_FSRMQuotaThreshold", &[("Percentage", percentage)]);
-    objects(vec![threshold("85"), threshold("100").with("Action", objects(actions))])
+    // Without a level.
+    let plain = vec![object("MSFT_FSRMAction", &[("Type", "1")])];
+    objects(vec![
+        threshold("85").with("Action", objects(plain)),
+        threshold("100").with("Action", objects(actions)),
+    ])
 }
 
 fn server(calls: &Calls) -> Repository {
@@ -382,7 +387,11 @@ async fn list_of_everything() {
         let [first, last] = quota.thresholds.as_slice() else {
             panic!("{:?}", quota.thresholds);
         };
-        assert_eq!((first.percentage, first.notifications.len()), (85, 0));
+        let expected = NotificationAction::Event {
+            level: EventLevel::Warning,
+            text: String::new(),
+        };
+        assert_eq!((first.percentage, &first.notifications[0].action), (85, &expected));
         assert_eq!((last.percentage, last.notifications.len()), (100, 2));
         let event = &last.notifications[0];
         assert_eq!(event.interval, Some(60));
@@ -492,6 +501,17 @@ async fn quota_changes() {
         resources.change_quota(&quota, &changes).await.expect("change");
         let nothing = QuotaSettings::default();
         resources.change_quota(&quota, &nothing).await.expect("nothing");
+        let unknown = QuotaSettings {
+            thresholds: Some(vec![QuotaThreshold {
+                percentage: 90,
+                notifications: vec![Notification::new(NotificationAction::Other(9))],
+            }]),
+            ..QuotaSettings::default()
+        };
+        resources
+            .change_quota(&quota, &unknown)
+            .await
+            .expect_err("an unknown type");
         let quotas = resources.quotas().await.expect("quotas");
         let changed = quotas.iter().find(|quota| quota.path == path).expect("the quota");
         assert_eq!((changed.limit, changed.is_disabled), (6 << 30, true));

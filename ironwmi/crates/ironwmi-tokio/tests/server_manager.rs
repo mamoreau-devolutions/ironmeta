@@ -924,6 +924,11 @@ fn storage_server(calls: &Calls) -> Repository {
                             Instance::new("MSFT_StorageExtendedStatus", "").with("Message", text("Size Not Supported"));
                         output.push(("ExtendedStatus".to_owned(), Value::Instance(status)));
                     }
+                    "Resize" if input.text("Size") == Some("2") => {
+                        code = "2147942405";
+                        let status = Instance::new("MSFT_StorageExtendedStatus", "").with("Message", text("Denied"));
+                        output.push(("ExtendedStatus".to_owned(), Value::Instance(status)));
+                    }
                     "Format" if input.text("RunAsJob") == Some("true") => {
                         code = "4096";
                         let job = Reference::from_path("MSFT_StorageJob.ObjectId=\"job\"", STORAGE).expect("path");
@@ -995,6 +1000,9 @@ async fn disks_partitions_and_volumes() {
             Err(error @ Error::Job(_)) => assert!(error.to_string().contains("Size Not Supported"), "{error}"),
             other => panic!("{other:?}"),
         }
+        let denied = storage.resize_partition(&created, 2).await.expect_err("denied");
+        assert_eq!(denied.hresult(), 0x8007_0005);
+        assert!(denied.to_string().contains("Denied"), "{denied}");
         let mut options = FormatOptions {
             label: "New".to_owned(),
             ..FormatOptions::default()
@@ -1024,6 +1032,7 @@ async fn disks_partitions_and_volumes() {
                 "Partition2 GetSupportedSize",
                 "Partition2 Resize Size=5000000000",
                 "Partition2 Resize Size=1",
+                "Partition2 Resize Size=2",
                 "Volume2 Format FileSystem=NTFS FileSystemLabel=New Full=false RunAsJob=false",
                 "Volume2 Format AllocationUnitSize=65536 FileSystem=NTFS FileSystemLabel=New Full=true RunAsJob=true",
                 "Disk0 Offline",

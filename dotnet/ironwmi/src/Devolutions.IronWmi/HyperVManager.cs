@@ -65,13 +65,17 @@ public sealed record VirtualMachineSummary(
             row.GetValue<ushort>("EnabledState") ?? 0,
             row.GetValue<ushort>("NumberOfProcessors") ?? 0,
             row.GetValue<ushort>("ProcessorLoad") ?? 0,
-            row.GetValue<long>("MemoryUsage") ?? 0,
+            (long)Math.Min(row.GetValue<ulong>("MemoryUsage") ?? 0, long.MaxValue),
             available == NotDynamic ? null : available,
-            TimeSpan.FromMilliseconds(row.GetValue<long>("UpTime") ?? 0),
+            Uptime(row.GetValue<ulong>("UpTime") ?? 0),
             [.. row.GetArray<ushort>("OperationalStatus").Select(s => (int)s)],
             row.GetArray<string>("StatusDescriptions"),
             row.GetString("GuestOperatingSystem") ?? "",
             row);
+
+        static TimeSpan Uptime(ulong milliseconds) => milliseconds < (ulong)TimeSpan.MaxValue.Ticks / TimeSpan.TicksPerMillisecond
+            ? new((long)milliseconds * TimeSpan.TicksPerMillisecond)
+            : TimeSpan.MaxValue;
     }
 }
 
@@ -239,15 +243,15 @@ public sealed class HyperVManager(IWmiRowClient client)
                 machine ??= Guid.TryParseExact(part, "D", out var id) ? id : null;
             }
 
-            if (machine is { } key)
+            IReadOnlyList<IPAddress> found =
+            [
+                .. adapter.GetArray<string?>("IPAddresses")
+                    .Select(text => IPAddress.TryParse(text, out var address) ? address : null)
+                    .OfType<IPAddress>(),
+            ];
+            if (machine is { } key && found.Count > 0)
             {
-                addresses[key] =
-                [
-                    .. addresses.GetValueOrDefault(key) ?? [],
-                    .. adapter.GetArray<string?>("IPAddresses")
-                        .Select(text => IPAddress.TryParse(text, out var address) ? address : null)
-                        .OfType<IPAddress>(),
-                ];
+                addresses[key] = [.. addresses.GetValueOrDefault(key) ?? [], .. found];
             }
         }
 

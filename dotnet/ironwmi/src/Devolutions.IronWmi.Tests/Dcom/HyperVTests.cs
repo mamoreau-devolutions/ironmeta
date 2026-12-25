@@ -84,6 +84,9 @@ public class HyperVTests
         AddClass("Msvm_GuestNetworkAdapterConfiguration", Key("InstanceID"), ArrayOf("IPAddresses", "string"));
         AddAdapter($@"Microsoft:GuestNetwork\{Id}\{Other}", "10.0.0.5", "fe80::1");
         AddAdapter($@"Microsoft:GuestNetwork\{Id}\A", "10.0.1.5", "");
+
+        // Of a machine without any address.
+        AddAdapter($@"Microsoft:GuestNetwork\{Other}\A", "", "");
         _repository.OnMethod(Namespace, "Msvm_VirtualSystemManagementService", "GetSummaryInformation", call =>
         {
             Assert.Null(call.Input.Text("SettingData"));
@@ -95,7 +98,10 @@ public class HyperVTests
                 .With("UpTime", Value.Text("3600000"))
                 .With("OperationalStatus", Texts("2", "32768"))
                 .With("StatusDescriptions", Texts("Operating normally", "Merging"));
-            var off = Summary(Other, "db", "3").With("MemoryAvailable", Value.Text("2147483647"));
+            var off = Summary(Other, "db", "3")
+                .With("MemoryAvailable", Value.Text("2147483647"))
+                .With("MemoryUsage", Value.Text("18446744073709551615"))
+                .With("UpTime", Value.Text("18446744073709551615"));
             return
             [
                 ("ReturnValue", Value.Text("0")),
@@ -547,7 +553,8 @@ public class HyperVTests
         Assert.Equal([2, 32768], running.Status);
         Assert.Equal(["Operating normally", "Merging"], running.StatusDescriptions);
         Assert.Equal((Guid.Parse(Other), "db", VirtualMachine.Off), (off.Id, off.Name, off.State));
-        Assert.Equal((TimeSpan.Zero, (int?)null, 0), (off.Uptime, off.AvailableMemory, off.Status.Count));
+        Assert.Equal((TimeSpan.MaxValue, (int?)null, 0), (off.Uptime, off.AvailableMemory, off.Status.Count));
+        Assert.Equal(long.MaxValue, off.Memory);
 
         var (id, addresses) = Assert.Single(await hyperV.GetAddressesAsync());
         Assert.Equal(Guid.Parse(Id), id);

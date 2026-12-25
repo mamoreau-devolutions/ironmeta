@@ -381,8 +381,9 @@ impl<C: RowClient> HyperV<C> {
             let Some(CimValue::Array(items)) = adapter.get("IPAddresses") else {
                 continue;
             };
-            let items = items.iter().filter_map(|item| item.as_str()?.parse::<IpAddr>().ok());
-            addresses.entry(id.to_ascii_uppercase()).or_default().extend(items);
+            for address in items.iter().filter_map(|item| item.as_str()?.parse::<IpAddr>().ok()) {
+                addresses.entry(id.to_ascii_uppercase()).or_default().push(address);
+            }
         }
         Ok(addresses)
     }

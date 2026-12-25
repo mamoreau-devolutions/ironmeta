@@ -379,10 +379,10 @@ public sealed class StorageManager(IWmiRowClient client)
         if (code is not (0 or WmiJobs.JobStarted))
         {
             const int Exception = 10;
-            if (code is <= ushort.MaxValue and > 0
+            if (code is >= int.MinValue and <= uint.MaxValue
                 && output.GetObject("ExtendedStatus")?.GetString("Message") is { Length: > 0 } reason)
             {
-                throw new WmiJobException(new(Exception, 0, method, (int)code, reason));
+                throw new WmiJobException(new(Exception, 0, method, unchecked((int)code), reason));
             }
 
             WmiMethodException.CheckRow(method, output);

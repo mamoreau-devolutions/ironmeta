@@ -94,13 +94,12 @@ public class StorageTests
 
         On("MSFT_Disk", "CreatePartition", _ => [("CreatedPartition", new Value.InstanceValue(Partition("2", "E")))]);
         On("MSFT_Partition", "GetSupportedSize", _ => [("SizeMin", Value.Text("1000")), ("SizeMax", Value.Text("5000000000"))]);
-        On("MSFT_Partition", "Resize", input => input.Text("Size") == "1"
-            ?
-            [
-                ("ReturnValue", Value.Text("4097")),
-                ("ExtendedStatus", new Value.InstanceValue(New("MSFT_StorageExtendedStatus", ("Message", "Size Not Supported")))),
-            ]
-            : []);
+        On("MSFT_Partition", "Resize", input => input.Text("Size") switch
+        {
+            "1" => Failed("4097", "Size Not Supported"),
+            "2" => Failed("2147942405", "Denied"),
+            _ => [],
+        });
         On("MSFT_Volume", "Format", input => input.Text("RunAsJob") == "true"
             ?
             [
@@ -144,6 +143,9 @@ public class StorageTests
         await storage.ResizePartitionAsync(created, 5_000_000_000);
         var error = await Assert.ThrowsAsync<WmiJobException>(() => storage.ResizePartitionAsync(created, 1));
         Assert.Contains("Size Not Supported", error.Message, StringComparison.Ordinal);
+        error = await Assert.ThrowsAsync<WmiJobException>(() => storage.ResizePartitionAsync(created, 2));
+        Assert.Contains("Denied", error.Message, StringComparison.Ordinal);
+        Assert.Equal(unchecked((int)0x8007_0005), error.HResult);
         await storage.FormatAndEraseVolumeAsync(volume, new() { Label = "New" });
         var progress = new Progress();
         await storage.FormatAndEraseVolumeAsync(
@@ -160,12 +162,19 @@ public class StorageTests
                 "Partition2 GetSupportedSize",
                 "Partition2 Resize Size=5000000000",
                 "Partition2 Resize Size=1",
+                "Partition2 Resize Size=2",
                 "Volume2 Format FileSystem=NTFS FileSystemLabel=New Full=false RunAsJob=false",
                 "Volume2 Format AllocationUnitSize=65536 FileSystem=NTFS FileSystemLabel=New Full=true RunAsJob=true",
                 "Disk0 Offline",
             ],
             _server.Calls);
     }
+
+    private static (string Name, Value Value)[] Failed(string code, string reason) =>
+    [
+        ("ReturnValue", Value.Text(code)),
+        ("ExtendedStatus", new Value.InstanceValue(New("MSFT_StorageExtendedStatus", ("Message", reason)))),
+    ];
 
     private static string ObjectId(string kind) =>
         $$"""{1}\\SRV1\root/Microsoft/Windows/Storage/Providers_v2\WSP_Object.ObjectId="{a}:{{kind}}" """.TrimEnd();

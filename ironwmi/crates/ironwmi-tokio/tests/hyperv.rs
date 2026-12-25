@@ -175,6 +175,7 @@ async fn a_list_of_machines() {
         assert_eq!(running.status_descriptions, ["Operating normally", "Merging"]);
         assert_eq!((off.name.as_str(), off.state, off.uptime), ("db", OFF, Duration::ZERO));
         assert_eq!((off.available_memory, off.status.len()), (None, 0));
+        assert_eq!(off.memory, u64::MAX);
 
         let addresses = hyperv.addresses().await.expect("addresses");
         let mut expected = ["10.0.0.5", "fe80::1", "10.0.1.5"].map(|a| a.parse().expect("an address"));

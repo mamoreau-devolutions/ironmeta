@@ -50,7 +50,7 @@ impl Error {
             Self::Wmi(_) => hresult::INVALID_DATA,
             Self::Property(_) => hresult::INVALID_ARGUMENT,
             Self::Method { code, .. } => hresult::from_win32(*code),
-            Self::Job(job) if job.error_code != 0 => hresult::from_win32(u32::from(job.error_code)),
+            Self::Job(job) if job.error_code != 0 => hresult::from_win32(job.error_code),
             Self::Job(_) => 0x8000_4005,
             Self::Machine(e) => hresult::from_win32(e.code()),
             Self::Io(e) => io_hresult(e),

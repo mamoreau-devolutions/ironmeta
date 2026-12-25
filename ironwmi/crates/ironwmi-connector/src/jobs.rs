@@ -27,7 +27,8 @@ pub struct JobStatus {
     pub percent_complete: u16,
     /// What it does, in the language of the server.
     pub description: String,
-    pub error_code: u16,
+    /// Of Windows or the class, or an `HRESULT`.
+    pub error_code: u32,
     /// Why it failed, in the language of the server.
     pub error_description: String,
 }

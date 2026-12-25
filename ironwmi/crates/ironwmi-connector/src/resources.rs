@@ -139,9 +139,9 @@ impl Notification {
         let action = match row.number("Type") {
             1 => NotificationAction::Event {
                 level: match row.number("EventType") {
+                    1 => EventLevel::Information,
                     3 => EventLevel::Error,
-                    2 => EventLevel::Warning,
-                    _ => EventLevel::Information,
+                    _ => EventLevel::Warning,
                 },
                 text: text("Body"),
             },
@@ -1342,6 +1342,9 @@ impl<C: RowClient> FileResources<C> {
         };
         let mut objects = Vec::new();
         for notification in notifications {
+            if let NotificationAction::Other(_) = notification.action {
+                return crate::access::fail(crate::access::protocol("the type of a notification cannot be set"));
+            }
             let properties = notification.properties();
             objects.push(self.client.new_object("MSFT_FSRMAction", &properties).await?);
         }

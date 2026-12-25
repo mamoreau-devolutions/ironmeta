@@ -12,7 +12,7 @@ public sealed record WmiStartedMethod(WmiRow Output, string? Job);
 /// <param name="State"><c>JobState</c>: 4 is running, 7 is completed.</param>
 /// <param name="PercentComplete">How far it is.</param>
 /// <param name="Description">What it does, in the language of the server.</param>
-/// <param name="ErrorCode">The code of the failure.</param>
+/// <param name="ErrorCode">The code of the failure: of Windows or the class, or an <c>HRESULT</c>.</param>
 /// <param name="ErrorDescription">Why it failed, in the language of the server.</param>
 public sealed record WmiJobStatus(
     int State, int PercentComplete, string Description, int ErrorCode, string ErrorDescription)
@@ -47,7 +47,12 @@ public sealed class WmiJobException : Exception
         : base(Describe(status))
     {
         Status = status;
-        HResult = status.ErrorCode == 0 ? unchecked((int)0x8000_4005) : unchecked((int)0x8007_0000 | status.ErrorCode);
+        HResult = status.ErrorCode switch
+        {
+            0 => unchecked((int)0x8000_4005),
+            > 0 and <= ushort.MaxValue => unchecked((int)0x8007_0000) | status.ErrorCode,
+            var code => code,
+        };
     }
 
     public WmiJobStatus Status { get; }
@@ -56,7 +61,7 @@ public sealed class WmiJobException : Exception
     {
         ArgumentNullException.ThrowIfNull(status);
         var reason = status.ErrorDescription.Length > 0 ? status.ErrorDescription : "the job did not complete";
-        return $"{reason} (state {status.State}, error {status.ErrorCode})";
+        return $"{reason} (state {status.State}, error {(uint)status.ErrorCode})";
     }
 }
 

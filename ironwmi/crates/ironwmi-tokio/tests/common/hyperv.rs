@@ -348,7 +348,9 @@ pub(crate) fn add_to(repository: &mut Repository, calls: &Calls) {
                 .with("UpTime", text("3600000"))
                 .with("OperationalStatus", array(&["2", "32768"]))
                 .with("StatusDescriptions", array(&["Operating normally", "Merging"]));
-            let off = summary(OTHER, "db", "3").with("MemoryAvailable", text("2147483647"));
+            let off = summary(OTHER, "db", "3")
+                .with("MemoryAvailable", text("2147483647"))
+                .with("MemoryUsage", text("18446744073709551615"));
             Ok(vec![
                 ("ReturnValue".to_owned(), text("0")),
                 (
@@ -382,6 +384,8 @@ pub(crate) fn add_to(repository: &mut Repository, calls: &Calls) {
             ["10.0.0.5", "fe80::1"],
         ),
         (format!("Microsoft:GuestNetwork\\{ID}\\A"), ["10.0.1.5", ""]),
+        // Of a machine without any address.
+        (format!("Microsoft:GuestNetwork\\{OTHER}\\A"), ["", ""]),
     ] {
         repository.add(
             NAMESPACE,

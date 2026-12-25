@@ -371,7 +371,7 @@ impl<C: RowClient> Storage<C> {
                 state: 10,
                 percent_complete: 0,
                 description: method.to_owned(),
-                error_code: code.try_into().unwrap_or_default(),
+                error_code: code,
                 error_description: reason.to_owned(),
             })),
             (error, _) => fail(error),
