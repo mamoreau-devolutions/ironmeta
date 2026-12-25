@@ -1,8 +1,14 @@
+using System.Net;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading.Channels;
+using Devolutions.IronLdap.Adws;
 using Devolutions.IronLdap.Cli;
+using Devolutions.IronLdap.Connector;
+using Devolutions.IronLdap.Tests.Adws;
 using Devolutions.IronLdap.Tests.Client;
 using Devolutions.IronLdap.Tests.Server;
+using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
 using Xunit;
 using static Devolutions.IronLdap.Tests.Cli.Commands;
 
@@ -109,6 +115,31 @@ public class ProxyCommandTests
         string File(string name) => Path.Combine(directory.FullName, name);
     }
 
+    /// <summary>The web services: clients log on with the token, and the proxy as the admin.</summary>
+    [Fact]
+    public async Task WebServices()
+    {
+        await using var proxy = await RunningProxy.StartAsync(
+            Adws.ClientTests.OptionsOf(TestForest.Create()).Connector,
+            ["adws-proxy", "ldap://dc.example.com", "-u", @"EXAMPLE\admin", "--auth", "ntlm", "--read-only"]);
+        AdwsClient Client(string password) => new(new AdwsClientOptions
+        {
+            ServerName = "127.0.0.1",
+            Port = proxy.Port,
+            Credentials = new LdapCredentials
+            {
+                Credential = new NetworkCredential("proxy", password, "PROXY"),
+                Package = SecurityPackage.Ntlm,
+            },
+        });
+        await using var client = Client("token");
+        Assert.Equal(Base, (await client.GetAsync(Base)).Entry.ObjectName);
+        var error = await Assert.ThrowsAsync<AdwsFaultException>(() => client.DeleteAsync(Base));
+        Assert.Contains("read-only", error.Message, StringComparison.Ordinal);
+        await using var refused = Client("wrong");
+        await Assert.ThrowsAsync<AdwsLogonException>(() => refused.GetAsync(Base));
+    }
+
     /// <summary>A proxy command in progress.</summary>
     private sealed class RunningProxy : IAsyncDisposable
     {
@@ -129,7 +160,10 @@ public class ProxyCommandTests
             }
         }
 
-        public static async Task<RunningProxy> StartAsync(TestServer server, params string[] args)
+        public static Task<RunningProxy> StartAsync(TestServer server, params string[] args) =>
+            StartAsync(TestListener.Connector, ["proxy", server.Url(), .. args]);
+
+        public static async Task<RunningProxy> StartAsync(IStreamConnector connector, params string[] command)
         {
             var proxy = new RunningProxy();
             var output = new LineWriter();
@@ -138,12 +172,10 @@ public class ProxyCommandTests
                 Input = Stream.Null,
                 Output = output,
                 Error = proxy._log,
-                Connector = TestListener.Connector,
+                Connector = connector,
                 Variable = name => name == "IRONLDAP_PASSWORD" ? Password : "token",
             };
-            proxy._running = tool.RunAsync(
-                ["proxy", server.Url(), "--listen", "127.0.0.1:0", .. args],
-                proxy._stop.Token);
+            proxy._running = tool.RunAsync([.. command, "--listen", "127.0.0.1:0"], proxy._stop.Token);
             var line = output.Lines.ReadAsync().AsTask();
             Assert.True(await Task.WhenAny(line, proxy._running) == line, proxy.Log);
             const string Start = "listening on 127.0.0.1:";

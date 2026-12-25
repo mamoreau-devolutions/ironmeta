@@ -93,6 +93,12 @@ internal sealed partial class Tool
             return;
         }
 
+        if (args.Command == "adws-proxy")
+        {
+            await AdwsProxyAsync(args, cancellationToken);
+            return;
+        }
+
         Func<LdapClient, Arguments, CancellationToken, Task> command = args.Command switch
         {
             "rootdse" => RootDseAsync,

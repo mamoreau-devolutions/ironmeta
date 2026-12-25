@@ -48,4 +48,9 @@ public sealed record AdwsProxyOptions
 
     /// <summary>How long a client may be idle, or take nothing of an answer; null for no limit.</summary>
     public TimeSpan? MaxIdleTime { get; init; } = TimeSpan.FromSeconds(900);
+
+    /// <summary>
+    /// Is told of what ends a connection of <see cref="AdwsProxy.ListenAsync"/>, or keeps it from being accepted.
+    /// </summary>
+    public Action<Exception>? OnFailure { get; init; }
 }

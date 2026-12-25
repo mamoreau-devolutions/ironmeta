@@ -37,6 +37,10 @@ internal sealed class Arguments
                                -v logs each message. With rules, the proxy closes connections whose bind set up a SASL
                                security layer, which would hide the messages from the rules: clients use TLS (LDAPS or
                                StartTLS to the proxy) or --plain
+          adws-proxy           a proxy for Active Directory Web Services in front of the URL's server (port 9389 unless
+                               the URL has one), with --listen (127.0.0.1:9389 by default) and the rules of proxy.
+                               Clients log on with NTLM as PROXY\proxy, whose password is $IRONLDAP_PROXY_TOKEN, and the
+                               proxy logs on to the server as -u
           check                check the password of --user with a simple bind in Active Directory's fast bind mode,
                                which logs nothing in; prints valid or invalid (and fails)
           refresh <seconds>    refresh the time to live of the URL's dynamic object (RFC 2589) and print the
@@ -185,11 +189,15 @@ internal sealed class Arguments
 
     public bool Atomic { get; private set; }
 
-    public string Listen { get; private set; } = "127.0.0.1:3890";
+    /// <summary>Null for the default of the command.</summary>
+    public string? Listen { get; private set; }
 
     public Policy Policy { get; private set; } = new();
 
     public bool Inject { get; private set; }
+
+    /// <summary>Those for NTLM or Kerberos; null with another authentication.</summary>
+    public LdapCredentials? SaslCredentials { get; private set; }
 
     /// <summary>The certificate of the proxy, then those of its issuers.</summary>
     public X509Certificate2Collection? ProxyCertificate { get; private set; }
@@ -554,7 +562,8 @@ internal sealed class Arguments
             Client = WithPassword(Client with { Authentication = null });
         }
 
-        LdapAuthentication Sasl(SecurityPackage package) => LdapAuthentication.Sasl(Credentials(package));
+        LdapAuthentication Sasl(SecurityPackage package) =>
+            LdapAuthentication.Sasl(SaslCredentials = Credentials(package));
     }
 
     /// <summary>Allows a simple bind, whose password goes in clear without TLS: the user asked for it.</summary>

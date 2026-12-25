@@ -4,6 +4,7 @@ using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
+using Devolutions.IronLdap.Adws;
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
 using Devolutions.IronLdap.Proxy;
@@ -44,7 +45,7 @@ internal sealed partial class Tool
             AllowSaslLayer = args.Inject || args.Policy.IsEmpty,
             OnFailure = error => Log($"error: {Describe(error)}"),
         });
-        using var listener = new TcpListener(await ResolveAsync(args.Listen, cancellationToken));
+        using var listener = new TcpListener(await ResolveAsync(args.Listen ?? "127.0.0.1:3890", cancellationToken));
         listener.Start();
         await ReportAsync($"listening on {listener.LocalEndpoint}");
         await proxy.ListenAsync(listener, ServeAsync, cancellationToken);
@@ -66,6 +67,40 @@ internal sealed partial class Tool
                 Log($"{peer}: {Describe(e)}");
             }
         }
+    }
+
+    /// <summary>A proxy for Active Directory Web Services in front of the URL's server, until interrupted.</summary>
+    private async Task AdwsProxyAsync(Arguments args, CancellationToken cancellationToken)
+    {
+        var credentials = args.SaslCredentials
+            ?? throw new UsageException("adws-proxy needs the proxy's own credentials (-u), for NTLM or Kerberos");
+        var token = Variable("IRONLDAP_PROXY_TOKEN");
+        if (string.IsNullOrEmpty(token))
+        {
+            throw new ToolException("adws-proxy needs $IRONLDAP_PROXY_TOKEN");
+        }
+
+        const string Name = "PROXY";
+        var proxy = new AdwsProxy(new AdwsProxyOptions
+        {
+            Upstream = new AdwsClientOptions
+            {
+                ServerName = args.Client.ServerName,
+                Port = args.Url.Port ?? AdwsClientOptions.DefaultPort,
+                Credentials = credentials,
+                Connector = args.Client.Connector,
+            },
+            ClientAccounts = [new NetworkCredential("proxy", token, Name)],
+            NetBiosDomainName = Name,
+            NetBiosComputerName = Name,
+            Policy = args.Policy,
+            OnFailure = error => Log($"error: {Describe(error)}"),
+        });
+        var listen = args.Listen ?? $"127.0.0.1:{AdwsClientOptions.DefaultPort}";
+        using var listener = new TcpListener(await ResolveAsync(listen, cancellationToken));
+        listener.Start();
+        await ReportAsync($"listening on {listener.LocalEndpoint}");
+        await proxy.ListenAsync(listener, cancellationToken);
     }
 
     private static async Task<IPEndPoint> ResolveAsync(string address, CancellationToken cancellationToken)

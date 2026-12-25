@@ -60,6 +60,7 @@ public class CommandTests
     [InlineData("--auth external needs --cert and --key", "whoami", "ldap://localhost", "--auth", "external")]
     [InlineData("--proxy-cert and --proxy-key", "proxy", "ldap://localhost", "--proxy-cert", "x")]
     [InlineData("--inject needs the proxy's own", "proxy", "ldap://localhost", "--inject")]
+    [InlineData("adws-proxy needs the proxy's own", "adws-proxy", "ldap://localhost")]
     [InlineData("auto, sspi-rs, system", "whoami", "ldap://localhost", "--sspi", "windows")]
     [InlineData("--vlv, the target", "search", "ldap://localhost", "--vlv", "0,0,x")]
     [InlineData("--page: at least 1", "search", "ldap://localhost", "--page", "0")]

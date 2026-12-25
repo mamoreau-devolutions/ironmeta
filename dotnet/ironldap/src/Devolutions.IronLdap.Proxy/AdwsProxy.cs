@@ -1,3 +1,4 @@
+using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Text;
 using Devolutions.IronLdap.Adws;
@@ -24,6 +25,16 @@ public sealed class AdwsProxy
     }
 
     public AdwsProxyOptions Options { get; }
+
+    /// <summary>
+    /// Serves the clients of a listener that was started, until canceled. What ends a connection goes to
+    /// <see cref="AdwsProxyOptions.OnFailure"/>.
+    /// </summary>
+    public Task ListenAsync(TcpListener listener, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(listener);
+        return Listening.RunAsync(listener, ServeAsync, Options.OnFailure, cancellationToken);
+    }
 
     /// <summary>
     /// Serves one connection of a client until it ends, and disposes it. The client is let in only once the server has accepted
