@@ -48,7 +48,9 @@ public sealed record SqlProxyOptions
     public bool ClientTransportIsTls { get; init; }
 
     /// <summary>
-    /// Chooses the credentials of each client. When null, they all log in with those of <see cref="Upstream"/>.
+    /// Chooses the credentials of each client. When null, they all log in with those of <see cref="Upstream"/>. The database in
+    /// the login is the one that the session opens: that of the session when the client recovers one, even if its login names
+    /// another.
     /// </summary>
     public UpstreamCredentials? CredentialsFor { get; init; }
 

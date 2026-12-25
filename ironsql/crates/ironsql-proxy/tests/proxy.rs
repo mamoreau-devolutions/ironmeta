@@ -1553,7 +1553,17 @@ async fn terminate_passes_session_recovery_through() {
     let echo = Echo::default();
     let server = server(echo.clone());
     let upstream_config = client_config(&address(&server), EncryptionMode::On, SERVER_USER, SERVER_PASSWORD);
-    let config = TerminateConfig::new(upstream_config).with_tls(tls());
+    let databases: Arc<Mutex<Vec<String>>> = Arc::default();
+    let asked = Arc::clone(&databases);
+    let config = TerminateConfig::new(upstream_config)
+        .with_tls(tls())
+        .with_credentials_for(move |_identity, request| {
+            asked.lock().unwrap().push(request.login.database.clone());
+            Some(Credentials::SqlServer {
+                username: SERVER_USER.to_owned(),
+                password: SERVER_PASSWORD.to_owned(),
+            })
+        });
     let authenticator = LoginAuthenticator::new("PROXY").with_sql_login("carol", "Carol-Passw0rd");
     let mut listener = MemoryListener::bind();
     let proxy = listener.address();
@@ -1591,6 +1601,8 @@ async fn terminate_passes_session_recovery_through() {
     }
     assert!(recovered(client.simple_query("RECOVERED").await.unwrap()));
     assert_eq!(client.reconnections(), 1);
+    // What chooses the credentials knows which database the recovered session is in.
+    assert_eq!(*databases.lock().unwrap(), ["", "master"]);
     assert_eq!(echo.login.lock().unwrap().clone().unwrap().username, SERVER_USER);
 }
 

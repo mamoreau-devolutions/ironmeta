@@ -172,6 +172,21 @@ internal sealed class TerminatedConnection : IAsyncDisposable
             return Refuse($"Login failed: {reason}.");
         }
 
+        var recovery = _options.Acceptor.SessionRecovery
+            ? request.Login.Features.Find(feature => feature.Id == FeatureId.SessionRecovery)?.Data
+            : null;
+        if (recovery is { Length: > 0 })
+        {
+            try
+            {
+                RecoverEnvironment(request.Login, recovery);
+            }
+            catch (WireFormatException e)
+            {
+                return Refuse($"Login failed: invalid session recovery data ({e.Message}).");
+            }
+        }
+
         var config = ConfigFor(_options.Upstream, request.Login);
         if (_options.CredentialsFor is { } credentialsFor)
         {
@@ -186,9 +201,6 @@ internal sealed class TerminatedConnection : IAsyncDisposable
             config = config with { Credentials = credentials };
         }
 
-        var recovery = _options.Acceptor.SessionRecovery
-            ? request.Login.Features.Find(feature => feature.Id == FeatureId.SessionRecovery)?.Data
-            : null;
         deadline.Pause();
         try
         {
@@ -276,6 +288,17 @@ internal sealed class TerminatedConnection : IAsyncDisposable
         }
 
         return login.AttachDbFile.Length != 0 ? "the proxy does not attach databases" : null;
+    }
+
+    /// <summary>
+    /// The server gives a recovered session the database and the language of the recovery data in place of those of the login:
+    /// the login then has them too, for what decides on it.
+    /// </summary>
+    private static void RecoverEnvironment(Login7 login, byte[] recovery)
+    {
+        var (initial, current) = SessionRecoveryFeature.Decode(recovery);
+        login.Database = current.Database ?? initial.Database ?? login.Database;
+        login.Language = current.Language ?? initial.Language ?? login.Language;
     }
 
     /// <summary>The login to the server: with what the client chose for its session.</summary>

@@ -513,9 +513,16 @@ public class TerminateTests
     {
         await using var server = new EchoServer();
         await using var target = new MemoryListener(server.Server.ServeAsync);
+        var databases = new ConcurrentQueue<string>();
         using var terminator = new SqlProxy(new SqlProxyOptions
         {
             Upstream = UpstreamConfig(server.Address),
+            CredentialsFor = (_, request, _) =>
+            {
+                databases.Enqueue(request.Login.Database);
+                return ValueTask.FromResult<SqlCredentials?>(
+                    new SqlCredentials.Login(EchoServer.UserName, EchoServer.Password));
+            },
             Certificate = TestTdsClient.Certificate,
             Client = TrustAnyCertificate with { StreamConnector = target },
         });
@@ -534,6 +541,9 @@ public class TerminateTests
         await streams.Last!.DisposeAsync();
         Assert.Equal("yes", await ScalarAsync(client, "RECOVERED"));
         Assert.Equal(1, client.Reconnections);
+
+        // What chooses the credentials knows which database the recovered session is in.
+        Assert.Equal(["", "master"], databases);
         Assert.Equal(EchoServer.UserName, server.TakeLogin().UserName);
     }
 

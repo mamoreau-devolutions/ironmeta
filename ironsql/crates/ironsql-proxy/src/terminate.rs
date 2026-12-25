@@ -14,6 +14,7 @@ use ironsql_core::ReadCursor;
 use ironsql_pdu::TdsVersion;
 use ironsql_pdu::login7::{FeatureExt, Login7, TypeFlags, feature_id};
 use ironsql_pdu::packet::PacketStatus;
+use ironsql_pdu::session_recovery::SessionRecoveryFeature;
 use ironsql_pdu::token::{ServerMessage, decode_state_set};
 use ironsql_server::acceptor::{Message as AcceptorMessage, Step};
 use ironsql_server::{
@@ -50,7 +51,8 @@ pub struct TerminateConfig {
     pub max_message_len: usize,
     /// Picks the credentials the proxy logs in to the server with, from the identity the authenticator verified
     /// ([`Authenticator::identity`]) and the login: `None` turns the client away (error 18456). Without it, every
-    /// client logs in with `upstream.credentials`.
+    /// client logs in with `upstream.credentials`. The database in the login is the one the session opens: that of the session
+    /// when the client recovers one, even if its login names another.
     pub credentials_for: Option<CredentialsFor>,
     /// The client's transport is already encrypted: TDS 8.0 over a TLS tunnel that something else runs, such as
     /// Devolutions Gateway's `/jet/fwd/tls` WebSocket (`ironsql-async` with `transport_is_tls`). The client sends
@@ -293,8 +295,15 @@ where
                 ));
             }
             Step::DisableTls => conn.disable_tls()?,
-            Step::Authenticate(request) => {
-                let decision = match (authenticator.authenticate(&request), why_unsupported(&request.login)) {
+            Step::Authenticate(mut request) => {
+                let decision = authenticator.authenticate(&request);
+                let recovery = session_recovery.then(|| client_recovery(&request.login)).flatten();
+                let unsupported = why_unsupported(&request.login).or_else(|| {
+                    recover_environment(&mut request.login, recovery.as_deref()?)
+                        .err()
+                        .map(|error| format!("invalid session recovery data ({error})"))
+                });
+                let decision = match (decision, unsupported) {
                     (LoginDecision::Accept | LoginDecision::AcceptWithToken(_), Some(reason)) => {
                         LoginDecision::Reject(login_failed(&config.acceptor, &reason))
                     }
@@ -317,7 +326,6 @@ where
                             .take()
                             .ok_or_else(|| Error::Config(String::from("the login was decided twice")))?;
                         let connected = if mapped {
-                            let recovery = session_recovery.then(|| client_recovery(&request.login)).flatten();
                             let started = Instant::now();
                             let connected = tokio::select! {
                                 connected = connect(upstream_config, recovery) => Some(connected),
@@ -537,6 +545,22 @@ fn client_recovery(login: &Login7) -> Option<Vec<u8>> {
         FeatureExt::SessionRecovery(data) => Some(data.clone()),
         _ => None,
     })
+}
+
+/// The server gives a recovered session the database and the language of `recovery` in place of those of the login: `login`
+/// then has them too, for what decides on it.
+fn recover_environment(login: &mut Login7, recovery: &[u8]) -> ironsql_core::DecodeResult<()> {
+    if recovery.is_empty() {
+        return Ok(());
+    }
+    let SessionRecoveryFeature { initial, to_be } = SessionRecoveryFeature::decode(&mut ReadCursor::new(recovery))?;
+    if let Some(database) = to_be.database.or(initial.database) {
+        login.database = database;
+    }
+    if let Some(language) = to_be.language.or(initial.language) {
+        login.language = language;
+    }
+    Ok(())
 }
 
 /// Gives the client the session the server opened: database, language, collation and features. The packet size is each side's
