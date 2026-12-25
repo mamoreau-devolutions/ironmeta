@@ -94,13 +94,30 @@ public sealed class PolicyPermissions
     }
 
     /// <summary>
-    /// Whether another descriptor says the same. The directory may write one in another way than it got it.
+    /// Whether another descriptor says the same. The directory puts the entries in its own order, which says nothing among those
+    /// that allow, or among those that deny.
     /// </summary>
     public bool IsSameAs(PolicyPermissions other) =>
         Owner == other.Owner
         && HasList == other.HasList
         && UnknownEntries == other.UnknownEntries
-        && Entries.SequenceEqual(other.Entries);
+        && Runs(Entries).SequenceEqual(Runs(other.Entries), HashSet<PermissionEntry>.CreateSetComparer());
+
+    private static List<HashSet<PermissionEntry>> Runs(IReadOnlyList<PermissionEntry> entries)
+    {
+        var runs = new List<HashSet<PermissionEntry>>();
+        for (var index = 0; index < entries.Count; index++)
+        {
+            if (index == 0 || entries[index].IsAllow != entries[index - 1].IsAllow)
+            {
+                runs.Add([]);
+            }
+
+            runs[^1].Add(entries[index]);
+        }
+
+        return runs;
+    }
 
     private static AccountPermission ForAccount(IGrouping<Sid, PermissionEntry> entries)
     {

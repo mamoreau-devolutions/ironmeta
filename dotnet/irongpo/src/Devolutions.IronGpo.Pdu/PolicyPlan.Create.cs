@@ -129,7 +129,7 @@ public sealed partial record PolicyPlan
             ?? throw new ArgumentException(
                 "The directory does not show the permissions to this account.", nameof(attributes));
         var to = PolicyDescriptor.SetPermission(from, account, level, applies);
-        if (from.AsSpan().SequenceEqual(to))
+        if (PolicyPermissions.Parse(from).IsSameAs(PolicyPermissions.Parse(to)))
         {
             return Empty;
         }

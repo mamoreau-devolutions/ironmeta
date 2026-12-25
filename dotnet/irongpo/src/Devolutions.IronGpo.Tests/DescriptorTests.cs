@@ -76,6 +76,32 @@ public class DescriptorTests
                 .Select(entry => (entry.Sid.ToString(), entry.Mask, entry.IsInherited, entry.IsInheritOnly));
     }
 
+    /// <summary>The directory keeps the entries, and puts them in its own order.</summary>
+    [Fact]
+    public void TheOrderOfEntries()
+    {
+        Item[] wanted =
+        [
+            new(1, 2, 0x20, Group), new(0, 2, 0x0002_0094, Group), new(5, 2, 0x100, Group),
+            new(0, 2, 0x000F_00FF, Admins), new(5, 2, 0x100, Users), new(0, 2, 0x0002_0094, Users),
+        ];
+        var stored = Of(0, 2, 4, 3, 1, 5);
+        Assert.True(IsSame(Of(0, 1, 2, 3, 4, 5)));
+
+        // Which of them denies first is not the same.
+        Assert.False(IsSame(Of(1, 0, 2, 3, 4, 5)));
+        Assert.False(IsSame(Of(0, 1, 2, 3, 4)));
+
+        // The same permission again.
+        var plan = PolicyPlan.SetPermission(
+            "CN=x", "x", [("nTSecurityDescriptor", Of(2, 4, 3, 1, 5))], Sid.Parse(Group), PermissionLevel.Read, true);
+        Assert.Empty(plan.Steps);
+
+        byte[] Of(params int[] order) => Descriptor([.. order.Select(index => wanted[index])]);
+
+        bool IsSame(byte[] other) => PolicyPermissions.Parse(other).IsSameAs(PolicyPermissions.Parse(stored));
+    }
+
     private static byte[] Set(string account, PermissionLevel level, bool applies)
     {
         var plan = PolicyPlan.SetPermission(
