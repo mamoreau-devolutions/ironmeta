@@ -6,6 +6,7 @@ using System.Text;
 using Devolutions.IronLdap.Adws;
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
+using Devolutions.IronLdap.Proxy;
 using Devolutions.IronLdap.Server;
 using Devolutions.IronLdap.Tests.Cli;
 using Devolutions.IronLdap.Tests.Server;
@@ -16,7 +17,7 @@ namespace Devolutions.IronLdap.Tests.Adws;
 
 /// <summary>
 /// Active Directory Web Services between the Rust and C# implementations: the same commands give the same, whichever has the
-/// client or the server. The variable names the Rust program; without it, the tests with it are skipped.
+/// client, the server or a proxy between them. The variable names the Rust program; without it, the tests with it are skipped.
 /// </summary>
 public class AdwsInteropTests
 {
@@ -104,6 +105,17 @@ public class AdwsInteropTests
         "features",
     ];
 
+    /// <summary>
+    /// For a proxy with rules on names: the root DSE does not say there what the domain is, which two of them need, and nobody
+    /// writes the description.
+    /// </summary>
+    private static readonly string[] PartCommands =
+    [
+        .. Commands.Where(command => command is not ("controllers" or "features"))
+            .Select(command => command.Replace("|description=<a> & b ", "", StringComparison.Ordinal)),
+        $"search|{Features}|(objectClass=*)",
+    ];
+
     [SkippableFact]
     public async Task ClientsAndServers()
     {
@@ -119,13 +131,85 @@ public class AdwsInteropTests
         Assert.Equal(expected, await RecordAsync(program, program));
     }
 
+    [SkippableFact]
+    public async Task Proxies()
+    {
+        var program = Environment.GetEnvironmentVariable(ProgramVariable);
+        Skip.If(string.IsNullOrEmpty(program), $"{ProgramVariable} is not set");
+        var expected = await RecordAsync(null, null);
+        Assert.Equal(expected, await RecordThroughAsync(null, null, program, false));
+        Assert.Equal(expected, await RecordThroughAsync(program, null, null, false));
+        Assert.Equal(expected, await RecordThroughAsync(null, program, program, false));
+
+        // Some of it is refused.
+        var part = await RecordThroughAsync(null, null, null, true);
+        Assert.Contains("\nfault AccessDenied 50\n", part, StringComparison.Ordinal);
+        Assert.Contains($"\nCN=Recycle Bin Feature,{Features} msDS-OptionalFeature ", part, StringComparison.Ordinal);
+        Assert.Contains(" photo=00ff10\n", part, StringComparison.Ordinal);
+        Assert.Equal(part, await RecordThroughAsync(null, null, program, true));
+        Assert.Equal(part, await RecordThroughAsync(program, program, null, true));
+    }
+
     private static string Add(string dn, int id, params string[] attributes) =>
         $"add|{dn}|{string.Join('|', attributes)}|objectGUID=hex:{string.Concat(Enumerable.Repeat($"{id:x2}", 16))}";
 
     private static string Sid(int account) => "0105" + DomainSid[4..] + "00" + Convert.ToHexStringLower(BitConverter.GetBytes(account));
 
     /// <summary>What the commands give with the clients and servers of these programs; null for those of C#.</summary>
-    private static async Task<string> RecordAsync(string? clientProgram, string? serverProgram)
+    private static Task<string> RecordAsync(string? clientProgram, string? serverProgram) =>
+        ServeAsync(serverProgram, port => RunAsync(clientProgram, port, Commands));
+
+    /// <summary>The same with a proxy, for everything or with rules on names and attributes.</summary>
+    private static Task<string> RecordThroughAsync(
+        string? clientProgram,
+        string? serverProgram,
+        string? proxyProgram,
+        bool isPart) => ServeAsync(serverProgram, async server =>
+    {
+        var commands = isPart ? PartCommands : Commands;
+        if (proxyProgram is not null)
+        {
+            await using var rust = await ServerProgram.StartAsync(
+                proxyProgram, false, "proxy", $"{server}", isPart ? "part" : "open");
+            return await RunAsync(clientProgram, rust.Port, commands);
+        }
+
+        var proxy = new AdwsProxy(new()
+        {
+            Upstream = OptionsOf(server),
+            ClientAccounts = [OptionsOf(server).Credentials.Credential!],
+            NetBiosDomainName = "EXAMPLE",
+            Policy = !isPart ? new() : new()
+            {
+                Subtrees = [$"OU=Paris,{Base}", Configuration],
+                HiddenAttributes = ["description"],
+            },
+        });
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var serving = Task.Run(async () =>
+        {
+            while (true)
+            {
+                var client = await listener.AcceptTcpClientAsync();
+                _ = proxy.ServeAsync(client.GetStream());
+            }
+        });
+        try
+        {
+            return await RunAsync(clientProgram, ((IPEndPoint)listener.LocalEndpoint).Port, commands);
+        }
+        finally
+        {
+            listener.Stop();
+            await serving.ContinueWith(_ => { }, TaskScheduler.Default);
+        }
+    });
+
+    private static Task<string> RunAsync(string? program, int port, string[] commands) =>
+        program is null ? RunAsync(port, commands) : RunProgramAsync(program, port, commands);
+
+    private static async Task<string> ServeAsync(string? serverProgram, Func<int, Task<string>> run)
     {
         await using var rust = serverProgram is null ? null : await ServerProgram.StartAsync(serverProgram, false, "serve");
         using var stop = new CancellationTokenSource();
@@ -149,8 +233,7 @@ public class AdwsInteropTests
         try
         {
             var port = rust?.Port ?? ((IPEndPoint)listener.LocalEndpoint).Port;
-            return await (clientProgram is null ? RunAsync(port) : RunProgramAsync(clientProgram, port))
-                .WaitAsync(TimeSpan.FromMinutes(2));
+            return await run(port).WaitAsync(TimeSpan.FromMinutes(2));
         }
         finally
         {
@@ -159,7 +242,7 @@ public class AdwsInteropTests
         }
     }
 
-    private static async Task<string> RunProgramAsync(string program, int port)
+    private static async Task<string> RunProgramAsync(string program, int port, string[] commands)
     {
         using var process = Process.Start(new ProcessStartInfo(program, ["run", $"{port}"])
         {
@@ -171,27 +254,18 @@ public class AdwsInteropTests
         })!;
         var output = process.StandardOutput.ReadToEndAsync();
         var errors = process.StandardError.ReadToEndAsync();
-        await process.StandardInput.WriteAsync(string.Concat(Commands.Select(command => $"{command}\n")));
+        await process.StandardInput.WriteAsync(string.Concat(commands.Select(command => $"{command}\n")));
         process.StandardInput.Close();
         await process.WaitForExitAsync();
         Assert.True(process.ExitCode == 0, await errors);
         return await output;
     }
 
-    private static async Task<string> RunAsync(int port)
+    private static async Task<string> RunAsync(int port, string[] commands)
     {
-        await using var client = new AdwsClient(new AdwsClientOptions
-        {
-            ServerName = "127.0.0.1",
-            Port = port,
-            Credentials = new LdapCredentials
-            {
-                Credential = new NetworkCredential("admin", TestServer.Password, "EXAMPLE"),
-                Package = SecurityPackage.Ntlm,
-            },
-        });
+        await using var client = new AdwsClient(OptionsOf(port));
         var text = new StringBuilder();
-        foreach (var command in Commands)
+        foreach (var command in commands)
         {
             IEnumerable<string> lines;
             try
@@ -209,6 +283,17 @@ public class AdwsInteropTests
 
         return text.ToString();
     }
+
+    private static AdwsClientOptions OptionsOf(int port) => new()
+    {
+        ServerName = "127.0.0.1",
+        Port = port,
+        Credentials = new LdapCredentials
+        {
+            Credential = new NetworkCredential("admin", TestServer.Password, "EXAMPLE"),
+            Package = SecurityPackage.Ntlm,
+        },
+    };
 
     /// <summary>The same as in the Rust program.</summary>
     private static async Task<IEnumerable<string>> RunAsync(AdwsClient client, string[] command)

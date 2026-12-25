@@ -1,11 +1,13 @@
 //! One side of the tests of Active Directory Web Services against the C# implementation (`AdwsInteropTests`).
 //!
 //! `adws_interop serve` serves a directory of its own on a port of 127.0.0.1 that it prints. `adws_interop run <port>` runs
-//! the commands of its input against such a server, and prints what each one gives.
+//! the commands of its input against such a server, and prints what each one gives. `adws_interop proxy <port> <policy>` serves
+//! a proxy before such a server; the policy is `open`, or `part` for a part of the directory.
 
 use std::io::{BufRead as _, Write as _};
 
-use ironldap_connector::{Credentials, SspiPackage};
+use ironldap_connector::acceptor::NtlmUser;
+use ironldap_connector::{Credentials, Policy, SspiPackage};
 use ironldap_pdu::{
     AddRequest, Change, Filter, ModifyDnRequest, ModifyOperation, ModifyRequest, PartialAttribute, SearchRequest,
     SearchScope,
@@ -13,6 +15,8 @@ use ironldap_pdu::{
 use ironldap_server::{Directory, Server, ServerConfig};
 use ironldap_tokio::Error;
 use ironldap_tokio::adws::{AdwsClient, AdwsConfig, AdwsError, GroupInfo, NameFormat, Object, OperationMasterRole};
+use ironldap_tokio::adws_proxy::{self, AdwsProxyConfig};
+use ironldap_tokio::proxy::ClientSasl;
 
 type AnyError = Box<dyn core::error::Error>;
 
@@ -26,7 +30,8 @@ async fn main() -> Result<(), AnyError> {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["serve"] => serve().await,
         ["run", port] => run(port.parse()?).await,
-        _ => Err("usage: adws_interop serve | run <port>".into()),
+        ["proxy", port, policy] => proxy(port.parse()?, policy == "part").await,
+        _ => Err("usage: adws_interop serve | run <port> | proxy <port> open|part".into()),
     }
 }
 
@@ -51,11 +56,39 @@ async fn serve() -> Result<(), AnyError> {
     Ok(server.listen_adws(listener).await?)
 }
 
-async fn run(port: u16) -> Result<(), AnyError> {
+/// For a server on this machine.
+fn config(port: u16) -> AdwsConfig {
     let credentials = Credentials::new("EXAMPLE\\admin", PASSWORD).with_package(SspiPackage::Ntlm);
     let mut config = AdwsConfig::new("127.0.0.1", credentials);
     config.port = port;
-    let mut client = AdwsClient::new(config)?;
+    config
+}
+
+/// The account of its clients is the one of the server.
+async fn proxy(port: u16, is_part: bool) -> Result<(), AnyError> {
+    let user = NtlmUser {
+        account: "admin".to_owned(),
+        password: PASSWORD.to_owned(),
+    };
+    let mut proxy = AdwsProxyConfig::new(config(port), ClientSasl::new("PROXY", "EXAMPLE", vec![user]))?;
+    if is_part {
+        proxy.policy = Policy {
+            subtrees: vec![format!("OU=Paris,{BASE}"), format!("CN=Configuration,{BASE}")],
+            hidden_attributes: vec!["description".to_owned()],
+            ..Policy::default()
+        };
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    writeln!(std::io::stdout(), "listening on {}", listener.local_addr()?)?;
+    loop {
+        let (client, _) = listener.accept().await?;
+        let proxy = proxy.clone();
+        tokio::spawn(async move { adws_proxy::serve(client, &proxy, |_| Ok(None)).await });
+    }
+}
+
+async fn run(port: u16) -> Result<(), AnyError> {
+    let mut client = AdwsClient::new(config(port))?;
     for command in std::io::stdin().lock().lines() {
         let command = command?;
         let mut lines = match command_lines(&mut client, &command).await {
