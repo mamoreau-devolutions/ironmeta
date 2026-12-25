@@ -29,7 +29,11 @@ async fn main() {
     let seconds = args.next().and_then(|s| s.parse().ok()).unwrap_or(600);
     let (name, target) = match target {
         Some(target) => (
-            "IRONLDAP_WEB_TEST_LIVE_URL",
+            if target.ends_with(":9389") {
+                "IRONLDAP_WEB_TEST_LIVE_ADWS_URL"
+            } else {
+                "IRONLDAP_WEB_TEST_LIVE_URL"
+            },
             tokio::net::lookup_host(target).await.unwrap().next().unwrap(),
         ),
         None => {

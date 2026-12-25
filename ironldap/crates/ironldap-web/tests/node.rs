@@ -11,7 +11,8 @@
 //! `IRONLDAP_WEB_TEST_LIVE_URL`), and set `IRONLDAP_WEB_TEST_USER` (`user@REALM`), `IRONLDAP_WEB_TEST_PASSWORD`,
 //! `IRONLDAP_WEB_TEST_SERVER` (the DC's DNS name) and `IRONLDAP_WEB_TEST_KDC_PROXY` (a KDC proxy URL; Node.js
 //! trusts its CA through `NODE_EXTRA_CA_CERTS`). With `IRONLDAP_WEB_TEST_LIVE_CA` (base64 of the DER of the CA
-//! that issued the domain controller's certificate), StartTLS to it too.
+//! that issued the domain controller's certificate), StartTLS to it too. For its web services, start another stand-in
+//! with `-- dc.example.com:9389` (it prints `IRONLDAP_WEB_TEST_LIVE_ADWS_URL`); that test only reads.
 //!
 //! Without the variables the tests return at once.
 
@@ -809,6 +810,52 @@ async fn missing_arguments() {
             .unwrap()
     );
     session.close().await.unwrap();
+}
+
+/// The web services of a domain controller, with Kerberos through the KDC proxy and with NTLM. This only reads.
+#[wasm_bindgen_test]
+async fn web_services_of_a_domain_controller() {
+    let (Some(url), Some(user), Some(password), Some(server), Some(kdc_proxy)) = (
+        env("IRONLDAP_WEB_TEST_LIVE_ADWS_URL"),
+        env("IRONLDAP_WEB_TEST_USER"),
+        env("IRONLDAP_WEB_TEST_PASSWORD"),
+        env("IRONLDAP_WEB_TEST_SERVER"),
+        env("IRONLDAP_WEB_TEST_KDC_PROXY"),
+    ) else {
+        return;
+    };
+    for package in ["kerberos", "negotiate", "ntlm"] {
+        let options = LdapOptions::new()
+            .credentials(user.clone(), password.clone())
+            .package(package.to_owned())
+            .kdc_proxy_url(kdc_proxy.clone())
+            .server_name(server.clone());
+        let session = AdwsSession::connect(url.clone(), url.clone(), options)
+            .await
+            .unwrap_or_else(|error| panic!("{package}: {error:?}"));
+        let root = session
+            .get(String::new(), vec!["defaultNamingContext".to_owned()])
+            .await;
+        let base = first(&root.unwrap(), "defaultNamingContext").unwrap();
+        let search = |page_size| {
+            session.search(
+                base.clone(),
+                "sub".to_owned(),
+                "(objectCategory=person)".to_owned(),
+                vec!["cn".to_owned(), "objectSid".to_owned()],
+                page_size,
+            )
+        };
+        let users = search(Some(5)).await.unwrap();
+        assert!(users.length() > 5, "{package}: more than a page");
+        assert_eq!(users.length(), search(None).await.unwrap().length());
+        let dn = get(&users.get(0), "dn").as_string().unwrap();
+        let user = session.get(dn.clone(), vec!["objectSid".to_owned()]).await.unwrap();
+        assert_eq!(get(&user, "dn").as_string(), Some(dn));
+        let sid = Array::from(&get(&get(&user, "attributes"), "objectSid")).get(0);
+        assert!(sid.is_instance_of::<js_sys::Uint8Array>(), "{package}: a SID is bytes");
+        session.close().await;
+    }
 }
 
 /// Against a domain controller: Kerberos (`GSS-SPNEGO` and `GSSAPI`) with the KDC reached only through the KDC

@@ -108,6 +108,8 @@ through ironldap-async's stand-in for `/jet/fwd/tcp`:
   object that is not there, calls at once, a refused password;
 - StartTLS through `/jet/fwd/tcp` against the stand-in's test CA (`IRONLDAP_WEB_TEST_CA`): NTLM with channel
   bindings and a simple bind, on the `X25519MLKEM768` key exchange; a CA that issued nothing here fails the handshake;
+- against the web services of a domain controller: Kerberos through a KDC proxy, Negotiate and NTLM, each with the root
+  DSE, a search of several pages and one object, reading only;
 - against a domain controller: `GSS-SPNEGO` and `GSSAPI` with Kerberos through a KDC proxy (`fetch`), sealed, and
   a paged search of the users, a virtual list view, an extended DN with the domain SID, a security descriptor
   with `sdFlags`, a DirSync and the members of `Administrators` through ranged retrieval, calls at once, a change notification
@@ -118,6 +120,7 @@ through ironldap-async's stand-in for `/jet/fwd/tcp`:
 ```sh
 cargo run -p ironldap-async --example ldap_gateway_standin > standin.env &             # the test server
 cargo run -p ironldap-async --example ldap_gateway_standin -- dc.example.com:389 >> standin.env &
+cargo run -p ironldap-async --example ldap_gateway_standin -- dc.example.com:9389 >> standin.env &
 set -a; . ./standin.env; set +a
 export IRONLDAP_WEB_TEST_USER=user@REALM IRONLDAP_WEB_TEST_PASSWORD=... \
     IRONLDAP_WEB_TEST_SERVER=dc.example.com IRONLDAP_WEB_TEST_KDC_PROXY=https://.../KdcProxy \
