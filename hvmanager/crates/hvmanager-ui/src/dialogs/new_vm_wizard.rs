@@ -146,7 +146,7 @@ pub fn open_new_vm_wizard(state: &AppState, server_key: String, switches: Vec<Vi
 
     // Two-pane wizard layout: Left steps list | Right current step content
     let grid = Grid::new()?;
-    grid.set_column_definitions("215,*")?;
+    grid.set_column_definitions("250,*")?;
 
     let steps_panel = StackPanel::new()?;
     steps_panel.set_orientation(Orientation::Vertical)?;

@@ -498,13 +498,23 @@ impl AppState {
                 config,
                 switches,
             } => {
-                if let Some(cb) = self.dialog_handlers.borrow_mut().on_vm_config.as_mut() {
+                let cb = self.dialog_handlers.borrow_mut().on_vm_config.take();
+                if let Some(mut cb) = cb {
                     cb(server_key, *config, switches);
+                    let mut guard = self.dialog_handlers.borrow_mut();
+                    if guard.on_vm_config.is_none() {
+                        guard.on_vm_config = Some(cb);
+                    }
                 }
             }
             UiEvent::HostSettingsLoaded { server_key, settings } => {
-                if let Some(cb) = self.dialog_handlers.borrow_mut().on_host_settings.as_mut() {
+                let cb = self.dialog_handlers.borrow_mut().on_host_settings.take();
+                if let Some(mut cb) = cb {
                     cb(server_key, *settings);
+                    let mut guard = self.dialog_handlers.borrow_mut();
+                    if guard.on_host_settings.is_none() {
+                        guard.on_host_settings = Some(cb);
+                    }
                 }
             }
             UiEvent::SwitchesLoaded {
@@ -514,13 +524,23 @@ impl AppState {
                 min_mac,
                 max_mac,
             } => {
-                if let Some(cb) = self.dialog_handlers.borrow_mut().on_switches.as_mut() {
+                let cb = self.dialog_handlers.borrow_mut().on_switches.take();
+                if let Some(mut cb) = cb {
                     cb(server_key, switches, physical_adapters, min_mac, max_mac);
+                    let mut guard = self.dialog_handlers.borrow_mut();
+                    if guard.on_switches.is_none() {
+                        guard.on_switches = Some(cb);
+                    }
                 }
             }
             UiEvent::SwitchExtensionsLoaded { switch_id, extensions } => {
-                if let Some(cb) = self.dialog_handlers.borrow_mut().on_switch_extensions.as_mut() {
+                let cb = self.dialog_handlers.borrow_mut().on_switch_extensions.take();
+                if let Some(mut cb) = cb {
                     cb(switch_id, extensions);
+                    let mut guard = self.dialog_handlers.borrow_mut();
+                    if guard.on_switch_extensions.is_none() {
+                        guard.on_switch_extensions = Some(cb);
+                    }
                 }
             }
             UiEvent::VirtualSansLoaded {
@@ -531,18 +551,33 @@ impl AppState {
                 min_wwpn,
                 max_wwpn,
             } => {
-                if let Some(cb) = self.dialog_handlers.borrow_mut().on_sans.as_mut() {
+                let cb = self.dialog_handlers.borrow_mut().on_sans.take();
+                if let Some(mut cb) = cb {
                     cb(server_key, sans, hba_ports, wwnn, min_wwpn, max_wwpn);
+                    let mut guard = self.dialog_handlers.borrow_mut();
+                    if guard.on_sans.is_none() {
+                        guard.on_sans = Some(cb);
+                    }
                 }
             }
             UiEvent::VhdInspected { info } => {
-                if let Some(cb) = self.dialog_handlers.borrow_mut().on_vhd_inspected.as_mut() {
+                let cb = self.dialog_handlers.borrow_mut().on_vhd_inspected.take();
+                if let Some(mut cb) = cb {
                     cb(*info);
+                    let mut guard = self.dialog_handlers.borrow_mut();
+                    if guard.on_vhd_inspected.is_none() {
+                        guard.on_vhd_inspected = Some(cb);
+                    }
                 }
             }
             UiEvent::ReplicationHealthLoaded { server_key, stats } => {
-                if let Some(cb) = self.dialog_handlers.borrow_mut().on_replication_health.as_mut() {
+                let cb = self.dialog_handlers.borrow_mut().on_replication_health.take();
+                if let Some(mut cb) = cb {
                     cb(server_key, *stats);
+                    let mut guard = self.dialog_handlers.borrow_mut();
+                    if guard.on_replication_health.is_none() {
+                        guard.on_replication_health = Some(cb);
+                    }
                 }
             }
             UiEvent::OperationCompleted { message } => {

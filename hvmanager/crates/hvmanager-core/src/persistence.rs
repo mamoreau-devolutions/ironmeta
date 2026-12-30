@@ -37,7 +37,7 @@ pub struct AppPreferences {
 }
 
 const fn default_refresh_interval() -> u32 {
-    5
+    15
 }
 
 const fn default_true() -> bool {

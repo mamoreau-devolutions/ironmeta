@@ -1211,31 +1211,36 @@ fn render_settings_section(
                 })?;
                 stack.children()?.add(hw_row)?;
 
-                // Advanced Features checkboxes
-                let adv_row = StackPanel::new()?;
-                adv_row.set_orientation(Orientation::Horizontal)?;
-                adv_row.set_spacing(10.0)?;
-                add_nic_toggle(scope, &adv_row, "MAC Spoofing", nic.mac_spoofing_allowed, {
+                // Advanced Features checkboxes (split across two clean rows so nothing clips)
+                let adv_row1 = StackPanel::new()?;
+                adv_row1.set_orientation(Orientation::Horizontal)?;
+                adv_row1.set_spacing(12.0)?;
+                add_nic_toggle(scope, &adv_row1, "MAC Spoofing", nic.mac_spoofing_allowed, {
                     let nd = Rc::clone(&nic_draft);
                     move |v| nd.borrow_mut().mac_spoofing_allowed = v
                 })?;
-                add_nic_toggle(scope, &adv_row, "DHCP Guard", nic.dhcp_guard, {
+                add_nic_toggle(scope, &adv_row1, "DHCP Guard", nic.dhcp_guard, {
                     let nd = Rc::clone(&nic_draft);
                     move |v| nd.borrow_mut().dhcp_guard = v
                 })?;
-                add_nic_toggle(scope, &adv_row, "Router Guard", nic.router_guard, {
+                add_nic_toggle(scope, &adv_row1, "Router Guard", nic.router_guard, {
                     let nd = Rc::clone(&nic_draft);
                     move |v| nd.borrow_mut().router_guard = v
                 })?;
-                add_nic_toggle(scope, &adv_row, "Protected Network", nic.protected_network, {
+                stack.children()?.add(adv_row1)?;
+
+                let adv_row2 = StackPanel::new()?;
+                adv_row2.set_orientation(Orientation::Horizontal)?;
+                adv_row2.set_spacing(12.0)?;
+                add_nic_toggle(scope, &adv_row2, "Protected Network", nic.protected_network, {
                     let nd = Rc::clone(&nic_draft);
                     move |v| nd.borrow_mut().protected_network = v
                 })?;
-                add_nic_toggle(scope, &adv_row, "NIC Teaming", nic.nic_teaming_allowed, {
+                add_nic_toggle(scope, &adv_row2, "NIC Teaming", nic.nic_teaming_allowed, {
                     let nd = Rc::clone(&nic_draft);
                     move |v| nd.borrow_mut().nic_teaming_allowed = v
                 })?;
-                stack.children()?.add(adv_row)?;
+                stack.children()?.add(adv_row2)?;
 
                 // Bandwidth Management row
                 let bw_row = StackPanel::new()?;

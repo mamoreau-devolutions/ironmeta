@@ -49,6 +49,7 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
         let st_cp = state.clone();
         let st_move = state.clone();
         let st_repl = state.clone();
+        let st_repl_health = state.clone();
         let st_console = state.clone();
         let st_vm_cfg = state.clone();
         let quit_scope = scope.clone();
@@ -131,6 +132,14 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
                 action.action("Enable _Replication...", None, move || {
                     if let (Some(srv), Some(vm)) = (st_repl.active_server_untracked(), st_repl.active_vm_untracked()) {
                         let _ = dialogs::open_enable_replication_wizard(&st_repl, srv.key, vm.id, vm.name);
+                    }
+                });
+                action.action("View Replication _Health...", None, move || {
+                    if let (Some(srv), Some(vm)) = (
+                        st_repl_health.active_server_untracked(),
+                        st_repl_health.active_vm_untracked(),
+                    ) {
+                        dialogs::open_replication_health_dialog(&st_repl_health, srv.key, vm.id);
                     }
                 });
                 action.separator();
@@ -285,7 +294,7 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
     scope.mount(window)?;
 
     // Periodic auto-refresh timer respecting `AppPreferences.refresh_interval_secs`
-    let interval_secs = u64::from(state.preferences.borrow().refresh_interval_secs.max(5));
+    let interval_secs = u64::from(state.preferences.borrow().refresh_interval_secs.max(15));
     let st_tick = state.clone();
     let tick_tx = scope.channel(move |_: ()| {
         if st_tick.auto_refresh_enabled.get_untracked() && st_tick.busy_message.get_untracked().is_none() {

@@ -791,11 +791,13 @@ pub fn open_vm_console(
 
     let ov_title = TextBlock::new()?;
     ov_title.classes()?.add("dialog-title")?;
+    ov_title.set_foreground(rustolonia::color!("#f3f4f6"))?;
     ov_title.set_text(&vm.name)?;
     ov_title.set_horizontal_alignment(HorizontalAlignment::Center)?;
 
     let ov_msg = TextBlock::new()?;
-    ov_msg.classes()?.add("muted")?;
+    ov_msg.set_foreground(rustolonia::color!("#b8c0cc"))?;
+    ov_msg.set_font_size(12.5)?;
     ov_msg.set_text_wrapping(rustolonia::TextWrapping::Wrap)?;
     ov_msg.set_horizontal_alignment(HorizontalAlignment::Center)?;
 
@@ -813,6 +815,8 @@ pub fn open_vm_console(
     }
 
     let ov_connect = Button::new()?;
+    ov_connect.set_background(rustolonia::color!("#ffffff26"))?;
+    ov_connect.set_foreground(rustolonia::color!("#f3f4f6"))?;
     ov_connect.set_content("Connect Anyway")?;
     {
         let starter = Rc::clone(&start_session);

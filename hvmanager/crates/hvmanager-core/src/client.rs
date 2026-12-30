@@ -818,10 +818,12 @@ impl HyperVClient {
                 let static_mac = row_bool(&row, "StaticMacAddress");
 
                 // Find matching Msvm_EthernetPortAllocationSettingData whose Parent references this port.
+                // Note: WMI object paths double-escape backslashes (`\\`), so normalize before matching.
+                let iid_lower = instance_id.to_ascii_lowercase();
+                let adapter_guid = instance_id.rsplit('\\').next().unwrap_or_default();
                 let conn = connections.iter().find(|c| {
-                    let parent = c.text("Parent");
-                    parent.contains(&instance_id)
-                        || parent.to_ascii_lowercase().contains(&instance_id.to_ascii_lowercase())
+                    let parent_norm = c.text("Parent").replace("\\\\", "\\").to_ascii_lowercase();
+                    parent_norm.contains(&iid_lower)
                 });
 
                 let mut switch_id = None;
@@ -846,7 +848,6 @@ impl HyperVClient {
                 }
 
                 // Match VLAN setting by adapter GUID suffix in InstanceID.
-                let adapter_guid = instance_id.rsplit('\\').next().unwrap_or_default();
                 let vlan_id = vlans.iter().find_map(|v| {
                     if v.text("InstanceID").contains(adapter_guid) {
                         let mode: u16 = v.number("OperationMode");
@@ -3481,10 +3482,12 @@ impl HyperVClient {
             id: resource_subtype.to_owned(),
         })?;
         let cap_path = row_path(cap)?;
+        // WQL `REFERENCES OF {...}` requires a namespace-relative object path (`Class.Key="Val"`).
+        let rel_path = cap_path.split_once(':').map_or(cap_path.as_str(), |(_, rel)| rel);
         let refs = self
             .wmi
             .query(&format!(
-                "REFERENCES OF {{{cap_path}}} WHERE ResultClass=Msvm_SettingsDefineCapabilities"
+                "REFERENCES OF {{{rel_path}}} WHERE ResultClass=Msvm_SettingsDefineCapabilities"
             ))
             .await?;
         for r in refs {
@@ -3502,12 +3505,16 @@ impl HyperVClient {
 
     async fn attach_hard_disk(&mut self, vm_id: &str, vssd_path: &str, generation: u8, vhd_path: &str) -> Result<()> {
         let service = self.singleton_service(VM_MANAGEMENT_SERVICE).await?;
-        let controllers = self.load_storage_controllers(vm_id).await?;
         let target_kind = if generation == 2 {
             ControllerKind::Scsi
         } else {
             ControllerKind::Ide
         };
+        let mut controllers = self.load_storage_controllers(vm_id).await?;
+        if target_kind == ControllerKind::Scsi && !controllers.iter().any(|c| c.kind == ControllerKind::Scsi) {
+            self.add_scsi_controller(vm_id).await?;
+            controllers = self.load_storage_controllers(vm_id).await?;
+        }
         let controller = controllers
             .iter()
             .find(|c| c.kind == target_kind)
@@ -3701,11 +3708,11 @@ impl HyperVClient {
             let drive_path = row.path().unwrap_or_default().to_owned();
             let loc: u32 = row.text("AddressOnParent").parse().unwrap_or(0);
 
-            // Match media (VHD/VHDX/ISO) attached to this drive.
+            // Match media (VHD/VHDX/ISO) attached to this drive (normalize `\\` escaping in WMI Parent paths).
+            let drive_iid_lower = drive_instance_id.to_ascii_lowercase();
             let media = storage_rows.iter().find(|s| {
-                s.text("Parent")
-                    .to_ascii_lowercase()
-                    .contains(&drive_instance_id.to_ascii_lowercase())
+                let p_norm = s.text("Parent").replace("\\\\", "\\").to_ascii_lowercase();
+                p_norm.contains(&drive_iid_lower)
             });
             let (media_path, host_resource_path, iops_reservation, iops_limit) = match media {
                 Some(m) => (
@@ -3717,11 +3724,11 @@ impl HyperVClient {
                 None => (None, String::new(), 0, 0),
             };
 
-            if let Some(ctrl) = controllers.iter_mut().find(|c| {
-                parent
-                    .to_ascii_lowercase()
-                    .contains(&c.instance_id.to_ascii_lowercase())
-            }) {
+            let parent_norm = parent.replace("\\\\", "\\").to_ascii_lowercase();
+            if let Some(ctrl) = controllers
+                .iter_mut()
+                .find(|c| parent_norm.contains(&c.instance_id.to_ascii_lowercase()))
+            {
                 ctrl.drives.push(VmDriveAttachment {
                     drive_path,
                     media_path,
