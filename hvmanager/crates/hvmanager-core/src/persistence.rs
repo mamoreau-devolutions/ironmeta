@@ -1,0 +1,180 @@
+//! Cross-platform persistence for saved Hyper-V servers and user preferences.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::connection::ServerConnectionConfig;
+use crate::error::Result;
+
+/// Application-level user preferences persisted as JSON (without MMC registry dependency).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppPreferences {
+    /// Use dark UI theme instead of light theme.
+    #[serde(default)]
+    pub dark_theme: bool,
+    /// Auto-refresh interval in seconds (0 disables periodic refresh).
+    #[serde(default = "default_refresh_interval")]
+    pub refresh_interval_secs: u32,
+    /// Ask for confirmation before destructive actions (Turn Off, Reset, Delete VM, Delete Checkpoint).
+    #[serde(default = "default_true")]
+    pub confirm_destructive_actions: bool,
+    /// Prefer Enhanced Session Mode when opening VMConnect consoles.
+    #[serde(default = "default_true")]
+    pub prefer_enhanced_session: bool,
+    /// Keyboard capture target for VMConnect (`host`, `vm`, or `fullscreen_only`).
+    #[serde(default = "default_keyboard_mode")]
+    pub vmconnect_keyboard_mode: String,
+    /// Mouse release key combination label (`Ctrl+Alt+Left`).
+    #[serde(default = "default_release_key")]
+    pub vmconnect_release_key: String,
+    /// Visible optional columns in the VM list.
+    #[serde(default)]
+    pub visible_columns: Vec<String>,
+    /// Saved Hyper-V server targets.
+    #[serde(default)]
+    pub servers: Vec<ServerConnectionConfig>,
+}
+
+const fn default_refresh_interval() -> u32 {
+    5
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+fn default_keyboard_mode() -> String {
+    "fullscreen_only".to_owned()
+}
+
+fn default_release_key() -> String {
+    "Ctrl+Alt+Left".to_owned()
+}
+
+impl Default for AppPreferences {
+    fn default() -> Self {
+        let mut servers = Vec::new();
+        if cfg!(windows) {
+            servers.push(ServerConnectionConfig::local());
+        }
+        Self {
+            dark_theme: false,
+            refresh_interval_secs: default_refresh_interval(),
+            confirm_destructive_actions: true,
+            prefer_enhanced_session: true,
+            vmconnect_keyboard_mode: default_keyboard_mode(),
+            vmconnect_release_key: default_release_key(),
+            visible_columns: vec![
+                "Name".to_owned(),
+                "State".to_owned(),
+                "CpuUsage".to_owned(),
+                "AssignedMemory".to_owned(),
+                "Uptime".to_owned(),
+                "Status".to_owned(),
+                "ConfigurationVersion".to_owned(),
+            ],
+            servers,
+        }
+    }
+}
+
+/// Platform-appropriate config file path (`%APPDATA%\hvmanager\config.json` on Windows,
+/// `~/.config/hvmanager/config.json` on Linux, `~/Library/Application Support/hvmanager/config.json` on macOS).
+pub fn default_config_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("hvmanager").join("config.json");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("hvmanager")
+                .join("config.json");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            return PathBuf::from(xdg).join("hvmanager").join("config.json");
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("hvmanager")
+                .join("config.json");
+        }
+    }
+    PathBuf::from("hvmanager-config.json")
+}
+
+impl AppPreferences {
+    /// Load preferences from `path`, returning `Default::default()` if the file does not exist.
+    pub fn load_from(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(path)?;
+        let prefs: Self = serde_json::from_str(&text)?;
+        Ok(prefs)
+    }
+
+    /// Save preferences to `path`, creating parent directories as needed.
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)?;
+        std::fs::write(path, json)?;
+        Ok(())
+    }
+
+    /// Load from the platform default config path.
+    pub fn load() -> Result<Self> {
+        Self::load_from(&default_config_path())
+    }
+
+    /// Save to the platform default config path.
+    pub fn save(&self) -> Result<()> {
+        self.save_to(&default_config_path())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preferences_round_trip_without_persisting_passwords() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.json");
+
+        let mut prefs = AppPreferences {
+            dark_theme: true,
+            ..Default::default()
+        };
+        prefs.servers.push(ServerConnectionConfig::remote(
+            "hv01.lab.local",
+            "LAB\\admin",
+            "SuperSecret!",
+        ));
+        prefs.save_to(&path).expect("save");
+
+        let raw = std::fs::read_to_string(&path).expect("read");
+        assert!(!raw.contains("SuperSecret!"));
+
+        let loaded = AppPreferences::load_from(&path).expect("load");
+        assert!(loaded.dark_theme);
+        assert!(
+            loaded
+                .servers
+                .iter()
+                .any(|s| s.host == "hv01.lab.local" && s.password.is_empty())
+        );
+    }
+}

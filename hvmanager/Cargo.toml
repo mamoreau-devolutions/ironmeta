@@ -1,0 +1,96 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mamoreau-devolutions/ironmeta"
+authors = ["Devolutions Inc. <infos@devolutions.net>"]
+rust-version = "1.94"
+
+[workspace.dependencies]
+# Internal hvmanager crates
+hvmanager-core = { path = "crates/hvmanager-core", version = "0.1.0" }
+hvmanager-rdp = { path = "crates/hvmanager-rdp", version = "0.1.0" }
+
+# In-repo ironmeta protocol stacks
+ironwmi = { path = "../ironwmi/crates/ironwmi", version = "0.1.0", features = ["winrm", "winrm-tls", "winrm-credssp"] }
+ironwmi-connector = { path = "../ironwmi/crates/ironwmi-connector", version = "0.1.0" }
+ironwmi-pdu = { path = "../ironwmi/crates/ironwmi-pdu", version = "0.1.0" }
+ironwmi-wmio = { path = "../ironwmi/crates/ironwmi-wmio", version = "0.1.0" }
+ironwmi-tokio = { path = "../ironwmi/crates/ironwmi-tokio", version = "0.1.0", features = ["winrm", "winrm-tls", "winrm-credssp"] }
+ironmsrpc-tokio = { path = "../ironmsrpc/crates/ironmsrpc-tokio", version = "0.1.0" }
+
+# IronRDP (from ironmeta submodule)
+ironrdp-async = { path = "../ironrdp/crates/ironrdp-async", version = "0.14.0" }
+ironrdp-connector = { path = "../ironrdp/crates/ironrdp-connector", version = "0.14.0" }
+ironrdp-core = { path = "../ironrdp/crates/ironrdp-core", version = "0.3.1" }
+ironrdp-graphics = { path = "../ironrdp/crates/ironrdp-graphics", version = "0.12.0" }
+ironrdp-input = { path = "../ironrdp/crates/ironrdp-input", version = "0.7.0" }
+ironrdp-pdu = { path = "../ironrdp/crates/ironrdp-pdu", version = "0.12.0" }
+ironrdp-session = { path = "../ironrdp/crates/ironrdp-session", version = "0.14.0" }
+ironrdp-tls = { path = "../ironrdp/crates/ironrdp-tls", version = "0.10.0", default-features = false, features = ["rustls"] }
+ironrdp-tokio = { path = "../ironrdp/crates/ironrdp-tokio", version = "0.14.0" }
+ironrdp-vmconnect = { path = "../ironrdp/crates/ironrdp-vmconnect", version = "0.3.0" }
+
+# UI framework (Rustolonia)
+rustolonia = { git = "https://github.com/Devolutions/rustolonia", tag = "v12.2.5" }
+
+# Common utilities
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+invalid_reference_casting = "warn"
+unused_unsafe = "warn"
+missing_unsafe_on_extern = "warn"
+unsafe_attr_outside_unsafe = "warn"
+ambiguous_negative_literals = "warn"
+elided_lifetimes_in_paths = "warn"
+single_use_lifetimes = "warn"
+unreachable_pub = "warn"
+unused_lifetimes = "warn"
+unused_qualifications = "warn"
+keyword_idents = "warn"
+noop_method_call = "warn"
+redundant_lifetimes = "warn"
+trivial_numeric_casts = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+missing_safety_doc = "warn"
+cast_lossless = "warn"
+float_cmp = "warn"
+unwrap_used = "warn"
+mem_forget = "warn"
+suspicious_xor_used_as_pow = "warn"
+unused_result_ok = "warn"
+clone_on_ref_ptr = "warn"
+cloned_instead_of_copied = "warn"
+get_unwrap = "warn"
+str_to_string = "warn"
+unused_self = "warn"
+redundant_type_annotations = "warn"
+allow_attributes = "warn"
+implicit_clone = "warn"
+redundant_clone = "warn"
+wildcard_dependencies = "warn"
+wildcard_imports = "warn"
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.dev]
+opt-level = 1
+
+# Keep sspi and picky-asn1 pinned to the same ironmeta revisions as the parent workspace.
+[patch.crates-io]
+sspi = { git = "https://github.com/Devolutions/sspi-rs.git", rev = "9096e37fd66555ea369cc99ed167c6d5df01b93f" }
+picky-asn1 = { git = "https://github.com/Devolutions/picky-rs.git", rev = "77ab005f988cc576bc72c7efdcefe678e3567ab6" }
