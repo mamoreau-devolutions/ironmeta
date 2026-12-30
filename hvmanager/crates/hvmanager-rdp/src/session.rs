@@ -106,6 +106,23 @@ pub enum ConsoleEvent {
     Error(String),
 }
 
+/// Spawn a VMConnect session on a dedicated OS thread with its own Tokio current-thread runtime.
+pub fn spawn_vmconnect_session(
+    request: VmConnectRequest,
+    input_rx: mpsc::UnboundedReceiver<ConsoleInput>,
+    event_tx: mpsc::UnboundedSender<ConsoleEvent>,
+) {
+    let _ = std::thread::Builder::new()
+        .name(format!("vmconnect-{}", request.vm_name))
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+                let _ = event_tx.send(ConsoleEvent::Error("Failed to create VMConnect runtime".to_owned()));
+                return;
+            };
+            rt.block_on(run_vmconnect_session(request, input_rx, event_tx));
+        });
+}
+
 /// Spawn and run a complete IronRDP VMConnect session until disconnect or error.
 pub async fn run_vmconnect_session(
     request: VmConnectRequest,
@@ -312,12 +329,16 @@ async fn drive_session(
             }
             maybe_input = input_rx.recv() => {
                 let Some(input) = maybe_input else {
-                    let _ = send_graceful_shutdown(&active_stage, &mut framed).await;
+                    if let Ok(outputs) = active_stage.graceful_shutdown() {
+                        let _ = write_outputs(outputs, &mut framed).await;
+                    }
                     return Ok("Disconnected".to_owned());
                 };
                 match input {
                     ConsoleInput::Disconnect => {
-                        let _ = send_graceful_shutdown(&active_stage, &mut framed).await;
+                        if let Ok(outputs) = active_stage.graceful_shutdown() {
+                            let _ = write_outputs(outputs, &mut framed).await;
+                        }
                         return Ok("Disconnected by user".to_owned());
                     }
                     ConsoleInput::SendCtrlAltDel => {
@@ -402,19 +423,13 @@ where
         return Ok(());
     }
     let outputs = active_stage.process_fastpath_input(image, &batch)?;
-    for out in outputs {
-        if let ActiveStageOutput::ResponseFrame(frame) = out {
-            framed.write_all(&frame).await?;
-        }
-    }
-    Ok(())
+    write_outputs(outputs, framed).await
 }
 
-async fn send_graceful_shutdown<S>(active_stage: &ActiveStage, framed: &mut TokioFramed<S>) -> Result<(), RdpError>
+async fn write_outputs<S>(outputs: Vec<ActiveStageOutput>, framed: &mut TokioFramed<S>) -> Result<(), RdpError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin,
 {
-    let outputs = active_stage.graceful_shutdown()?;
     for out in outputs {
         if let ActiveStageOutput::ResponseFrame(frame) = out {
             framed.write_all(&frame).await?;

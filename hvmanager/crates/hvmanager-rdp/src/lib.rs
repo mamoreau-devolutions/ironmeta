@@ -9,4 +9,6 @@ pub mod session;
 
 pub use ironrdp_input::{MouseButton, Scancode};
 pub use keymap::{key_name_to_scancode, scancodes};
-pub use session::{ConsoleEvent, ConsoleInput, RdpError, SessionMode, VmConnectRequest, run_vmconnect_session};
+pub use session::{
+    ConsoleEvent, ConsoleInput, RdpError, SessionMode, VmConnectRequest, run_vmconnect_session, spawn_vmconnect_session,
+};

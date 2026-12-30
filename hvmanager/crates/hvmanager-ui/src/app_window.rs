@@ -1,0 +1,1727 @@
+//! Main 3-pane Hyper-V Manager desktop window (Rustolonia, zero MMC dependency).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use hvmanager_core::format::{format_memory_mb, format_uptime};
+use hvmanager_core::{MachineAction, VmState, VmSummary};
+use rustolonia::pixel_surface::PixelFormat;
+use rustolonia::{
+    Border, Button, Color, Dock, DockPanel, FontWeight, Grid, HorizontalAlignment, Key, MenuBar, Orientation,
+    PixelSurface, Result, ScrollViewer, Shortcut, StackPanel, TabControl, TabItem, TextBlock, TextBox, Thickness,
+    VerticalAlignment, Window,
+};
+
+use crate::backend::BackendCmd;
+use crate::dialogs;
+use crate::icons;
+use crate::state::{AppState, ServerStatus, SortColumn};
+use crate::theme;
+use crate::vm_console;
+
+/// Mount and wire the primary Hyper-V Manager window.
+pub fn build_main_window(state: &AppState) -> Result<()> {
+    let scope = state.scope.clone();
+
+    // -------------------------------------------------------------------------
+    // Native Menu Bar (File, Action, View, Help)
+    // -------------------------------------------------------------------------
+    let menu_bar = {
+        let st_connect = state.clone();
+        let st_refresh = state.clone();
+        let st_theme = state.clone();
+        let st_about = state.clone();
+        let st_start = state.clone();
+        let st_shutdown = state.clone();
+        let st_turnoff = state.clone();
+        let st_cp = state.clone();
+        let st_console = state.clone();
+        let quit_scope = scope.clone();
+
+        MenuBar::new()
+            .submenu("_File", |file| {
+                file.action(
+                    "_Connect to Server...",
+                    Some(Shortcut::primary_shift(Key::C)),
+                    move || {
+                        let _ = dialogs::open_connect_server_dialog(&st_connect);
+                    },
+                );
+                file.separator();
+                file.action("E_xit", Some(Shortcut::primary(Key::Q)), move || quit_scope.shutdown());
+            })
+            .submenu("_Action", |action| {
+                action.action("_Connect Console...", None, move || {
+                    launch_console_for_selected(&st_console);
+                });
+                action.separator();
+                action.action("_Start", None, move || {
+                    st_start.send_vm_power(MachineAction::Start);
+                });
+                action.action("Shut _Down", None, move || {
+                    if let (Some(srv), Some(vm)) =
+                        (st_shutdown.active_server_untracked(), st_shutdown.active_vm_untracked())
+                    {
+                        st_shutdown.backend.send(BackendCmd::VmShutDown {
+                            server_key: srv.key,
+                            vm_id: vm.id,
+                            vm_name: vm.name,
+                            force: false,
+                        });
+                    }
+                });
+                action.action("Turn _Off", None, move || {
+                    st_turnoff.send_vm_power(MachineAction::TurnOff);
+                });
+                action.separator();
+                action.action("_Checkpoint", None, move || {
+                    if let (Some(srv), Some(vm)) = (st_cp.active_server_untracked(), st_cp.active_vm_untracked()) {
+                        st_cp.backend.send(BackendCmd::CreateCheckpoint {
+                            server_key: srv.key,
+                            vm_id: vm.id,
+                            vm_name: vm.name,
+                            name: None,
+                        });
+                    }
+                });
+                action.separator();
+                action.action("_Refresh", Some(Shortcut::primary(Key::R)), move || {
+                    st_refresh.refresh_selected_server();
+                });
+            })
+            .submenu("_View", |view| {
+                view.action(
+                    "Toggle _Dark / Light Theme",
+                    Some(Shortcut::primary(Key::D)),
+                    move || {
+                        st_theme.toggle_theme();
+                    },
+                );
+            })
+            .submenu("_Help", |help| {
+                help.action("_About Hyper-V Manager...", None, move || {
+                    let _ = dialogs::open_about_dialog(&st_about);
+                });
+            })
+    };
+
+    // -------------------------------------------------------------------------
+    // Top Toolbar Strip
+    // -------------------------------------------------------------------------
+    let toolbar = build_toolbar(state)?;
+    DockPanel::set_dock(&toolbar, Dock::Top)?;
+
+    // -------------------------------------------------------------------------
+    // Dismissible Error Banner (hidden when None)
+    // -------------------------------------------------------------------------
+    let error_banner = Border::new()?;
+    error_banner.classes()?.add("error-banner")?;
+    error_banner.set_margin(Thickness::new(8.0, 6.0, 8.0, 0.0))?;
+    let err_row = DockPanel::new()?;
+    let dismiss_btn = Button::new()?;
+    dismiss_btn.classes()?.add("toolbar")?;
+    dismiss_btn.set_content("Dismiss")?;
+    DockPanel::set_dock(&dismiss_btn, Dock::Right)?;
+    let st_dismiss = state.clone();
+    dismiss_btn.on_click(&scope, move |_| {
+        st_dismiss.error_banner.set(None);
+    })?;
+    let err_text = TextBlock::new()?;
+    err_text.set_foreground(theme::DANGER)?;
+    err_text.set_vertical_alignment(VerticalAlignment::Center)?;
+    err_text.set_text_wrapping(rustolonia::TextWrapping::Wrap)?;
+    err_row.children()?.add(dismiss_btn)?;
+    err_row.children()?.add(err_text.clone())?;
+    error_banner.set_child(&err_row)?;
+    DockPanel::set_dock(&error_banner, Dock::Top)?;
+
+    {
+        let eb = error_banner.clone();
+        let et = err_text;
+        let err_sig = state.error_banner;
+        scope.effect(move || {
+            if let Some(msg) = err_sig.get() {
+                let _ = et.set_text(&msg);
+                let _ = eb.set_visible(true);
+            } else {
+                let _ = eb.set_visible(false);
+            }
+            Ok(())
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Bottom Status Bar
+    // -------------------------------------------------------------------------
+    let status_bar = build_status_bar(state)?;
+    DockPanel::set_dock(&status_bar, Dock::Bottom)?;
+
+    // -------------------------------------------------------------------------
+    // 3-Pane Workspace: Left Server Tree | Center Workspace | Right Actions Pane
+    // -------------------------------------------------------------------------
+    let left_pane = build_left_server_pane(state)?;
+    let center_pane = build_center_workspace(state)?;
+    let right_pane = build_right_actions_pane(state)?;
+
+    let main_grid = Grid::new()?;
+    main_grid.set_column_definitions("235,*,240")?;
+    main_grid.set_row_definitions("*")?;
+    Grid::set_column(&left_pane, 0)?;
+    Grid::set_column(&center_pane, 1)?;
+    Grid::set_column(&right_pane, 2)?;
+    main_grid.children()?.add(left_pane)?;
+    main_grid.children()?.add(center_pane)?;
+    main_grid.children()?.add(right_pane)?;
+
+    // Assemble root DockPanel
+    let root = DockPanel::new()?;
+    let menu_bar_ctrl = scope.native_menu_bar_el().build(&scope)?;
+    DockPanel::set_dock(&menu_bar_ctrl, Dock::Top)?;
+    root.children()?.add(menu_bar_ctrl)?;
+    root.children()?.add(toolbar)?;
+    root.children()?.add(error_banner)?;
+    root.children()?.add(status_bar)?;
+    root.children()?.add(main_grid)?;
+
+    let window = Window::new()?;
+    window.set_title("Hyper-V Manager")?;
+    window.set_width(1380.0)?;
+    window.set_height(860.0)?;
+    window.set_content(&root)?;
+    let native_menu = menu_bar.build(&scope)?;
+    scope.set_window_menu(&window, Some(&native_menu))?;
+    scope.mount(window)?;
+
+    Ok(())
+}
+
+fn build_toolbar(state: &AppState) -> Result<Border> {
+    let scope = state.scope.clone();
+    let strip = StackPanel::new()?;
+    strip.set_orientation(Orientation::Horizontal)?;
+    strip.set_spacing(4.0)?;
+
+    let add_btn = |svg: &'static str, label: &str, tint: Option<Color>, on_click: Box<dyn FnMut()>| -> Result<()> {
+        let btn = make_icon_button(&scope, "toolbar", svg, label, tint, on_click)?;
+        strip.children()?.add(btn)?;
+        Ok(())
+    };
+
+    {
+        let st = state.clone();
+        add_btn(
+            icons::SERVER,
+            "Connect to Server...",
+            Some(theme::ACCENT),
+            Box::new(move || {
+                let _ = dialogs::open_connect_server_dialog(&st);
+            }),
+        )?;
+    }
+    {
+        let st = state.clone();
+        add_btn(
+            icons::REFRESH,
+            "Refresh",
+            None,
+            Box::new(move || st.refresh_selected_server()),
+        )?;
+    }
+    {
+        let st = state.clone();
+        add_btn(
+            icons::CONNECT_CONSOLE,
+            "Connect Console",
+            Some(theme::ACCENT),
+            Box::new(move || launch_console_for_selected(&st)),
+        )?;
+    }
+    {
+        let st = state.clone();
+        add_btn(
+            icons::PLAY,
+            "Start",
+            Some(theme::SUCCESS),
+            Box::new(move || st.send_vm_power(MachineAction::Start)),
+        )?;
+    }
+    {
+        let st = state.clone();
+        add_btn(
+            icons::POWER,
+            "Shut Down",
+            None,
+            Box::new(move || {
+                if let (Some(srv), Some(vm)) = (st.active_server_untracked(), st.active_vm_untracked()) {
+                    st.backend.send(BackendCmd::VmShutDown {
+                        server_key: srv.key,
+                        vm_id: vm.id,
+                        vm_name: vm.name,
+                        force: false,
+                    });
+                }
+            }),
+        )?;
+    }
+    {
+        let st = state.clone();
+        add_btn(
+            icons::STOP,
+            "Turn Off",
+            Some(theme::DANGER),
+            Box::new(move || {
+                confirm_and_power(
+                    &st,
+                    MachineAction::TurnOff,
+                    "Turn Off Virtual Machine",
+                    "Are you sure you want to turn off this virtual machine? Unsaved data may be lost.",
+                )
+            }),
+        )?;
+    }
+    {
+        let st = state.clone();
+        add_btn(
+            icons::SAVE,
+            "Save",
+            None,
+            Box::new(move || st.send_vm_power(MachineAction::Save)),
+        )?;
+    }
+    {
+        let st = state.clone();
+        add_btn(
+            icons::PAUSE,
+            "Pause",
+            Some(theme::WARNING),
+            Box::new(move || st.send_vm_power(MachineAction::Pause)),
+        )?;
+    }
+    {
+        let st = state.clone();
+        add_btn(
+            icons::CHECKPOINT,
+            "Checkpoint",
+            None,
+            Box::new(move || {
+                if let (Some(srv), Some(vm)) = (st.active_server_untracked(), st.active_vm_untracked()) {
+                    st.backend.send(BackendCmd::CreateCheckpoint {
+                        server_key: srv.key,
+                        vm_id: vm.id,
+                        vm_name: vm.name,
+                        name: None,
+                    });
+                }
+            }),
+        )?;
+    }
+    {
+        let st = state.clone();
+        add_btn(icons::THEME, "Theme", None, Box::new(move || st.toggle_theme()))?;
+    }
+
+    let border = Border::new()?;
+    border.classes()?.add("toolbar-strip")?;
+    border.set_child(&strip)?;
+    Ok(border)
+}
+
+fn build_left_server_pane(state: &AppState) -> Result<Border> {
+    let scope = state.scope.clone();
+    let dock = DockPanel::new()?;
+
+    let header = pane_header("Hyper-V Manager")?;
+    DockPanel::set_dock(&header, Dock::Top)?;
+
+    let list_panel = StackPanel::new()?;
+    list_panel.set_orientation(Orientation::Vertical)?;
+    list_panel.set_margin(Thickness::uniform(6.0))?;
+    list_panel.set_spacing(2.0)?;
+
+    let st = state.clone();
+    let list_ref = list_panel.clone();
+    scope.effect(move || {
+        let servers = st.servers.get();
+        let selected = st.selected_server_key.get();
+        let Ok(children) = list_ref.children() else {
+            return Ok(());
+        };
+        let _ = children.clear();
+
+        if servers.is_empty() {
+            if let Ok(empty) = TextBlock::new() {
+                let _ = empty.classes().and_then(|c| c.add("muted"));
+                let _ = empty.set_margin(Thickness::uniform(8.0));
+                let _ = empty.set_text("No servers configured.\nClick \"Connect to Server...\" to add a Hyper-V host.");
+                let _ = empty.set_text_wrapping(rustolonia::TextWrapping::Wrap);
+                let _ = children.add(empty);
+            }
+            return Ok(());
+        }
+
+        for entry in servers {
+            let is_selected = selected.as_deref() == Some(entry.key.as_str());
+            let Ok(btn) = Button::new() else {
+                continue;
+            };
+            let _ = btn
+                .classes()?
+                .add(if is_selected { "nav-item-selected" } else { "nav-item" });
+            let _ = btn.set_horizontal_alignment(HorizontalAlignment::Stretch);
+            let _ = btn.set_horizontal_content_alignment(HorizontalAlignment::Left);
+
+            if let Ok(row) = StackPanel::new() {
+                let _ = row.set_orientation(Orientation::Vertical);
+                let _ = row.set_spacing(2.0);
+
+                if let Ok(top) = StackPanel::new() {
+                    let _ = top.set_orientation(Orientation::Horizontal);
+                    let _ = top.set_spacing(6.0);
+                    let tint = match &entry.status {
+                        ServerStatus::Connected { .. } => Some(theme::SUCCESS),
+                        ServerStatus::Connecting => Some(theme::WARNING),
+                        ServerStatus::Error(_) => Some(theme::DANGER),
+                        ServerStatus::Disconnected => Some(theme::MUTED),
+                    };
+                    if let Ok(ic) = icons::icon_el(icons::SERVER, 14.0, tint).build(&st.scope) {
+                        let _ = top.children().and_then(|c| c.add(ic));
+                    }
+                    if let Ok(lbl) = TextBlock::new() {
+                        let _ = lbl.set_text(entry.config.label());
+                        let _ = lbl.set_font_weight(if is_selected {
+                            FontWeight::DemiBold
+                        } else {
+                            FontWeight::Normal
+                        });
+                        let _ = top.children().and_then(|c| c.add(lbl));
+                    }
+                    let _ = row.children().and_then(|c| c.add(top));
+                }
+
+                if let Ok(sub) = TextBlock::new() {
+                    let _ = sub.classes()?.add("muted");
+                    let _ = sub.set_margin(Thickness::new(20.0, 0.0, 0.0, 0.0));
+                    let status_str = match &entry.status {
+                        ServerStatus::Connected { transport } => {
+                            let running = entry.vms.iter().filter(|v| v.state.is_running()).count();
+                            format!("{transport} • {} VMs ({running} running)", entry.vms.len())
+                        }
+                        ServerStatus::Connecting => "Connecting...".to_owned(),
+                        ServerStatus::Disconnected => "Disconnected".to_owned(),
+                        ServerStatus::Error(_) => "Connection error".to_owned(),
+                    };
+                    let _ = sub.set_text(&status_str);
+                    let _ = row.children().and_then(|c| c.add(sub));
+                }
+
+                let _ = btn.set_content(&row);
+            }
+
+            let st_click = st.clone();
+            let key = entry.key.clone();
+            let _ = btn.on_click(&st.scope, move |_| {
+                st_click.selected_server_key.set(Some(key.clone()));
+                st_click.clear_vm_selection();
+            });
+            let _ = children.add(btn);
+        }
+        Ok(())
+    });
+
+    let scroller = ScrollViewer::new()?;
+    scroller.set_content(&list_panel)?;
+
+    dock.children()?.add(header)?;
+    dock.children()?.add(scroller)?;
+
+    let border = Border::new()?;
+    border.classes()?.add("pane")?;
+    border.set_child(&dock)?;
+    Ok(border)
+}
+
+fn build_center_workspace(state: &AppState) -> Result<Grid> {
+    let grid = Grid::new()?;
+    grid.set_column_definitions("*")?;
+    grid.set_row_definitions("2*,1*,220")?;
+
+    let vms_pane = build_vm_list_pane(state)?;
+    let checkpoints_pane = build_checkpoints_pane(state)?;
+    let details_pane = build_details_pane(state)?;
+
+    Grid::set_row(&vms_pane, 0)?;
+    Grid::set_row(&checkpoints_pane, 1)?;
+    Grid::set_row(&details_pane, 2)?;
+
+    grid.children()?.add(vms_pane)?;
+    grid.children()?.add(checkpoints_pane)?;
+    grid.children()?.add(details_pane)?;
+    Ok(grid)
+}
+
+fn build_vm_list_pane(state: &AppState) -> Result<Border> {
+    let scope = state.scope.clone();
+    let dock = DockPanel::new()?;
+
+    // Header bar with search box
+    let header_dock = DockPanel::new()?;
+    let search = TextBox::new()?;
+    search.set_placeholder_text("Filter virtual machines...")?;
+    search.set_width(220.0)?;
+    DockPanel::set_dock(&search, Dock::Right)?;
+    {
+        let st = state.clone();
+        let search_ref = search.clone();
+        search.on_text_changed(&scope, move |_| {
+            let txt = search_ref.text().ok().flatten().unwrap_or_default();
+            st.filter_text.set(txt);
+        })?;
+    }
+
+    let title = TextBlock::new()?;
+    title.classes()?.add("pane-title")?;
+    title.set_vertical_alignment(VerticalAlignment::Center)?;
+    title.set_text("Virtual Machines")?;
+    header_dock.children()?.add(search)?;
+    header_dock.children()?.add(title)?;
+
+    let header_border = Border::new()?;
+    header_border.classes()?.add("pane-header")?;
+    header_border.set_child(&header_dock)?;
+    DockPanel::set_dock(&header_border, Dock::Top)?;
+
+    // Column Header Row (clickable to sort)
+    let col_headers = Grid::new()?;
+    col_headers.set_column_definitions("2.4*,1.1*,0.8*,1.1*,1.1*,1.5*,0.7*")?;
+    col_headers.set_margin(Thickness::symmetric(10.0, 4.0))?;
+    let cols = [
+        ("Name", SortColumn::Name, 0),
+        ("State", SortColumn::State, 1),
+        ("CPU", SortColumn::CpuUsage, 2),
+        ("Memory", SortColumn::AssignedMemory, 3),
+        ("Uptime", SortColumn::Uptime, 4),
+        ("Status", SortColumn::Status, 5),
+        ("Ver.", SortColumn::Version, 6),
+    ];
+    for (label, col_kind, idx) in cols {
+        let btn = Button::new()?;
+        btn.classes()?.add("toolbar")?;
+        btn.set_padding(Thickness::symmetric(4.0, 2.0))?;
+        btn.set_horizontal_alignment(HorizontalAlignment::Left)?;
+        let tb = TextBlock::new()?;
+        tb.classes()?.add("col-header")?;
+        tb.set_text(label)?;
+        btn.set_content(&tb)?;
+        Grid::set_column(&btn, idx)?;
+        let st = state.clone();
+        btn.on_click(&scope, move |_| st.toggle_sort(col_kind))?;
+        col_headers.children()?.add(btn)?;
+    }
+    let col_header_border = Border::new()?;
+    col_header_border.set_border_brush(rustolonia::color!("#22808080"))?;
+    col_header_border.set_border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))?;
+    col_header_border.set_child(&col_headers)?;
+    DockPanel::set_dock(&col_header_border, Dock::Top)?;
+
+    // Reactive VM rows container
+    let rows_panel = StackPanel::new()?;
+    rows_panel.set_orientation(Orientation::Vertical)?;
+    rows_panel.set_spacing(1.0)?;
+    rows_panel.set_margin(Thickness::symmetric(4.0, 2.0))?;
+
+    let st = state.clone();
+    let rows_ref = rows_panel.clone();
+    scope.effect(move || {
+        let vms = st.visible_vms();
+        let selected_id = st.selected_vm_id.get();
+        let Ok(children) = rows_ref.children() else {
+            return Ok(());
+        };
+        let _ = children.clear();
+
+        if vms.is_empty() {
+            if let Ok(empty) = TextBlock::new() {
+                let _ = empty.classes().and_then(|c| c.add("muted"));
+                let _ = empty.set_margin(Thickness::uniform(14.0));
+                let _ = empty.set_text("No virtual machines to display.");
+                let _ = children.add(empty);
+            }
+            return Ok(());
+        }
+
+        for vm in vms {
+            let is_selected = selected_id.as_deref() == Some(vm.id.as_str());
+            if let Ok(row_btn) = build_vm_row(&st, &vm, is_selected) {
+                let _ = children.add(row_btn);
+            }
+        }
+        Ok(())
+    });
+
+    let scroller = ScrollViewer::new()?;
+    scroller.set_content(&rows_panel)?;
+
+    dock.children()?.add(header_border)?;
+    dock.children()?.add(col_header_border)?;
+    dock.children()?.add(scroller)?;
+
+    let border = Border::new()?;
+    border.classes()?.add("pane")?;
+    border.set_child(&dock)?;
+    Ok(border)
+}
+
+fn build_vm_row(state: &AppState, vm: &VmSummary, is_selected: bool) -> Result<Button> {
+    let scope = &state.scope;
+    let btn = Button::new()?;
+    btn.classes()?
+        .add(if is_selected { "vm-row-selected" } else { "vm-row" })?;
+    btn.set_horizontal_alignment(HorizontalAlignment::Stretch)?;
+    btn.set_horizontal_content_alignment(HorizontalAlignment::Stretch)?;
+
+    let grid = Grid::new()?;
+    grid.set_column_definitions("2.4*,1.1*,0.8*,1.1*,1.1*,1.5*,0.7*")?;
+
+    // Name + icon
+    let name_row = StackPanel::new()?;
+    name_row.set_orientation(Orientation::Horizontal)?;
+    name_row.set_spacing(6.0)?;
+    let icon_tint = state_color(vm.state);
+    name_row
+        .children()?
+        .add(icons::icon_el(icons::VM, 14.0, Some(icon_tint)).build(scope)?)?;
+    let name_tb = TextBlock::new()?;
+    name_tb.set_text(&vm.name)?;
+    name_tb.set_vertical_alignment(VerticalAlignment::Center)?;
+    if is_selected {
+        name_tb.set_font_weight(FontWeight::DemiBold)?;
+    }
+    name_row.children()?.add(name_tb)?;
+    Grid::set_column(&name_row, 0)?;
+
+    // State pill
+    let pill = Border::new()?;
+    pill.classes()?.add(state_pill_class(vm.state))?;
+    pill.set_horizontal_alignment(HorizontalAlignment::Left)?;
+    pill.set_vertical_alignment(VerticalAlignment::Center)?;
+    let state_tb = TextBlock::new()?;
+    state_tb.set_text(vm.state.label())?;
+    state_tb.set_font_size(11.5)?;
+    state_tb.set_foreground(icon_tint)?;
+    pill.set_child(&state_tb)?;
+    Grid::set_column(&pill, 1)?;
+
+    let cpu_tb = cell_text(&if vm.state.is_running() {
+        format!("{}%", vm.cpu_usage)
+    } else {
+        String::new()
+    })?;
+    Grid::set_column(&cpu_tb, 2)?;
+
+    let mem_tb = cell_text(&format_memory_mb(vm.assigned_memory_mb))?;
+    Grid::set_column(&mem_tb, 3)?;
+
+    let uptime_tb = cell_text(&format_uptime(vm.uptime))?;
+    Grid::set_column(&uptime_tb, 4)?;
+
+    let status_tb = cell_text(&vm.status)?;
+    Grid::set_column(&status_tb, 5)?;
+
+    let ver_tb = cell_text(&vm.configuration_version)?;
+    Grid::set_column(&ver_tb, 6)?;
+
+    grid.children()?.add(name_row)?;
+    grid.children()?.add(pill)?;
+    grid.children()?.add(cpu_tb)?;
+    grid.children()?.add(mem_tb)?;
+    grid.children()?.add(uptime_tb)?;
+    grid.children()?.add(status_tb)?;
+    grid.children()?.add(ver_tb)?;
+
+    btn.set_content(&grid)?;
+
+    let st_click = state.clone();
+    let vm_id = vm.id.clone();
+    btn.on_click(scope, move |_| {
+        st_click.select_vm(Some(vm_id.clone()));
+    })?;
+    Ok(btn)
+}
+
+fn build_checkpoints_pane(state: &AppState) -> Result<Border> {
+    let scope = state.scope.clone();
+    let dock = DockPanel::new()?;
+
+    let header = pane_header("Checkpoints")?;
+    DockPanel::set_dock(&header, Dock::Top)?;
+
+    let tree_panel = StackPanel::new()?;
+    tree_panel.set_orientation(Orientation::Vertical)?;
+    tree_panel.set_margin(Thickness::uniform(6.0))?;
+    tree_panel.set_spacing(2.0)?;
+
+    let st = state.clone();
+    let panel_ref = tree_panel.clone();
+    scope.effect(move || {
+        let cps = st.checkpoints.get();
+        let selected_cp = st.selected_checkpoint_id.get();
+        let selected_vm = st.active_vm();
+        let Ok(children) = panel_ref.children() else {
+            return Ok(());
+        };
+        let _ = children.clear();
+
+        if selected_vm.is_none() {
+            if let Ok(lbl) = TextBlock::new() {
+                let _ = lbl.classes().and_then(|c| c.add("muted"));
+                let _ = lbl.set_margin(Thickness::uniform(8.0));
+                let _ = lbl.set_text("Select a virtual machine to view its checkpoints.");
+                let _ = children.add(lbl);
+            }
+            return Ok(());
+        }
+
+        if cps.is_empty() {
+            if let Ok(lbl) = TextBlock::new() {
+                let _ = lbl.classes().and_then(|c| c.add("muted"));
+                let _ = lbl.set_margin(Thickness::uniform(8.0));
+                let _ = lbl.set_text("This virtual machine has no checkpoints.");
+                let _ = children.add(lbl);
+            }
+            return Ok(());
+        }
+
+        for cp in cps {
+            let is_sel = selected_cp.as_deref() == Some(cp.id.as_str());
+            let Ok(btn) = Button::new() else {
+                continue;
+            };
+            let _ = btn.classes()?.add(if is_sel { "vm-row-selected" } else { "vm-row" });
+            let _ = btn.set_horizontal_alignment(HorizontalAlignment::Stretch);
+            let _ = btn.set_horizontal_content_alignment(HorizontalAlignment::Left);
+
+            if let Ok(row) = StackPanel::new() {
+                let _ = row.set_orientation(Orientation::Horizontal);
+                let _ = row.set_spacing(6.0);
+                let _ = row.set_margin(Thickness::new((cp.depth as f64) * 18.0, 0.0, 0.0, 0.0));
+                let tint = if cp.is_current { theme::SUCCESS } else { theme::ACCENT };
+                if let Ok(ic) = icons::icon_el(icons::CHECKPOINT, 13.0, Some(tint)).build(&st.scope) {
+                    let _ = row.children().and_then(|c| c.add(ic));
+                }
+                if let Ok(lbl) = TextBlock::new() {
+                    let suffix = if cp.is_current { "  [Now]" } else { "" };
+                    let _ = lbl.set_text(&format!("{}{suffix}  —  {}", cp.name, cp.creation_time));
+                    let _ = row.children().and_then(|c| c.add(lbl));
+                }
+                let _ = btn.set_content(&row);
+            }
+
+            let st_click = st.clone();
+            let cp_id = cp.id.clone();
+            let _ = btn.on_click(&st.scope, move |_| {
+                st_click.selected_checkpoint_id.set(Some(cp_id.clone()));
+            });
+            let _ = children.add(btn);
+        }
+        Ok(())
+    });
+
+    let scroller = ScrollViewer::new()?;
+    scroller.set_content(&tree_panel)?;
+
+    dock.children()?.add(header)?;
+    dock.children()?.add(scroller)?;
+
+    let border = Border::new()?;
+    border.classes()?.add("pane")?;
+    border.set_child(&dock)?;
+    Ok(border)
+}
+
+fn build_details_pane(state: &AppState) -> Result<Border> {
+    let scope = state.scope.clone();
+    let tabs = TabControl::new()?;
+
+    // --- Tab 1: Summary (Live Screen Thumbnail + Metadata) ---
+    let summary_tab = TabItem::new()?;
+    summary_tab.set_header("Summary")?;
+
+    let summary_grid = Grid::new()?;
+    summary_grid.set_column_definitions("186,*")?;
+    summary_grid.set_margin(Thickness::uniform(10.0))?;
+
+    // Live VM screen thumbnail PixelSurface
+    let thumb_surface: Rc<RefCell<Option<PixelSurface>>> = Rc::new(RefCell::new(None));
+    let surface = scope.create_pixel_surface(|_| Ok(false))?;
+    let blank_thumb = vec![28u8; 160 * 120 * 4];
+    let _ = surface.set_layer_pixels(0, 160, 120, PixelFormat::Rgba8, &blank_thumb);
+    *thumb_surface.borrow_mut() = Some(surface.clone());
+
+    let thumb_box = Border::new()?;
+    thumb_box.set_width(168.0)?;
+    thumb_box.set_height(126.0)?;
+    thumb_box.set_border_brush(rustolonia::color!("#44808080"))?;
+    thumb_box.set_border_thickness(Thickness::uniform(1.0))?;
+    thumb_box.set_corner_radius(rustolonia::CornerRadius::uniform(4.0))?;
+    thumb_box.set_vertical_alignment(VerticalAlignment::Top)?;
+    thumb_box.set_horizontal_alignment(HorizontalAlignment::Left)?;
+    thumb_box.set_child(surface.control())?;
+    Grid::set_column(&thumb_box, 0)?;
+
+    let summary_info = StackPanel::new()?;
+    summary_info.set_orientation(Orientation::Vertical)?;
+    summary_info.set_spacing(4.0)?;
+    Grid::set_column(&summary_info, 1)?;
+
+    {
+        let st = state.clone();
+        let surf_ref = thumb_surface;
+        let info_panel = summary_info.clone();
+        scope.effect(move || {
+            let vm = st.active_vm();
+            let thumb = st.vm_thumbnail.get();
+            if let Some(s) = surf_ref.borrow().as_ref() {
+                if let Some(t) = thumb {
+                    let _ = s.set_layer_pixels(0, u32::from(t.width), u32::from(t.height), PixelFormat::Rgba8, &t.rgba);
+                } else {
+                    let blank = vec![28u8; 160 * 120 * 4];
+                    let _ = s.set_layer_pixels(0, 160, 120, PixelFormat::Rgba8, &blank);
+                }
+            }
+
+            let Ok(children) = info_panel.children() else {
+                return Ok(());
+            };
+            let _ = children.clear();
+            let Some(vm) = vm else {
+                if let Ok(lbl) = TextBlock::new() {
+                    let _ = lbl.classes().and_then(|c| c.add("muted"));
+                    let _ = lbl.set_text("Select a virtual machine to inspect its summary and live preview.");
+                    let _ = children.add(lbl);
+                }
+                return Ok(());
+            };
+            let ips = if vm.ip_addresses.is_empty() {
+                "—".to_owned()
+            } else {
+                vm.ip_addresses
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let rows = [
+                ("Name:", vm.name.clone()),
+                (
+                    "State / Generation:",
+                    format!(
+                        "{}  •  Generation {}  •  Config v{}",
+                        vm.state.label(),
+                        vm.generation,
+                        vm.configuration_version
+                    ),
+                ),
+                (
+                    "Guest OS:",
+                    if vm.guest_os.is_empty() {
+                        "—".to_owned()
+                    } else {
+                        vm.guest_os.clone()
+                    },
+                ),
+                ("IP Addresses:", ips),
+                (
+                    "Heartbeat / Created:",
+                    format!(
+                        "{}  •  {}",
+                        if vm.heartbeat.is_empty() { "—" } else { &vm.heartbeat },
+                        vm.creation_time
+                    ),
+                ),
+                (
+                    "Notes:",
+                    if vm.notes.is_empty() {
+                        "—".to_owned()
+                    } else {
+                        vm.notes.clone()
+                    },
+                ),
+            ];
+            for (k, v) in rows {
+                let _ = add_kv_row(&children, k, &v);
+            }
+            Ok(())
+        });
+    }
+
+    summary_grid.children()?.add(thumb_box)?;
+    summary_grid.children()?.add(summary_info)?;
+    summary_tab.set_content(&summary_grid)?;
+
+    // --- Tab 2: Memory ---
+    let mem_tab = TabItem::new()?;
+    mem_tab.set_header("Memory")?;
+    let mem_panel = StackPanel::new()?;
+    mem_panel.set_orientation(Orientation::Vertical)?;
+    mem_panel.set_margin(Thickness::uniform(10.0))?;
+    mem_panel.set_spacing(5.0)?;
+    {
+        let st = state.clone();
+        let panel = mem_panel.clone();
+        scope.effect(move || {
+            let mem = st.vm_memory.get();
+            let Ok(children) = panel.children() else {
+                return Ok(());
+            };
+            let _ = children.clear();
+            let Some(m) = mem else {
+                let _ = add_muted(&children, "Select a virtual machine to view memory metrics.");
+                return Ok(());
+            };
+            let _ = add_kv_row(&children, "Assigned Memory:", &format!("{} MB", m.assigned_mb));
+            let _ = add_kv_row(&children, "Startup RAM:", &format!("{} MB", m.startup_mb));
+            let _ = add_kv_row(
+                &children,
+                "Dynamic Memory:",
+                if m.dynamic_memory_enabled {
+                    "Enabled"
+                } else {
+                    "Disabled (Static)"
+                },
+            );
+            if m.dynamic_memory_enabled {
+                let _ = add_kv_row(
+                    &children,
+                    "Min / Max RAM:",
+                    &format!("{} MB  /  {} MB", m.minimum_mb, m.maximum_mb),
+                );
+                let _ = add_kv_row(
+                    &children,
+                    "Buffer / Weight:",
+                    &format!("{}%  •  Weight {}", m.buffer_percent, m.weight),
+                );
+            }
+            let _ = add_kv_row(&children, "Memory Status:", &m.status);
+            Ok(())
+        });
+    }
+    mem_tab.set_content(&mem_panel)?;
+
+    // --- Tab 3: Networking ---
+    let net_tab = TabItem::new()?;
+    net_tab.set_header("Networking")?;
+    let net_panel = StackPanel::new()?;
+    net_panel.set_orientation(Orientation::Vertical)?;
+    net_panel.set_margin(Thickness::uniform(10.0))?;
+    net_panel.set_spacing(6.0)?;
+    {
+        let st = state.clone();
+        let panel = net_panel.clone();
+        scope.effect(move || {
+            let adapters = st.vm_adapters.get();
+            let Ok(children) = panel.children() else {
+                return Ok(());
+            };
+            let _ = children.clear();
+            if adapters.is_empty() {
+                let _ = add_muted(&children, "No network adapters or no virtual machine selected.");
+                return Ok(());
+            }
+            for nic in adapters {
+                let vlan = nic
+                    .vlan_id
+                    .map(|id| format!("VLAN {id}"))
+                    .unwrap_or_else(|| "No VLAN".to_owned());
+                let ips = if nic.ip_addresses.is_empty() {
+                    "—".to_owned()
+                } else {
+                    nic.ip_addresses
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let summary = format!(
+                    "Switch: {}  |  MAC: {}  |  {}  |  IP: {}",
+                    nic.switch_name, nic.mac_address, vlan, ips
+                );
+                let _ = add_kv_row(&children, &format!("{}:", nic.name), &summary);
+            }
+            Ok(())
+        });
+    }
+    let net_scroll = ScrollViewer::new()?;
+    net_scroll.set_content(&net_panel)?;
+    net_tab.set_content(&net_scroll)?;
+
+    // --- Tab 4: Replication ---
+    let repl_tab = TabItem::new()?;
+    repl_tab.set_header("Replication")?;
+    let repl_panel = StackPanel::new()?;
+    repl_panel.set_orientation(Orientation::Vertical)?;
+    repl_panel.set_margin(Thickness::uniform(10.0))?;
+    repl_panel.set_spacing(5.0)?;
+    {
+        let st = state.clone();
+        let panel = repl_panel.clone();
+        scope.effect(move || {
+            let repl = st.vm_replication.get();
+            let Ok(children) = panel.children() else {
+                return Ok(());
+            };
+            let _ = children.clear();
+            let Some(r) = repl else {
+                let _ = add_muted(&children, "Select a virtual machine to view replication status.");
+                return Ok(());
+            };
+            if !r.enabled {
+                let _ = add_muted(&children, "Replication is not enabled for this virtual machine.");
+                return Ok(());
+            }
+            let _ = add_kv_row(&children, "Mode:", &r.mode);
+            let _ = add_kv_row(&children, "State:", &r.state);
+            let _ = add_kv_row(&children, "Health:", &r.health);
+            let _ = add_kv_row(
+                &children,
+                "Primary / Replica:",
+                &format!("{} → {}", r.primary_server, r.replica_server),
+            );
+            let _ = add_kv_row(&children, "Last Replication:", &r.last_replication_time);
+            Ok(())
+        });
+    }
+    repl_tab.set_content(&repl_panel)?;
+
+    tabs.items()?.add(summary_tab)?;
+    tabs.items()?.add(mem_tab)?;
+    tabs.items()?.add(net_tab)?;
+    tabs.items()?.add(repl_tab)?;
+
+    let border = Border::new()?;
+    border.classes()?.add("pane")?;
+    border.set_child(&tabs)?;
+    Ok(border)
+}
+
+fn build_right_actions_pane(state: &AppState) -> Result<Border> {
+    let scope = state.scope.clone();
+    let dock = DockPanel::new()?;
+
+    let header = pane_header("Actions")?;
+    DockPanel::set_dock(&header, Dock::Top)?;
+
+    let actions_panel = StackPanel::new()?;
+    actions_panel.set_orientation(Orientation::Vertical)?;
+    actions_panel.set_margin(Thickness::uniform(8.0))?;
+    actions_panel.set_spacing(3.0)?;
+
+    let st = state.clone();
+    let panel_ref = actions_panel.clone();
+    scope.effect(move || {
+        let server = st.active_server();
+        let vm = st.active_vm();
+        let selected_cp_id = st.selected_checkpoint_id.get();
+        let cps = st.checkpoints.get();
+
+        let Ok(children) = panel_ref.children() else {
+            return Ok(());
+        };
+        let _ = children.clear();
+
+        // --- Server Actions ---
+        let host_label = server
+            .as_ref()
+            .map(|s| s.config.label().to_owned())
+            .unwrap_or_else(|| "Hyper-V Server".to_owned());
+        let _ = add_section_heading(&children, &host_label);
+
+        {
+            let st_c = st.clone();
+            let _ = add_action_btn(
+                &st.scope,
+                &children,
+                icons::SERVER,
+                "Connect to Server...",
+                Some(theme::ACCENT),
+                move || {
+                    let _ = dialogs::open_connect_server_dialog(&st_c);
+                },
+            );
+        }
+
+        if let Some(srv) = &server {
+            let is_connected = matches!(srv.status, ServerStatus::Connected { .. });
+            let sk = srv.key.clone();
+
+            {
+                let st_r = st.clone();
+                let _ = add_action_btn(&st.scope, &children, icons::REFRESH, "Refresh", None, move || {
+                    st_r.refresh_selected_server();
+                });
+            }
+
+            if is_connected {
+                let vmms_running = srv.host_info.as_ref().is_none_or(|h| h.vmms_running);
+                let st_svc = st.clone();
+                let sk_svc = sk.clone();
+                let label = if vmms_running { "Stop Service" } else { "Start Service" };
+                let _ = add_action_btn(&st.scope, &children, icons::POWER, label, None, move || {
+                    st_svc.backend.send(BackendCmd::SetVmmsRunning {
+                        server_key: sk_svc.clone(),
+                        start: !vmms_running,
+                    });
+                });
+            }
+
+            {
+                let st_rm = st.clone();
+                let sk_rm = sk;
+                let _ = add_action_btn(
+                    &st.scope,
+                    &children,
+                    icons::DELETE,
+                    "Remove Server",
+                    Some(theme::DANGER),
+                    move || {
+                        st_rm.remove_server(&sk_rm);
+                    },
+                );
+            }
+        }
+
+        // --- Selected VM Actions ---
+        if let (Some(srv), Some(vm)) = (&server, &vm) {
+            let _ = add_section_heading(&children, &vm.name);
+
+            {
+                let st_c = st.clone();
+                let _ = add_action_btn(
+                    &st.scope,
+                    &children,
+                    icons::CONNECT_CONSOLE,
+                    "Connect...",
+                    Some(theme::ACCENT),
+                    move || {
+                        launch_console_for_selected(&st_c);
+                    },
+                );
+            }
+
+            if vm.state.can_start() {
+                let st_a = st.clone();
+                let _ = add_action_btn(
+                    &st.scope,
+                    &children,
+                    icons::PLAY,
+                    "Start",
+                    Some(theme::SUCCESS),
+                    move || {
+                        st_a.send_vm_power(MachineAction::Start);
+                    },
+                );
+            }
+            if vm.state.can_resume() {
+                let st_a = st.clone();
+                let _ = add_action_btn(
+                    &st.scope,
+                    &children,
+                    icons::PLAY,
+                    "Resume",
+                    Some(theme::SUCCESS),
+                    move || {
+                        st_a.send_vm_power(MachineAction::Start);
+                    },
+                );
+            }
+            if vm.state.can_shut_down() {
+                let st_a = st.clone();
+                let sk = srv.key.clone();
+                let vid = vm.id.clone();
+                let vname = vm.name.clone();
+                let _ = add_action_btn(&st.scope, &children, icons::POWER, "Shut Down...", None, move || {
+                    let st_ok = st_a.clone();
+                    let sk = sk.clone();
+                    let vid = vid.clone();
+                    let vname = vname.clone();
+                    let _ = dialogs::open_confirm_dialog(
+                        &st_a,
+                        "Shut Down Virtual Machine",
+                        &format!("Send a graceful OS shutdown request to '{vname}'?"),
+                        "Shut Down",
+                        false,
+                        move || {
+                            st_ok.backend.send(BackendCmd::VmShutDown {
+                                server_key: sk.clone(),
+                                vm_id: vid.clone(),
+                                vm_name: vname.clone(),
+                                force: false,
+                            });
+                        },
+                    );
+                });
+            }
+            if vm.state.can_turn_off() {
+                let st_a = st.clone();
+                let _ = add_action_btn(
+                    &st.scope,
+                    &children,
+                    icons::STOP,
+                    "Turn Off...",
+                    Some(theme::DANGER),
+                    move || {
+                        confirm_and_power(
+                            &st_a,
+                            MachineAction::TurnOff,
+                            "Turn Off Virtual Machine",
+                            "Cutting power may cause unsaved data loss. Continue?",
+                        );
+                    },
+                );
+            }
+            if vm.state.can_save() {
+                let st_a = st.clone();
+                let _ = add_action_btn(&st.scope, &children, icons::SAVE, "Save", None, move || {
+                    st_a.send_vm_power(MachineAction::Save);
+                });
+            }
+            if vm.state.can_pause() {
+                let st_a = st.clone();
+                let _ = add_action_btn(
+                    &st.scope,
+                    &children,
+                    icons::PAUSE,
+                    "Pause",
+                    Some(theme::WARNING),
+                    move || {
+                        st_a.send_vm_power(MachineAction::Pause);
+                    },
+                );
+            }
+            if vm.state.can_reset() {
+                let st_a = st.clone();
+                let _ = add_action_btn(
+                    &st.scope,
+                    &children,
+                    icons::RESET,
+                    "Reset...",
+                    Some(theme::WARNING),
+                    move || {
+                        confirm_and_power(
+                            &st_a,
+                            MachineAction::Reset,
+                            "Reset Virtual Machine",
+                            "Hard-resetting the virtual machine may cause unsaved data loss. Continue?",
+                        );
+                    },
+                );
+            }
+            {
+                let st_cp = st.clone();
+                let sk = srv.key.clone();
+                let vid = vm.id.clone();
+                let vname = vm.name.clone();
+                let _ = add_action_btn(&st.scope, &children, icons::CHECKPOINT, "Checkpoint", None, move || {
+                    st_cp.backend.send(BackendCmd::CreateCheckpoint {
+                        server_key: sk.clone(),
+                        vm_id: vid.clone(),
+                        vm_name: vname.clone(),
+                        name: None,
+                    });
+                });
+            }
+            if cps.iter().any(|c| c.is_current) {
+                let st_rev = st.clone();
+                let sk = srv.key.clone();
+                let vid = vm.id.clone();
+                let vname = vm.name.clone();
+                let _ = add_action_btn(
+                    &st.scope,
+                    &children,
+                    icons::REVERT,
+                    "Revert...",
+                    Some(theme::WARNING),
+                    move || {
+                        let st_ok = st_rev.clone();
+                        let sk = sk.clone();
+                        let vid = vid.clone();
+                        let vname = vname.clone();
+                        let _ = dialogs::open_confirm_dialog(
+                            &st_rev,
+                            "Revert Virtual Machine",
+                            &format!("Revert '{vname}' to its previous checkpoint? Current state will be lost."),
+                            "Revert",
+                            true,
+                            move || {
+                                st_ok.backend.send(BackendCmd::RevertCurrentCheckpoint {
+                                    server_key: sk.clone(),
+                                    vm_id: vid.clone(),
+                                    vm_name: vname.clone(),
+                                });
+                            },
+                        );
+                    },
+                );
+            }
+            {
+                let st_rn = st.clone();
+                let sk = srv.key.clone();
+                let vid = vm.id.clone();
+                let old_name = vm.name.clone();
+                let _ = add_action_btn(&st.scope, &children, icons::RENAME, "Rename...", None, move || {
+                    let st_ok = st_rn.clone();
+                    let sk = sk.clone();
+                    let vid = vid.clone();
+                    let _ = dialogs::open_prompt_dialog(
+                        &st_rn,
+                        "Rename Virtual Machine",
+                        "New virtual machine name:",
+                        &old_name,
+                        "Rename",
+                        move |new_name| {
+                            st_ok.backend.send(BackendCmd::VmRename {
+                                server_key: sk.clone(),
+                                vm_id: vid.clone(),
+                                new_name,
+                            });
+                        },
+                    );
+                });
+            }
+            {
+                let st_up = st.clone();
+                let sk = srv.key.clone();
+                let vid = vm.id.clone();
+                let vname = vm.name.clone();
+                let _ = add_action_btn(
+                    &st.scope,
+                    &children,
+                    icons::UPGRADE,
+                    "Upgrade Version...",
+                    None,
+                    move || {
+                        let st_ok = st_up.clone();
+                        let sk = sk.clone();
+                        let vid = vid.clone();
+                        let vname = vname.clone();
+                        let _ = dialogs::open_confirm_dialog(
+                            &st_up,
+                            "Upgrade Configuration Version",
+                            &format!(
+                                "Upgrade '{vname}' to the latest host configuration version? This cannot be undone."
+                            ),
+                            "Upgrade",
+                            false,
+                            move || {
+                                st_ok.backend.send(BackendCmd::VmUpgradeVersion {
+                                    server_key: sk.clone(),
+                                    vm_id: vid.clone(),
+                                    vm_name: vname.clone(),
+                                });
+                            },
+                        );
+                    },
+                );
+            }
+            if vm.state.can_delete_saved_state() {
+                let st_ds = st.clone();
+                let sk = srv.key.clone();
+                let vid = vm.id.clone();
+                let vname = vm.name.clone();
+                let _ = add_action_btn(
+                    &st.scope,
+                    &children,
+                    icons::DELETE,
+                    "Delete Saved State...",
+                    Some(theme::DANGER),
+                    move || {
+                        let st_ok = st_ds.clone();
+                        let sk = sk.clone();
+                        let vid = vid.clone();
+                        let vname = vname.clone();
+                        let _ = dialogs::open_confirm_dialog(
+                            &st_ds,
+                            "Delete Saved State",
+                            &format!("Discard saved memory state for '{vname}'?"),
+                            "Delete Saved State",
+                            true,
+                            move || {
+                                st_ok.backend.send(BackendCmd::VmDeleteSavedState {
+                                    server_key: sk.clone(),
+                                    vm_id: vid.clone(),
+                                    vm_name: vname.clone(),
+                                });
+                            },
+                        );
+                    },
+                );
+            }
+            if vm.state.can_delete() {
+                let st_del = st.clone();
+                let sk = srv.key.clone();
+                let vid = vm.id.clone();
+                let vname = vm.name.clone();
+                let _ = add_action_btn(
+                    &st.scope,
+                    &children,
+                    icons::DELETE,
+                    "Delete...",
+                    Some(theme::DANGER),
+                    move || {
+                        let st_ok = st_del.clone();
+                        let sk = sk.clone();
+                        let vid = vid.clone();
+                        let vname = vname.clone();
+                        let _ = dialogs::open_confirm_dialog(
+                            &st_del,
+                            "Delete Virtual Machine",
+                            &format!(
+                                "Permanently delete virtual machine '{vname}'? Virtual hard disks will not be removed."
+                            ),
+                            "Delete",
+                            true,
+                            move || {
+                                st_ok.backend.send(BackendCmd::VmDelete {
+                                    server_key: sk.clone(),
+                                    vm_id: vid.clone(),
+                                    vm_name: vname.clone(),
+                                });
+                            },
+                        );
+                    },
+                );
+            }
+
+            // --- Selected Checkpoint Actions ---
+            if let Some(cp_id) = selected_cp_id
+                && let Some(cp) = cps.iter().find(|c| c.id == cp_id)
+            {
+                let _ = add_section_heading(&children, &format!("Checkpoint: {}", cp.name));
+                {
+                    let st_ap = st.clone();
+                    let sk = srv.key.clone();
+                    let vid = vm.id.clone();
+                    let cid = cp.id.clone();
+                    let cname = cp.name.clone();
+                    let _ = add_action_btn(
+                        &st.scope,
+                        &children,
+                        icons::REVERT,
+                        "Apply...",
+                        Some(theme::ACCENT),
+                        move || {
+                            let st_ok = st_ap.clone();
+                            let sk = sk.clone();
+                            let vid = vid.clone();
+                            let cid = cid.clone();
+                            let _ = dialogs::open_confirm_dialog(
+                                &st_ap,
+                                "Apply Checkpoint",
+                                &format!("Apply checkpoint '{cname}'? Current VM state will be replaced."),
+                                "Apply",
+                                true,
+                                move || {
+                                    st_ok.backend.send(BackendCmd::ApplyCheckpoint {
+                                        server_key: sk.clone(),
+                                        vm_id: vid.clone(),
+                                        checkpoint_id: cid.clone(),
+                                    });
+                                },
+                            );
+                        },
+                    );
+                }
+                {
+                    let st_rn = st.clone();
+                    let sk = srv.key.clone();
+                    let vid = vm.id.clone();
+                    let cid = cp.id.clone();
+                    let cname = cp.name.clone();
+                    let _ = add_action_btn(&st.scope, &children, icons::RENAME, "Rename...", None, move || {
+                        let st_ok = st_rn.clone();
+                        let sk = sk.clone();
+                        let vid = vid.clone();
+                        let cid = cid.clone();
+                        let _ = dialogs::open_prompt_dialog(
+                            &st_rn,
+                            "Rename Checkpoint",
+                            "New checkpoint name:",
+                            &cname,
+                            "Rename",
+                            move |new_name| {
+                                st_ok.backend.send(BackendCmd::RenameCheckpoint {
+                                    server_key: sk.clone(),
+                                    vm_id: vid.clone(),
+                                    checkpoint_id: cid.clone(),
+                                    new_name,
+                                });
+                            },
+                        );
+                    });
+                }
+                {
+                    let st_dl = st.clone();
+                    let sk = srv.key.clone();
+                    let vid = vm.id.clone();
+                    let cid = cp.id.clone();
+                    let cname = cp.name.clone();
+                    let _ = add_action_btn(
+                        &st.scope,
+                        &children,
+                        icons::DELETE,
+                        "Delete Checkpoint...",
+                        Some(theme::DANGER),
+                        move || {
+                            let st_ok = st_dl.clone();
+                            let sk = sk.clone();
+                            let vid = vid.clone();
+                            let cid = cid.clone();
+                            let _ = dialogs::open_confirm_dialog(
+                                &st_dl,
+                                "Delete Checkpoint",
+                                &format!("Delete checkpoint '{cname}'?"),
+                                "Delete",
+                                true,
+                                move || {
+                                    st_ok.backend.send(BackendCmd::DeleteCheckpoint {
+                                        server_key: sk.clone(),
+                                        vm_id: vid.clone(),
+                                        checkpoint_id: cid.clone(),
+                                        delete_subtree: false,
+                                    });
+                                },
+                            );
+                        },
+                    );
+                }
+                {
+                    let st_dl = st.clone();
+                    let sk = srv.key.clone();
+                    let vid = vm.id.clone();
+                    let cid = cp.id.clone();
+                    let cname = cp.name.clone();
+                    let _ = add_action_btn(
+                        &st.scope,
+                        &children,
+                        icons::DELETE,
+                        "Delete Subtree...",
+                        Some(theme::DANGER),
+                        move || {
+                            let st_ok = st_dl.clone();
+                            let sk = sk.clone();
+                            let vid = vid.clone();
+                            let cid = cid.clone();
+                            let _ = dialogs::open_confirm_dialog(
+                                &st_dl,
+                                "Delete Checkpoint Subtree",
+                                &format!("Delete checkpoint '{cname}' and all child checkpoints?"),
+                                "Delete Subtree",
+                                true,
+                                move || {
+                                    st_ok.backend.send(BackendCmd::DeleteCheckpoint {
+                                        server_key: sk.clone(),
+                                        vm_id: vid.clone(),
+                                        checkpoint_id: cid.clone(),
+                                        delete_subtree: true,
+                                    });
+                                },
+                            );
+                        },
+                    );
+                }
+            }
+        }
+        Ok(())
+    });
+
+    let scroller = ScrollViewer::new()?;
+    scroller.set_content(&actions_panel)?;
+
+    dock.children()?.add(header)?;
+    dock.children()?.add(scroller)?;
+
+    let border = Border::new()?;
+    border.classes()?.add("pane")?;
+    border.set_child(&dock)?;
+    Ok(border)
+}
+
+fn build_status_bar(state: &AppState) -> Result<Border> {
+    let scope = state.scope.clone();
+    let dock = DockPanel::new()?;
+
+    let host_meta = TextBlock::new()?;
+    host_meta.classes()?.add("muted")?;
+    DockPanel::set_dock(&host_meta, Dock::Right)?;
+
+    let left_status = TextBlock::new()?;
+    left_status.classes()?.add("muted")?;
+
+    let st = state.clone();
+    let ls = left_status.clone();
+    let hm = host_meta.clone();
+    scope.effect(move || {
+        let busy = st.busy_message.get();
+        let status = st.status_text.get();
+        let _ = ls.set_text(busy.as_deref().unwrap_or(&status));
+
+        if let Some(srv) = st.active_server()
+            && let Some(info) = srv.host_info
+        {
+            let _ = hm.set_text(&format!(
+                "{} • {} vCPUs • {} GB RAM • {}",
+                info.transport_label,
+                info.logical_processors,
+                info.total_memory_mb / 1024,
+                info.os_caption
+            ));
+        } else {
+            let _ = hm.set_text("");
+        }
+        Ok(())
+    });
+
+    dock.children()?.add(host_meta)?;
+    dock.children()?.add(left_status)?;
+
+    let border = Border::new()?;
+    border.classes()?.add("status-bar")?;
+    border.set_child(&dock)?;
+    Ok(border)
+}
+
+fn launch_console_for_selected(state: &AppState) {
+    if let (Some(srv), Some(vm)) = (state.active_server_untracked(), state.active_vm_untracked())
+        && let Err(err) = vm_console::open_vm_console(state, srv.key, srv.config, vm)
+    {
+        state
+            .error_banner
+            .set(Some(format!("Failed to open VM console window: {err:?}")));
+    }
+}
+
+fn confirm_and_power(state: &AppState, action: MachineAction, title: &str, msg: &str) {
+    if state.active_vm_untracked().is_none() {
+        return;
+    }
+    let st = state.clone();
+    let _ = dialogs::open_confirm_dialog(state, title, msg, title, true, move || {
+        st.send_vm_power(action);
+    });
+}
+
+fn pane_header(title: &str) -> Result<Border> {
+    let tb = TextBlock::new()?;
+    tb.classes()?.add("pane-title")?;
+    tb.set_text(title)?;
+    let border = Border::new()?;
+    border.classes()?.add("pane-header")?;
+    border.set_child(&tb)?;
+    Ok(border)
+}
+
+fn cell_text(text: &str) -> Result<TextBlock> {
+    let tb = TextBlock::new()?;
+    tb.set_text(text)?;
+    tb.set_vertical_alignment(VerticalAlignment::Center)?;
+    tb.set_font_size(12.0)?;
+    Ok(tb)
+}
+
+fn add_kv_row(children: &rustolonia::ControlList, key: &str, value: &str) -> Result<()> {
+    let row = StackPanel::new()?;
+    row.set_orientation(Orientation::Horizontal)?;
+    row.set_spacing(6.0)?;
+    let k = TextBlock::new()?;
+    k.classes()?.add("muted")?;
+    k.set_width(135.0)?;
+    k.set_text(key)?;
+    let v = TextBlock::new()?;
+    v.set_text(value)?;
+    v.set_text_wrapping(rustolonia::TextWrapping::Wrap)?;
+    row.children()?.add(k)?;
+    row.children()?.add(v)?;
+    children.add(row)?;
+    Ok(())
+}
+
+fn add_muted(children: &rustolonia::ControlList, text: &str) -> Result<()> {
+    let tb = TextBlock::new()?;
+    tb.classes()?.add("muted")?;
+    tb.set_text(text)?;
+    children.add(tb)?;
+    Ok(())
+}
+
+fn add_section_heading(children: &rustolonia::ControlList, title: &str) -> Result<()> {
+    let tb = TextBlock::new()?;
+    tb.classes()?.add("section-heading")?;
+    tb.set_margin(Thickness::new(4.0, 10.0, 4.0, 3.0))?;
+    tb.set_text(title)?;
+    children.add(tb)?;
+    Ok(())
+}
+
+fn add_action_btn(
+    scope: &rustolonia::AppScope,
+    children: &rustolonia::ControlList,
+    svg: &'static str,
+    label: &str,
+    tint: Option<Color>,
+    on_click: impl FnMut() + 'static,
+) -> Result<()> {
+    let btn = make_icon_button(scope, "action-item", svg, label, tint, Box::new(on_click))?;
+    btn.set_horizontal_alignment(HorizontalAlignment::Stretch)?;
+    btn.set_horizontal_content_alignment(HorizontalAlignment::Left)?;
+    children.add(btn)?;
+    Ok(())
+}
+
+fn make_icon_button(
+    scope: &rustolonia::AppScope,
+    class_name: &str,
+    svg: &'static str,
+    label: &str,
+    tint: Option<Color>,
+    mut on_click: Box<dyn FnMut()>,
+) -> Result<Button> {
+    let btn = Button::new()?;
+    btn.classes()?.add(class_name)?;
+    let row = StackPanel::new()?;
+    row.set_orientation(Orientation::Horizontal)?;
+    row.set_spacing(6.0)?;
+    row.children()?.add(icons::icon_el(svg, 14.0, tint).build(scope)?)?;
+    let tb = TextBlock::new()?;
+    tb.set_text(label)?;
+    tb.set_vertical_alignment(VerticalAlignment::Center)?;
+    tb.set_font_size(12.5)?;
+    row.children()?.add(tb)?;
+    btn.set_content(&row)?;
+    btn.on_click(scope, move |_| on_click())?;
+    Ok(btn)
+}
+
+const fn state_color(state: VmState) -> Color {
+    match state {
+        VmState::Running | VmState::Starting | VmState::Resuming => theme::SUCCESS,
+        VmState::Paused | VmState::Pausing | VmState::Resetting => theme::WARNING,
+        VmState::Saved | VmState::Saving | VmState::FastSaved | VmState::FastSaving => theme::ACCENT,
+        VmState::RunningCritical
+        | VmState::OffCritical
+        | VmState::PausedCritical
+        | VmState::SavedCritical
+        | VmState::StoppingCritical => theme::DANGER,
+        _ => theme::MUTED,
+    }
+}
+
+const fn state_pill_class(state: VmState) -> &'static str {
+    if state.is_running() {
+        "pill-running"
+    } else if state.is_saved() {
+        "pill-saved"
+    } else if state.is_paused() {
+        "pill-paused"
+    } else {
+        "pill-off"
+    }
+}

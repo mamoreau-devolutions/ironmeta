@@ -1,0 +1,496 @@
+//! Reactive UI state shared across the main Hyper-V Manager window and its dialogs.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use hvmanager_core::{
+    AppPreferences, CheckpointNode, HostInfo, HostSettings, MachineAction, PhysicalNetworkAdapter,
+    ServerConnectionConfig, VirtualHardDiskInfo, VirtualSanInfo, VirtualSwitchInfo, VmFullConfig, VmMemoryDetails,
+    VmNetworkAdapterInfo, VmReplicationInfo, VmSummary, VmThumbnail,
+};
+use rustolonia::{AppScope, Signal, ThemeVariant};
+
+use crate::backend::{BackendCmd, BackendHandle, UiEvent};
+
+/// Connection lifecycle state for a server entry in the left navigation tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerStatus {
+    Disconnected,
+    Connecting,
+    Connected { transport: String },
+    Error(String),
+}
+
+/// One Hyper-V host managed in the left server navigation tree.
+#[derive(Debug, Clone)]
+pub struct ServerEntry {
+    pub key: String,
+    pub config: ServerConnectionConfig,
+    pub status: ServerStatus,
+    pub host_info: Option<HostInfo>,
+    pub vms: Vec<VmSummary>,
+    pub switches: Vec<VirtualSwitchInfo>,
+}
+
+impl ServerEntry {
+    pub fn new(config: ServerConnectionConfig) -> Self {
+        let key = format!("{}::{}", config.host.to_ascii_lowercase(), config.label());
+        Self {
+            key,
+            config,
+            status: ServerStatus::Disconnected,
+            host_info: None,
+            vms: Vec::new(),
+            switches: Vec::new(),
+        }
+    }
+}
+
+/// Column by which the VM table is sorted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortColumn {
+    Name,
+    State,
+    CpuUsage,
+    AssignedMemory,
+    Uptime,
+    Status,
+    Version,
+}
+
+/// Callbacks for modal/secondary dialog events delivered asynchronously from WMI.
+#[derive(Default)]
+pub struct PendingDialogHandlers {
+    pub on_vm_config: Option<Box<dyn FnMut(String, VmFullConfig, Vec<VirtualSwitchInfo>)>>,
+    pub on_host_settings: Option<Box<dyn FnMut(String, HostSettings)>>,
+    pub on_switches: Option<Box<dyn FnMut(String, Vec<VirtualSwitchInfo>, Vec<PhysicalNetworkAdapter>)>>,
+    pub on_sans: Option<Box<dyn FnMut(String, Vec<VirtualSanInfo>)>>,
+    pub on_vhd_inspected: Option<Box<dyn FnMut(VirtualHardDiskInfo)>>,
+}
+
+/// Central UI-thread reactive application state (`Clone` is cheap: all `Signal`s are `Copy`).
+#[derive(Clone)]
+pub struct AppState {
+    pub scope: AppScope,
+    pub backend: BackendHandle,
+
+    pub servers: Signal<Vec<ServerEntry>>,
+    pub selected_server_key: Signal<Option<String>>,
+
+    pub filter_text: Signal<String>,
+    pub sort_column: Signal<SortColumn>,
+    pub sort_ascending: Signal<bool>,
+
+    pub selected_vm_id: Signal<Option<String>>,
+    pub checkpoints: Signal<Vec<CheckpointNode>>,
+    pub selected_checkpoint_id: Signal<Option<String>>,
+
+    pub vm_memory: Signal<Option<VmMemoryDetails>>,
+    pub vm_adapters: Signal<Vec<VmNetworkAdapterInfo>>,
+    pub vm_replication: Signal<Option<VmReplicationInfo>>,
+    pub vm_thumbnail: Signal<Option<VmThumbnail>>,
+
+    pub status_text: Signal<String>,
+    pub busy_message: Signal<Option<String>>,
+    pub error_banner: Signal<Option<String>>,
+    pub dark_theme: Signal<bool>,
+
+    /// Persisted preferences kept in sync with disk.
+    pub preferences: Rc<RefCell<AppPreferences>>,
+    /// Hooks registered when opening async dialogs.
+    pub dialog_handlers: Rc<RefCell<PendingDialogHandlers>>,
+    /// Cache of last selected VM details keyed by `(server_key, vm_id)`.
+    pub thumbnail_cache: Rc<RefCell<HashMap<String, VmThumbnail>>>,
+}
+
+impl AppState {
+    pub fn new(scope: &AppScope, backend: BackendHandle, prefs: AppPreferences) -> Self {
+        let initial_servers: Vec<ServerEntry> = prefs.servers.iter().cloned().map(ServerEntry::new).collect();
+        let initial_selected = initial_servers.first().map(|s| s.key.clone());
+        let dark = prefs.dark_theme;
+
+        Self {
+            scope: scope.clone(),
+            backend,
+            servers: scope.signal(initial_servers),
+            selected_server_key: scope.signal(initial_selected),
+            filter_text: scope.signal(String::new()),
+            sort_column: scope.signal(SortColumn::Name),
+            sort_ascending: scope.signal(true),
+            selected_vm_id: scope.signal(None),
+            checkpoints: scope.signal(Vec::new()),
+            selected_checkpoint_id: scope.signal(None),
+            vm_memory: scope.signal(None),
+            vm_adapters: scope.signal(Vec::new()),
+            vm_replication: scope.signal(None),
+            vm_thumbnail: scope.signal(None),
+            status_text: scope.signal("Ready".to_owned()),
+            busy_message: scope.signal(None),
+            error_banner: scope.signal(None),
+            dark_theme: scope.signal(dark),
+            preferences: Rc::new(RefCell::new(prefs)),
+            dialog_handlers: Rc::new(RefCell::new(PendingDialogHandlers::default())),
+            thumbnail_cache: Rc::new(RefCell::new(HashMap::new())),
+        }
+    }
+
+    /// Connect all initial configured servers (e.g. `localhost` on Windows).
+    pub fn connect_initial_servers(&self) {
+        let servers = self.servers.get_untracked();
+        for entry in servers {
+            if entry.config.use_current_user || !entry.config.password.is_empty() {
+                self.connect_server_by_key(&entry.key);
+            }
+        }
+    }
+
+    /// Add a new server configuration, persist it, select it, and connect immediately.
+    pub fn add_and_connect_server(&self, config: ServerConnectionConfig) {
+        let entry = ServerEntry::new(config.clone());
+        let key = entry.key.clone();
+        self.servers.update(|list| {
+            if let Some(existing) = list.iter_mut().find(|s| s.key == key) {
+                existing.config = config.clone();
+            } else {
+                list.push(entry);
+            }
+        });
+        self.selected_server_key.set(Some(key.clone()));
+        self.persist_servers();
+        self.connect_server_by_key(&key);
+    }
+
+    /// Remove a server from the navigation tree and disconnect its WMI session.
+    pub fn remove_server(&self, server_key: &str) {
+        self.backend.send(BackendCmd::DisconnectServer {
+            server_key: server_key.to_owned(),
+        });
+        self.servers.update(|list| list.retain(|s| s.key != server_key));
+        if self.selected_server_key.get_untracked().as_deref() == Some(server_key) {
+            let next = self.servers.get_untracked().first().map(|s| s.key.clone());
+            self.selected_server_key.set(next);
+            self.clear_vm_selection();
+        }
+        self.persist_servers();
+    }
+
+    /// Trigger a connection to an existing server entry.
+    pub fn connect_server_by_key(&self, server_key: &str) {
+        let mut target_config = None;
+        self.servers.update(|list| {
+            if let Some(s) = list.iter_mut().find(|s| s.key == server_key) {
+                s.status = ServerStatus::Connecting;
+                target_config = Some(s.config.clone());
+            }
+        });
+        if let Some(config) = target_config {
+            self.backend.send(BackendCmd::ConnectServer {
+                server_key: server_key.to_owned(),
+                config,
+            });
+        }
+    }
+
+    /// Refresh the currently selected server.
+    pub fn refresh_selected_server(&self) {
+        if let Some(key) = self.selected_server_key.get_untracked() {
+            let is_connected = self
+                .servers
+                .get_untracked()
+                .iter()
+                .find(|s| s.key == key)
+                .is_some_and(|s| matches!(s.status, ServerStatus::Connected { .. }));
+            if is_connected {
+                self.backend.send(BackendCmd::RefreshServer { server_key: key });
+            } else {
+                self.connect_server_by_key(&key);
+            }
+        }
+    }
+
+    /// Select a VM and asynchronously load its checkpoints, memory, adapters, replication, and thumbnail.
+    pub fn select_vm(&self, vm_id: Option<String>) {
+        self.selected_vm_id.set(vm_id.clone());
+        self.selected_checkpoint_id.set(None);
+        let Some(vm_id) = vm_id else {
+            self.checkpoints.set(Vec::new());
+            self.vm_memory.set(None);
+            self.vm_adapters.set(Vec::new());
+            self.vm_replication.set(None);
+            self.vm_thumbnail.set(None);
+            return;
+        };
+
+        let cached_thumb = self.thumbnail_cache.borrow().get(&vm_id).cloned();
+        self.vm_thumbnail.set(cached_thumb);
+
+        if let Some(server) = self.active_server_untracked() {
+            let assigned = server
+                .vms
+                .iter()
+                .find(|v| v.id == vm_id)
+                .map(|v| v.assigned_memory_mb)
+                .unwrap_or(0);
+            self.backend.send(BackendCmd::LoadVmDetails {
+                server_key: server.key,
+                vm_id,
+                assigned_memory_mb: assigned,
+            });
+        }
+    }
+
+    pub fn clear_vm_selection(&self) {
+        self.select_vm(None);
+    }
+
+    /// Currently selected server snapshot (untracked read for click handlers).
+    pub fn active_server_untracked(&self) -> Option<ServerEntry> {
+        let key = self.selected_server_key.get_untracked()?;
+        self.servers.get_untracked().into_iter().find(|s| s.key == key)
+    }
+
+    /// Currently selected server snapshot (tracked read for reactive memos/effects).
+    pub fn active_server(&self) -> Option<ServerEntry> {
+        let key = self.selected_server_key.get()?;
+        self.servers.get().into_iter().find(|s| s.key == key)
+    }
+
+    /// Currently selected VM summary (untracked).
+    pub fn active_vm_untracked(&self) -> Option<VmSummary> {
+        let vm_id = self.selected_vm_id.get_untracked()?;
+        let server = self.active_server_untracked()?;
+        server.vms.into_iter().find(|v| v.id == vm_id)
+    }
+
+    /// Currently selected VM summary (tracked).
+    pub fn active_vm(&self) -> Option<VmSummary> {
+        let vm_id = self.selected_vm_id.get()?;
+        let server = self.active_server()?;
+        server.vms.into_iter().find(|v| v.id == vm_id)
+    }
+
+    /// Filtered and sorted VMs for the active server (tracked).
+    pub fn visible_vms(&self) -> Vec<VmSummary> {
+        let Some(server) = self.active_server() else {
+            return Vec::new();
+        };
+        let query = self.filter_text.get().trim().to_ascii_lowercase();
+        let mut list: Vec<VmSummary> = server
+            .vms
+            .into_iter()
+            .filter(|vm| {
+                query.is_empty()
+                    || vm.name.to_ascii_lowercase().contains(&query)
+                    || vm.state.label().to_ascii_lowercase().contains(&query)
+                    || vm.guest_os.to_ascii_lowercase().contains(&query)
+            })
+            .collect();
+
+        let col = self.sort_column.get();
+        let asc = self.sort_ascending.get();
+        list.sort_by(|a, b| {
+            let ord = match col {
+                SortColumn::Name => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+                SortColumn::State => a.state.label().cmp(b.state.label()),
+                SortColumn::CpuUsage => a.cpu_usage.cmp(&b.cpu_usage),
+                SortColumn::AssignedMemory => a.assigned_memory_mb.cmp(&b.assigned_memory_mb),
+                SortColumn::Uptime => a.uptime.cmp(&b.uptime),
+                SortColumn::Status => a.status.cmp(&b.status),
+                SortColumn::Version => a.configuration_version.cmp(&b.configuration_version),
+            };
+            if asc { ord } else { ord.reverse() }
+        });
+        list
+    }
+
+    /// Toggle sorting on `col`.
+    pub fn toggle_sort(&self, col: SortColumn) {
+        if self.sort_column.get_untracked() == col {
+            self.sort_ascending.update(|v| *v = !*v);
+        } else {
+            self.sort_column.set(col);
+            self.sort_ascending.set(true);
+        }
+    }
+
+    /// Dispatch a VM power action for the currently selected VM.
+    pub fn send_vm_power(&self, action: MachineAction) {
+        if let (Some(server), Some(vm)) = (self.active_server_untracked(), self.active_vm_untracked()) {
+            self.backend.send(BackendCmd::VmPower {
+                server_key: server.key,
+                vm_id: vm.id,
+                vm_name: vm.name,
+                action,
+            });
+        }
+    }
+
+    /// Toggle light/dark Avalonia theme and persist preference.
+    pub fn toggle_theme(&self) {
+        let next = !self.dark_theme.get_untracked();
+        self.dark_theme.set(next);
+        let variant = if next { ThemeVariant::Dark } else { ThemeVariant::Light };
+        let _ = self.scope.set_requested_theme_variant(variant);
+        {
+            let mut prefs = self.preferences.borrow_mut();
+            prefs.dark_theme = next;
+            let _ = prefs.save();
+        }
+    }
+
+    pub fn persist_servers(&self) {
+        let configs: Vec<ServerConnectionConfig> = self.servers.get_untracked().into_iter().map(|s| s.config).collect();
+        let mut prefs = self.preferences.borrow_mut();
+        prefs.servers = configs;
+        let _ = prefs.save();
+    }
+
+    /// Process an event emitted by the background WMI Tokio worker on the UI thread.
+    pub fn handle_event(&self, event: UiEvent) {
+        match event {
+            UiEvent::Busy(msg) => self.busy_message.set(msg),
+            UiEvent::Status(msg) => self.status_text.set(msg),
+            UiEvent::Error(msg) => {
+                self.error_banner.set(Some(msg.clone()));
+                self.status_text.set(msg);
+            }
+            UiEvent::ServerConnected {
+                server_key,
+                host_info,
+                vms,
+                switches,
+            } => {
+                let count = vms.len();
+                let transport = host_info.transport_label.clone();
+                let host_name = host_info.host_name.clone();
+                self.servers.update(|list| {
+                    if let Some(entry) = list.iter_mut().find(|s| s.key == server_key) {
+                        entry.status = ServerStatus::Connected {
+                            transport: transport.clone(),
+                        };
+                        entry.host_info = Some(host_info);
+                        entry.vms = vms;
+                        entry.switches = switches;
+                    }
+                });
+                self.error_banner.set(None);
+                self.status_text.set(format!(
+                    "Connected to {host_name} via {transport} ({count} virtual machines)"
+                ));
+                if self.selected_server_key.get_untracked().as_deref() == Some(server_key.as_str()) {
+                    let current_vm = self.selected_vm_id.get_untracked();
+                    if let Some(vm_id) = current_vm {
+                        self.select_vm(Some(vm_id));
+                    }
+                }
+            }
+            UiEvent::ServerConnectionFailed { server_key, message } => {
+                self.servers.update(|list| {
+                    if let Some(entry) = list.iter_mut().find(|s| s.key == server_key) {
+                        entry.status = ServerStatus::Error(message.clone());
+                    }
+                });
+                self.error_banner.set(Some(format!("Connection failed: {message}")));
+                self.status_text.set(format!("Connection failed: {message}"));
+            }
+            UiEvent::ServerDisconnected { server_key } => {
+                self.servers.update(|list| {
+                    if let Some(entry) = list.iter_mut().find(|s| s.key == server_key) {
+                        entry.status = ServerStatus::Disconnected;
+                        entry.vms.clear();
+                    }
+                });
+            }
+            UiEvent::ServerRefreshed {
+                server_key,
+                host_info,
+                vms,
+                switches,
+            } => {
+                let count = vms.len();
+                let host_name = host_info.host_name.clone();
+                self.servers.update(|list| {
+                    if let Some(entry) = list.iter_mut().find(|s| s.key == server_key) {
+                        entry.host_info = Some(host_info);
+                        entry.vms = vms;
+                        entry.switches = switches;
+                    }
+                });
+                self.status_text
+                    .set(format!("Refreshed {host_name} ({count} virtual machines)"));
+                if self.selected_server_key.get_untracked().as_deref() == Some(server_key.as_str())
+                    && let Some(vm_id) = self.selected_vm_id.get_untracked()
+                {
+                    let still_exists = self
+                        .active_server_untracked()
+                        .is_some_and(|s| s.vms.iter().any(|v| v.id == vm_id));
+                    if still_exists {
+                        self.select_vm(Some(vm_id));
+                    } else {
+                        self.clear_vm_selection();
+                    }
+                }
+            }
+            UiEvent::VmDetailsLoaded {
+                server_key,
+                vm_id,
+                checkpoints,
+                memory,
+                adapters,
+                replication,
+                thumbnail,
+            } => {
+                if self.selected_server_key.get_untracked().as_deref() == Some(server_key.as_str())
+                    && self.selected_vm_id.get_untracked().as_deref() == Some(vm_id.as_str())
+                {
+                    self.checkpoints.set(checkpoints);
+                    self.vm_memory.set(Some(memory));
+                    self.vm_adapters.set(adapters);
+                    self.vm_replication.set(Some(replication));
+                    if let Some(t) = thumbnail.clone() {
+                        self.thumbnail_cache.borrow_mut().insert(vm_id, t);
+                    }
+                    self.vm_thumbnail.set(thumbnail);
+                }
+            }
+            UiEvent::VmConfigLoaded {
+                server_key,
+                config,
+                switches,
+            } => {
+                if let Some(cb) = self.dialog_handlers.borrow_mut().on_vm_config.as_mut() {
+                    cb(server_key, *config, switches);
+                }
+            }
+            UiEvent::HostSettingsLoaded { server_key, settings } => {
+                if let Some(cb) = self.dialog_handlers.borrow_mut().on_host_settings.as_mut() {
+                    cb(server_key, *settings);
+                }
+            }
+            UiEvent::SwitchesLoaded {
+                server_key,
+                switches,
+                physical_adapters,
+            } => {
+                if let Some(cb) = self.dialog_handlers.borrow_mut().on_switches.as_mut() {
+                    cb(server_key, switches, physical_adapters);
+                }
+            }
+            UiEvent::VirtualSansLoaded { server_key, sans } => {
+                if let Some(cb) = self.dialog_handlers.borrow_mut().on_sans.as_mut() {
+                    cb(server_key, sans);
+                }
+            }
+            UiEvent::VhdInspected { info } => {
+                if let Some(cb) = self.dialog_handlers.borrow_mut().on_vhd_inspected.as_mut() {
+                    cb(*info);
+                }
+            }
+            UiEvent::OperationCompleted { server_key: _, message } => {
+                self.error_banner.set(None);
+                self.status_text.set(message);
+            }
+        }
+    }
+}
