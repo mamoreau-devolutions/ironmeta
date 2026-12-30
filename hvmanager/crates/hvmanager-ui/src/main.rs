@@ -1,5 +1,7 @@
 //! Hyper-V Manager (`hvmanager`) — Cross-platform clean-room Rust port built with Rustolonia, ironwmi, and IronRDP.
 
+#![expect(unreachable_pub, reason = "binary crate internal modules")]
+
 mod app_window;
 mod backend;
 mod dialogs;
@@ -45,7 +47,7 @@ fn main() -> Result<()> {
 
         // Bridge background Tokio UiEvents back onto the Rustolonia UI thread.
         let state_slot: Rc<RefCell<Option<AppState>>> = Rc::new(RefCell::new(None));
-        let state_for_events = state_slot.clone();
+        let state_for_events = Rc::clone(&state_slot);
         let ui_sender = scope.channel(move |event: UiEvent| {
             if let Some(st) = state_for_events.borrow().as_ref() {
                 st.handle_event(event);
@@ -53,7 +55,7 @@ fn main() -> Result<()> {
         });
 
         let backend = BackendHandle::spawn(rt_handle.clone(), ui_sender);
-        let state = AppState::new(scope, backend, prefs.clone());
+        let state = AppState::new(scope, backend, prefs);
         *state_slot.borrow_mut() = Some(state.clone());
 
         app_window::build_main_window(&state)?;

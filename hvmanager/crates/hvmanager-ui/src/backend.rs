@@ -230,7 +230,6 @@ pub enum UiEvent {
         info: Box<VirtualHardDiskInfo>,
     },
     OperationCompleted {
-        server_key: String,
         message: String,
     },
 }
@@ -648,7 +647,6 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
                     match client.save_vm_config(&config).await {
                         Ok(()) => {
                             let _ = ui.send(UiEvent::OperationCompleted {
-                                server_key: server_key.clone(),
                                 message: format!("Saved settings for '{}'.", config.name),
                             });
                             refresh_and_emit(client, &server_key, &ui).await;
@@ -782,7 +780,6 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
                     match client.save_host_settings(&settings).await {
                         Ok(()) => {
                             let _ = ui.send(UiEvent::OperationCompleted {
-                                server_key,
                                 message: "Hyper-V host settings saved.".to_owned(),
                             });
                         }
@@ -888,7 +885,6 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
                     match client.create_vhd(&spec).await {
                         Ok(()) => {
                             let _ = ui.send(UiEvent::OperationCompleted {
-                                server_key,
                                 message: format!("Created virtual hard disk '{}'.", spec.path),
                             });
                         }
@@ -906,7 +902,6 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
                     match client.edit_vhd(&op).await {
                         Ok(()) => {
                             let _ = ui.send(UiEvent::OperationCompleted {
-                                server_key,
                                 message: "Virtual hard disk operation completed.".to_owned(),
                             });
                         }
@@ -927,7 +922,6 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
                     match client.create_vm(&spec).await {
                         Ok(vm_id) => {
                             let _ = ui.send(UiEvent::OperationCompleted {
-                                server_key: server_key.clone(),
                                 message: format!("Created virtual machine '{}' ({vm_id}).", spec.name),
                             });
                             refresh_and_emit(client, &server_key, &ui).await;
@@ -946,7 +940,6 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
                     match client.export_vm(&spec).await {
                         Ok(()) => {
                             let _ = ui.send(UiEvent::OperationCompleted {
-                                server_key,
                                 message: format!("Exported virtual machine to '{}'.", spec.destination_directory),
                             });
                         }
@@ -964,7 +957,6 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
                     match client.import_vm(&spec).await {
                         Ok(()) => {
                             let _ = ui.send(UiEvent::OperationCompleted {
-                                server_key: server_key.clone(),
                                 message: "Virtual machine imported.".to_owned(),
                             });
                             refresh_and_emit(client, &server_key, &ui).await;

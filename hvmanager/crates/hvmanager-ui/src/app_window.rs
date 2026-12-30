@@ -28,6 +28,14 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
     // -------------------------------------------------------------------------
     let menu_bar = {
         let st_connect = state.clone();
+        let st_new_vm = state.clone();
+        let st_new_vhd = state.clone();
+        let st_import = state.clone();
+        let st_host_cfg = state.clone();
+        let st_switches = state.clone();
+        let st_san = state.clone();
+        let st_edit_vhd = state.clone();
+        let st_inspect_vhd = state.clone();
         let st_refresh = state.clone();
         let st_theme = state.clone();
         let st_about = state.clone();
@@ -36,6 +44,7 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
         let st_turnoff = state.clone();
         let st_cp = state.clone();
         let st_console = state.clone();
+        let st_vm_cfg = state.clone();
         let quit_scope = scope.clone();
 
         MenuBar::new()
@@ -51,8 +60,57 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
                 file.action("E_xit", Some(Shortcut::primary(Key::Q)), move || quit_scope.shutdown());
             })
             .submenu("_Action", |action| {
+                action.action("_New Virtual Machine...", Some(Shortcut::primary(Key::N)), move || {
+                    if let Some(srv) = st_new_vm.active_server_untracked() {
+                        let _ = dialogs::open_new_vm_wizard(&st_new_vm, srv.key, srv.switches);
+                    }
+                });
+                action.action("New Virtual _Hard Disk...", None, move || {
+                    if let Some(srv) = st_new_vhd.active_server_untracked() {
+                        let _ = dialogs::open_new_vhd_wizard(&st_new_vhd, srv.key);
+                    }
+                });
+                action.action("_Import Virtual Machine...", None, move || {
+                    if let Some(srv) = st_import.active_server_untracked() {
+                        let _ = dialogs::open_import_vm_wizard(&st_import, srv.key);
+                    }
+                });
+                action.separator();
+                action.action("Hyper-V _Settings...", None, move || {
+                    if let Some(srv) = st_host_cfg.active_server_untracked() {
+                        dialogs::open_host_settings_dialog(&st_host_cfg, srv.key);
+                    }
+                });
+                action.action("Virtual S_witch Manager...", None, move || {
+                    if let Some(srv) = st_switches.active_server_untracked() {
+                        dialogs::open_switch_manager_dialog(&st_switches, srv.key);
+                    }
+                });
+                action.action("Virtual S_AN Manager...", None, move || {
+                    if let Some(srv) = st_san.active_server_untracked() {
+                        dialogs::open_san_manager_dialog(&st_san, srv.key);
+                    }
+                });
+                action.action("_Edit Disk...", None, move || {
+                    if let Some(srv) = st_edit_vhd.active_server_untracked() {
+                        let _ = dialogs::open_edit_vhd_wizard(&st_edit_vhd, srv.key);
+                    }
+                });
+                action.action("Ins_pect Disk...", None, move || {
+                    if let Some(srv) = st_inspect_vhd.active_server_untracked() {
+                        let _ = dialogs::open_inspect_vhd_dialog(&st_inspect_vhd, srv.key);
+                    }
+                });
+                action.separator();
                 action.action("_Connect Console...", None, move || {
                     launch_console_for_selected(&st_console);
+                });
+                action.action("VM S_ettings...", None, move || {
+                    if let (Some(srv), Some(vm)) =
+                        (st_vm_cfg.active_server_untracked(), st_vm_cfg.active_vm_untracked())
+                    {
+                        dialogs::open_vm_settings_dialog(&st_vm_cfg, srv.key, vm.id);
+                    }
                 });
                 action.separator();
                 action.action("_Start", None, move || {
@@ -139,7 +197,7 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
         let eb = error_banner.clone();
         let et = err_text;
         let err_sig = state.error_banner;
-        scope.effect(move || {
+        let _ = scope.effect(move || {
             if let Some(msg) = err_sig.get() {
                 let _ = et.set_text(&msg);
                 let _ = eb.set_visible(true);
@@ -221,6 +279,19 @@ fn build_toolbar(state: &AppState) -> Result<Border> {
     {
         let st = state.clone();
         add_btn(
+            icons::PLUS,
+            "New VM",
+            Some(theme::ACCENT),
+            Box::new(move || {
+                if let Some(srv) = st.active_server_untracked() {
+                    let _ = dialogs::open_new_vm_wizard(&st, srv.key, srv.switches);
+                }
+            }),
+        )?;
+    }
+    {
+        let st = state.clone();
+        add_btn(
             icons::REFRESH,
             "Refresh",
             None,
@@ -231,9 +302,22 @@ fn build_toolbar(state: &AppState) -> Result<Border> {
         let st = state.clone();
         add_btn(
             icons::CONNECT_CONSOLE,
-            "Connect Console",
+            "Connect",
             Some(theme::ACCENT),
             Box::new(move || launch_console_for_selected(&st)),
+        )?;
+    }
+    {
+        let st = state.clone();
+        add_btn(
+            icons::SETTINGS,
+            "VM Settings",
+            None,
+            Box::new(move || {
+                if let (Some(srv), Some(vm)) = (st.active_server_untracked(), st.active_vm_untracked()) {
+                    dialogs::open_vm_settings_dialog(&st, srv.key, vm.id);
+                }
+            }),
         )?;
     }
     {
@@ -317,6 +401,19 @@ fn build_toolbar(state: &AppState) -> Result<Border> {
     }
     {
         let st = state.clone();
+        add_btn(
+            icons::SWITCH,
+            "Switches",
+            None,
+            Box::new(move || {
+                if let Some(srv) = st.active_server_untracked() {
+                    dialogs::open_switch_manager_dialog(&st, srv.key);
+                }
+            }),
+        )?;
+    }
+    {
+        let st = state.clone();
         add_btn(icons::THEME, "Theme", None, Box::new(move || st.toggle_theme()))?;
     }
 
@@ -340,7 +437,7 @@ fn build_left_server_pane(state: &AppState) -> Result<Border> {
 
     let st = state.clone();
     let list_ref = list_panel.clone();
-    scope.effect(move || {
+    let _ = scope.effect(move || {
         let servers = st.servers.get();
         let selected = st.selected_server_key.get();
         let Ok(children) = list_ref.children() else {
@@ -418,7 +515,7 @@ fn build_left_server_pane(state: &AppState) -> Result<Border> {
             }
 
             let st_click = st.clone();
-            let key = entry.key.clone();
+            let key = entry.key;
             let _ = btn.on_click(&st.scope, move |_| {
                 st_click.selected_server_key.set(Some(key.clone()));
                 st_click.clear_vm_selection();
@@ -531,7 +628,7 @@ fn build_vm_list_pane(state: &AppState) -> Result<Border> {
 
     let st = state.clone();
     let rows_ref = rows_panel.clone();
-    scope.effect(move || {
+    let _ = scope.effect(move || {
         let vms = st.visible_vms();
         let selected_id = st.selected_vm_id.get();
         let Ok(children) = rows_ref.children() else {
@@ -662,7 +759,7 @@ fn build_checkpoints_pane(state: &AppState) -> Result<Border> {
 
     let st = state.clone();
     let panel_ref = tree_panel.clone();
-    scope.effect(move || {
+    let _ = scope.effect(move || {
         let cps = st.checkpoints.get();
         let selected_cp = st.selected_checkpoint_id.get();
         let selected_vm = st.active_vm();
@@ -710,14 +807,14 @@ fn build_checkpoints_pane(state: &AppState) -> Result<Border> {
                 }
                 if let Ok(lbl) = TextBlock::new() {
                     let suffix = if cp.is_current { "  [Now]" } else { "" };
-                    let _ = lbl.set_text(&format!("{}{suffix}  —  {}", cp.name, cp.creation_time));
+                    let _ = lbl.set_text(format!("{}{suffix}  —  {}", cp.name, cp.creation_time));
                     let _ = row.children().and_then(|c| c.add(lbl));
                 }
                 let _ = btn.set_content(&row);
             }
 
             let st_click = st.clone();
-            let cp_id = cp.id.clone();
+            let cp_id = cp.id;
             let _ = btn.on_click(&st.scope, move |_| {
                 st_click.selected_checkpoint_id.set(Some(cp_id.clone()));
             });
@@ -777,7 +874,7 @@ fn build_details_pane(state: &AppState) -> Result<Border> {
         let st = state.clone();
         let surf_ref = thumb_surface;
         let info_panel = summary_info.clone();
-        scope.effect(move || {
+        let _ = scope.effect(move || {
             let vm = st.active_vm();
             let thumb = st.vm_thumbnail.get();
             if let Some(s) = surf_ref.borrow().as_ref() {
@@ -843,7 +940,7 @@ fn build_details_pane(state: &AppState) -> Result<Border> {
                     if vm.notes.is_empty() {
                         "—".to_owned()
                     } else {
-                        vm.notes.clone()
+                        vm.notes
                     },
                 ),
             ];
@@ -868,7 +965,7 @@ fn build_details_pane(state: &AppState) -> Result<Border> {
     {
         let st = state.clone();
         let panel = mem_panel.clone();
-        scope.effect(move || {
+        let _ = scope.effect(move || {
             let mem = st.vm_memory.get();
             let Ok(children) = panel.children() else {
                 return Ok(());
@@ -917,7 +1014,7 @@ fn build_details_pane(state: &AppState) -> Result<Border> {
     {
         let st = state.clone();
         let panel = net_panel.clone();
-        scope.effect(move || {
+        let _ = scope.effect(move || {
             let adapters = st.vm_adapters.get();
             let Ok(children) = panel.children() else {
                 return Ok(());
@@ -964,7 +1061,7 @@ fn build_details_pane(state: &AppState) -> Result<Border> {
     {
         let st = state.clone();
         let panel = repl_panel.clone();
-        scope.effect(move || {
+        let _ = scope.effect(move || {
             let repl = st.vm_replication.get();
             let Ok(children) = panel.children() else {
                 return Ok(());
@@ -1017,7 +1114,7 @@ fn build_right_actions_pane(state: &AppState) -> Result<Border> {
 
     let st = state.clone();
     let panel_ref = actions_panel.clone();
-    scope.effect(move || {
+    let _ = scope.effect(move || {
         let server = st.active_server();
         let vm = st.active_vm();
         let selected_cp_id = st.selected_checkpoint_id.get();
@@ -1061,6 +1158,105 @@ fn build_right_actions_pane(state: &AppState) -> Result<Border> {
             }
 
             if is_connected {
+                {
+                    let st_n = st.clone();
+                    let sk_n = sk.clone();
+                    let sw_n = srv.switches.clone();
+                    let _ = add_action_btn(
+                        &st.scope,
+                        &children,
+                        icons::PLUS,
+                        "New Virtual Machine...",
+                        Some(theme::ACCENT),
+                        move || {
+                            let _ = dialogs::open_new_vm_wizard(&st_n, sk_n.clone(), sw_n.clone());
+                        },
+                    );
+                }
+                {
+                    let st_n = st.clone();
+                    let sk_n = sk.clone();
+                    let _ = add_action_btn(&st.scope, &children, icons::DISK, "New Hard Disk...", None, move || {
+                        let _ = dialogs::open_new_vhd_wizard(&st_n, sk_n.clone());
+                    });
+                }
+                {
+                    let st_n = st.clone();
+                    let sk_n = sk.clone();
+                    let _ = add_action_btn(
+                        &st.scope,
+                        &children,
+                        icons::IMPORT,
+                        "Import Virtual Machine...",
+                        None,
+                        move || {
+                            let _ = dialogs::open_import_vm_wizard(&st_n, sk_n.clone());
+                        },
+                    );
+                }
+                {
+                    let st_n = st.clone();
+                    let sk_n = sk.clone();
+                    let _ = add_action_btn(
+                        &st.scope,
+                        &children,
+                        icons::SETTINGS,
+                        "Hyper-V Settings...",
+                        None,
+                        move || {
+                            dialogs::open_host_settings_dialog(&st_n, sk_n.clone());
+                        },
+                    );
+                }
+                {
+                    let st_n = st.clone();
+                    let sk_n = sk.clone();
+                    let _ = add_action_btn(
+                        &st.scope,
+                        &children,
+                        icons::SWITCH,
+                        "Virtual Switch Manager...",
+                        None,
+                        move || {
+                            dialogs::open_switch_manager_dialog(&st_n, sk_n.clone());
+                        },
+                    );
+                }
+                {
+                    let st_n = st.clone();
+                    let sk_n = sk.clone();
+                    let _ = add_action_btn(
+                        &st.scope,
+                        &children,
+                        icons::SAN,
+                        "Virtual SAN Manager...",
+                        None,
+                        move || {
+                            dialogs::open_san_manager_dialog(&st_n, sk_n.clone());
+                        },
+                    );
+                }
+                {
+                    let st_n = st.clone();
+                    let sk_n = sk.clone();
+                    let _ = add_action_btn(&st.scope, &children, icons::DISK, "Edit Disk...", None, move || {
+                        let _ = dialogs::open_edit_vhd_wizard(&st_n, sk_n.clone());
+                    });
+                }
+                {
+                    let st_n = st.clone();
+                    let sk_n = sk.clone();
+                    let _ = add_action_btn(
+                        &st.scope,
+                        &children,
+                        icons::INSPECT,
+                        "Inspect Disk...",
+                        None,
+                        move || {
+                            let _ = dialogs::open_inspect_vhd_dialog(&st_n, sk_n.clone());
+                        },
+                    );
+                }
                 let vmms_running = srv.host_info.as_ref().is_none_or(|h| h.vmms_running);
                 let st_svc = st.clone();
                 let sk_svc = sk.clone();
@@ -1105,6 +1301,14 @@ fn build_right_actions_pane(state: &AppState) -> Result<Border> {
                         launch_console_for_selected(&st_c);
                     },
                 );
+            }
+            {
+                let st_s = st.clone();
+                let sk = srv.key.clone();
+                let vid = vm.id.clone();
+                let _ = add_action_btn(&st.scope, &children, icons::SETTINGS, "Settings...", None, move || {
+                    dialogs::open_vm_settings_dialog(&st_s, sk.clone(), vid.clone());
+                });
             }
 
             if vm.state.can_start() {
@@ -1261,6 +1465,28 @@ fn build_right_actions_pane(state: &AppState) -> Result<Border> {
                         );
                     },
                 );
+            }
+            if vm.state.can_shut_down() {
+                let st_r = st.clone();
+                let sk = srv.key.clone();
+                let vid = vm.id.clone();
+                let vname = vm.name.clone();
+                let _ = add_action_btn(&st.scope, &children, icons::RESET, "Restart Guest", None, move || {
+                    st_r.backend.send(BackendCmd::VmRestartGuest {
+                        server_key: sk.clone(),
+                        vm_id: vid.clone(),
+                        vm_name: vname.clone(),
+                    });
+                });
+            }
+            {
+                let st_ex = st.clone();
+                let sk = srv.key.clone();
+                let vid = vm.id.clone();
+                let vname = vm.name.clone();
+                let _ = add_action_btn(&st.scope, &children, icons::EXPORT, "Export...", None, move || {
+                    let _ = dialogs::open_export_vm_dialog(&st_ex, sk.clone(), vid.clone(), vname.clone());
+                });
             }
             {
                 let st_rn = st.clone();
@@ -1559,7 +1785,7 @@ fn build_status_bar(state: &AppState) -> Result<Border> {
     let st = state.clone();
     let ls = left_status.clone();
     let hm = host_meta.clone();
-    scope.effect(move || {
+    let _ = scope.effect(move || {
         let busy = st.busy_message.get();
         let status = st.status_text.get();
         let _ = ls.set_text(busy.as_deref().unwrap_or(&status));
@@ -1567,7 +1793,7 @@ fn build_status_bar(state: &AppState) -> Result<Border> {
         if let Some(srv) = st.active_server()
             && let Some(info) = srv.host_info
         {
-            let _ = hm.set_text(&format!(
+            let _ = hm.set_text(format!(
                 "{} • {} vCPUs • {} GB RAM • {}",
                 info.transport_label,
                 info.logical_processors,

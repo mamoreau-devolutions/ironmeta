@@ -44,8 +44,8 @@ pub fn open_vm_console(
     let remote_size: Arc<Mutex<(u16, u16)>> = Arc::new(Mutex::new((1280, 800)));
 
     // Create channel delivering IronRDP ConsoleEvents onto the UI thread.
-    let surface_for_events = surface_holder.clone();
-    let remote_size_for_events = remote_size.clone();
+    let surface_for_events = Arc::clone(&surface_holder);
+    let remote_size_for_events = Arc::clone(&remote_size);
     let ui_events = scope.channel(move |event: ConsoleEvent| match event {
         ConsoleEvent::Connecting(msg) => {
             status_sig.set(msg);
@@ -85,8 +85,7 @@ pub fn open_vm_console(
         let server = server.clone();
         let vm_id = vm.id.clone();
         let vm_name = vm.name.clone();
-        let input_holder = input_tx_holder.clone();
-        let ui_events = ui_events.clone();
+        let input_holder = Arc::clone(&input_tx_holder);
         Rc::new(move |mode: SessionMode| {
             // Gracefully close any existing session first.
             if let Ok(mut guard) = input_holder.lock()
@@ -115,9 +114,8 @@ pub fn open_vm_console(
 
     // Build PixelSurface forwarding pointer & keyboard input to IronRDP.
     let surface = {
-        let input_holder = input_tx_holder.clone();
-        let remote_size = remote_size.clone();
-        let surface_ref = surface_holder.clone();
+        let input_holder = Arc::clone(&input_tx_holder);
+        let surface_ref = Arc::clone(&surface_holder);
         scope.create_pixel_surface(move |input| {
             let Some(tx) = input_holder.lock().ok().and_then(|g| g.clone()) else {
                 return Ok(false);
@@ -217,7 +215,7 @@ pub fn open_vm_console(
 
     // Ctrl+Alt+Del
     {
-        let holder = input_tx_holder.clone();
+        let holder = Arc::clone(&input_tx_holder);
         add_tb_btn(
             &toolbar,
             icons::SHIELD,
@@ -356,7 +354,7 @@ pub fn open_vm_console(
     }
     {
         let backend = state.backend.clone();
-        let sk = server_key.clone();
+        let sk = server_key;
         let vid = vm.id.clone();
         let vname = vm.name.clone();
         add_tb_btn(
@@ -377,7 +375,7 @@ pub fn open_vm_console(
 
     // Enhanced / Basic mode toggle & reconnect
     {
-        let starter = start_session.clone();
+        let starter = Rc::clone(&start_session);
         add_tb_btn(
             &toolbar,
             icons::CONNECT_CONSOLE,
@@ -394,7 +392,7 @@ pub fn open_vm_console(
         )?;
     }
     {
-        let starter = start_session.clone();
+        let starter = Rc::clone(&start_session);
         add_tb_btn(
             &toolbar,
             icons::REFRESH,
@@ -428,12 +426,12 @@ pub fn open_vm_console(
     DockPanel::set_dock(&status_border, Dock::Bottom)?;
 
     // Keep status text and resolution reactive
-    scope.effect(move || {
-        let _ = status_tb.set_text(&status_sig.get());
+    let _ = scope.effect(move || {
+        let _ = status_tb.set_text(status_sig.get());
         Ok(())
     });
-    scope.effect(move || {
-        let _ = res_tb.set_text(&resolution_sig.get());
+    let _ = scope.effect(move || {
+        let _ = res_tb.set_text(resolution_sig.get());
         Ok(())
     });
 
@@ -443,7 +441,7 @@ pub fn open_vm_console(
     root.children()?.add(surface.control().clone())?;
 
     let window = Window::new()?;
-    window.set_title(&format!(
+    window.set_title(format!(
         "{} on {} - Virtual Machine Connection",
         vm.name,
         server.label()
@@ -452,7 +450,7 @@ pub fn open_vm_console(
     window.set_height(740.0)?;
     window.set_content(&root)?;
 
-    let disconnect_on_close = input_tx_holder.clone();
+    let disconnect_on_close = input_tx_holder;
     window.on_closing(&scope, move |_| {
         if let Ok(mut guard) = disconnect_on_close.lock()
             && let Some(tx) = guard.take()

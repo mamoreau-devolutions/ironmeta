@@ -1,5 +1,25 @@
 //! Management dialogs and wizards for Hyper-V Manager.
 
+pub mod edit_vhd_wizard;
+pub mod export_import;
+pub mod host_settings;
+pub mod inspect_vhd;
+pub mod new_vhd_wizard;
+pub mod new_vm_wizard;
+pub mod san_manager;
+pub mod switch_manager;
+pub mod vm_settings;
+
+pub use edit_vhd_wizard::open_edit_vhd_wizard;
+pub use export_import::{open_export_vm_dialog, open_import_vm_wizard};
+pub use host_settings::open_host_settings_dialog;
+pub use inspect_vhd::open_inspect_vhd_dialog;
+pub use new_vhd_wizard::open_new_vhd_wizard;
+pub use new_vm_wizard::open_new_vm_wizard;
+pub use san_manager::open_san_manager_dialog;
+pub use switch_manager::open_switch_manager_dialog;
+pub use vm_settings::open_vm_settings_dialog;
+
 use hvmanager_core::{AuthMethod, ServerConnectionConfig, TransportKind};
 use rustolonia::{
     Button, CheckBox, ComboBox, ComboBoxItem, Dock, DockPanel, HorizontalAlignment, Orientation, Result, ScrollViewer,

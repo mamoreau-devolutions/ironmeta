@@ -59,14 +59,20 @@ pub enum SortColumn {
     Version,
 }
 
+pub type VmConfigHandler = Box<dyn FnMut(String, VmFullConfig, Vec<VirtualSwitchInfo>)>;
+pub type HostSettingsHandler = Box<dyn FnMut(String, HostSettings)>;
+pub type SwitchesHandler = Box<dyn FnMut(String, Vec<VirtualSwitchInfo>, Vec<PhysicalNetworkAdapter>)>;
+pub type SansHandler = Box<dyn FnMut(String, Vec<VirtualSanInfo>)>;
+pub type VhdInspectedHandler = Box<dyn FnMut(VirtualHardDiskInfo)>;
+
 /// Callbacks for modal/secondary dialog events delivered asynchronously from WMI.
 #[derive(Default)]
 pub struct PendingDialogHandlers {
-    pub on_vm_config: Option<Box<dyn FnMut(String, VmFullConfig, Vec<VirtualSwitchInfo>)>>,
-    pub on_host_settings: Option<Box<dyn FnMut(String, HostSettings)>>,
-    pub on_switches: Option<Box<dyn FnMut(String, Vec<VirtualSwitchInfo>, Vec<PhysicalNetworkAdapter>)>>,
-    pub on_sans: Option<Box<dyn FnMut(String, Vec<VirtualSanInfo>)>>,
-    pub on_vhd_inspected: Option<Box<dyn FnMut(VirtualHardDiskInfo)>>,
+    pub on_vm_config: Option<VmConfigHandler>,
+    pub on_host_settings: Option<HostSettingsHandler>,
+    pub on_switches: Option<SwitchesHandler>,
+    pub on_sans: Option<SansHandler>,
+    pub on_vhd_inspected: Option<VhdInspectedHandler>,
 }
 
 /// Central UI-thread reactive application state (`Clone` is cheap: all `Signal`s are `Copy`).
@@ -487,7 +493,7 @@ impl AppState {
                     cb(*info);
                 }
             }
-            UiEvent::OperationCompleted { server_key: _, message } => {
+            UiEvent::OperationCompleted { message } => {
                 self.error_banner.set(None);
                 self.status_text.set(message);
             }
