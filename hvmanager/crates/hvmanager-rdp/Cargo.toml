@@ -1,0 +1,28 @@
+[package]
+name = "hvmanager-rdp"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Embedded Hyper-V VMConnect RDP console engine powered by IronRDP"
+
+[dependencies]
+hvmanager-core.workspace = true
+ironrdp-async.workspace = true
+ironrdp-connector.workspace = true
+ironrdp-core.workspace = true
+ironrdp-graphics.workspace = true
+ironrdp-input.workspace = true
+ironrdp-pdu.workspace = true
+ironrdp-session.workspace = true
+ironrdp-tls.workspace = true
+ironrdp-tokio.workspace = true
+ironrdp-vmconnect.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
