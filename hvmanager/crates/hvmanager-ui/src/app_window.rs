@@ -2,10 +2,11 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Instant;
 
 use hvmanager_core::format::{format_memory_mb, format_uptime};
 use hvmanager_core::{MachineAction, VmState, VmSummary};
-use rustolonia::pixel_surface::PixelFormat;
+use rustolonia::pixel_surface::{Interpolation, PixelFormat, Placement};
 use rustolonia::{
     Border, Button, Color, Dock, DockPanel, FontWeight, Grid, HorizontalAlignment, Key, MenuBar, Orientation,
     PixelSurface, Result, ScrollViewer, Shortcut, StackPanel, TabControl, TabItem, TextBlock, TextBox, Thickness,
@@ -30,6 +31,7 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
         let st_connect = state.clone();
         let st_new_vm = state.clone();
         let st_new_vhd = state.clone();
+        let st_new_vfd = state.clone();
         let st_import = state.clone();
         let st_host_cfg = state.clone();
         let st_switches = state.clone();
@@ -37,12 +39,16 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
         let st_edit_vhd = state.clone();
         let st_inspect_vhd = state.clone();
         let st_refresh = state.clone();
+        let st_cols = state.clone();
+        let st_autoref = state.clone();
         let st_theme = state.clone();
         let st_about = state.clone();
         let st_start = state.clone();
         let st_shutdown = state.clone();
         let st_turnoff = state.clone();
         let st_cp = state.clone();
+        let st_move = state.clone();
+        let st_repl = state.clone();
         let st_console = state.clone();
         let st_vm_cfg = state.clone();
         let quit_scope = scope.clone();
@@ -68,6 +74,11 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
                 action.action("New Virtual _Hard Disk...", None, move || {
                     if let Some(srv) = st_new_vhd.active_server_untracked() {
                         let _ = dialogs::open_new_vhd_wizard(&st_new_vhd, srv.key);
+                    }
+                });
+                action.action("New _Floppy Disk...", None, move || {
+                    if let Some(srv) = st_new_vfd.active_server_untracked() {
+                        let _ = dialogs::open_new_floppy_dialog(&st_new_vfd, srv.key);
                     }
                 });
                 action.action("_Import Virtual Machine...", None, move || {
@@ -112,6 +123,16 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
                         dialogs::open_vm_settings_dialog(&st_vm_cfg, srv.key, vm.id);
                     }
                 });
+                action.action("_Move Virtual Machine...", None, move || {
+                    if let (Some(srv), Some(vm)) = (st_move.active_server_untracked(), st_move.active_vm_untracked()) {
+                        let _ = dialogs::open_move_vm_wizard(&st_move, srv.key, vm.id, vm.name);
+                    }
+                });
+                action.action("Enable _Replication...", None, move || {
+                    if let (Some(srv), Some(vm)) = (st_repl.active_server_untracked(), st_repl.active_vm_untracked()) {
+                        let _ = dialogs::open_enable_replication_wizard(&st_repl, srv.key, vm.id, vm.name);
+                    }
+                });
                 action.separator();
                 action.action("_Start", None, move || {
                     st_start.send_vm_power(MachineAction::Start);
@@ -148,6 +169,19 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
                 });
             })
             .submenu("_View", |view| {
+                view.action("_Add/Remove Columns...", None, move || {
+                    let _ = dialogs::open_columns_dialog(&st_cols);
+                });
+                view.action("Toggle _Auto-Refresh", None, move || {
+                    let next = !st_autoref.auto_refresh_enabled.get_untracked();
+                    st_autoref.auto_refresh_enabled.set(next);
+                    st_autoref.status_text.set(if next {
+                        "Auto-refresh enabled.".to_owned()
+                    } else {
+                        "Auto-refresh paused.".to_owned()
+                    });
+                });
+                view.separator();
                 view.action(
                     "Toggle _Dark / Light Theme",
                     Some(Shortcut::primary(Key::D)),
@@ -249,6 +283,25 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
     let native_menu = menu_bar.build(&scope)?;
     scope.set_window_menu(&window, Some(&native_menu))?;
     scope.mount(window)?;
+
+    // Periodic auto-refresh timer respecting `AppPreferences.refresh_interval_secs`
+    let interval_secs = u64::from(state.preferences.borrow().refresh_interval_secs.max(5));
+    let st_tick = state.clone();
+    let tick_tx = scope.channel(move |_: ()| {
+        if st_tick.auto_refresh_enabled.get_untracked() && st_tick.busy_message.get_untracked().is_none() {
+            st_tick.refresh_selected_server();
+        }
+    });
+    state.backend.runtime().spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+        interval.tick().await; // skip initial immediate tick
+        loop {
+            interval.tick().await;
+            if tick_tx.send(()).is_err() {
+                break;
+            }
+        }
+    });
 
     Ok(())
 }
@@ -560,12 +613,26 @@ fn build_vm_list_pane(state: &AppState) -> Result<Border> {
     let scope = state.scope.clone();
     let dock = DockPanel::new()?;
 
-    // Header bar with search box
+    // Header bar with search box & Columns button
     let header_dock = DockPanel::new()?;
+    let hdr_right = StackPanel::new()?;
+    hdr_right.set_orientation(Orientation::Horizontal)?;
+    hdr_right.set_spacing(6.0)?;
+    DockPanel::set_dock(&hdr_right, Dock::Right)?;
+
+    let cols_btn = Button::new()?;
+    cols_btn.classes()?.add("toolbar")?;
+    cols_btn.set_content("Columns...")?;
+    {
+        let st = state.clone();
+        cols_btn.on_click(&scope, move |_| {
+            let _ = dialogs::open_columns_dialog(&st);
+        })?;
+    }
+
     let search = TextBox::new()?;
     search.set_placeholder_text("Filter virtual machines...")?;
-    search.set_width(220.0)?;
-    DockPanel::set_dock(&search, Dock::Right)?;
+    search.set_width(210.0)?;
     {
         let st = state.clone();
         let search_ref = search.clone();
@@ -575,11 +642,14 @@ fn build_vm_list_pane(state: &AppState) -> Result<Border> {
         })?;
     }
 
+    hdr_right.children()?.add(search)?;
+    hdr_right.children()?.add(cols_btn)?;
+
     let title = TextBlock::new()?;
     title.classes()?.add("pane-title")?;
     title.set_vertical_alignment(VerticalAlignment::Center)?;
     title.set_text("Virtual Machines")?;
-    header_dock.children()?.add(search)?;
+    header_dock.children()?.add(hdr_right)?;
     header_dock.children()?.add(title)?;
 
     let header_border = Border::new()?;
@@ -587,50 +657,59 @@ fn build_vm_list_pane(state: &AppState) -> Result<Border> {
     header_border.set_child(&header_dock)?;
     DockPanel::set_dock(&header_border, Dock::Top)?;
 
-    // Column Header Row (clickable to sort)
-    let col_headers = Grid::new()?;
-    col_headers.set_column_definitions("2.4*,1.1*,0.8*,1.1*,1.1*,1.5*,0.7*")?;
-    col_headers.set_margin(Thickness::symmetric(10.0, 4.0))?;
-    let cols = [
-        ("Name", SortColumn::Name, 0),
-        ("State", SortColumn::State, 1),
-        ("CPU", SortColumn::CpuUsage, 2),
-        ("Memory", SortColumn::AssignedMemory, 3),
-        ("Uptime", SortColumn::Uptime, 4),
-        ("Status", SortColumn::Status, 5),
-        ("Ver.", SortColumn::Version, 6),
-    ];
-    for (label, col_kind, idx) in cols {
-        let btn = Button::new()?;
-        btn.classes()?.add("toolbar")?;
-        btn.set_padding(Thickness::symmetric(4.0, 2.0))?;
-        btn.set_horizontal_alignment(HorizontalAlignment::Left)?;
-        let tb = TextBlock::new()?;
-        tb.classes()?.add("col-header")?;
-        tb.set_text(label)?;
-        btn.set_content(&tb)?;
-        Grid::set_column(&btn, idx)?;
-        let st = state.clone();
-        btn.on_click(&scope, move |_| st.toggle_sort(col_kind))?;
-        col_headers.children()?.add(btn)?;
-    }
-    let col_header_border = Border::new()?;
-    col_header_border.set_border_brush(rustolonia::color!("#22808080"))?;
-    col_header_border.set_border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))?;
-    col_header_border.set_child(&col_headers)?;
-    DockPanel::set_dock(&col_header_border, Dock::Top)?;
+    // Reactive Column Header Row (clickable to sort, tracks Add/Remove Columns)
+    let col_header_host = Border::new()?;
+    col_header_host.set_border_brush(rustolonia::color!("#80808022"))?;
+    col_header_host.set_border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))?;
+    DockPanel::set_dock(&col_header_host, Dock::Top)?;
 
-    // Reactive VM rows container
+    {
+        let st = state.clone();
+        let host_ref = col_header_host.clone();
+        let _ = scope.effect(move || {
+            let cols = active_column_defs(&st.visible_columns.get());
+            let defs = col_definitions_str(&cols);
+            let Ok(grid) = Grid::new() else {
+                return Ok(());
+            };
+            let _ = grid.set_column_definitions(&defs);
+            let _ = grid.set_margin(Thickness::symmetric(10.0, 4.0));
+            for (idx, col) in cols.iter().enumerate() {
+                if let Ok(btn) = Button::new() {
+                    let _ = btn.classes().and_then(|c| c.add("toolbar"));
+                    let _ = btn.set_padding(Thickness::symmetric(4.0, 2.0));
+                    let _ = btn.set_horizontal_alignment(HorizontalAlignment::Left);
+                    if let Ok(tb) = TextBlock::new() {
+                        let _ = tb.classes().and_then(|c| c.add("col-header"));
+                        let _ = tb.set_text(col.label);
+                        let _ = btn.set_content(&tb);
+                    }
+                    let _ = Grid::set_column(&btn, idx as i32);
+                    let st_c = st.clone();
+                    let sort_kind = col.sort;
+                    let _ = btn.on_click(&st.scope, move |_| st_c.toggle_sort(sort_kind));
+                    let _ = grid.children().and_then(|c| c.add(btn));
+                }
+            }
+            let _ = host_ref.set_child(&grid);
+            Ok(())
+        });
+    }
+
+    // Reactive VM rows container (with double-click-to-connect detection)
     let rows_panel = StackPanel::new()?;
     rows_panel.set_orientation(Orientation::Vertical)?;
     rows_panel.set_spacing(1.0)?;
     rows_panel.set_margin(Thickness::symmetric(4.0, 2.0))?;
 
+    let last_click: Rc<RefCell<Option<(String, Instant)>>> = Rc::new(RefCell::new(None));
     let st = state.clone();
     let rows_ref = rows_panel.clone();
     let _ = scope.effect(move || {
         let vms = st.visible_vms();
         let selected_id = st.selected_vm_id.get();
+        let cols = active_column_defs(&st.visible_columns.get());
+        let defs = col_definitions_str(&cols);
         let Ok(children) = rows_ref.children() else {
             return Ok(());
         };
@@ -648,7 +727,7 @@ fn build_vm_list_pane(state: &AppState) -> Result<Border> {
 
         for vm in vms {
             let is_selected = selected_id.as_deref() == Some(vm.id.as_str());
-            if let Ok(row_btn) = build_vm_row(&st, &vm, is_selected) {
+            if let Ok(row_btn) = build_vm_row(&st, &vm, is_selected, &cols, &defs, &last_click) {
                 let _ = children.add(row_btn);
             }
         }
@@ -659,7 +738,7 @@ fn build_vm_list_pane(state: &AppState) -> Result<Border> {
     scroller.set_content(&rows_panel)?;
 
     dock.children()?.add(header_border)?;
-    dock.children()?.add(col_header_border)?;
+    dock.children()?.add(col_header_host)?;
     dock.children()?.add(scroller)?;
 
     let border = Border::new()?;
@@ -668,7 +747,106 @@ fn build_vm_list_pane(state: &AppState) -> Result<Border> {
     Ok(border)
 }
 
-fn build_vm_row(state: &AppState, vm: &VmSummary, is_selected: bool) -> Result<Button> {
+#[derive(Clone, Copy)]
+struct VmColumnDef {
+    key: &'static str,
+    label: &'static str,
+    width: &'static str,
+    sort: SortColumn,
+}
+
+fn active_column_defs(visible_keys: &[String]) -> Vec<VmColumnDef> {
+    const ALL: [VmColumnDef; 11] = [
+        VmColumnDef {
+            key: "Name",
+            label: "Name",
+            width: "2.3*",
+            sort: SortColumn::Name,
+        },
+        VmColumnDef {
+            key: "State",
+            label: "State",
+            width: "1.1*",
+            sort: SortColumn::State,
+        },
+        VmColumnDef {
+            key: "CpuUsage",
+            label: "CPU",
+            width: "0.75*",
+            sort: SortColumn::CpuUsage,
+        },
+        VmColumnDef {
+            key: "AssignedMemory",
+            label: "Memory",
+            width: "1.05*",
+            sort: SortColumn::AssignedMemory,
+        },
+        VmColumnDef {
+            key: "Uptime",
+            label: "Uptime",
+            width: "1.1*",
+            sort: SortColumn::Uptime,
+        },
+        VmColumnDef {
+            key: "Status",
+            label: "Status",
+            width: "1.4*",
+            sort: SortColumn::Status,
+        },
+        VmColumnDef {
+            key: "ConfigurationVersion",
+            label: "Ver.",
+            width: "0.7*",
+            sort: SortColumn::Version,
+        },
+        VmColumnDef {
+            key: "Generation",
+            label: "Gen.",
+            width: "0.6*",
+            sort: SortColumn::Generation,
+        },
+        VmColumnDef {
+            key: "ReplicationHealth",
+            label: "Replication",
+            width: "1.1*",
+            sort: SortColumn::ReplicationHealth,
+        },
+        VmColumnDef {
+            key: "GuestOs",
+            label: "Guest OS",
+            width: "1.6*",
+            sort: SortColumn::GuestOs,
+        },
+        VmColumnDef {
+            key: "IpAddresses",
+            label: "IP Addresses",
+            width: "1.4*",
+            sort: SortColumn::IpAddresses,
+        },
+    ];
+    let mut out: Vec<VmColumnDef> = ALL
+        .iter()
+        .copied()
+        .filter(|c| c.key == "Name" || visible_keys.iter().any(|k| k == c.key))
+        .collect();
+    if out.is_empty() {
+        out.push(ALL[0]);
+    }
+    out
+}
+
+fn col_definitions_str(cols: &[VmColumnDef]) -> String {
+    cols.iter().map(|c| c.width).collect::<Vec<_>>().join(",")
+}
+
+fn build_vm_row(
+    state: &AppState,
+    vm: &VmSummary,
+    is_selected: bool,
+    cols: &[VmColumnDef],
+    col_defs: &str,
+    last_click: &Rc<RefCell<Option<(String, Instant)>>>,
+) -> Result<Button> {
     let scope = &state.scope;
     let btn = Button::new()?;
     btn.classes()?
@@ -677,70 +855,120 @@ fn build_vm_row(state: &AppState, vm: &VmSummary, is_selected: bool) -> Result<B
     btn.set_horizontal_content_alignment(HorizontalAlignment::Stretch)?;
 
     let grid = Grid::new()?;
-    grid.set_column_definitions("2.4*,1.1*,0.8*,1.1*,1.1*,1.5*,0.7*")?;
-
-    // Name + icon
-    let name_row = StackPanel::new()?;
-    name_row.set_orientation(Orientation::Horizontal)?;
-    name_row.set_spacing(6.0)?;
+    grid.set_column_definitions(col_defs)?;
     let icon_tint = state_color(vm.state);
-    name_row
-        .children()?
-        .add(icons::icon_el(icons::VM, 14.0, Some(icon_tint)).build(scope)?)?;
-    let name_tb = TextBlock::new()?;
-    name_tb.set_text(&vm.name)?;
-    name_tb.set_vertical_alignment(VerticalAlignment::Center)?;
-    if is_selected {
-        name_tb.set_font_weight(FontWeight::DemiBold)?;
+
+    for (idx, col) in cols.iter().enumerate() {
+        let col_idx = idx as i32;
+        match col.key {
+            "Name" => {
+                let name_row = StackPanel::new()?;
+                name_row.set_orientation(Orientation::Horizontal)?;
+                name_row.set_spacing(6.0)?;
+                name_row
+                    .children()?
+                    .add(icons::icon_el(icons::VM, 14.0, Some(icon_tint)).build(scope)?)?;
+                let name_tb = TextBlock::new()?;
+                name_tb.set_text(&vm.name)?;
+                name_tb.set_vertical_alignment(VerticalAlignment::Center)?;
+                if is_selected {
+                    name_tb.set_font_weight(FontWeight::DemiBold)?;
+                }
+                name_row.children()?.add(name_tb)?;
+                Grid::set_column(&name_row, col_idx)?;
+                grid.children()?.add(name_row)?;
+            }
+            "State" => {
+                let pill = Border::new()?;
+                pill.classes()?.add(state_pill_class(vm.state))?;
+                pill.set_horizontal_alignment(HorizontalAlignment::Left)?;
+                pill.set_vertical_alignment(VerticalAlignment::Center)?;
+                let state_tb = TextBlock::new()?;
+                state_tb.set_text(vm.state.label())?;
+                state_tb.set_font_size(11.5)?;
+                state_tb.set_foreground(icon_tint)?;
+                pill.set_child(&state_tb)?;
+                Grid::set_column(&pill, col_idx)?;
+                grid.children()?.add(pill)?;
+            }
+            "CpuUsage" => {
+                let tb = cell_text(&if vm.state.is_running() {
+                    format!("{}%", vm.cpu_usage)
+                } else {
+                    String::new()
+                })?;
+                Grid::set_column(&tb, col_idx)?;
+                grid.children()?.add(tb)?;
+            }
+            "AssignedMemory" => {
+                let tb = cell_text(&format_memory_mb(vm.assigned_memory_mb))?;
+                Grid::set_column(&tb, col_idx)?;
+                grid.children()?.add(tb)?;
+            }
+            "Uptime" => {
+                let tb = cell_text(&format_uptime(vm.uptime))?;
+                Grid::set_column(&tb, col_idx)?;
+                grid.children()?.add(tb)?;
+            }
+            "Status" => {
+                let tb = cell_text(&vm.status)?;
+                Grid::set_column(&tb, col_idx)?;
+                grid.children()?.add(tb)?;
+            }
+            "ConfigurationVersion" => {
+                let tb = cell_text(&vm.configuration_version)?;
+                Grid::set_column(&tb, col_idx)?;
+                grid.children()?.add(tb)?;
+            }
+            "Generation" => {
+                let tb = cell_text(&format!("Gen {}", vm.generation))?;
+                Grid::set_column(&tb, col_idx)?;
+                grid.children()?.add(tb)?;
+            }
+            "ReplicationHealth" => {
+                let tb = cell_text(&vm.replication_health)?;
+                Grid::set_column(&tb, col_idx)?;
+                grid.children()?.add(tb)?;
+            }
+            "GuestOs" => {
+                let tb = cell_text(&vm.guest_os)?;
+                Grid::set_column(&tb, col_idx)?;
+                grid.children()?.add(tb)?;
+            }
+            "IpAddresses" => {
+                let ips = vm
+                    .ip_addresses
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let tb = cell_text(&ips)?;
+                Grid::set_column(&tb, col_idx)?;
+                grid.children()?.add(tb)?;
+            }
+            _ => {}
+        }
     }
-    name_row.children()?.add(name_tb)?;
-    Grid::set_column(&name_row, 0)?;
-
-    // State pill
-    let pill = Border::new()?;
-    pill.classes()?.add(state_pill_class(vm.state))?;
-    pill.set_horizontal_alignment(HorizontalAlignment::Left)?;
-    pill.set_vertical_alignment(VerticalAlignment::Center)?;
-    let state_tb = TextBlock::new()?;
-    state_tb.set_text(vm.state.label())?;
-    state_tb.set_font_size(11.5)?;
-    state_tb.set_foreground(icon_tint)?;
-    pill.set_child(&state_tb)?;
-    Grid::set_column(&pill, 1)?;
-
-    let cpu_tb = cell_text(&if vm.state.is_running() {
-        format!("{}%", vm.cpu_usage)
-    } else {
-        String::new()
-    })?;
-    Grid::set_column(&cpu_tb, 2)?;
-
-    let mem_tb = cell_text(&format_memory_mb(vm.assigned_memory_mb))?;
-    Grid::set_column(&mem_tb, 3)?;
-
-    let uptime_tb = cell_text(&format_uptime(vm.uptime))?;
-    Grid::set_column(&uptime_tb, 4)?;
-
-    let status_tb = cell_text(&vm.status)?;
-    Grid::set_column(&status_tb, 5)?;
-
-    let ver_tb = cell_text(&vm.configuration_version)?;
-    Grid::set_column(&ver_tb, 6)?;
-
-    grid.children()?.add(name_row)?;
-    grid.children()?.add(pill)?;
-    grid.children()?.add(cpu_tb)?;
-    grid.children()?.add(mem_tb)?;
-    grid.children()?.add(uptime_tb)?;
-    grid.children()?.add(status_tb)?;
-    grid.children()?.add(ver_tb)?;
 
     btn.set_content(&grid)?;
 
     let st_click = state.clone();
     let vm_id = vm.id.clone();
+    let lc = Rc::clone(last_click);
     btn.on_click(scope, move |_| {
-        st_click.select_vm(Some(vm_id.clone()));
+        let now = Instant::now();
+        let is_double = lc
+            .borrow()
+            .as_ref()
+            .is_some_and(|(prev_id, t)| prev_id == &vm_id && now.duration_since(*t).as_millis() <= 450);
+        if is_double {
+            *lc.borrow_mut() = None;
+            st_click.select_vm(Some(vm_id.clone()));
+            launch_console_for_selected(&st_click);
+        } else {
+            *lc.borrow_mut() = Some((vm_id.clone(), now));
+            st_click.select_vm(Some(vm_id.clone()));
+        }
     })?;
     Ok(btn)
 }
@@ -849,15 +1077,18 @@ fn build_details_pane(state: &AppState) -> Result<Border> {
 
     // Live VM screen thumbnail PixelSurface
     let thumb_surface: Rc<RefCell<Option<PixelSurface>>> = Rc::new(RefCell::new(None));
-    let surface = scope.create_pixel_surface(|_| Ok(false))?;
-    let blank_thumb = vec![28u8; 160 * 120 * 4];
+    let surface = scope.create_display_surface()?;
+    let _ = surface.set_desired_size(166.0, 124.0);
+    let _ = surface.set_background(Some(0xFF18181C));
+    let _ = surface.place_layer(0, Placement::Fill, Interpolation::High, 1.0);
+    let blank_thumb: Vec<u8> = [24u8, 24, 28, 255].repeat(160 * 120);
     let _ = surface.set_layer_pixels(0, 160, 120, PixelFormat::Rgba8, &blank_thumb);
     *thumb_surface.borrow_mut() = Some(surface.clone());
 
     let thumb_box = Border::new()?;
     thumb_box.set_width(168.0)?;
     thumb_box.set_height(126.0)?;
-    thumb_box.set_border_brush(rustolonia::color!("#44808080"))?;
+    thumb_box.set_border_brush(rustolonia::color!("#80808044"))?;
     thumb_box.set_border_thickness(Thickness::uniform(1.0))?;
     thumb_box.set_corner_radius(rustolonia::CornerRadius::uniform(4.0))?;
     thumb_box.set_vertical_alignment(VerticalAlignment::Top)?;
@@ -881,7 +1112,7 @@ fn build_details_pane(state: &AppState) -> Result<Border> {
                 if let Some(t) = thumb {
                     let _ = s.set_layer_pixels(0, u32::from(t.width), u32::from(t.height), PixelFormat::Rgba8, &t.rgba);
                 } else {
-                    let blank = vec![28u8; 160 * 120 * 4];
+                    let blank: Vec<u8> = [24u8, 24, 28, 255].repeat(160 * 120);
                     let _ = s.set_layer_pixels(0, 160, 120, PixelFormat::Rgba8, &blank);
                 }
             }
@@ -1179,6 +1410,20 @@ fn build_right_actions_pane(state: &AppState) -> Result<Border> {
                     let _ = add_action_btn(&st.scope, &children, icons::DISK, "New Hard Disk...", None, move || {
                         let _ = dialogs::open_new_vhd_wizard(&st_n, sk_n.clone());
                     });
+                }
+                {
+                    let st_n = st.clone();
+                    let sk_n = sk.clone();
+                    let _ = add_action_btn(
+                        &st.scope,
+                        &children,
+                        icons::DISK,
+                        "New Floppy Disk...",
+                        None,
+                        move || {
+                            let _ = dialogs::open_new_floppy_dialog(&st_n, sk_n.clone());
+                        },
+                    );
                 }
                 {
                     let st_n = st.clone();
@@ -1489,6 +1734,46 @@ fn build_right_actions_pane(state: &AppState) -> Result<Border> {
                 });
             }
             {
+                let st_mv = st.clone();
+                let sk = srv.key.clone();
+                let vid = vm.id.clone();
+                let vname = vm.name.clone();
+                let _ = add_action_btn(&st.scope, &children, icons::EXPORT, "Move...", None, move || {
+                    let _ = dialogs::open_move_vm_wizard(&st_mv, sk.clone(), vid.clone(), vname.clone());
+                });
+            }
+            {
+                let st_rp = st.clone();
+                let sk = srv.key.clone();
+                let vid = vm.id.clone();
+                let vname = vm.name.clone();
+                let _ = add_action_btn(
+                    &st.scope,
+                    &children,
+                    icons::SHIELD,
+                    "Enable Replication...",
+                    None,
+                    move || {
+                        let _ = dialogs::open_enable_replication_wizard(&st_rp, sk.clone(), vid.clone(), vname.clone());
+                    },
+                );
+            }
+            {
+                let st_rh = st.clone();
+                let sk = srv.key.clone();
+                let vid = vm.id.clone();
+                let _ = add_action_btn(
+                    &st.scope,
+                    &children,
+                    icons::INSPECT,
+                    "View Replication Health...",
+                    None,
+                    move || {
+                        dialogs::open_replication_health_dialog(&st_rh, sk.clone(), vid.clone());
+                    },
+                );
+            }
+            {
                 let st_rn = st.clone();
                 let sk = srv.key.clone();
                 let vid = vm.id.clone();
@@ -1650,6 +1935,40 @@ fn build_right_actions_pane(state: &AppState) -> Result<Border> {
                                         server_key: sk.clone(),
                                         vm_id: vid.clone(),
                                         checkpoint_id: cid.clone(),
+                                    });
+                                },
+                            );
+                        },
+                    );
+                }
+                {
+                    let st_ec = st.clone();
+                    let sk = srv.key.clone();
+                    let vid = vm.id.clone();
+                    let cid = cp.id.clone();
+                    let _ = add_action_btn(
+                        &st.scope,
+                        &children,
+                        icons::EXPORT,
+                        "Export Checkpoint...",
+                        None,
+                        move || {
+                            let st_ok = st_ec.clone();
+                            let sk = sk.clone();
+                            let vid = vid.clone();
+                            let cid = cid.clone();
+                            let _ = dialogs::open_prompt_dialog(
+                                &st_ec,
+                                "Export Checkpoint",
+                                "Destination folder on Hyper-V host:",
+                                r"C:\HyperV-Exports",
+                                "Export",
+                                move |dest| {
+                                    st_ok.backend.send(BackendCmd::ExportCheckpoint {
+                                        server_key: sk.clone(),
+                                        vm_id: vid.clone(),
+                                        checkpoint_id: cid.clone(),
+                                        destination_directory: dest,
                                     });
                                 },
                             );

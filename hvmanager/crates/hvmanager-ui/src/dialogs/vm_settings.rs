@@ -1,15 +1,19 @@
-//! Virtual Machine Settings dialog (2-pane Hardware + Management tree wired to `Msvm_VirtualSystemManagementService`).
+//! Virtual Machine Settings dialog (full 2-pane Hardware + Management parity with Hyper-V Manager).
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use hvmanager_core::{AutoStartAction, AutoStopAction, CheckpointPolicy, DriveKind, VirtualSwitchInfo, VmFullConfig};
+use hvmanager_core::{
+    AutoStartAction, AutoStopAction, CheckpointPolicy, DriveKind, SECURE_BOOT_TEMPLATES, VirtualSwitchInfo,
+    VmFullConfig,
+};
 use rustolonia::{
     Border, Button, CheckBox, ComboBox, ComboBoxItem, Dock, DockPanel, FontWeight, Grid, HorizontalAlignment,
     Orientation, Result, ScrollViewer, StackPanel, TextBlock, TextBox, Thickness, Window,
 };
 
 use crate::backend::BackendCmd;
+use crate::dialogs;
 use crate::icons;
 use crate::state::AppState;
 use crate::theme;
@@ -23,6 +27,7 @@ enum SettingsSection {
     Processor,
     Storage,
     NetworkAdapters,
+    FibreChannel,
     ComPorts,
     NameAndNotes,
     IntegrationServices,
@@ -45,16 +50,29 @@ fn show_vm_settings_window(
     state: &AppState,
     server_key: String,
     initial_config: VmFullConfig,
-    switches: Vec<VirtualSwitchInfo>,
+    initial_switches: Vec<VirtualSwitchInfo>,
 ) -> Result<()> {
     let scope = state.scope.clone();
     let cfg = Rc::new(RefCell::new(initial_config.clone()));
+    let switches_rc = Rc::new(RefCell::new(initial_switches));
     let section_sig = scope.signal(SettingsSection::Memory);
+    let rev_sig = scope.signal(0u64);
+
+    // Keep dialog in sync when hardware devices are added/updated/removed asynchronously
+    {
+        let c_ref = Rc::clone(&cfg);
+        let sw_ref = Rc::clone(&switches_rc);
+        state.dialog_handlers.borrow_mut().on_vm_config = Some(Box::new(move |_, updated, switches| {
+            *c_ref.borrow_mut() = updated;
+            *sw_ref.borrow_mut() = switches;
+            rev_sig.update(|r| *r += 1);
+        }));
+    }
 
     let window = Window::new()?;
     window.set_title(format!("Settings for {} on {}", initial_config.name, server_key))?;
-    window.set_width(820.0)?;
-    window.set_height(600.0)?;
+    window.set_width(880.0)?;
+    window.set_height(640.0)?;
 
     let root = DockPanel::new()?;
 
@@ -113,9 +131,9 @@ fn show_vm_settings_window(
     footer_border.set_child(&footer_bar)?;
     DockPanel::set_dock(&footer_border, Dock::Bottom)?;
 
-    // Two-pane body: Left category tree | Right active settings page
+    // Two-pane body
     let body_grid = Grid::new()?;
-    body_grid.set_column_definitions("230,*")?;
+    body_grid.set_column_definitions("235,*")?;
 
     let nav_panel = StackPanel::new()?;
     nav_panel.set_orientation(Orientation::Vertical)?;
@@ -137,9 +155,10 @@ fn show_vm_settings_window(
                 ),
                 ("Security", icons::SHIELD, SettingsSection::Security),
                 ("Memory", icons::MEMORY, SettingsSection::Memory),
-                ("Processor", icons::CPU, SettingsSection::Processor),
+                ("Processor & NUMA", icons::CPU, SettingsSection::Processor),
                 ("Storage / Drives", icons::DISK, SettingsSection::Storage),
                 ("Network Adapters", icons::SWITCH, SettingsSection::NetworkAdapters),
+                ("Fibre Channel", icons::SAN, SettingsSection::FibreChannel),
                 ("COM Ports", icons::SERVER, SettingsSection::ComPorts),
             ],
         ),
@@ -229,14 +248,16 @@ fn show_vm_settings_window(
         let st = state.clone();
         let sk = server_key;
         let cfg_ref = Rc::clone(&cfg);
-        let sw_list = switches;
+        let sw_ref = Rc::clone(&switches_rc);
         let _ = scope.effect(move || {
             let active = section_sig.get();
+            let _ = rev_sig.get();
             let Ok(children) = page_ref.children() else {
                 return Ok(());
             };
             let _ = children.clear();
-            let _ = render_settings_section(&st, &sk, &cfg_ref, &sw_list, &active, &children);
+            let switches = sw_ref.borrow().clone();
+            let _ = render_settings_section(&st, &sk, &cfg_ref, &switches, rev_sig, &active, &children);
             Ok(())
         });
     }
@@ -260,6 +281,7 @@ fn render_settings_section(
     server_key: &str,
     cfg: &Rc<RefCell<VmFullConfig>>,
     switches: &[VirtualSwitchInfo],
+    rev_sig: rustolonia::Signal<u64>,
     section: &SettingsSection,
     children: &rustolonia::ControlList,
 ) -> Result<()> {
@@ -271,36 +293,182 @@ fn render_settings_section(
             add_page_title(
                 children,
                 "Add Hardware",
-                "Attach additional virtual devices to this VM.",
+                "Attach virtual network adapters, storage controllers, drives, or Fibre Channel adapters to this VM.",
             )?;
+
+            // Network Adapter / Legacy Network Adapter
+            add_section_heading(children, "Networking")?;
+            let sw_combo = ComboBox::new()?;
+            let none_item = ComboBoxItem::new()?;
+            none_item.set_content("Not connected")?;
+            sw_combo.items()?.add(none_item)?;
+            for sw in switches {
+                let item = ComboBoxItem::new()?;
+                item.set_content(&sw.name)?;
+                sw_combo.items()?.add(item)?;
+            }
+            sw_combo.set_selected_index(if switches.is_empty() { 0 } else { 1 })?;
+            children.add(sw_combo.clone())?;
+
+            let nic_row = StackPanel::new()?;
+            nic_row.set_orientation(Orientation::Horizontal)?;
+            nic_row.set_spacing(8.0)?;
+
             let add_nic = Button::new()?;
             add_nic.classes()?.add("primary")?;
             add_nic.set_content("Add Network Adapter")?;
-            let st_n = state.clone();
-            let sk_n = server_key.to_owned();
-            let vid_n = snap.vm_id.clone();
-            let first_sw = switches.first().map(|s| s.id.clone());
-            add_nic.on_click(scope, move |_| {
-                st_n.backend.send(BackendCmd::AddNetworkAdapter {
-                    server_key: sk_n.clone(),
-                    vm_id: vid_n.clone(),
-                    switch_id: first_sw.clone(),
-                });
-            })?;
-            children.add(add_nic)?;
+            {
+                let st_n = state.clone();
+                let sk_n = server_key.to_owned();
+                let vid_n = snap.vm_id.clone();
+                let sw_ids: Vec<String> = switches.iter().map(|s| s.id.clone()).collect();
+                let combo_ref = sw_combo.clone();
+                add_nic.on_click(scope, move |_| {
+                    let idx = combo_ref.selected_index().unwrap_or(0);
+                    let switch_id = (idx > 0).then(|| sw_ids.get((idx - 1) as usize).cloned()).flatten();
+                    st_n.backend.send(BackendCmd::AddNetworkAdapter {
+                        server_key: sk_n.clone(),
+                        vm_id: vid_n.clone(),
+                        switch_id,
+                    });
+                })?;
+            }
+            nic_row.children()?.add(add_nic)?;
+
+            if snap.generation == 1 {
+                let add_leg = Button::new()?;
+                add_leg.set_content("Add Legacy Network Adapter (Gen 1)")?;
+                let st_l = state.clone();
+                let sk_l = server_key.to_owned();
+                let vid_l = snap.vm_id.clone();
+                let sw_ids: Vec<String> = switches.iter().map(|s| s.id.clone()).collect();
+                let combo_ref = sw_combo;
+                add_leg.on_click(scope, move |_| {
+                    let idx = combo_ref.selected_index().unwrap_or(0);
+                    let switch_id = (idx > 0).then(|| sw_ids.get((idx - 1) as usize).cloned()).flatten();
+                    st_l.backend.send(BackendCmd::AddLegacyNetworkAdapter {
+                        server_key: sk_l.clone(),
+                        vm_id: vid_l.clone(),
+                        switch_id,
+                    });
+                })?;
+                nic_row.children()?.add(add_leg)?;
+            }
+            children.add(nic_row)?;
+
+            // Controllers & FC
+            add_section_heading(children, "Controllers & Host Bus Adapters")?;
+            let ctrl_row = StackPanel::new()?;
+            ctrl_row.set_orientation(Orientation::Horizontal)?;
+            ctrl_row.set_spacing(8.0)?;
 
             let add_scsi = Button::new()?;
             add_scsi.set_content("Add SCSI Controller")?;
-            let st_s = state.clone();
-            let sk_s = server_key.to_owned();
-            let vid_s = snap.vm_id;
-            add_scsi.on_click(scope, move |_| {
-                st_s.backend.send(BackendCmd::AddScsiController {
-                    server_key: sk_s.clone(),
-                    vm_id: vid_s.clone(),
-                });
-            })?;
-            children.add(add_scsi)?;
+            {
+                let st_s = state.clone();
+                let sk_s = server_key.to_owned();
+                let vid_s = snap.vm_id.clone();
+                add_scsi.on_click(scope, move |_| {
+                    st_s.backend.send(BackendCmd::AddScsiController {
+                        server_key: sk_s.clone(),
+                        vm_id: vid_s.clone(),
+                    });
+                })?;
+            }
+            ctrl_row.children()?.add(add_scsi)?;
+
+            let add_fc = Button::new()?;
+            add_fc.set_content("Add Fibre Channel Adapter")?;
+            {
+                let st_f = state.clone();
+                let sk_f = server_key.to_owned();
+                let vid_f = snap.vm_id.clone();
+                add_fc.on_click(scope, move |_| {
+                    st_f.backend.send(BackendCmd::AddFcAdapter {
+                        server_key: sk_f.clone(),
+                        vm_id: vid_f.clone(),
+                        san_pool_id: None,
+                    });
+                })?;
+            }
+            ctrl_row.children()?.add(add_fc)?;
+            children.add(ctrl_row)?;
+
+            // Attach Hard Drive or DVD Drive onto an existing controller
+            if !snap.controllers.is_empty() {
+                add_section_heading(children, "Attach Drive to Controller")?;
+                let c_combo = ComboBox::new()?;
+                for c in &snap.controllers {
+                    let item = ComboBoxItem::new()?;
+                    item.set_content(&c.name)?;
+                    c_combo.items()?.add(item)?;
+                }
+                c_combo.set_selected_index(0)?;
+                children.add(c_combo.clone())?;
+
+                let media_box = TextBox::new()?;
+                media_box.set_placeholder_text("Optional VHD/VHDX or ISO path on host...")?;
+                children.add(media_box.clone())?;
+
+                let drv_row = StackPanel::new()?;
+                drv_row.set_orientation(Orientation::Horizontal)?;
+                drv_row.set_spacing(8.0)?;
+
+                let add_hdd = Button::new()?;
+                add_hdd.set_content("Add Hard Drive")?;
+                {
+                    let st_h = state.clone();
+                    let sk_h = server_key.to_owned();
+                    let vid_h = snap.vm_id.clone();
+                    let ctrls = snap.controllers.clone();
+                    let cc = c_combo.clone();
+                    let mb = media_box.clone();
+                    add_hdd.on_click(scope, move |_| {
+                        let idx = usize::try_from(cc.selected_index().unwrap_or(0)).unwrap_or(0);
+                        if let Some(ctrl) = ctrls.get(idx) {
+                            let next_loc = (0..64)
+                                .find(|loc| !ctrl.drives.iter().any(|d| d.controller_location == *loc))
+                                .unwrap_or(ctrl.drives.len() as u32);
+                            let path = mb.text().ok().flatten().unwrap_or_default();
+                            st_h.backend.send(BackendCmd::AddHardDrive {
+                                server_key: sk_h.clone(),
+                                vm_id: vid_h.clone(),
+                                controller_path: ctrl.path.clone(),
+                                location: next_loc,
+                                vhd_path: (!path.trim().is_empty()).then_some(path),
+                            });
+                        }
+                    })?;
+                }
+                drv_row.children()?.add(add_hdd)?;
+
+                let add_dvd = Button::new()?;
+                add_dvd.set_content("Add DVD Drive")?;
+                {
+                    let st_d = state.clone();
+                    let sk_d = server_key.to_owned();
+                    let vid_d = snap.vm_id;
+                    let ctrls = snap.controllers;
+                    add_dvd.on_click(scope, move |_| {
+                        let idx = usize::try_from(c_combo.selected_index().unwrap_or(0)).unwrap_or(0);
+                        if let Some(ctrl) = ctrls.get(idx) {
+                            let next_loc = (0..64)
+                                .find(|loc| !ctrl.drives.iter().any(|d| d.controller_location == *loc))
+                                .unwrap_or(ctrl.drives.len() as u32);
+                            let path = media_box.text().ok().flatten().unwrap_or_default();
+                            st_d.backend.send(BackendCmd::AddDvdDrive {
+                                server_key: sk_d.clone(),
+                                vm_id: vid_d.clone(),
+                                controller_path: ctrl.path.clone(),
+                                location: next_loc,
+                                iso_path: (!path.trim().is_empty()).then_some(path),
+                            });
+                        }
+                    })?;
+                }
+                drv_row.children()?.add(add_dvd)?;
+                children.add(drv_row)?;
+            }
         }
 
         SettingsSection::FirmwareOrBios => {
@@ -309,7 +477,11 @@ fn render_settings_section(
             } else {
                 "BIOS (Generation 1)"
             };
-            add_page_title(children, heading, "Configure boot options and firmware policy.")?;
+            add_page_title(
+                children,
+                heading,
+                "Configure boot order, Secure Boot, and firmware policy.",
+            )?;
             if snap.generation == 1 {
                 let numlock = CheckBox::new()?;
                 numlock.set_content("Enable Num Lock at boot")?;
@@ -330,10 +502,82 @@ fn render_settings_section(
                     c.borrow_mut().security.secure_boot_enabled = cb_ref.is_checked().ok().flatten() == Some(true);
                 })?;
                 children.add(sb)?;
+
+                add_label(children, "Secure Boot Template:")?;
+                let tpl_combo = ComboBox::new()?;
+                let mut sel = 0i32;
+                for (i, tpl) in SECURE_BOOT_TEMPLATES.iter().enumerate() {
+                    let item = ComboBoxItem::new()?;
+                    item.set_content(tpl.label)?;
+                    tpl_combo.items()?.add(item)?;
+                    if snap
+                        .security
+                        .secure_boot_template_id
+                        .to_ascii_uppercase()
+                        .contains(tpl.id)
+                    {
+                        sel = i as i32;
+                    }
+                }
+                tpl_combo.set_selected_index(sel)?;
+                let c_tpl = Rc::clone(cfg);
+                let t_ref = tpl_combo.clone();
+                tpl_combo.on_selection_changed(scope, move |_| {
+                    let i = usize::try_from(t_ref.selected_index().unwrap_or(0)).unwrap_or(0);
+                    if let Some(tpl) = SECURE_BOOT_TEMPLATES.get(i) {
+                        c_tpl.borrow_mut().security.secure_boot_template_id = tpl.id.to_owned();
+                    }
+                })?;
+                children.add(tpl_combo)?;
             }
-            add_label(children, "Boot Order:")?;
+
+            add_section_heading(children, "Boot Order (use Move Up / Move Down)")?;
             for (idx, item) in snap.boot_order.iter().enumerate() {
-                add_muted(children, &format!("  {}. {item}", idx + 1))?;
+                let row = StackPanel::new()?;
+                row.set_orientation(Orientation::Horizontal)?;
+                row.set_spacing(6.0)?;
+
+                let lbl = TextBlock::new()?;
+                lbl.set_width(320.0)?;
+                lbl.set_text(format!("{}. {item}", idx + 1))?;
+                row.children()?.add(lbl)?;
+
+                let up = Button::new()?;
+                up.set_content("Move Up")?;
+                up.set_enabled(idx > 0)?;
+                {
+                    let c = Rc::clone(cfg);
+                    up.on_click(scope, move |_| {
+                        let mut g = c.borrow_mut();
+                        if idx > 0 && idx < g.boot_order.len() {
+                            g.boot_order.swap(idx - 1, idx);
+                            if idx < g.boot_source_paths.len() {
+                                g.boot_source_paths.swap(idx - 1, idx);
+                            }
+                            rev_sig.update(|r| *r += 1);
+                        }
+                    })?;
+                }
+                row.children()?.add(up)?;
+
+                let dn = Button::new()?;
+                dn.set_content("Move Down")?;
+                dn.set_enabled(idx + 1 < snap.boot_order.len())?;
+                {
+                    let c = Rc::clone(cfg);
+                    dn.on_click(scope, move |_| {
+                        let mut g = c.borrow_mut();
+                        if idx + 1 < g.boot_order.len() {
+                            g.boot_order.swap(idx, idx + 1);
+                            if idx + 1 < g.boot_source_paths.len() {
+                                g.boot_source_paths.swap(idx, idx + 1);
+                            }
+                            rev_sig.update(|r| *r += 1);
+                        }
+                    })?;
+                }
+                row.children()?.add(dn)?;
+                children.add(row)?;
             }
         }
 
@@ -341,7 +585,7 @@ fn render_settings_section(
             add_page_title(
                 children,
                 "Security",
-                "Configure virtual Trusted Platform Module (vTPM) and state encryption (Generation 2).",
+                "Configure virtual Trusted Platform Module (vTPM), state encryption, and Shielded VM policy (Generation 2).",
             )?;
             let tpm = CheckBox::new()?;
             tpm.set_content("Enable Trusted Platform Module (vTPM)")?;
@@ -363,6 +607,16 @@ fn render_settings_section(
                     enc_ref.is_checked().ok().flatten() == Some(true);
             })?;
             children.add(enc)?;
+
+            let shield = CheckBox::new()?;
+            shield.set_content("Enable Shielding (Shielded VM)")?;
+            shield.set_checked(Some(snap.security.shielded))?;
+            let c3 = Rc::clone(cfg);
+            let sh_ref = shield.clone();
+            shield.on_is_checked_changed(scope, move |_| {
+                c3.borrow_mut().security.shielded = sh_ref.is_checked().ok().flatten() == Some(true);
+            })?;
+            children.add(shield)?;
         }
 
         SettingsSection::Memory => {
@@ -419,8 +673,8 @@ fn render_settings_section(
         SettingsSection::Processor => {
             add_page_title(
                 children,
-                "Processor",
-                "Configure virtual processors, resource controls, compatibility, and nested virtualization.",
+                "Processor & NUMA",
+                "Configure virtual processors, resource controls, nested virtualization, compatibility, and virtual NUMA topology.",
             )?;
             add_u64_field(
                 scope,
@@ -463,7 +717,6 @@ fn render_settings_section(
                 },
             )?;
 
-            // Nested virtualization checkbox (exposing ExposeVirtualizationExtensions right in the UI!)
             let nested = CheckBox::new()?;
             nested.set_content("Expose virtualization extensions (enable Nested Virtualization)")?;
             nested.set_checked(Some(snap.processor.expose_virtualization_extensions))?;
@@ -495,90 +748,310 @@ fn render_settings_section(
                 c_cpuid.borrow_mut().processor.limit_cpuid = cpuid_ref.is_checked().ok().flatten() == Some(true);
             })?;
             children.add(cpuid)?;
+
+            add_section_heading(children, "Virtual NUMA Topology")?;
+            add_u64_field(
+                scope,
+                children,
+                "Maximum number of processors per NUMA node:",
+                u64::from(snap.processor.max_processors_per_numa_node),
+                {
+                    let c = Rc::clone(cfg);
+                    move |v| c.borrow_mut().processor.max_processors_per_numa_node = u32::try_from(v).unwrap_or(0)
+                },
+            )?;
+            add_u64_field(
+                scope,
+                children,
+                "Maximum amount of memory (MB) per NUMA node:",
+                snap.processor.max_memory_mb_per_numa_node,
+                {
+                    let c = Rc::clone(cfg);
+                    move |v| c.borrow_mut().processor.max_memory_mb_per_numa_node = v
+                },
+            )?;
+            add_u64_field(
+                scope,
+                children,
+                "Maximum NUMA nodes allowed on a socket:",
+                u64::from(snap.processor.max_numa_nodes_per_socket),
+                {
+                    let c = Rc::clone(cfg);
+                    move |v| c.borrow_mut().processor.max_numa_nodes_per_socket = u32::try_from(v).unwrap_or(0)
+                },
+            )?;
         }
 
         SettingsSection::Storage => {
             add_page_title(
                 children,
                 "Storage Controllers & Drives",
-                "Inspect IDE/SCSI controllers, attached virtual hard disks, and mount or eject ISO images.",
+                "Manage IDE/SCSI controllers, Hard Drives (with QoS & VHD tools), DVD Drives, and Floppy Drive.",
             )?;
-            for ctrl in &snap.controllers {
-                let hdr = TextBlock::new()?;
-                hdr.classes()?.add("section-heading")?;
-                hdr.set_text(&ctrl.name)?;
-                children.add(hdr)?;
+            for (c_idx, ctrl) in snap.controllers.iter().enumerate() {
+                add_section_heading(children, &ctrl.name)?;
                 if ctrl.drives.is_empty() {
                     add_muted(children, "  (No drives attached)")?;
                 }
-                for drv in &ctrl.drives {
-                    let row = StackPanel::new()?;
-                    row.set_orientation(Orientation::Vertical)?;
-                    row.set_margin(Thickness::new(12.0, 2.0, 0.0, 6.0))?;
-                    row.set_spacing(4.0)?;
+                for (d_idx, drv) in ctrl.drives.iter().enumerate() {
+                    let card = Border::new()?;
+                    card.classes()?.add("card")?;
+                    let stack = StackPanel::new()?;
+                    stack.set_orientation(Orientation::Vertical)?;
+                    stack.set_spacing(6.0)?;
 
                     let info = TextBlock::new()?;
-                    let path_lbl = if drv.host_resource_path.is_empty() {
-                        "None"
-                    } else {
-                        &drv.host_resource_path
-                    };
-                    info.set_text(format!(
-                        "{} (Location {}): {path_lbl}",
-                        drv.kind.label(),
-                        drv.controller_location
-                    ))?;
-                    info.set_text_wrapping(rustolonia::TextWrapping::Wrap)?;
-                    row.children()?.add(info)?;
+                    info.set_font_weight(FontWeight::DemiBold)?;
+                    info.set_text(format!("{} (Location {})", drv.kind.label(), drv.controller_location))?;
+                    stack.children()?.add(info)?;
 
-                    if drv.kind == DriveKind::DvdDrive {
+                    if drv.kind == DriveKind::HardDrive {
+                        let path_box = TextBox::new()?;
+                        path_box.set_text(&drv.host_resource_path)?;
+                        path_box.set_placeholder_text("Virtual hard disk path (.vhdx / .vhd)...")?;
+                        {
+                            let c = Rc::clone(cfg);
+                            let pb = path_box.clone();
+                            path_box.on_text_changed(scope, move |_| {
+                                if let Ok(Some(v)) = pb.text()
+                                    && let Some(d) = c
+                                        .borrow_mut()
+                                        .controllers
+                                        .get_mut(c_idx)
+                                        .and_then(|ct| ct.drives.get_mut(d_idx))
+                                {
+                                    d.host_resource_path = v;
+                                }
+                            })?;
+                        }
+                        stack.children()?.add(path_box)?;
+
+                        // VHD tool shortcuts (New / Edit / Inspect / Remove)
+                        let tools = StackPanel::new()?;
+                        tools.set_orientation(Orientation::Horizontal)?;
+                        tools.set_spacing(6.0)?;
+
+                        let new_b = Button::new()?;
+                        new_b.set_content("New...")?;
+                        {
+                            let st = state.clone();
+                            let sk = server_key.to_owned();
+                            new_b.on_click(scope, move |_| {
+                                let _ = dialogs::open_new_vhd_wizard(&st, sk.clone());
+                            })?;
+                        }
+                        let edit_b = Button::new()?;
+                        edit_b.set_content("Edit...")?;
+                        {
+                            let st = state.clone();
+                            let sk = server_key.to_owned();
+                            edit_b.on_click(scope, move |_| {
+                                let _ = dialogs::open_edit_vhd_wizard(&st, sk.clone());
+                            })?;
+                        }
+                        let insp_b = Button::new()?;
+                        insp_b.set_content("Inspect...")?;
+                        {
+                            let st = state.clone();
+                            let sk = server_key.to_owned();
+                            insp_b.on_click(scope, move |_| {
+                                let _ = dialogs::open_inspect_vhd_dialog(&st, sk.clone());
+                            })?;
+                        }
+                        let rm_b = Button::new()?;
+                        rm_b.classes()?.add("danger")?;
+                        rm_b.set_content("Remove")?;
+                        {
+                            let st = state.clone();
+                            let sk = server_key.to_owned();
+                            let vid = snap.vm_id.clone();
+                            let dp = drv.drive_path.clone();
+                            rm_b.on_click(scope, move |_| {
+                                st.backend.send(BackendCmd::RemoveVmDevice {
+                                    server_key: sk.clone(),
+                                    vm_id: vid.clone(),
+                                    setting_path: dp.clone(),
+                                });
+                            })?;
+                        }
+                        tools.children()?.add(new_b)?;
+                        tools.children()?.add(edit_b)?;
+                        tools.children()?.add(insp_b)?;
+                        tools.children()?.add(rm_b)?;
+                        stack.children()?.add(tools)?;
+
+                        // QoS Management (Min/Max IOPS)
+                        let qos_row = StackPanel::new()?;
+                        qos_row.set_orientation(Orientation::Horizontal)?;
+                        qos_row.set_spacing(8.0)?;
+                        let min_lbl = TextBlock::new()?;
+                        min_lbl.classes()?.add("muted")?;
+                        min_lbl.set_text("QoS Min IOPS:")?;
+                        let min_box = TextBox::new()?;
+                        min_box.set_width(90.0)?;
+                        min_box.set_text(drv.iops_reservation.to_string())?;
+                        {
+                            let c = Rc::clone(cfg);
+                            let mb = min_box.clone();
+                            min_box.on_text_changed(scope, move |_| {
+                                if let Ok(Some(t)) = mb.text()
+                                    && let Ok(v) = t.trim().parse::<u64>()
+                                    && let Some(d) = c
+                                        .borrow_mut()
+                                        .controllers
+                                        .get_mut(c_idx)
+                                        .and_then(|ct| ct.drives.get_mut(d_idx))
+                                {
+                                    d.iops_reservation = v;
+                                }
+                            })?;
+                        }
+                        let max_lbl = TextBlock::new()?;
+                        max_lbl.classes()?.add("muted")?;
+                        max_lbl.set_text("Max IOPS (0=unlimited):")?;
+                        let max_box = TextBox::new()?;
+                        max_box.set_width(90.0)?;
+                        max_box.set_text(drv.iops_limit.to_string())?;
+                        {
+                            let c = Rc::clone(cfg);
+                            let xb = max_box.clone();
+                            max_box.on_text_changed(scope, move |_| {
+                                if let Ok(Some(t)) = xb.text()
+                                    && let Ok(v) = t.trim().parse::<u64>()
+                                    && let Some(d) = c
+                                        .borrow_mut()
+                                        .controllers
+                                        .get_mut(c_idx)
+                                        .and_then(|ct| ct.drives.get_mut(d_idx))
+                                {
+                                    d.iops_limit = v;
+                                }
+                            })?;
+                        }
+                        qos_row.children()?.add(min_lbl)?;
+                        qos_row.children()?.add(min_box)?;
+                        qos_row.children()?.add(max_lbl)?;
+                        qos_row.children()?.add(max_box)?;
+                        stack.children()?.add(qos_row)?;
+                    } else {
                         let iso_row = StackPanel::new()?;
                         iso_row.set_orientation(Orientation::Horizontal)?;
                         iso_row.set_spacing(6.0)?;
                         let iso_box = TextBox::new()?;
-                        iso_box.set_width(300.0)?;
+                        iso_box.set_width(290.0)?;
                         iso_box.set_placeholder_text("ISO image path on Hyper-V host...")?;
                         iso_box.set_text(&drv.host_resource_path)?;
 
                         let mount_btn = Button::new()?;
                         mount_btn.set_content("Mount ISO")?;
-                        let st_m = state.clone();
-                        let sk_m = server_key.to_owned();
-                        let vid_m = snap.vm_id.clone();
-                        let dpath_m = drv.drive_path.clone();
-                        let box_ref = iso_box.clone();
-                        mount_btn.on_click(scope, move |_| {
-                            let path = box_ref.text().ok().flatten().unwrap_or_default();
-                            st_m.backend.send(BackendCmd::SetDvdMedia {
-                                server_key: sk_m.clone(),
-                                vm_id: vid_m.clone(),
-                                drive_path: dpath_m.clone(),
-                                iso_path: (!path.trim().is_empty()).then_some(path),
-                            });
-                        })?;
+                        {
+                            let st_m = state.clone();
+                            let sk_m = server_key.to_owned();
+                            let vid_m = snap.vm_id.clone();
+                            let dpath_m = drv.drive_path.clone();
+                            let box_ref = iso_box.clone();
+                            mount_btn.on_click(scope, move |_| {
+                                let path = box_ref.text().ok().flatten().unwrap_or_default();
+                                st_m.backend.send(BackendCmd::SetDvdMedia {
+                                    server_key: sk_m.clone(),
+                                    vm_id: vid_m.clone(),
+                                    drive_path: dpath_m.clone(),
+                                    iso_path: (!path.trim().is_empty()).then_some(path),
+                                });
+                            })?;
+                        }
 
                         let eject_btn = Button::new()?;
                         eject_btn.set_content("Eject")?;
-                        let st_e = state.clone();
-                        let sk_e = server_key.to_owned();
-                        let vid_e = snap.vm_id.clone();
-                        let dpath_e = drv.drive_path.clone();
-                        eject_btn.on_click(scope, move |_| {
-                            st_e.backend.send(BackendCmd::SetDvdMedia {
-                                server_key: sk_e.clone(),
-                                vm_id: vid_e.clone(),
-                                drive_path: dpath_e.clone(),
-                                iso_path: None,
-                            });
-                        })?;
+                        {
+                            let st_e = state.clone();
+                            let sk_e = server_key.to_owned();
+                            let vid_e = snap.vm_id.clone();
+                            let dpath_e = drv.drive_path.clone();
+                            eject_btn.on_click(scope, move |_| {
+                                st_e.backend.send(BackendCmd::SetDvdMedia {
+                                    server_key: sk_e.clone(),
+                                    vm_id: vid_e.clone(),
+                                    drive_path: dpath_e.clone(),
+                                    iso_path: None,
+                                });
+                            })?;
+                        }
+
+                        let rm_btn = Button::new()?;
+                        rm_btn.classes()?.add("danger")?;
+                        rm_btn.set_content("Remove")?;
+                        {
+                            let st_r = state.clone();
+                            let sk_r = server_key.to_owned();
+                            let vid_r = snap.vm_id.clone();
+                            let dpath_r = drv.drive_path.clone();
+                            rm_btn.on_click(scope, move |_| {
+                                st_r.backend.send(BackendCmd::RemoveVmDevice {
+                                    server_key: sk_r.clone(),
+                                    vm_id: vid_r.clone(),
+                                    setting_path: dpath_r.clone(),
+                                });
+                            })?;
+                        }
 
                         iso_row.children()?.add(iso_box)?;
                         iso_row.children()?.add(mount_btn)?;
                         iso_row.children()?.add(eject_btn)?;
-                        row.children()?.add(iso_row)?;
+                        iso_row.children()?.add(rm_btn)?;
+                        stack.children()?.add(iso_row)?;
                     }
-                    children.add(row)?;
+
+                    card.set_child(&stack)?;
+                    children.add(card)?;
                 }
+            }
+
+            // Diskette / Floppy Drive (Generation 1)
+            if snap.generation == 1 {
+                add_section_heading(children, "Diskette Drive (Floppy .vfd)")?;
+                let fd_row = StackPanel::new()?;
+                fd_row.set_orientation(Orientation::Horizontal)?;
+                fd_row.set_spacing(6.0)?;
+                let fd_box = TextBox::new()?;
+                fd_box.set_width(300.0)?;
+                fd_box.set_placeholder_text("Virtual floppy disk (.vfd) path...")?;
+                fd_box.set_text(&snap.floppy_path)?;
+
+                let m_btn = Button::new()?;
+                m_btn.set_content("Mount .vfd")?;
+                {
+                    let st = state.clone();
+                    let sk = server_key.to_owned();
+                    let vid = snap.vm_id.clone();
+                    let fb = fd_box.clone();
+                    m_btn.on_click(scope, move |_| {
+                        let p = fb.text().ok().flatten().unwrap_or_default();
+                        st.backend.send(BackendCmd::SetFloppyMedia {
+                            server_key: sk.clone(),
+                            vm_id: vid.clone(),
+                            vfd_path: (!p.trim().is_empty()).then_some(p),
+                        });
+                    })?;
+                }
+                let e_btn = Button::new()?;
+                e_btn.set_content("Eject")?;
+                {
+                    let st = state.clone();
+                    let sk = server_key.to_owned();
+                    let vid = snap.vm_id;
+                    e_btn.on_click(scope, move |_| {
+                        st.backend.send(BackendCmd::SetFloppyMedia {
+                            server_key: sk.clone(),
+                            vm_id: vid.clone(),
+                            vfd_path: None,
+                        });
+                    })?;
+                }
+                fd_row.children()?.add(fd_box)?;
+                fd_row.children()?.add(m_btn)?;
+                fd_row.children()?.add(e_btn)?;
+                children.add(fd_row)?;
             }
         }
 
@@ -586,78 +1059,351 @@ fn render_settings_section(
             add_page_title(
                 children,
                 "Network Adapters",
-                "Virtual network adapters attached to this virtual machine.",
+                "Configure Virtual Switch, VLAN ID, MAC address, Hardware Acceleration, Advanced Features, and Bandwidth Management.",
             )?;
             if snap.network_adapters.is_empty() {
                 add_muted(children, "No network adapters attached.")?;
             }
             for nic in &snap.network_adapters {
+                let nic_draft = Rc::new(RefCell::new(nic.clone()));
                 let card = Border::new()?;
-                card.classes()?.add("pane")?;
-                card.set_padding(Thickness::uniform(10.0))?;
+                card.classes()?.add("card")?;
                 let stack = StackPanel::new()?;
                 stack.set_orientation(Orientation::Vertical)?;
-                stack.set_spacing(4.0)?;
+                stack.set_spacing(6.0)?;
 
                 let title = TextBlock::new()?;
                 title.set_font_weight(FontWeight::DemiBold)?;
-                title.set_text(format!("{} — Switch: {}", nic.name, nic.switch_name))?;
+                title.set_text(format!("{}{}", nic.name, if nic.is_legacy { " (Legacy)" } else { "" }))?;
                 stack.children()?.add(title)?;
 
-                let meta = TextBlock::new()?;
-                meta.classes()?.add("muted")?;
-                meta.set_text(format!(
-                    "MAC: {} ({})  •  VLAN: {}  •  MAC Spoofing: {}  •  DHCP Guard: {}",
-                    nic.mac_address,
-                    if nic.static_mac_address { "Static" } else { "Dynamic" },
-                    nic.vlan_id.map_or_else(|| "None".to_owned(), |v| v.to_string()),
-                    if nic.mac_spoofing_allowed { "On" } else { "Off" },
-                    if nic.dhcp_guard { "On" } else { "Off" },
-                ))?;
-                stack.children()?.add(meta)?;
+                // Virtual Switch dropdown
+                let sw_lbl = TextBlock::new()?;
+                sw_lbl.classes()?.add("muted")?;
+                sw_lbl.set_text("Virtual switch:")?;
+                stack.children()?.add(sw_lbl)?;
+                let sw_combo = ComboBox::new()?;
+                let none_item = ComboBoxItem::new()?;
+                none_item.set_content("Not connected")?;
+                sw_combo.items()?.add(none_item)?;
+                let mut sel_sw = 0i32;
+                for (i, sw) in switches.iter().enumerate() {
+                    let item = ComboBoxItem::new()?;
+                    item.set_content(&sw.name)?;
+                    sw_combo.items()?.add(item)?;
+                    if nic
+                        .switch_id
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(&sw.id))
+                    {
+                        sel_sw = (i + 1) as i32;
+                    }
+                }
+                sw_combo.set_selected_index(sel_sw)?;
+                {
+                    let nd = Rc::clone(&nic_draft);
+                    let sw_ids: Vec<(String, String)> =
+                        switches.iter().map(|s| (s.id.clone(), s.name.clone())).collect();
+                    let sc_ref = sw_combo.clone();
+                    sw_combo.on_selection_changed(scope, move |_| {
+                        let idx = sc_ref.selected_index().unwrap_or(0);
+                        let mut g = nd.borrow_mut();
+                        if idx > 0
+                            && let Some((id, name)) = sw_ids.get((idx - 1) as usize)
+                        {
+                            g.switch_id = Some(id.clone());
+                            g.switch_name = name.clone();
+                        } else {
+                            g.switch_id = None;
+                            g.switch_name = "Not connected".to_owned();
+                        }
+                    })?;
+                }
+                stack.children()?.add(sw_combo)?;
+
+                // VLAN row
+                let vlan_row = StackPanel::new()?;
+                vlan_row.set_orientation(Orientation::Horizontal)?;
+                vlan_row.set_spacing(8.0)?;
+                let vlan_cb = CheckBox::new()?;
+                vlan_cb.set_content("Enable VLAN identification")?;
+                vlan_cb.set_checked(Some(nic.vlan_id.is_some()))?;
+                let vlan_box = TextBox::new()?;
+                vlan_box.set_width(90.0)?;
+                vlan_box.set_text(nic.vlan_id.map_or_else(|| "2".to_owned(), |v| v.to_string()))?;
+                {
+                    let nd = Rc::clone(&nic_draft);
+                    let vc = vlan_cb.clone();
+                    let vb = vlan_box.clone();
+                    vlan_cb.on_is_checked_changed(scope, move |_| {
+                        let on = vc.is_checked().ok().flatten() == Some(true);
+                        let id = vb
+                            .text()
+                            .ok()
+                            .flatten()
+                            .and_then(|t| t.trim().parse::<u16>().ok())
+                            .unwrap_or(2);
+                        nd.borrow_mut().vlan_id = on.then_some(id);
+                    })?;
+                }
+                {
+                    let nd = Rc::clone(&nic_draft);
+                    let vc = vlan_cb.clone();
+                    let vb = vlan_box.clone();
+                    vlan_box.on_text_changed(scope, move |_| {
+                        if vc.is_checked().ok().flatten() == Some(true)
+                            && let Ok(Some(t)) = vb.text()
+                            && let Ok(id) = t.trim().parse::<u16>()
+                        {
+                            nd.borrow_mut().vlan_id = Some(id);
+                        }
+                    })?;
+                }
+                vlan_row.children()?.add(vlan_cb)?;
+                vlan_row.children()?.add(vlan_box)?;
+                stack.children()?.add(vlan_row)?;
+
+                // MAC address row
+                let mac_row = StackPanel::new()?;
+                mac_row.set_orientation(Orientation::Horizontal)?;
+                mac_row.set_spacing(8.0)?;
+                let static_cb = CheckBox::new()?;
+                static_cb.set_content("Static MAC:")?;
+                static_cb.set_checked(Some(nic.static_mac_address))?;
+                let mac_box = TextBox::new()?;
+                mac_box.set_width(180.0)?;
+                mac_box.set_text(&nic.mac_address)?;
+                {
+                    let nd = Rc::clone(&nic_draft);
+                    let sc = static_cb.clone();
+                    static_cb.on_is_checked_changed(scope, move |_| {
+                        nd.borrow_mut().static_mac_address = sc.is_checked().ok().flatten() == Some(true);
+                    })?;
+                }
+                {
+                    let nd = Rc::clone(&nic_draft);
+                    let mb = mac_box.clone();
+                    mac_box.on_text_changed(scope, move |_| {
+                        if let Ok(Some(t)) = mb.text() {
+                            nd.borrow_mut().mac_address = t;
+                        }
+                    })?;
+                }
+                mac_row.children()?.add(static_cb)?;
+                mac_row.children()?.add(mac_box)?;
+                stack.children()?.add(mac_row)?;
+
+                // Hardware Acceleration checkboxes
+                let hw_row = StackPanel::new()?;
+                hw_row.set_orientation(Orientation::Horizontal)?;
+                hw_row.set_spacing(10.0)?;
+                add_nic_toggle(scope, &hw_row, "VMQ", nic.vmq_enabled, {
+                    let nd = Rc::clone(&nic_draft);
+                    move |v| nd.borrow_mut().vmq_enabled = v
+                })?;
+                add_nic_toggle(scope, &hw_row, "IPsec Offload", nic.ipsec_offload_enabled, {
+                    let nd = Rc::clone(&nic_draft);
+                    move |v| nd.borrow_mut().ipsec_offload_enabled = v
+                })?;
+                add_nic_toggle(scope, &hw_row, "SR-IOV", nic.sriov_enabled, {
+                    let nd = Rc::clone(&nic_draft);
+                    move |v| nd.borrow_mut().sriov_enabled = v
+                })?;
+                stack.children()?.add(hw_row)?;
+
+                // Advanced Features checkboxes
+                let adv_row = StackPanel::new()?;
+                adv_row.set_orientation(Orientation::Horizontal)?;
+                adv_row.set_spacing(10.0)?;
+                add_nic_toggle(scope, &adv_row, "MAC Spoofing", nic.mac_spoofing_allowed, {
+                    let nd = Rc::clone(&nic_draft);
+                    move |v| nd.borrow_mut().mac_spoofing_allowed = v
+                })?;
+                add_nic_toggle(scope, &adv_row, "DHCP Guard", nic.dhcp_guard, {
+                    let nd = Rc::clone(&nic_draft);
+                    move |v| nd.borrow_mut().dhcp_guard = v
+                })?;
+                add_nic_toggle(scope, &adv_row, "Router Guard", nic.router_guard, {
+                    let nd = Rc::clone(&nic_draft);
+                    move |v| nd.borrow_mut().router_guard = v
+                })?;
+                add_nic_toggle(scope, &adv_row, "Protected Network", nic.protected_network, {
+                    let nd = Rc::clone(&nic_draft);
+                    move |v| nd.borrow_mut().protected_network = v
+                })?;
+                add_nic_toggle(scope, &adv_row, "NIC Teaming", nic.nic_teaming_allowed, {
+                    let nd = Rc::clone(&nic_draft);
+                    move |v| nd.borrow_mut().nic_teaming_allowed = v
+                })?;
+                stack.children()?.add(adv_row)?;
+
+                // Bandwidth Management row
+                let bw_row = StackPanel::new()?;
+                bw_row.set_orientation(Orientation::Horizontal)?;
+                bw_row.set_spacing(8.0)?;
+                let bmin_l = TextBlock::new()?;
+                bmin_l.classes()?.add("muted")?;
+                bmin_l.set_text("Min Mbps:")?;
+                let bmin = TextBox::new()?;
+                bmin.set_width(80.0)?;
+                bmin.set_text(nic.min_bandwidth_mbps.to_string())?;
+                {
+                    let nd = Rc::clone(&nic_draft);
+                    let r = bmin.clone();
+                    bmin.on_text_changed(scope, move |_| {
+                        if let Ok(Some(t)) = r.text()
+                            && let Ok(v) = t.trim().parse::<u64>()
+                        {
+                            nd.borrow_mut().min_bandwidth_mbps = v;
+                        }
+                    })?;
+                }
+                let bmax_l = TextBlock::new()?;
+                bmax_l.classes()?.add("muted")?;
+                bmax_l.set_text("Max Mbps (0=unlimited):")?;
+                let bmax = TextBox::new()?;
+                bmax.set_width(80.0)?;
+                bmax.set_text(nic.max_bandwidth_mbps.to_string())?;
+                {
+                    let nd = Rc::clone(&nic_draft);
+                    let r = bmax.clone();
+                    bmax.on_text_changed(scope, move |_| {
+                        if let Ok(Some(t)) = r.text()
+                            && let Ok(v) = t.trim().parse::<u64>()
+                        {
+                            nd.borrow_mut().max_bandwidth_mbps = v;
+                        }
+                    })?;
+                }
+                bw_row.children()?.add(bmin_l)?;
+                bw_row.children()?.add(bmin)?;
+                bw_row.children()?.add(bmax_l)?;
+                bw_row.children()?.add(bmax)?;
+                stack.children()?.add(bw_row)?;
+
+                // Save Adapter / Remove Adapter buttons
+                let actions = StackPanel::new()?;
+                actions.set_orientation(Orientation::Horizontal)?;
+                actions.set_spacing(8.0)?;
+
+                let save_btn = Button::new()?;
+                save_btn.classes()?.add("primary")?;
+                save_btn.set_content("Apply Adapter Changes")?;
+                {
+                    let st_u = state.clone();
+                    let sk_u = server_key.to_owned();
+                    let vid_u = snap.vm_id.clone();
+                    let nd = Rc::clone(&nic_draft);
+                    save_btn.on_click(scope, move |_| {
+                        st_u.backend.send(BackendCmd::UpdateNetworkAdapter {
+                            server_key: sk_u.clone(),
+                            vm_id: vid_u.clone(),
+                            adapter: Box::new(nd.borrow().clone()),
+                        });
+                    })?;
+                }
 
                 let rm_btn = Button::new()?;
                 rm_btn.classes()?.add("danger")?;
-                rm_btn.set_horizontal_alignment(HorizontalAlignment::Left)?;
                 rm_btn.set_content("Remove Adapter")?;
-                let st_r = state.clone();
-                let sk_r = server_key.to_owned();
-                let vid_r = snap.vm_id.clone();
-                let spath = nic.setting_path.clone();
-                rm_btn.on_click(scope, move |_| {
-                    st_r.backend.send(BackendCmd::RemoveVmDevice {
-                        server_key: sk_r.clone(),
-                        vm_id: vid_r.clone(),
-                        setting_path: spath.clone(),
-                    });
-                })?;
-                stack.children()?.add(rm_btn)?;
+                {
+                    let st_r = state.clone();
+                    let sk_r = server_key.to_owned();
+                    let vid_r = snap.vm_id.clone();
+                    let spath = nic.setting_path.clone();
+                    rm_btn.on_click(scope, move |_| {
+                        st_r.backend.send(BackendCmd::RemoveVmDevice {
+                            server_key: sk_r.clone(),
+                            vm_id: vid_r.clone(),
+                            setting_path: spath.clone(),
+                        });
+                    })?;
+                }
+                actions.children()?.add(save_btn)?;
+                actions.children()?.add(rm_btn)?;
+                stack.children()?.add(actions)?;
 
                 card.set_child(&stack)?;
                 children.add(card)?;
             }
         }
 
+        SettingsSection::FibreChannel => {
+            add_page_title(
+                children,
+                "Fibre Channel Adapters",
+                "Virtual Fibre Channel host bus adapters connected to Virtual SAN pools.",
+            )?;
+            if snap.fc_adapters.is_empty() {
+                add_muted(
+                    children,
+                    "No Fibre Channel adapters attached. Use Add Hardware to attach a Fibre Channel Adapter.",
+                )?;
+            }
+            for fc in &snap.fc_adapters {
+                let card = Border::new()?;
+                card.classes()?.add("card")?;
+                let stack = StackPanel::new()?;
+                stack.set_orientation(Orientation::Vertical)?;
+                stack.set_spacing(4.0)?;
+                let lbl = TextBlock::new()?;
+                lbl.set_font_weight(FontWeight::DemiBold)?;
+                lbl.set_text(format!("{} — SAN: {}", fc.name, fc.san_pool_id))?;
+                let wwn = TextBlock::new()?;
+                wwn.classes()?.add("muted")?;
+                wwn.set_text(format!(
+                    "Primary WWNN/WWPN: {} / {}\nSecondary WWNN/WWPN: {} / {}",
+                    fc.primary_wwnn, fc.primary_wwpn, fc.secondary_wwnn, fc.secondary_wwpn
+                ))?;
+                let rm = Button::new()?;
+                rm.classes()?.add("danger")?;
+                rm.set_horizontal_alignment(HorizontalAlignment::Left)?;
+                rm.set_content("Remove Fibre Channel Adapter")?;
+                let st = state.clone();
+                let sk = server_key.to_owned();
+                let vid = snap.vm_id.clone();
+                let p = fc.path.clone();
+                rm.on_click(scope, move |_| {
+                    st.backend.send(BackendCmd::RemoveVmDevice {
+                        server_key: sk.clone(),
+                        vm_id: vid.clone(),
+                        setting_path: p.clone(),
+                    });
+                })?;
+                stack.children()?.add(lbl)?;
+                stack.children()?.add(wwn)?;
+                stack.children()?.add(rm)?;
+                card.set_child(&stack)?;
+                children.add(card)?;
+            }
+        }
+
         SettingsSection::ComPorts => {
-            add_page_title(children, "COM Ports", "Virtual serial ports (Generation 1).")?;
+            add_page_title(
+                children,
+                "COM Ports",
+                "Map virtual serial ports to Windows named pipes (e.g. \\\\.\\pipe\\vm-com1). Leave blank for None.",
+            )?;
             if snap.com_ports.is_empty() {
                 add_muted(
                     children,
                     "No COM ports configured (Generation 2 VMs do not expose legacy COM ports).",
                 )?;
             }
-            for port in &snap.com_ports {
-                add_label(
+            for (idx, port) in snap.com_ports.iter().enumerate() {
+                add_text_field(
+                    scope,
                     children,
-                    &format!(
-                        "{}: {}",
-                        port.name,
-                        if port.pipe_path.is_empty() {
-                            "None"
-                        } else {
-                            &port.pipe_path
+                    &format!("{} Named Pipe:", port.name),
+                    &port.pipe_path,
+                    {
+                        let c = Rc::clone(cfg);
+                        move |v| {
+                            if let Some(p) = c.borrow_mut().com_ports.get_mut(idx) {
+                                p.pipe_path = v;
+                            }
                         }
-                    ),
+                    },
                 )?;
             }
         }
@@ -838,16 +1584,38 @@ fn render_settings_section(
     Ok(())
 }
 
-fn add_page_title(children: &rustolonia::ControlList, title: &str, desc: &str) -> Result<()> {
+fn add_nic_toggle(
+    scope: &rustolonia::AppScope,
+    row: &StackPanel,
+    label: &str,
+    initial: bool,
+    mut on_change: impl FnMut(bool) + 'static,
+) -> Result<()> {
+    let cb = CheckBox::new()?;
+    cb.set_content(label)?;
+    cb.set_checked(Some(initial))?;
+    let r = cb.clone();
+    cb.on_is_checked_changed(scope, move |_| {
+        on_change(r.is_checked().ok().flatten() == Some(true));
+    })?;
+    row.children()?.add(cb)?;
+    Ok(())
+}
+
+fn add_page_title(children: &rustolonia::ControlList, title: &str, subtitle: &str) -> Result<()> {
     let t = TextBlock::new()?;
     t.classes()?.add("dialog-title")?;
     t.set_text(title)?;
     children.add(t)?;
-    let d = TextBlock::new()?;
-    d.classes()?.add("muted")?;
-    d.set_text(desc)?;
-    d.set_text_wrapping(rustolonia::TextWrapping::Wrap)?;
-    children.add(d)?;
+    add_muted(children, subtitle)
+}
+
+fn add_section_heading(children: &rustolonia::ControlList, title: &str) -> Result<()> {
+    let tb = TextBlock::new()?;
+    tb.classes()?.add("section-heading")?;
+    tb.set_margin(Thickness::new(0.0, 6.0, 0.0, 2.0))?;
+    tb.set_text(title)?;
+    children.add(tb)?;
     Ok(())
 }
 
@@ -862,6 +1630,7 @@ fn add_muted(children: &rustolonia::ControlList, text: &str) -> Result<()> {
     let tb = TextBlock::new()?;
     tb.classes()?.add("muted")?;
     tb.set_text(text)?;
+    tb.set_text_wrapping(rustolonia::TextWrapping::Wrap)?;
     children.add(tb)?;
     Ok(())
 }
@@ -893,9 +1662,17 @@ fn add_u64_field(
     initial: u64,
     mut on_change: impl FnMut(u64) + 'static,
 ) -> Result<()> {
-    add_text_field(scope, children, label, &initial.to_string(), move |s| {
-        if let Ok(v) = s.trim().parse::<u64>() {
-            on_change(v);
+    add_label(children, label)?;
+    let tb = TextBox::new()?;
+    tb.set_text(initial.to_string())?;
+    let tb_ref = tb.clone();
+    tb.on_text_changed(scope, move |_| {
+        if let Ok(Some(val)) = tb_ref.text()
+            && let Ok(parsed) = val.trim().parse::<u64>()
+        {
+            on_change(parsed);
         }
-    })
+    })?;
+    children.add(tb)?;
+    Ok(())
 }

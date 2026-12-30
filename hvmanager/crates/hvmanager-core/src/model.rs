@@ -250,6 +250,22 @@ pub struct VmNetworkAdapterInfo {
     pub dhcp_guard: bool,
     /// Enable Router guard.
     pub router_guard: bool,
+    /// Protected network (move VM if network disconnects in cluster).
+    pub protected_network: bool,
+    /// Port mirroring mode (`0` = None, `1` = Destination, `2` = Source).
+    pub port_mirroring_mode: u16,
+    /// Enable NIC teaming in the guest OS.
+    pub nic_teaming_allowed: bool,
+    /// Enable Virtual Machine Queue (VMQ) hardware acceleration (`IovOffloadWeight` / `VmqWeight > 0`).
+    pub vmq_enabled: bool,
+    /// Enable IPsec task offloading (`IPSecOffloadLimit > 0`).
+    pub ipsec_offload_enabled: bool,
+    /// Enable Single-Root I/O Virtualization (SR-IOV) (`IovOffloadWeight > 0`).
+    pub sriov_enabled: bool,
+    /// Minimum bandwidth in Mbps (0 = unset).
+    pub min_bandwidth_mbps: u64,
+    /// Maximum bandwidth in Mbps (0 = unlimited).
+    pub max_bandwidth_mbps: u64,
 }
 
 /// Replication information for the bottom Replication tab.
@@ -337,6 +353,10 @@ pub struct VmDriveAttachment {
     pub controller_location: u32,
     /// Path to VHD/VHDX/ISO file on the Hyper-V host, or empty if no media is mounted.
     pub host_resource_path: String,
+    /// Minimum IOPS reservation (0 = disabled).
+    pub iops_reservation: u64,
+    /// Maximum IOPS limit (0 = unlimited).
+    pub iops_limit: u64,
 }
 
 /// Kind of virtual drive attached to a controller.
@@ -482,7 +502,47 @@ pub struct VmProcessorConfig {
     pub expose_virtualization_extensions: bool,
     /// Hardware threads per core (0 = host default, 1, 2).
     pub hw_threads_per_core: u32,
+    /// Maximum virtual processors per NUMA node (`MaxProcessorsPerNumaNode`).
+    pub max_processors_per_numa_node: u32,
+    /// Maximum memory (MB) per NUMA node (`MaxMemoryBlocksPerNumaNode`).
+    pub max_memory_mb_per_numa_node: u64,
+    /// Maximum NUMA nodes allowed on a single physical socket (`MaxNumaNodesPerSocket`).
+    pub max_numa_nodes_per_socket: u32,
 }
+
+/// Synthetic Fibre Channel adapter attached to a VM (`Msvm_SyntheticFcPortSettingData`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmFcAdapterInfo {
+    pub path: String,
+    pub name: String,
+    pub san_pool_id: String,
+    pub primary_wwnn: String,
+    pub primary_wwpn: String,
+    pub secondary_wwnn: String,
+    pub secondary_wwpn: String,
+}
+
+/// Known UEFI Secure Boot template IDs for Generation 2 VMs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecureBootTemplate {
+    pub id: &'static str,
+    pub label: &'static str,
+}
+
+pub const SECURE_BOOT_TEMPLATES: [SecureBootTemplate; 3] = [
+    SecureBootTemplate {
+        id: "1734C6E8-3154-4DDA-BA5F-A874CC483422",
+        label: "Microsoft Windows",
+    },
+    SecureBootTemplate {
+        id: "272E7447-90A4-4563-A4B9-8E4AB00526CE",
+        label: "Microsoft UEFI Certificate Authority",
+    },
+    SecureBootTemplate {
+        id: "4292AE2B-EE2C-42B5-A969-DD8F8689F6F3",
+        label: "Open Source Shielded VM",
+    },
+];
 
 /// Security / vTPM settings for a Gen 2 VM (`Msvm_SecuritySettingData`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -514,12 +574,17 @@ pub struct VmFullConfig {
     pub configuration_version: String,
     pub bios_num_lock: bool,
     pub boot_order: Vec<String>,
+    /// WMI object paths for Gen 2 `Msvm_BootSourceSettingData` entries (matching `boot_order` indices).
+    pub boot_source_paths: Vec<String>,
+    /// Virtual floppy disk `.vfd` path for Gen 1 VMs (empty if None).
+    pub floppy_path: String,
     pub memory_path: String,
     pub memory: VmMemoryDetails,
     pub processor: VmProcessorConfig,
     pub security: VmSecurityConfig,
     pub controllers: Vec<VmStorageController>,
     pub network_adapters: Vec<VmNetworkAdapterInfo>,
+    pub fc_adapters: Vec<VmFcAdapterInfo>,
     pub com_ports: Vec<VmComPortConfig>,
     pub integration_services: Vec<IntegrationServiceSetting>,
     pub checkpoint_policy: CheckpointPolicy,
@@ -531,7 +596,48 @@ pub struct VmFullConfig {
     pub auto_stop_action: AutoStopAction,
 }
 
-/// Hyper-V Host Settings (`Msvm_VirtualSystemManagementServiceSettingData` + migration settings).
+/// Physical GPU reported by the Hyper-V host (`Msvm_PartitionableGpu` / `Win32_VideoController`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhysicalGpuInfo {
+    pub name: String,
+    pub device_path: String,
+    pub partitionable: bool,
+    pub available_vram_mb: u64,
+    pub max_partitions: u32,
+}
+
+/// Live migration network subnet entry (`Msvm_VirtualSystemMigrationNetworkSettingData`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostMigrationNetwork {
+    pub subnet_number: String,
+    pub prefix_length: u8,
+    pub metric: u32,
+}
+
+/// Hyper-V Replica host server configuration (`Msvm_ReplicationServiceSettingData`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostReplicationSettings {
+    pub setting_path: String,
+    pub recovery_server_enabled: bool,
+    pub kerberos_http_enabled: bool,
+    pub http_port: u16,
+    pub cert_https_enabled: bool,
+    pub https_port: u16,
+    pub cert_thumbprint: String,
+    pub allow_any_authenticated_server: bool,
+    pub default_storage_location: String,
+}
+
+/// Allowed primary server authorization entry (`Msvm_ReplicationAuthorizationSettingData`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicationAuthEntry {
+    pub path: String,
+    pub allowed_primary_server: String,
+    pub storage_location: String,
+    pub trust_group: String,
+}
+
+/// Hyper-V Host Settings (`Msvm_VirtualSystemManagementServiceSettingData` + migration + replication).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostSettings {
     pub service_setting_path: String,
@@ -551,6 +657,31 @@ pub struct HostSettings {
     pub max_storage_migrations: u32,
     pub live_migration_compression: bool,
     pub live_migration_smb: bool,
+    /// `0` = CredSSP, `1` = Kerberos.
+    pub live_migration_auth_type: u16,
+    pub migration_networks: Vec<HostMigrationNetwork>,
+    pub physical_gpus: Vec<PhysicalGpuInfo>,
+    pub replication: HostReplicationSettings,
+    pub replication_auth_entries: Vec<ReplicationAuthEntry>,
+}
+
+/// Installed or attached Virtual Switch extension (`Msvm_EthernetSwitchExtension`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualSwitchExtensionInfo {
+    pub name: String,
+    pub vendor: String,
+    pub version: String,
+    pub extension_type: String,
+    pub enabled: bool,
+}
+
+/// Physical Fibre Channel HBA port on the host (`Msvm_ExternalFcPort`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostHbaPort {
+    pub path: String,
+    pub name: String,
+    pub wwnn: String,
+    pub wwpn: String,
 }
 
 /// Summary information about a connected Hyper-V host.
@@ -823,4 +954,82 @@ pub struct ImportVmSpec {
     /// Optional snapshot folder path on the host.
     pub snapshot_folder: String,
     pub import_type: ImportVmType,
+}
+
+/// Specification for Move Virtual Machine Wizard (`Msvm_VirtualSystemMigrationService`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoveVmSpec {
+    /// Live or quick migrate the virtual machine (and optionally its storage) to another Hyper-V host.
+    MoveToHost {
+        vm_id: String,
+        destination_host: String,
+        include_storage: bool,
+        destination_storage_path: String,
+    },
+    /// Move the virtual machine's storage files to a new folder on the same host.
+    MoveStorage {
+        vm_id: String,
+        destination_root: String,
+        move_all_to_single_location: bool,
+        vhd_destination: String,
+        snapshot_destination: String,
+        smart_paging_destination: String,
+    },
+}
+
+/// Specification for the Enable Replication Wizard (`Msvm_ReplicationService`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnableReplicationSpec {
+    pub vm_id: String,
+    pub replica_server: String,
+    pub replica_port: u16,
+    /// `1` = Kerberos (HTTP), `2` = Certificate (HTTPS).
+    pub auth_type: u16,
+    pub cert_thumbprint: String,
+    pub compression_enabled: bool,
+    /// Replication frequency in seconds (`30`, `300`, or `900`).
+    pub frequency_seconds: u16,
+    /// Number of additional recovery points (`0` = latest only, `1..=24`).
+    pub recovery_history: u16,
+    /// Application-consistent VSS snapshot frequency in hours (`0` = disabled, `1..=12`).
+    pub app_consistent_interval_hours: u16,
+    /// Automatically start initial replication over the network.
+    pub start_immediately: bool,
+}
+
+/// Detailed Hyper-V Replica health & statistics (`Msvm_ReplicationService::GetReplicationStatistics`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReplicationHealthStats {
+    pub vm_id: String,
+    pub vm_name: String,
+    pub enabled: bool,
+    pub mode: String,
+    pub state: String,
+    pub health: String,
+    pub primary_server: String,
+    pub replica_server: String,
+    pub last_replication_time: String,
+    pub successful_replications: u32,
+    pub missed_replications: u32,
+    pub average_size_bytes: u64,
+    pub max_size_bytes: u64,
+    pub average_latency_secs: u64,
+    pub errors: Vec<String>,
+}
+
+/// Hyper-V Replica lifecycle operations on a replicated VM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplicationAction {
+    Pause,
+    Resume,
+    PlannedFailover,
+    Failover,
+    CommitFailover,
+    CancelFailover,
+    TestFailover,
+    StopTestFailover,
+    ReverseReplication,
+    Resynchronize,
+    RemoveReplication,
+    ResetStatistics,
 }

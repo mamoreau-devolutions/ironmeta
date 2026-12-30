@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use hvmanager_core::{
-    AppPreferences, CheckpointNode, HostInfo, HostSettings, MachineAction, PhysicalNetworkAdapter,
-    ServerConnectionConfig, VirtualHardDiskInfo, VirtualSanInfo, VirtualSwitchInfo, VmFullConfig, VmMemoryDetails,
-    VmNetworkAdapterInfo, VmReplicationInfo, VmSummary, VmThumbnail,
+    AppPreferences, CheckpointNode, HostHbaPort, HostInfo, HostSettings, MachineAction, PhysicalNetworkAdapter,
+    ReplicationHealthStats, ServerConnectionConfig, VirtualHardDiskInfo, VirtualSanInfo, VirtualSwitchExtensionInfo,
+    VirtualSwitchInfo, VmFullConfig, VmMemoryDetails, VmNetworkAdapterInfo, VmReplicationInfo, VmSummary, VmThumbnail,
 };
 use rustolonia::{AppScope, Signal, ThemeVariant};
 
@@ -57,13 +57,19 @@ pub enum SortColumn {
     Uptime,
     Status,
     Version,
+    Generation,
+    ReplicationHealth,
+    GuestOs,
+    IpAddresses,
 }
 
 pub type VmConfigHandler = Box<dyn FnMut(String, VmFullConfig, Vec<VirtualSwitchInfo>)>;
 pub type HostSettingsHandler = Box<dyn FnMut(String, HostSettings)>;
-pub type SwitchesHandler = Box<dyn FnMut(String, Vec<VirtualSwitchInfo>, Vec<PhysicalNetworkAdapter>)>;
-pub type SansHandler = Box<dyn FnMut(String, Vec<VirtualSanInfo>)>;
+pub type SwitchesHandler = Box<dyn FnMut(String, Vec<VirtualSwitchInfo>, Vec<PhysicalNetworkAdapter>, String, String)>;
+pub type SwitchExtensionsHandler = Box<dyn FnMut(String, Vec<VirtualSwitchExtensionInfo>)>;
+pub type SansHandler = Box<dyn FnMut(String, Vec<VirtualSanInfo>, Vec<HostHbaPort>, String, String, String)>;
 pub type VhdInspectedHandler = Box<dyn FnMut(VirtualHardDiskInfo)>;
+pub type ReplicationHealthHandler = Box<dyn FnMut(String, ReplicationHealthStats)>;
 
 /// Callbacks for modal/secondary dialog events delivered asynchronously from WMI.
 #[derive(Default)]
@@ -71,8 +77,10 @@ pub struct PendingDialogHandlers {
     pub on_vm_config: Option<VmConfigHandler>,
     pub on_host_settings: Option<HostSettingsHandler>,
     pub on_switches: Option<SwitchesHandler>,
+    pub on_switch_extensions: Option<SwitchExtensionsHandler>,
     pub on_sans: Option<SansHandler>,
     pub on_vhd_inspected: Option<VhdInspectedHandler>,
+    pub on_replication_health: Option<ReplicationHealthHandler>,
 }
 
 /// Central UI-thread reactive application state (`Clone` is cheap: all `Signal`s are `Copy`).
@@ -87,6 +95,8 @@ pub struct AppState {
     pub filter_text: Signal<String>,
     pub sort_column: Signal<SortColumn>,
     pub sort_ascending: Signal<bool>,
+    pub visible_columns: Signal<Vec<String>>,
+    pub auto_refresh_enabled: Signal<bool>,
 
     pub selected_vm_id: Signal<Option<String>>,
     pub checkpoints: Signal<Vec<CheckpointNode>>,
@@ -115,6 +125,12 @@ impl AppState {
         let initial_servers: Vec<ServerEntry> = prefs.servers.iter().cloned().map(ServerEntry::new).collect();
         let initial_selected = initial_servers.first().map(|s| s.key.clone());
         let dark = prefs.dark_theme;
+        let initial_cols = if prefs.visible_columns.is_empty() {
+            AppPreferences::default().visible_columns
+        } else {
+            prefs.visible_columns.clone()
+        };
+        let auto_ref = prefs.refresh_interval_secs > 0;
 
         Self {
             scope: scope.clone(),
@@ -124,6 +140,8 @@ impl AppState {
             filter_text: scope.signal(String::new()),
             sort_column: scope.signal(SortColumn::Name),
             sort_ascending: scope.signal(true),
+            visible_columns: scope.signal(initial_cols),
+            auto_refresh_enabled: scope.signal(auto_ref),
             selected_vm_id: scope.signal(None),
             checkpoints: scope.signal(Vec::new()),
             selected_checkpoint_id: scope.signal(None),
@@ -304,6 +322,14 @@ impl AppState {
                 SortColumn::Uptime => a.uptime.cmp(&b.uptime),
                 SortColumn::Status => a.status.cmp(&b.status),
                 SortColumn::Version => a.configuration_version.cmp(&b.configuration_version),
+                SortColumn::Generation => a.generation.cmp(&b.generation),
+                SortColumn::ReplicationHealth => a.replication_health.cmp(&b.replication_health),
+                SortColumn::GuestOs => a.guest_os.to_ascii_lowercase().cmp(&b.guest_os.to_ascii_lowercase()),
+                SortColumn::IpAddresses => {
+                    let ai = a.ip_addresses.first().map(ToString::to_string).unwrap_or_default();
+                    let bi = b.ip_addresses.first().map(ToString::to_string).unwrap_or_default();
+                    ai.cmp(&bi)
+                }
             };
             if asc { ord } else { ord.reverse() }
         });
@@ -343,6 +369,13 @@ impl AppState {
             prefs.dark_theme = next;
             let _ = prefs.save();
         }
+    }
+
+    pub fn set_visible_columns(&self, cols: Vec<String>) {
+        self.visible_columns.set(cols.clone());
+        let mut prefs = self.preferences.borrow_mut();
+        prefs.visible_columns = cols;
+        let _ = prefs.save();
     }
 
     pub fn persist_servers(&self) {
@@ -478,19 +511,38 @@ impl AppState {
                 server_key,
                 switches,
                 physical_adapters,
+                min_mac,
+                max_mac,
             } => {
                 if let Some(cb) = self.dialog_handlers.borrow_mut().on_switches.as_mut() {
-                    cb(server_key, switches, physical_adapters);
+                    cb(server_key, switches, physical_adapters, min_mac, max_mac);
                 }
             }
-            UiEvent::VirtualSansLoaded { server_key, sans } => {
+            UiEvent::SwitchExtensionsLoaded { switch_id, extensions } => {
+                if let Some(cb) = self.dialog_handlers.borrow_mut().on_switch_extensions.as_mut() {
+                    cb(switch_id, extensions);
+                }
+            }
+            UiEvent::VirtualSansLoaded {
+                server_key,
+                sans,
+                hba_ports,
+                wwnn,
+                min_wwpn,
+                max_wwpn,
+            } => {
                 if let Some(cb) = self.dialog_handlers.borrow_mut().on_sans.as_mut() {
-                    cb(server_key, sans);
+                    cb(server_key, sans, hba_ports, wwnn, min_wwpn, max_wwpn);
                 }
             }
             UiEvent::VhdInspected { info } => {
                 if let Some(cb) = self.dialog_handlers.borrow_mut().on_vhd_inspected.as_mut() {
                     cb(*info);
+                }
+            }
+            UiEvent::ReplicationHealthLoaded { server_key, stats } => {
+                if let Some(cb) = self.dialog_handlers.borrow_mut().on_replication_health.as_mut() {
+                    cb(server_key, *stats);
                 }
             }
             UiEvent::OperationCompleted { message } => {

@@ -3,10 +3,11 @@
 use std::collections::HashMap;
 
 use hvmanager_core::{
-    CheckpointNode, EditVhdOperation, ExportVmSpec, HostInfo, HostSettings, HyperVClient, ImportVmSpec, MachineAction,
-    NewSwitchSpec, NewVhdSpec, NewVmSpec, PhysicalNetworkAdapter, ServerConnectionConfig, VirtualHardDiskInfo,
-    VirtualSanInfo, VirtualSwitchInfo, VmFullConfig, VmMemoryDetails, VmNetworkAdapterInfo, VmReplicationInfo,
-    VmSummary, VmThumbnail,
+    CheckpointNode, EditVhdOperation, EnableReplicationSpec, ExportVmSpec, HostHbaPort, HostInfo, HostSettings,
+    HyperVClient, ImportVmSpec, MachineAction, MoveVmSpec, NewSwitchSpec, NewVhdSpec, NewVmSpec,
+    PhysicalNetworkAdapter, ReplicationAction, ReplicationHealthStats, ServerConnectionConfig, VirtualHardDiskInfo,
+    VirtualSanInfo, VirtualSwitchExtensionInfo, VirtualSwitchInfo, VmFullConfig, VmMemoryDetails, VmNetworkAdapterInfo,
+    VmReplicationInfo, VmSummary, VmThumbnail,
 };
 use rustolonia::UiSender;
 use tokio::sync::mpsc;
@@ -95,6 +96,12 @@ pub enum BackendCmd {
         checkpoint_id: String,
         new_name: String,
     },
+    ExportCheckpoint {
+        server_key: String,
+        vm_id: String,
+        checkpoint_id: String,
+        destination_directory: String,
+    },
     SetVmmsRunning {
         server_key: String,
         start: bool,
@@ -112,9 +119,38 @@ pub enum BackendCmd {
         vm_id: String,
         switch_id: Option<String>,
     },
+    AddLegacyNetworkAdapter {
+        server_key: String,
+        vm_id: String,
+        switch_id: Option<String>,
+    },
+    UpdateNetworkAdapter {
+        server_key: String,
+        vm_id: String,
+        adapter: Box<VmNetworkAdapterInfo>,
+    },
     AddScsiController {
         server_key: String,
         vm_id: String,
+    },
+    AddHardDrive {
+        server_key: String,
+        vm_id: String,
+        controller_path: String,
+        location: u32,
+        vhd_path: Option<String>,
+    },
+    AddDvdDrive {
+        server_key: String,
+        vm_id: String,
+        controller_path: String,
+        location: u32,
+        iso_path: Option<String>,
+    },
+    AddFcAdapter {
+        server_key: String,
+        vm_id: String,
+        san_pool_id: Option<String>,
     },
     RemoveVmDevice {
         server_key: String,
@@ -127,6 +163,11 @@ pub enum BackendCmd {
         drive_path: String,
         iso_path: Option<String>,
     },
+    SetFloppyMedia {
+        server_key: String,
+        vm_id: String,
+        vfd_path: Option<String>,
+    },
     LoadHostSettings {
         server_key: String,
     },
@@ -134,19 +175,64 @@ pub enum BackendCmd {
         server_key: String,
         settings: Box<HostSettings>,
     },
+    AddReplicationAuthEntry {
+        server_key: String,
+        primary_server: String,
+        storage_location: String,
+        trust_group: String,
+    },
+    RemoveReplicationAuthEntry {
+        server_key: String,
+        primary_server: String,
+    },
     LoadSwitches {
         server_key: String,
+    },
+    LoadSwitchExtensions {
+        server_key: String,
+        switch_id: String,
     },
     CreateSwitch {
         server_key: String,
         spec: NewSwitchSpec,
     },
+    ModifySwitch {
+        server_key: String,
+        switch_id: String,
+        name: String,
+        notes: String,
+    },
     DeleteSwitch {
         server_key: String,
         switch_path: String,
     },
+    SaveMacRange {
+        server_key: String,
+        min_mac: String,
+        max_mac: String,
+    },
     LoadVirtualSans {
         server_key: String,
+    },
+    CreateVirtualSan {
+        server_key: String,
+        name: String,
+        notes: String,
+        hba_paths: Vec<String>,
+    },
+    DeleteVirtualSan {
+        server_key: String,
+        san_path: String,
+    },
+    SaveFcWwnRange {
+        server_key: String,
+        wwnn: String,
+        min_wwpn: String,
+        max_wwpn: String,
+    },
+    CreateVirtualFloppy {
+        server_key: String,
+        path: String,
     },
     InspectVhd {
         server_key: String,
@@ -171,6 +257,23 @@ pub enum BackendCmd {
     ImportVm {
         server_key: String,
         spec: ImportVmSpec,
+    },
+    MoveVm {
+        server_key: String,
+        spec: MoveVmSpec,
+    },
+    EnableReplication {
+        server_key: String,
+        spec: EnableReplicationSpec,
+    },
+    LoadReplicationHealth {
+        server_key: String,
+        vm_id: String,
+    },
+    ReplicationOp {
+        server_key: String,
+        vm_id: String,
+        action: ReplicationAction,
     },
 }
 
@@ -221,13 +324,27 @@ pub enum UiEvent {
         server_key: String,
         switches: Vec<VirtualSwitchInfo>,
         physical_adapters: Vec<PhysicalNetworkAdapter>,
+        min_mac: String,
+        max_mac: String,
+    },
+    SwitchExtensionsLoaded {
+        switch_id: String,
+        extensions: Vec<VirtualSwitchExtensionInfo>,
     },
     VirtualSansLoaded {
         server_key: String,
         sans: Vec<VirtualSanInfo>,
+        hba_ports: Vec<HostHbaPort>,
+        wwnn: String,
+        min_wwpn: String,
+        max_wwpn: String,
     },
     VhdInspected {
         info: Box<VirtualHardDiskInfo>,
+    },
+    ReplicationHealthLoaded {
+        server_key: String,
+        stats: Box<ReplicationHealthStats>,
     },
     OperationCompleted {
         message: String,
@@ -602,6 +719,31 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
                 }
             }
 
+            BackendCmd::ExportCheckpoint {
+                server_key,
+                vm_id,
+                checkpoint_id,
+                destination_directory,
+            } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some("Exporting checkpoint...".to_owned())));
+                    match client
+                        .export_checkpoint(&vm_id, &checkpoint_id, &destination_directory)
+                        .await
+                    {
+                        Ok(()) => {
+                            let _ = ui.send(UiEvent::OperationCompleted {
+                                message: format!("Checkpoint exported to '{destination_directory}'."),
+                            });
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Export checkpoint failed: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
             BackendCmd::SetVmmsRunning { server_key, start } => {
                 if let Some(client) = clients.get_mut(&server_key) {
                     let verb = if start { "Starting" } else { "Stopping" };
@@ -680,6 +822,135 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
                         }
                         Err(err) => {
                             let _ = ui.send(UiEvent::Error(format!("Failed to add network adapter: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::AddLegacyNetworkAdapter {
+                server_key,
+                vm_id,
+                switch_id,
+            } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some("Adding legacy network adapter...".to_owned())));
+                    match client.add_legacy_network_adapter(&vm_id, switch_id.as_deref()).await {
+                        Ok(()) => {
+                            reload_vm_config(client, &server_key, &vm_id, &ui).await;
+                            let _ = ui.send(UiEvent::Status("Legacy network adapter added.".to_owned()));
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Failed to add legacy adapter: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::UpdateNetworkAdapter {
+                server_key,
+                vm_id,
+                adapter,
+            } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some("Updating network adapter settings...".to_owned())));
+                    match client.update_network_adapter(&vm_id, &adapter).await {
+                        Ok(()) => {
+                            reload_vm_config(client, &server_key, &vm_id, &ui).await;
+                            let _ = ui.send(UiEvent::Status("Network adapter settings saved.".to_owned()));
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Failed to update network adapter: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::AddHardDrive {
+                server_key,
+                vm_id,
+                controller_path,
+                location,
+                vhd_path,
+            } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some("Adding hard drive...".to_owned())));
+                    match client
+                        .add_hard_drive(&vm_id, &controller_path, location, vhd_path.as_deref())
+                        .await
+                    {
+                        Ok(()) => {
+                            reload_vm_config(client, &server_key, &vm_id, &ui).await;
+                            let _ = ui.send(UiEvent::Status("Hard drive added.".to_owned()));
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Failed to add hard drive: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::AddDvdDrive {
+                server_key,
+                vm_id,
+                controller_path,
+                location,
+                iso_path,
+            } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some("Adding DVD drive...".to_owned())));
+                    match client
+                        .add_dvd_drive(&vm_id, &controller_path, location, iso_path.as_deref())
+                        .await
+                    {
+                        Ok(()) => {
+                            reload_vm_config(client, &server_key, &vm_id, &ui).await;
+                            let _ = ui.send(UiEvent::Status("DVD drive added.".to_owned()));
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Failed to add DVD drive: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::AddFcAdapter {
+                server_key,
+                vm_id,
+                san_pool_id,
+            } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some("Adding Fibre Channel adapter...".to_owned())));
+                    match client.add_fc_adapter(&vm_id, san_pool_id.as_deref()).await {
+                        Ok(()) => {
+                            reload_vm_config(client, &server_key, &vm_id, &ui).await;
+                            let _ = ui.send(UiEvent::Status("Fibre Channel adapter added.".to_owned()));
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Failed to add Fibre Channel adapter: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::SetFloppyMedia {
+                server_key,
+                vm_id,
+                vfd_path,
+            } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some("Updating floppy disk media...".to_owned())));
+                    match client.set_floppy_media(&vm_id, vfd_path.as_deref()).await {
+                        Ok(()) => {
+                            let _ = ui.send(UiEvent::Status("Floppy disk media updated.".to_owned()));
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Failed to update floppy media: {err}")));
                         }
                     }
                     let _ = ui.send(UiEvent::Busy(None));
@@ -791,17 +1062,73 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
                 }
             }
 
+            BackendCmd::AddReplicationAuthEntry {
+                server_key,
+                primary_server,
+                storage_location,
+                trust_group,
+            } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some(
+                        "Adding replication authorization entry...".to_owned(),
+                    )));
+                    match client
+                        .add_replication_auth_entry(&primary_server, &storage_location, &trust_group)
+                        .await
+                    {
+                        Ok(()) => {
+                            if let Ok(settings) = client.host_settings().await {
+                                let _ = ui.send(UiEvent::HostSettingsLoaded {
+                                    server_key: server_key.clone(),
+                                    settings: Box::new(settings),
+                                });
+                            }
+                            let _ = ui.send(UiEvent::Status("Authorization entry added.".to_owned()));
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Failed to add authorization entry: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::RemoveReplicationAuthEntry {
+                server_key,
+                primary_server,
+            } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some("Removing authorization entry...".to_owned())));
+                    match client.remove_replication_auth_entry(&primary_server).await {
+                        Ok(()) => {
+                            if let Ok(settings) = client.host_settings().await {
+                                let _ = ui.send(UiEvent::HostSettingsLoaded {
+                                    server_key: server_key.clone(),
+                                    settings: Box::new(settings),
+                                });
+                            }
+                            let _ = ui.send(UiEvent::Status("Authorization entry removed.".to_owned()));
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Failed to remove authorization entry: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
             BackendCmd::LoadSwitches { server_key } => {
                 if let Some(client) = clients.get_mut(&server_key) {
                     let _ = ui.send(UiEvent::Busy(Some("Loading virtual switches...".to_owned())));
-                    let switches = client.list_switches().await.unwrap_or_default();
-                    let physical_adapters = client.list_physical_adapters().await.unwrap_or_default();
-                    let _ = ui.send(UiEvent::SwitchesLoaded {
-                        server_key,
-                        switches,
-                        physical_adapters,
-                    });
+                    emit_switches(client, &server_key, &ui).await;
                     let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::LoadSwitchExtensions { server_key, switch_id } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let extensions = client.list_switch_extensions(&switch_id).await.unwrap_or_default();
+                    let _ = ui.send(UiEvent::SwitchExtensionsLoaded { switch_id, extensions });
                 }
             }
 
@@ -813,17 +1140,32 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
                     ))));
                     match client.create_switch(&spec).await {
                         Ok(()) => {
-                            let switches = client.list_switches().await.unwrap_or_default();
-                            let physical_adapters = client.list_physical_adapters().await.unwrap_or_default();
-                            let _ = ui.send(UiEvent::SwitchesLoaded {
-                                server_key: server_key.clone(),
-                                switches,
-                                physical_adapters,
-                            });
+                            emit_switches(client, &server_key, &ui).await;
                             let _ = ui.send(UiEvent::Status(format!("Virtual switch '{}' created.", spec.name)));
                         }
                         Err(err) => {
                             let _ = ui.send(UiEvent::Error(format!("Failed to create virtual switch: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::ModifySwitch {
+                server_key,
+                switch_id,
+                name,
+                notes,
+            } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some("Updating virtual switch...".to_owned())));
+                    match client.modify_switch(&switch_id, &name, &notes).await {
+                        Ok(()) => {
+                            emit_switches(client, &server_key, &ui).await;
+                            let _ = ui.send(UiEvent::Status(format!("Virtual switch '{name}' updated.")));
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Failed to update virtual switch: {err}")));
                         }
                     }
                     let _ = ui.send(UiEvent::Busy(None));
@@ -838,13 +1180,7 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
                     let _ = ui.send(UiEvent::Busy(Some("Removing virtual switch...".to_owned())));
                     match client.delete_switch(&switch_path).await {
                         Ok(()) => {
-                            let switches = client.list_switches().await.unwrap_or_default();
-                            let physical_adapters = client.list_physical_adapters().await.unwrap_or_default();
-                            let _ = ui.send(UiEvent::SwitchesLoaded {
-                                server_key,
-                                switches,
-                                physical_adapters,
-                            });
+                            emit_switches(client, &server_key, &ui).await;
                             let _ = ui.send(UiEvent::Status("Virtual switch removed.".to_owned()));
                         }
                         Err(err) => {
@@ -855,11 +1191,103 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
                 }
             }
 
+            BackendCmd::SaveMacRange {
+                server_key,
+                min_mac,
+                max_mac,
+            } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some("Saving MAC address range...".to_owned())));
+                    match client.save_mac_address_range(&min_mac, &max_mac).await {
+                        Ok(()) => {
+                            let _ = ui.send(UiEvent::Status("Global MAC address range saved.".to_owned()));
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Failed to save MAC range: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
             BackendCmd::LoadVirtualSans { server_key } => {
                 if let Some(client) = clients.get_mut(&server_key) {
                     let _ = ui.send(UiEvent::Busy(Some("Loading Virtual SANs...".to_owned())));
-                    let sans = client.list_virtual_sans().await.unwrap_or_default();
-                    let _ = ui.send(UiEvent::VirtualSansLoaded { server_key, sans });
+                    emit_sans(client, &server_key, &ui).await;
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::CreateVirtualSan {
+                server_key,
+                name,
+                notes,
+                hba_paths,
+            } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some(format!("Creating Virtual SAN '{name}'..."))));
+                    match client.create_virtual_san(&name, &notes, &hba_paths).await {
+                        Ok(()) => {
+                            emit_sans(client, &server_key, &ui).await;
+                            let _ = ui.send(UiEvent::Status(format!("Virtual SAN '{name}' created.")));
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Failed to create Virtual SAN: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::DeleteVirtualSan { server_key, san_path } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some("Removing Virtual SAN...".to_owned())));
+                    match client.delete_virtual_san(&san_path).await {
+                        Ok(()) => {
+                            emit_sans(client, &server_key, &ui).await;
+                            let _ = ui.send(UiEvent::Status("Virtual SAN removed.".to_owned()));
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Failed to remove Virtual SAN: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::SaveFcWwnRange {
+                server_key,
+                wwnn,
+                min_wwpn,
+                max_wwpn,
+            } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some("Saving Fibre Channel WWN range...".to_owned())));
+                    match client.save_fc_wwn_range(&wwnn, &min_wwpn, &max_wwpn).await {
+                        Ok(()) => {
+                            let _ = ui.send(UiEvent::Status("Global Fibre Channel WWN settings saved.".to_owned()));
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Failed to save WWN range: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::CreateVirtualFloppy { server_key, path } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some(format!("Creating virtual floppy {path}..."))));
+                    match client.create_virtual_floppy_disk(&path).await {
+                        Ok(()) => {
+                            let _ = ui.send(UiEvent::OperationCompleted {
+                                message: format!("Created virtual floppy disk '{path}'."),
+                            });
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Create virtual floppy failed: {err}")));
+                        }
+                    }
                     let _ = ui.send(UiEvent::Busy(None));
                 }
             }
@@ -968,8 +1396,132 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
                     let _ = ui.send(UiEvent::Busy(None));
                 }
             }
+
+            BackendCmd::MoveVm { server_key, spec } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some("Moving virtual machine...".to_owned())));
+                    match client.move_vm(&spec).await {
+                        Ok(()) => {
+                            let _ = ui.send(UiEvent::OperationCompleted {
+                                message: "Virtual machine move completed.".to_owned(),
+                            });
+                            refresh_and_emit(client, &server_key, &ui).await;
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Move virtual machine failed: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::EnableReplication { server_key, spec } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some("Enabling Hyper-V Replication...".to_owned())));
+                    match client.enable_replication(&spec).await {
+                        Ok(()) => {
+                            let _ = ui.send(UiEvent::OperationCompleted {
+                                message: format!("Replication enabled to '{}'.", spec.replica_server),
+                            });
+                            refresh_and_emit(client, &server_key, &ui).await;
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Enable replication failed: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::LoadReplicationHealth { server_key, vm_id } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some("Loading replication health...".to_owned())));
+                    match client.get_replication_health(&vm_id).await {
+                        Ok(stats) => {
+                            let _ = ui.send(UiEvent::ReplicationHealthLoaded {
+                                server_key,
+                                stats: Box::new(stats),
+                            });
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Failed to load replication health: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::ReplicationOp {
+                server_key,
+                vm_id,
+                action,
+            } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some(format!(
+                        "Running replication action ({action:?})..."
+                    ))));
+                    match client.replication_action(&vm_id, &action).await {
+                        Ok(()) => {
+                            let _ = ui.send(UiEvent::OperationCompleted {
+                                message: format!("Replication operation ({action:?}) succeeded."),
+                            });
+                            refresh_and_emit(client, &server_key, &ui).await;
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Replication operation failed: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
         }
     }
+}
+
+async fn reload_vm_config(client: &mut HyperVClient, server_key: &str, vm_id: &str, ui: &UiSender<UiEvent>) {
+    let switches = client.list_switches().await.unwrap_or_default();
+    if let Ok(cfg) = client.load_vm_config(vm_id).await {
+        let _ = ui.send(UiEvent::VmConfigLoaded {
+            server_key: server_key.to_owned(),
+            config: Box::new(cfg),
+            switches,
+        });
+    }
+}
+
+async fn emit_switches(client: &mut HyperVClient, server_key: &str, ui: &UiSender<UiEvent>) {
+    let switches = client.list_switches().await.unwrap_or_default();
+    let physical_adapters = client.list_physical_adapters().await.unwrap_or_default();
+    let (min_mac, max_mac) = client
+        .host_settings()
+        .await
+        .map(|s| (s.min_mac_address, s.max_mac_address))
+        .unwrap_or_default();
+    let _ = ui.send(UiEvent::SwitchesLoaded {
+        server_key: server_key.to_owned(),
+        switches,
+        physical_adapters,
+        min_mac,
+        max_mac,
+    });
+}
+
+async fn emit_sans(client: &mut HyperVClient, server_key: &str, ui: &UiSender<UiEvent>) {
+    let sans = client.list_virtual_sans().await.unwrap_or_default();
+    let hba_ports = client.list_host_hba_ports().await.unwrap_or_default();
+    let (wwnn, min_wwpn, max_wwpn) = client
+        .host_settings()
+        .await
+        .map(|s| (s.current_wwnn_address, s.min_wwpn_address, s.max_wwpn_address))
+        .unwrap_or_default();
+    let _ = ui.send(UiEvent::VirtualSansLoaded {
+        server_key: server_key.to_owned(),
+        sans,
+        hba_ports,
+        wwnn,
+        min_wwpn,
+        max_wwpn,
+    });
 }
 
 async fn refresh_and_emit(client: &mut HyperVClient, server_key: &str, ui: &UiSender<UiEvent>) {

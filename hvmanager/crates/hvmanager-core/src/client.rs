@@ -17,9 +17,11 @@ use crate::format::{
 };
 use crate::model::{
     AutoStartAction, AutoStopAction, CheckpointNode, CheckpointPolicy, ControllerKind, DriveKind, EditVhdOperation,
-    ExportVmSpec, HostInfo, HostSettings, ImportVmSpec, ImportVmType, IntegrationServiceSetting, NewSwitchSpec,
-    NewVhdSpec, NewVmDiskOption, NewVmSpec, PhysicalNetworkAdapter, VhdFormat, VhdType, VirtualHardDiskInfo,
-    VirtualSanInfo, VirtualSwitchInfo, VirtualSwitchType, VmComPortConfig, VmDriveAttachment, VmFullConfig,
+    EnableReplicationSpec, ExportVmSpec, HostHbaPort, HostInfo, HostMigrationNetwork, HostReplicationSettings,
+    HostSettings, ImportVmSpec, ImportVmType, IntegrationServiceSetting, MoveVmSpec, NewSwitchSpec, NewVhdSpec,
+    NewVmDiskOption, NewVmSpec, PhysicalGpuInfo, PhysicalNetworkAdapter, ReplicationAction, ReplicationAuthEntry,
+    ReplicationHealthStats, VhdFormat, VhdType, VirtualHardDiskInfo, VirtualSanInfo, VirtualSwitchExtensionInfo,
+    VirtualSwitchInfo, VirtualSwitchType, VmComPortConfig, VmDriveAttachment, VmFcAdapterInfo, VmFullConfig,
     VmMemoryDetails, VmNetworkAdapterInfo, VmProcessorConfig, VmReplicationInfo, VmSecurityConfig, VmState,
     VmStorageController, VmSummary, VmThumbnail,
 };
@@ -30,6 +32,8 @@ const VM_MANAGEMENT_SERVICE: &str = "Msvm_VirtualSystemManagementService";
 const SWITCH_MANAGEMENT_SERVICE: &str = "Msvm_VirtualEthernetSwitchManagementService";
 const IMAGE_MANAGEMENT_SERVICE: &str = "Msvm_ImageManagementService";
 const MIGRATION_SERVICE: &str = "Msvm_VirtualSystemMigrationService";
+const REPLICATION_SERVICE: &str = "Msvm_ReplicationService";
+const RESOURCE_POOL_SERVICE: &str = "Msvm_ResourcePoolConfigurationService";
 const SECURITY_SERVICE: &str = "Msvm_SecurityService";
 const REALIZED_SYSTEM: &str = "Microsoft:Hyper-V:System:Realized";
 
@@ -225,6 +229,11 @@ impl HyperVClient {
             max_storage_migrations: 2,
             live_migration_compression: false,
             live_migration_smb: false,
+            live_migration_auth_type: 1,
+            migration_networks: Vec::new(),
+            physical_gpus: Vec::new(),
+            replication: HostReplicationSettings::default(),
+            replication_auth_entries: Vec::new(),
         };
 
         if let Ok(mig_rows) = self
@@ -239,9 +248,97 @@ impl HyperVClient {
             settings.max_storage_migrations = mig.number("MaximumActiveStorageMigration");
             settings.live_migration_compression = row_bool(mig, "EnableCompression");
             settings.live_migration_smb = row_bool(mig, "EnableSmbTransport");
+            settings.live_migration_auth_type = mig.number("AuthenticationType");
+        }
+
+        if let Ok(net_rows) = self
+            .wmi
+            .query("SELECT * FROM Msvm_VirtualSystemMigrationNetworkSettingData")
+            .await
+        {
+            for r in net_rows {
+                settings.migration_networks.push(HostMigrationNetwork {
+                    subnet_number: r.text("SubnetNumber").to_owned(),
+                    prefix_length: r.number("PrefixLength"),
+                    metric: r.number("Metric"),
+                });
+            }
+        }
+
+        settings.physical_gpus = self.list_physical_gpus().await.unwrap_or_default();
+
+        if let Ok(rep_rows) = self.wmi.query("SELECT * FROM Msvm_ReplicationServiceSettingData").await
+            && let Some(rep) = rep_rows.first()
+        {
+            let allowed_auth: u16 = rep.number("AllowedAuthenticationType");
+            settings.replication = HostReplicationSettings {
+                setting_path: rep.path().unwrap_or_default().to_owned(),
+                recovery_server_enabled: row_bool(rep, "RecoveryServerEnabled"),
+                kerberos_http_enabled: allowed_auth == 1 || allowed_auth == 3,
+                http_port: rep.number("HttpPort"),
+                cert_https_enabled: allowed_auth == 2 || allowed_auth == 3,
+                https_port: rep.number("HttpsPort"),
+                cert_thumbprint: rep.text("CertificateThumbPrint").to_owned(),
+                allow_any_authenticated_server: row_bool(rep, "AllowAnyAuthenticatedServer"),
+                default_storage_location: rep.text("DefaultStorageLocation").to_owned(),
+            };
+        }
+
+        if let Ok(auth_rows) = self
+            .wmi
+            .query("SELECT * FROM Msvm_ReplicationAuthorizationSettingData")
+            .await
+        {
+            for r in auth_rows {
+                settings.replication_auth_entries.push(ReplicationAuthEntry {
+                    path: r.path().unwrap_or_default().to_owned(),
+                    allowed_primary_server: r.text("AllowedPrimarySystem").to_owned(),
+                    storage_location: r.text("StorageLocaction").to_owned(),
+                    trust_group: r.text("TrustGroup").to_owned(),
+                });
+            }
         }
 
         Ok(settings)
+    }
+
+    /// List physical GPUs available on the host (partitionable GPUs + Win32 video controllers).
+    pub async fn list_physical_gpus(&mut self) -> Result<Vec<PhysicalGpuInfo>> {
+        let mut gpus = Vec::new();
+        if let Ok(rows) = self.wmi.query("SELECT * FROM Msvm_PartitionableGpu").await {
+            for r in rows {
+                let vram_bytes: u64 = r.number("AvailableVRAM");
+                let name = non_empty(r.text("ElementName"), r.text("Name"));
+                gpus.push(PhysicalGpuInfo {
+                    name,
+                    device_path: r.text("Name").to_owned(),
+                    partitionable: true,
+                    available_vram_mb: vram_bytes / (1024 * 1024),
+                    max_partitions: r.number("PartitionCount"),
+                });
+            }
+        }
+        if gpus.is_empty()
+            && let Ok(rows) = self
+                .wmi
+                .query_in(
+                    CIMV2_NS,
+                    "SELECT Name, PNPDeviceID, AdapterRAM FROM Win32_VideoController",
+                )
+                .await
+        {
+            for r in rows {
+                let ram_bytes: u64 = r.number("AdapterRAM");
+                gpus.push(PhysicalGpuInfo {
+                    name: r.text("Name").to_owned(),
+                    device_path: r.text("PNPDeviceID").to_owned(),
+                    partitionable: false,
+                    available_vram_mb: ram_bytes / (1024 * 1024),
+                    max_partitions: 0,
+                });
+            }
+        }
+        Ok(gpus)
     }
 
     /// Save updated Hyper-V Host Settings via `ModifyServiceSettings`.
@@ -296,6 +393,10 @@ impl HyperVClient {
                     CimValue::Boolean(settings.live_migration_compression),
                 ),
                 ("EnableSmbTransport", CimValue::Boolean(settings.live_migration_smb)),
+                (
+                    "AuthenticationType",
+                    CimValue::Uint16(settings.live_migration_auth_type),
+                ),
             ];
             let mig_xml = self.wmi.row_cim_xml(&mig_row, &mig_changes).await?;
             let mig_service = self.singleton_service(MIGRATION_SERVICE).await?;
@@ -306,6 +407,161 @@ impl HyperVClient {
             )
             .await?;
         }
+
+        if !settings.replication.setting_path.is_empty()
+            && let Ok(rep_row) = self.wmi.get(&settings.replication.setting_path).await
+        {
+            let auth_type: u16 = match (
+                settings.replication.kerberos_http_enabled,
+                settings.replication.cert_https_enabled,
+            ) {
+                (true, true) => 3,
+                (false, true) => 2,
+                _ => 1,
+            };
+            let rep_changes = [
+                (
+                    "RecoveryServerEnabled",
+                    CimValue::Boolean(settings.replication.recovery_server_enabled),
+                ),
+                ("AllowedAuthenticationType", CimValue::Uint16(auth_type)),
+                ("HttpPort", CimValue::Uint16(settings.replication.http_port)),
+                ("HttpsPort", CimValue::Uint16(settings.replication.https_port)),
+                (
+                    "CertificateThumbPrint",
+                    CimValue::String(settings.replication.cert_thumbprint.clone()),
+                ),
+                (
+                    "AllowAnyAuthenticatedServer",
+                    CimValue::Boolean(settings.replication.allow_any_authenticated_server),
+                ),
+                (
+                    "DefaultStorageLocation",
+                    CimValue::String(settings.replication.default_storage_location.clone()),
+                ),
+            ];
+            let rep_xml = self.wmi.row_cim_xml(&rep_row, &rep_changes).await?;
+            if let Ok(rep_svc) = self.singleton_service(REPLICATION_SERVICE).await {
+                self.run_job(
+                    &rep_svc,
+                    "ModifyServiceSettings",
+                    &[("SettingData", CimValue::String(rep_xml))],
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Add a Replica server authorization entry for a specific primary Hyper-V server.
+    pub async fn add_replication_auth_entry(
+        &mut self,
+        primary_server: &str,
+        storage_location: &str,
+        trust_group: &str,
+    ) -> Result<()> {
+        if primary_server.trim().is_empty() || storage_location.trim().is_empty() {
+            return Err(HvError::InvalidInput(
+                "Primary server and storage location are required.".to_owned(),
+            ));
+        }
+        let service = self.singleton_service(REPLICATION_SERVICE).await?;
+        let xml = self
+            .wmi
+            .cim_xml(
+                "Msvm_ReplicationAuthorizationSettingData",
+                &[
+                    (
+                        "AllowedPrimarySystem",
+                        CimValue::String(primary_server.trim().to_owned()),
+                    ),
+                    ("StorageLocaction", CimValue::String(storage_location.trim().to_owned())),
+                    ("TrustGroup", CimValue::String(trust_group.trim().to_owned())),
+                ],
+            )
+            .await?;
+        self.run_job(
+            &service,
+            "AddAuthorizationEntry",
+            &[("AuthorizationEntry", CimValue::String(xml))],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Remove a Replica server authorization entry.
+    pub async fn remove_replication_auth_entry(&mut self, allowed_primary_server: &str) -> Result<()> {
+        let service = self.singleton_service(REPLICATION_SERVICE).await?;
+        self.run_job(
+            &service,
+            "RemoveAuthorizationEntry",
+            &[(
+                "AllowedPrimarySystem",
+                CimValue::String(allowed_primary_server.to_owned()),
+            )],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Save global MAC address range (`MinimumMacAddress` / `MaximumMacAddress`) from Virtual Switch Manager.
+    pub async fn save_mac_address_range(&mut self, min_mac: &str, max_mac: &str) -> Result<()> {
+        let rows = self
+            .wmi
+            .query("SELECT * FROM Msvm_VirtualSystemManagementServiceSettingData")
+            .await?;
+        let row = rows.first().ok_or_else(|| HvError::NotFound {
+            kind: "HostSettings",
+            id: "Msvm_VirtualSystemManagementServiceSettingData".to_owned(),
+        })?;
+        let xml = self
+            .wmi
+            .row_cim_xml(
+                row,
+                &[
+                    ("MinimumMacAddress", CimValue::String(strip_mac_separators(min_mac))),
+                    ("MaximumMacAddress", CimValue::String(strip_mac_separators(max_mac))),
+                ],
+            )
+            .await?;
+        let service = self.singleton_service(VM_MANAGEMENT_SERVICE).await?;
+        self.run_job(
+            &service,
+            "ModifyServiceSettings",
+            &[("SettingData", CimValue::String(xml))],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Save global Fibre Channel World Wide Name range (`CurrentWWNNAddress`, `MinimumWWPNAddress`, `MaximumWWPNAddress`).
+    pub async fn save_fc_wwn_range(&mut self, wwnn: &str, min_wwpn: &str, max_wwpn: &str) -> Result<()> {
+        let rows = self
+            .wmi
+            .query("SELECT * FROM Msvm_VirtualSystemManagementServiceSettingData")
+            .await?;
+        let row = rows.first().ok_or_else(|| HvError::NotFound {
+            kind: "HostSettings",
+            id: "Msvm_VirtualSystemManagementServiceSettingData".to_owned(),
+        })?;
+        let xml = self
+            .wmi
+            .row_cim_xml(
+                row,
+                &[
+                    ("CurrentWWNNAddress", CimValue::String(strip_mac_separators(wwnn))),
+                    ("MinimumWWPNAddress", CimValue::String(strip_mac_separators(min_wwpn))),
+                    ("MaximumWWPNAddress", CimValue::String(strip_mac_separators(max_wwpn))),
+                ],
+            )
+            .await?;
+        let service = self.singleton_service(VM_MANAGEMENT_SERVICE).await?;
+        self.run_job(
+            &service,
+            "ModifyServiceSettings",
+            &[("SettingData", CimValue::String(xml))],
+        )
+        .await?;
         Ok(())
     }
 
@@ -506,6 +762,24 @@ impl HyperVClient {
             .await
             .unwrap_or_default();
 
+        // Query port offload settings (VMQ, IPsec, SR-IOV).
+        let offload_rows = self
+            .wmi
+            .query(&format!(
+                "SELECT * FROM Msvm_EthernetSwitchPortOffloadSettingData WHERE InstanceID LIKE 'Microsoft:{id}%'"
+            ))
+            .await
+            .unwrap_or_default();
+
+        // Query port bandwidth settings.
+        let bw_rows = self
+            .wmi
+            .query(&format!(
+                "SELECT * FROM Msvm_EthernetSwitchPortBandwidthSettingData WHERE InstanceID LIKE 'Microsoft:{id}%'"
+            ))
+            .await
+            .unwrap_or_default();
+
         // Query guest IP addresses per adapter.
         let guest_nics = self
             .wmi
@@ -592,6 +866,20 @@ impl HyperVClient {
                 let mac_spoofing = sec.is_some_and(|s| row_bool(s, "AllowMacSpoofing"));
                 let dhcp_guard = sec.is_some_and(|s| row_bool(s, "EnableDhcpGuard"));
                 let router_guard = sec.is_some_and(|s| row_bool(s, "EnableRouterGuard"));
+                let port_mirroring_mode: u16 = sec.map_or(0, |s| s.number("MonitorMode"));
+                let nic_teaming_allowed = sec.is_some_and(|s| row_bool(s, "AllowTeaming"));
+
+                let off = offload_rows
+                    .iter()
+                    .find(|o| o.text("InstanceID").contains(adapter_guid));
+                let vmq_enabled = off.is_none_or(|o| o.number::<u32>("VMQOffloadWeight") > 0);
+                let ipsec_offload_enabled = off.is_none_or(|o| o.number::<u32>("IPSecOffloadLimit") > 0);
+                let sriov_enabled = off.is_some_and(|o| o.number::<u32>("IOVOffloadWeight") > 0);
+
+                let bw = bw_rows.iter().find(|b| b.text("InstanceID").contains(adapter_guid));
+                let min_bandwidth_mbps: u64 = bw.map_or(0, |b| b.number::<u64>("Reservation") / 1_000_000);
+                let max_bandwidth_mbps: u64 = bw.map_or(0, |b| b.number::<u64>("Limit") / 1_000_000);
+                let protected_network = row_bool(&row, "ClusterMonitored");
 
                 let mut ip_addresses = Vec::new();
                 for gnic in &guest_nics {
@@ -625,6 +913,14 @@ impl HyperVClient {
                     mac_spoofing_allowed: mac_spoofing,
                     dhcp_guard,
                     router_guard,
+                    protected_network,
+                    port_mirroring_mode,
+                    nic_teaming_allowed,
+                    vmq_enabled,
+                    ipsec_offload_enabled,
+                    sriov_enabled,
+                    min_bandwidth_mbps,
+                    max_bandwidth_mbps,
                 });
             }
         }
@@ -852,6 +1148,50 @@ impl HyperVClient {
         Ok(())
     }
 
+    /// Export a specific checkpoint to a destination directory on the Hyper-V host.
+    pub async fn export_checkpoint(
+        &mut self,
+        vm_id: &str,
+        checkpoint_id: &str,
+        destination_directory: &str,
+    ) -> Result<()> {
+        if destination_directory.trim().is_empty() {
+            return Err(HvError::InvalidInput(
+                "Export destination directory is required.".to_owned(),
+            ));
+        }
+        let vm = self.require_vm(vm_id).await?;
+        let cp = self.find_checkpoint(vm_id, checkpoint_id).await?;
+        let service = self.singleton_service(VM_MANAGEMENT_SERVICE).await?;
+        let export_xml = self
+            .wmi
+            .cim_xml(
+                "Msvm_VirtualSystemExportSettingData",
+                &[
+                    ("CopySnapshotConfiguration", CimValue::Uint8(2)),
+                    ("SnapshotVirtualSystem", CimValue::String(cp.path)),
+                    ("CopyVmRuntimeInformation", CimValue::Boolean(true)),
+                    ("CopyVmStorage", CimValue::Boolean(true)),
+                    ("CreateVmExportSubdirectory", CimValue::Boolean(true)),
+                ],
+            )
+            .await?;
+        self.run_job(
+            &service,
+            "ExportSystemDefinition",
+            &[
+                ("ComputerSystem", CimValue::Reference(vm.path)),
+                (
+                    "ExportDirectory",
+                    CimValue::String(destination_directory.trim().to_owned()),
+                ),
+                ("ExportSettingData", CimValue::String(export_xml)),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
     // -------------------------------------------------------------------------
     // Full VM Hardware & Management Settings
     // -------------------------------------------------------------------------
@@ -908,6 +1248,9 @@ impl HyperVClient {
             limit_cpuid: row_bool(proc_row, "LimitCPUID"),
             expose_virtualization_extensions: row_bool(proc_row, "ExposeVirtualizationExtensions"),
             hw_threads_per_core: proc_row.number("HwThreadsPerCore"),
+            max_processors_per_numa_node: proc_row.number("MaxProcessorsPerNumaNode"),
+            max_memory_mb_per_numa_node: mem_row.number("MaxMemoryBlocksPerNumaNode"),
+            max_numa_nodes_per_socket: proc_row.number("MaxNumaNodesPerSocket"),
         };
 
         // Security (vTPM + Secure Boot)
@@ -930,11 +1273,18 @@ impl HyperVClient {
             security.shielded = row_bool(sec_row, "ShieldingRequested");
         }
 
-        // Boot order labels
-        let boot_order = if generation == 1 {
-            parse_gen1_boot_order(&vssd)
+        // Boot order labels & Gen 2 source paths
+        let (boot_order, boot_source_paths) = if generation == 1 {
+            (parse_gen1_boot_order(&vssd), Vec::new())
         } else {
             self.load_gen2_boot_order(&id).await
+        };
+
+        // Floppy media (Gen 1)
+        let floppy_path = if generation == 1 {
+            self.load_floppy_path(&id).await
+        } else {
+            String::new()
         };
 
         // Storage controllers & drives
@@ -942,6 +1292,9 @@ impl HyperVClient {
 
         // Network adapters
         let network_adapters = self.vm_network_adapters(&id).await.unwrap_or_default();
+
+        // Fibre Channel adapters
+        let fc_adapters = self.load_fc_adapters(&id).await.unwrap_or_default();
 
         // COM ports (Gen 1)
         let com_ports = self.load_com_ports(&id).await.unwrap_or_default();
@@ -958,12 +1311,15 @@ impl HyperVClient {
             configuration_version: vssd.text("Version").to_owned(),
             bios_num_lock: row_bool(&vssd, "BIOSNumLock"),
             boot_order,
+            boot_source_paths,
+            floppy_path,
             memory_path,
             memory,
             processor,
             security,
             controllers,
             network_adapters,
+            fc_adapters,
             com_ports,
             integration_services,
             checkpoint_policy: CheckpointPolicy::from_cim(vssd.number("UserSnapshotType")),
@@ -1007,8 +1363,32 @@ impl HyperVClient {
         ];
         if cfg.generation == 1 {
             vssd_changes.push(("BIOSNumLock", CimValue::Boolean(cfg.bios_num_lock)));
+            if !cfg.boot_order.is_empty() {
+                let codes: Vec<CimValue> = cfg
+                    .boot_order
+                    .iter()
+                    .filter_map(|label| gen1_boot_code(label).map(CimValue::Uint16))
+                    .collect();
+                if !codes.is_empty() {
+                    vssd_changes.push(("BootOrder", CimValue::Array(codes)));
+                }
+            }
         } else {
             vssd_changes.push(("SecureBootEnabled", CimValue::Boolean(cfg.security.secure_boot_enabled)));
+            if !cfg.security.secure_boot_template_id.trim().is_empty() {
+                vssd_changes.push((
+                    "SecureBootTemplateId",
+                    CimValue::String(cfg.security.secure_boot_template_id.trim().to_owned()),
+                ));
+            }
+            if !cfg.boot_source_paths.is_empty() {
+                let refs: Vec<CimValue> = cfg
+                    .boot_source_paths
+                    .iter()
+                    .map(|p| CimValue::String(p.clone()))
+                    .collect();
+                vssd_changes.push(("BootSourceOrder", CimValue::Array(refs)));
+            }
         }
         let vssd_xml = self.wmi.row_cim_xml(&vssd, &vssd_changes).await?;
         self.run_job(
@@ -1018,9 +1398,9 @@ impl HyperVClient {
         )
         .await?;
 
-        // 2. Update Memory (Msvm_MemorySettingData)
+        // 2. Update Memory (Msvm_MemorySettingData, including NUMA node memory limit)
         let mem_row = self.wmi.get(&cfg.memory_path).await?;
-        let mem_changes = [
+        let mut mem_changes = vec![
             (
                 "DynamicMemoryEnabled",
                 CimValue::Boolean(cfg.memory.dynamic_memory_enabled),
@@ -1031,12 +1411,18 @@ impl HyperVClient {
             ("TargetMemoryBuffer", CimValue::Uint32(cfg.memory.buffer_percent)),
             ("Weight", CimValue::Uint32(cfg.memory.weight)),
         ];
+        if cfg.processor.max_memory_mb_per_numa_node > 0 {
+            mem_changes.push((
+                "MaxMemoryBlocksPerNumaNode",
+                CimValue::Uint64(cfg.processor.max_memory_mb_per_numa_node),
+            ));
+        }
         let mem_xml = self.wmi.row_cim_xml(&mem_row, &mem_changes).await?;
         self.modify_resource_settings(&service, vec![mem_xml]).await?;
 
-        // 3. Update Processor (Msvm_ProcessorSettingData — including ExposeVirtualizationExtensions!)
+        // 3. Update Processor (Msvm_ProcessorSettingData — including Nested Virtualization & NUMA)
         let proc_row = self.wmi.get(&cfg.processor.path).await?;
-        let proc_changes = [
+        let mut proc_changes = vec![
             (
                 "VirtualQuantity",
                 CimValue::Uint64(u64::from(cfg.processor.virtual_processors)),
@@ -1061,22 +1447,39 @@ impl HyperVClient {
                 CimValue::Uint64(u64::from(cfg.processor.hw_threads_per_core)),
             ),
         ];
+        if cfg.processor.max_processors_per_numa_node > 0 {
+            proc_changes.push((
+                "MaxProcessorsPerNumaNode",
+                CimValue::Uint64(u64::from(cfg.processor.max_processors_per_numa_node)),
+            ));
+        }
+        if cfg.processor.max_numa_nodes_per_socket > 0 {
+            proc_changes.push((
+                "MaxNumaNodesPerSocket",
+                CimValue::Uint64(u64::from(cfg.processor.max_numa_nodes_per_socket)),
+            ));
+        }
         let proc_xml = self.wmi.row_cim_xml(&proc_row, &proc_changes).await?;
         self.modify_resource_settings(&service, vec![proc_xml]).await?;
 
-        // 4. Update Security (vTPM) if present on Gen 2
+        // 4. Update Security (vTPM / Shielding) if present on Gen 2
         if !cfg.security.path.is_empty()
             && let Ok(sec_row) = self.wmi.get(&cfg.security.path).await
         {
             let cur_tpm = row_bool(&sec_row, "TpmEnabled");
             let cur_enc = row_bool(&sec_row, "EncryptStateAndVmMigrationTraffic");
-            if cur_tpm != cfg.security.tpm_enabled || cur_enc != cfg.security.encrypt_state_and_migration {
+            let cur_shield = row_bool(&sec_row, "ShieldingRequested");
+            if cur_tpm != cfg.security.tpm_enabled
+                || cur_enc != cfg.security.encrypt_state_and_migration
+                || cur_shield != cfg.security.shielded
+            {
                 let sec_changes = [
                     ("TpmEnabled", CimValue::Boolean(cfg.security.tpm_enabled)),
                     (
                         "EncryptStateAndVmMigrationTraffic",
                         CimValue::Boolean(cfg.security.encrypt_state_and_migration),
                     ),
+                    ("ShieldingRequested", CimValue::Boolean(cfg.security.shielded)),
                 ];
                 let sec_xml = self.wmi.row_cim_xml(&sec_row, &sec_changes).await?;
                 if let Ok(sec_svc) = self.singleton_service(SECURITY_SERVICE).await {
@@ -1107,6 +1510,63 @@ impl HyperVClient {
         }
         if !is_xmls.is_empty() {
             self.modify_resource_settings(&service, is_xmls).await?;
+        }
+
+        // 6. Update COM Ports (Gen 1 named pipes)
+        let mut com_xmls = Vec::new();
+        for port in &cfg.com_ports {
+            if !port.path.is_empty()
+                && let Ok(row) = self.wmi.get(&port.path).await
+            {
+                let cur = first_string_in_array(&row, "Connection").unwrap_or_default();
+                if cur != port.pipe_path.trim() {
+                    let conn = if port.pipe_path.trim().is_empty() {
+                        CimValue::Array(Vec::new())
+                    } else {
+                        CimValue::Array(vec![CimValue::String(port.pipe_path.trim().to_owned())])
+                    };
+                    let xml = self.wmi.row_cim_xml(&row, &[("Connection", conn)]).await?;
+                    com_xmls.push(xml);
+                }
+            }
+        }
+        if !com_xmls.is_empty() {
+            self.modify_resource_settings(&service, com_xmls).await?;
+        }
+
+        // 7. Update Hard Drive paths and QoS limits where modified
+        let mut disk_xmls = Vec::new();
+        for ctrl in &cfg.controllers {
+            for drv in &ctrl.drives {
+                if drv.kind == DriveKind::HardDrive
+                    && let Some(media_path) = &drv.media_path
+                    && let Ok(row) = self.wmi.get(media_path).await
+                {
+                    let cur_path = first_string_in_array(&row, "HostResource").unwrap_or_default();
+                    let cur_res: u64 = row.number("IOPSReservation");
+                    let cur_lim: u64 = row.number("IOPSLimit");
+                    if cur_path != drv.host_resource_path.trim()
+                        || cur_res != drv.iops_reservation
+                        || cur_lim != drv.iops_limit
+                    {
+                        let mut changes = vec![
+                            ("IOPSReservation", CimValue::Uint64(drv.iops_reservation)),
+                            ("IOPSLimit", CimValue::Uint64(drv.iops_limit)),
+                        ];
+                        if !drv.host_resource_path.trim().is_empty() {
+                            changes.push((
+                                "HostResource",
+                                CimValue::Array(vec![CimValue::String(drv.host_resource_path.trim().to_owned())]),
+                            ));
+                        }
+                        let xml = self.wmi.row_cim_xml(&row, &changes).await?;
+                        disk_xmls.push(xml);
+                    }
+                }
+            }
+        }
+        if !disk_xmls.is_empty() {
+            self.modify_resource_settings(&service, disk_xmls).await?;
         }
 
         Ok(())
@@ -1253,6 +1713,488 @@ impl HyperVClient {
         let service = self.singleton_service(VM_MANAGEMENT_SERVICE).await?;
         self.remove_resource_settings(&service, vec![setting_path.to_owned()])
             .await?;
+        Ok(())
+    }
+
+    /// Mount or eject a Virtual Floppy Disk (`.vfd`) on a Generation 1 VM.
+    pub async fn set_floppy_media(&mut self, vm_id: &str, vfd_path: Option<&str>) -> Result<()> {
+        let service = self.singleton_service(VM_MANAGEMENT_SERVICE).await?;
+        let vssd_path = row_path(&self.realized_vssd(vm_id).await?)?;
+        let id = vm_id.to_ascii_uppercase();
+
+        let drive_rows = self
+            .wmi
+            .query(&format!(
+                "SELECT * FROM Msvm_ResourceAllocationSettingData WHERE InstanceID LIKE 'Microsoft:{id}%' AND ResourceSubType='Microsoft:Hyper-V:Synthetic Diskette Drive'"
+            ))
+            .await
+            .unwrap_or_default();
+        let Some(drive) = drive_rows.first() else {
+            return Err(HvError::NotFound {
+                kind: "Floppy drive",
+                id,
+            });
+        };
+        let drive_path = row_path(drive)?;
+        let drive_iid = drive.text("InstanceID").to_ascii_lowercase();
+
+        let media_rows = self
+            .wmi
+            .query(&format!(
+                "SELECT * FROM Msvm_StorageAllocationSettingData WHERE InstanceID LIKE 'Microsoft:{id}%' AND ResourceSubType='Microsoft:Hyper-V:Virtual Floppy Disk'"
+            ))
+            .await
+            .unwrap_or_default();
+        let existing = media_rows
+            .into_iter()
+            .find(|r| r.text("Parent").to_ascii_lowercase().contains(&drive_iid));
+
+        match (existing, vfd_path.filter(|p| !p.trim().is_empty())) {
+            (Some(media), Some(new_vfd)) => {
+                let xml = self
+                    .wmi
+                    .row_cim_xml(
+                        &media,
+                        &[(
+                            "HostResource",
+                            CimValue::Array(vec![CimValue::String(new_vfd.trim().to_owned())]),
+                        )],
+                    )
+                    .await?;
+                self.modify_resource_settings(&service, vec![xml]).await?;
+            }
+            (Some(media), None) => {
+                self.remove_resource_settings(&service, vec![row_path(&media)?]).await?;
+            }
+            (None, Some(new_vfd)) => {
+                let tmpl = self
+                    .default_resource_template("Microsoft:Hyper-V:Virtual Floppy Disk")
+                    .await?;
+                let xml = self
+                    .wmi
+                    .row_cim_xml(
+                        &tmpl,
+                        &[
+                            ("Parent", CimValue::String(drive_path)),
+                            (
+                                "HostResource",
+                                CimValue::Array(vec![CimValue::String(new_vfd.trim().to_owned())]),
+                            ),
+                        ],
+                    )
+                    .await?;
+                self.add_resource_settings(&service, &vssd_path, vec![xml]).await?;
+            }
+            (None, None) => {}
+        }
+        Ok(())
+    }
+
+    /// Add a Legacy (Emulated) Network Adapter to a Generation 1 VM.
+    pub async fn add_legacy_network_adapter(&mut self, vm_id: &str, switch_id: Option<&str>) -> Result<()> {
+        let service = self.singleton_service(VM_MANAGEMENT_SERVICE).await?;
+        let vssd_path = row_path(&self.realized_vssd(vm_id).await?)?;
+        let default_nic = self
+            .default_resource_template("Microsoft:Hyper-V:Emulated Ethernet Port")
+            .await?;
+        let nic_xml = self
+            .wmi
+            .row_cim_xml(
+                &default_nic,
+                &[
+                    ("ElementName", CimValue::String("Legacy Network Adapter".to_owned())),
+                    ("StaticMacAddress", CimValue::Boolean(false)),
+                ],
+            )
+            .await?;
+        let out = self.add_resource_settings(&service, &vssd_path, vec![nic_xml]).await?;
+
+        if let Some(sw_id) = switch_id.filter(|s| !s.trim().is_empty())
+            && let Some(new_nic_path) = first_reference_in_array(&out, "ResultingResourceSettings")
+        {
+            self.connect_adapter_to_switch(&vssd_path, &new_nic_path, Some(sw_id))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Update a VM network adapter's switch, MAC address, VLAN, hardware acceleration, security, and bandwidth.
+    pub async fn update_network_adapter(&mut self, vm_id: &str, nic: &VmNetworkAdapterInfo) -> Result<()> {
+        let service = self.singleton_service(VM_MANAGEMENT_SERVICE).await?;
+        let vssd_path = row_path(&self.realized_vssd(vm_id).await?)?;
+        let id = vm_id.to_ascii_uppercase();
+
+        // 1. Update port setting (Static/Dynamic MAC, MAC address, Protected Network)
+        if !nic.setting_path.is_empty()
+            && let Ok(port_row) = self.wmi.get(&nic.setting_path).await
+        {
+            let mut changes = vec![
+                ("StaticMacAddress", CimValue::Boolean(nic.static_mac_address)),
+                ("ClusterMonitored", CimValue::Boolean(nic.protected_network)),
+            ];
+            if nic.static_mac_address {
+                let raw = strip_mac_separators(&nic.mac_address);
+                if raw.len() == 12 {
+                    changes.push(("Address", CimValue::String(raw)));
+                }
+            }
+            let xml = self.wmi.row_cim_xml(&port_row, &changes).await?;
+            self.modify_resource_settings(&service, vec![xml]).await?;
+        }
+
+        // 2. Update Virtual Switch connection (Msvm_EthernetPortAllocationSettingData)
+        let switch_path = if let Some(sw_id) = nic.switch_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            let rows = self
+                .wmi
+                .query(&format!(
+                    "SELECT * FROM Msvm_VirtualEthernetSwitch WHERE Name='{}'",
+                    sw_id.to_ascii_uppercase()
+                ))
+                .await?;
+            rows.first().and_then(|r| r.path().map(str::to_owned))
+        } else {
+            None
+        };
+
+        let mut active_conn_path = nic.connection_path.clone();
+        if let Some(conn_path) = &nic.connection_path {
+            if let Ok(conn_row) = self.wmi.get(conn_path).await {
+                let host_res = match &switch_path {
+                    Some(p) => CimValue::Array(vec![CimValue::String(p.clone())]),
+                    None => CimValue::Array(Vec::new()),
+                };
+                let enabled = if switch_path.is_some() { 2u16 } else { 3u16 };
+                let xml = self
+                    .wmi
+                    .row_cim_xml(
+                        &conn_row,
+                        &[("HostResource", host_res), ("EnabledState", CimValue::Uint16(enabled))],
+                    )
+                    .await?;
+                self.modify_resource_settings(&service, vec![xml]).await?;
+            }
+        } else if switch_path.is_some() {
+            let conn_template = self
+                .default_resource_template("Microsoft:Hyper-V:Ethernet Connection")
+                .await?;
+            let conn_xml = self
+                .wmi
+                .row_cim_xml(
+                    &conn_template,
+                    &[
+                        ("Parent", CimValue::String(nic.setting_path.clone())),
+                        (
+                            "HostResource",
+                            CimValue::Array(vec![CimValue::String(switch_path.clone().unwrap_or_default())]),
+                        ),
+                        ("EnabledState", CimValue::Uint16(2)),
+                    ],
+                )
+                .await?;
+            let out = self.add_resource_settings(&service, &vssd_path, vec![conn_xml]).await?;
+            active_conn_path = first_reference_in_array(&out, "ResultingResourceSettings");
+        }
+
+        // 3. Update VLAN, Security, Offload, and Bandwidth feature settings attached to the port connection.
+        if let Some(conn_path) = active_conn_path {
+            let adapter_guid = nic.instance_id.rsplit('\\').next().unwrap_or_default();
+
+            // VLAN
+            let vlans = self
+                .wmi
+                .query(&format!(
+                    "SELECT * FROM Msvm_EthernetSwitchPortVlanSettingData WHERE InstanceID LIKE 'Microsoft:{id}%'"
+                ))
+                .await
+                .unwrap_or_default();
+            let existing_vlan = vlans.into_iter().find(|v| v.text("InstanceID").contains(adapter_guid));
+            match (existing_vlan, nic.vlan_id) {
+                (Some(row), Some(vid)) => {
+                    let xml = self
+                        .wmi
+                        .row_cim_xml(
+                            &row,
+                            &[
+                                ("OperationMode", CimValue::Uint32(1)),
+                                ("AccessVlanId", CimValue::Uint16(vid)),
+                            ],
+                        )
+                        .await?;
+                    self.run_job(
+                        &service,
+                        "ModifyFeatureSettings",
+                        &[("FeatureSettings", CimValue::Array(vec![CimValue::String(xml)]))],
+                    )
+                    .await?;
+                }
+                (Some(row), None) => {
+                    if let Some(p) = row.path() {
+                        let _ = self
+                            .run_job(
+                                &service,
+                                "RemoveFeatureSettings",
+                                &[(
+                                    "FeatureSettings",
+                                    CimValue::Array(vec![CimValue::Reference(p.to_owned())]),
+                                )],
+                            )
+                            .await;
+                    }
+                }
+                (None, Some(vid)) => {
+                    if let Ok(xml) = self
+                        .wmi
+                        .cim_xml(
+                            "Msvm_EthernetSwitchPortVlanSettingData",
+                            &[
+                                ("OperationMode", CimValue::Uint32(1)),
+                                ("AccessVlanId", CimValue::Uint16(vid)),
+                            ],
+                        )
+                        .await
+                    {
+                        let _ = self
+                            .run_job(
+                                &service,
+                                "AddFeatureSettings",
+                                &[
+                                    ("AffectedConfiguration", CimValue::Reference(conn_path.clone())),
+                                    ("FeatureSettings", CimValue::Array(vec![CimValue::String(xml)])),
+                                ],
+                            )
+                            .await;
+                    }
+                }
+                (None, None) => {}
+            }
+
+            // Security (MAC spoofing, DHCP guard, Router guard, Port mirroring, NIC teaming)
+            let secs = self
+                .wmi
+                .query(&format!(
+                    "SELECT * FROM Msvm_EthernetSwitchPortSecuritySettingData WHERE InstanceID LIKE 'Microsoft:{id}%'"
+                ))
+                .await
+                .unwrap_or_default();
+            let sec_changes = [
+                ("AllowMacSpoofing", CimValue::Boolean(nic.mac_spoofing_allowed)),
+                ("EnableDhcpGuard", CimValue::Boolean(nic.dhcp_guard)),
+                ("EnableRouterGuard", CimValue::Boolean(nic.router_guard)),
+                (
+                    "MonitorMode",
+                    CimValue::Uint8(u8::try_from(nic.port_mirroring_mode).unwrap_or(0)),
+                ),
+                ("AllowTeaming", CimValue::Boolean(nic.nic_teaming_allowed)),
+            ];
+            if let Some(row) = secs.into_iter().find(|s| s.text("InstanceID").contains(adapter_guid)) {
+                let xml = self.wmi.row_cim_xml(&row, &sec_changes).await?;
+                let _ = self
+                    .run_job(
+                        &service,
+                        "ModifyFeatureSettings",
+                        &[("FeatureSettings", CimValue::Array(vec![CimValue::String(xml)]))],
+                    )
+                    .await;
+            } else if (nic.mac_spoofing_allowed
+                || nic.dhcp_guard
+                || nic.router_guard
+                || nic.port_mirroring_mode > 0
+                || nic.nic_teaming_allowed)
+                && let Ok(xml) = self
+                    .wmi
+                    .cim_xml("Msvm_EthernetSwitchPortSecuritySettingData", &sec_changes)
+                    .await
+            {
+                let _ = self
+                    .run_job(
+                        &service,
+                        "AddFeatureSettings",
+                        &[
+                            ("AffectedConfiguration", CimValue::Reference(conn_path.clone())),
+                            ("FeatureSettings", CimValue::Array(vec![CimValue::String(xml)])),
+                        ],
+                    )
+                    .await;
+            }
+
+            // Offload (VMQ, IPsec, SR-IOV)
+            let offs = self
+                .wmi
+                .query(&format!(
+                    "SELECT * FROM Msvm_EthernetSwitchPortOffloadSettingData WHERE InstanceID LIKE 'Microsoft:{id}%'"
+                ))
+                .await
+                .unwrap_or_default();
+            let off_changes = [
+                (
+                    "VMQOffloadWeight",
+                    CimValue::Uint32(if nic.vmq_enabled { 100 } else { 0 }),
+                ),
+                (
+                    "IPSecOffloadLimit",
+                    CimValue::Uint32(if nic.ipsec_offload_enabled { 512 } else { 0 }),
+                ),
+                (
+                    "IOVOffloadWeight",
+                    CimValue::Uint32(if nic.sriov_enabled { 100 } else { 0 }),
+                ),
+            ];
+            if let Some(row) = offs.into_iter().find(|o| o.text("InstanceID").contains(adapter_guid)) {
+                let xml = self.wmi.row_cim_xml(&row, &off_changes).await?;
+                let _ = self
+                    .run_job(
+                        &service,
+                        "ModifyFeatureSettings",
+                        &[("FeatureSettings", CimValue::Array(vec![CimValue::String(xml)]))],
+                    )
+                    .await;
+            }
+
+            // Bandwidth
+            let bws = self
+                .wmi
+                .query(&format!(
+                    "SELECT * FROM Msvm_EthernetSwitchPortBandwidthSettingData WHERE InstanceID LIKE 'Microsoft:{id}%'"
+                ))
+                .await
+                .unwrap_or_default();
+            let bw_changes = [
+                (
+                    "Reservation",
+                    CimValue::Uint64(nic.min_bandwidth_mbps.saturating_mul(1_000_000)),
+                ),
+                (
+                    "Limit",
+                    CimValue::Uint64(nic.max_bandwidth_mbps.saturating_mul(1_000_000)),
+                ),
+            ];
+            if let Some(row) = bws.into_iter().find(|b| b.text("InstanceID").contains(adapter_guid)) {
+                let xml = self.wmi.row_cim_xml(&row, &bw_changes).await?;
+                let _ = self
+                    .run_job(
+                        &service,
+                        "ModifyFeatureSettings",
+                        &[("FeatureSettings", CimValue::Array(vec![CimValue::String(xml)]))],
+                    )
+                    .await;
+            } else if (nic.min_bandwidth_mbps > 0 || nic.max_bandwidth_mbps > 0)
+                && let Ok(xml) = self
+                    .wmi
+                    .cim_xml("Msvm_EthernetSwitchPortBandwidthSettingData", &bw_changes)
+                    .await
+            {
+                let _ = self
+                    .run_job(
+                        &service,
+                        "AddFeatureSettings",
+                        &[
+                            ("AffectedConfiguration", CimValue::Reference(conn_path)),
+                            ("FeatureSettings", CimValue::Array(vec![CimValue::String(xml)])),
+                        ],
+                    )
+                    .await;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Add a Hard Drive to a specific IDE or SCSI controller slot and optionally mount a VHD/VHDX.
+    pub async fn add_hard_drive(
+        &mut self,
+        vm_id: &str,
+        controller_path: &str,
+        location: u32,
+        vhd_path: Option<&str>,
+    ) -> Result<()> {
+        let service = self.singleton_service(VM_MANAGEMENT_SERVICE).await?;
+        let vssd_path = row_path(&self.realized_vssd(vm_id).await?)?;
+        let drive_tmpl = self
+            .default_resource_template("Microsoft:Hyper-V:Synthetic Disk Drive")
+            .await?;
+        let drive_xml = self
+            .wmi
+            .row_cim_xml(
+                &drive_tmpl,
+                &[
+                    ("Parent", CimValue::String(controller_path.to_owned())),
+                    ("AddressOnParent", CimValue::String(location.to_string())),
+                ],
+            )
+            .await?;
+        let out = self
+            .add_resource_settings(&service, &vssd_path, vec![drive_xml])
+            .await?;
+        if let Some(vhd) = vhd_path.filter(|s| !s.trim().is_empty())
+            && let Some(drive_path) = first_reference_in_array(&out, "ResultingResourceSettings")
+        {
+            let disk_tmpl = self
+                .default_resource_template("Microsoft:Hyper-V:Virtual Hard Disk")
+                .await?;
+            let disk_xml = self
+                .wmi
+                .row_cim_xml(
+                    &disk_tmpl,
+                    &[
+                        ("Parent", CimValue::String(drive_path)),
+                        (
+                            "HostResource",
+                            CimValue::Array(vec![CimValue::String(vhd.trim().to_owned())]),
+                        ),
+                    ],
+                )
+                .await?;
+            self.add_resource_settings(&service, &vssd_path, vec![disk_xml]).await?;
+        }
+        Ok(())
+    }
+
+    /// Add a DVD Drive to a specific IDE or SCSI controller slot and optionally mount an ISO.
+    pub async fn add_dvd_drive(
+        &mut self,
+        vm_id: &str,
+        controller_path: &str,
+        location: u32,
+        iso_path: Option<&str>,
+    ) -> Result<()> {
+        let service = self.singleton_service(VM_MANAGEMENT_SERVICE).await?;
+        let vssd_path = row_path(&self.realized_vssd(vm_id).await?)?;
+        let dvd_tmpl = self
+            .default_resource_template("Microsoft:Hyper-V:Synthetic DVD Drive")
+            .await?;
+        let dvd_xml = self
+            .wmi
+            .row_cim_xml(
+                &dvd_tmpl,
+                &[
+                    ("Parent", CimValue::String(controller_path.to_owned())),
+                    ("AddressOnParent", CimValue::String(location.to_string())),
+                ],
+            )
+            .await?;
+        let out = self.add_resource_settings(&service, &vssd_path, vec![dvd_xml]).await?;
+        if let Some(iso) = iso_path.filter(|s| !s.trim().is_empty())
+            && let Some(drive_path) = first_reference_in_array(&out, "ResultingResourceSettings")
+        {
+            self.set_dvd_media(vm_id, &drive_path, Some(iso)).await?;
+        }
+        Ok(())
+    }
+
+    /// Add a Synthetic Fibre Channel Adapter to a VM.
+    pub async fn add_fc_adapter(&mut self, vm_id: &str, san_pool_id: Option<&str>) -> Result<()> {
+        let service = self.singleton_service(VM_MANAGEMENT_SERVICE).await?;
+        let vssd_path = row_path(&self.realized_vssd(vm_id).await?)?;
+        let tmpl = self
+            .default_resource_template("Microsoft:Hyper-V:Synthetic FibreChannel Port")
+            .await?;
+        let mut props: Vec<(&str, CimValue)> =
+            vec![("ElementName", CimValue::String("Fibre Channel Adapter".to_owned()))];
+        if let Some(pool) = san_pool_id.filter(|s| !s.trim().is_empty()) {
+            props.push(("PoolID", CimValue::String(pool.trim().to_owned())));
+        }
+        let xml = self.wmi.row_cim_xml(&tmpl, &props).await?;
+        self.add_resource_settings(&service, &vssd_path, vec![xml]).await?;
         Ok(())
     }
 
@@ -1463,6 +2405,72 @@ impl HyperVClient {
         Ok(())
     }
 
+    /// List installed & bound switch extensions for a Virtual Switch.
+    pub async fn list_switch_extensions(&mut self, switch_id: &str) -> Result<Vec<VirtualSwitchExtensionInfo>> {
+        let id = switch_id.to_ascii_uppercase();
+        let rows = self
+            .wmi
+            .query(&format!(
+                "SELECT * FROM Msvm_EthernetSwitchExtension WHERE SystemName='{id}'"
+            ))
+            .await
+            .unwrap_or_default();
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let ext_type = match r.number::<u16>("ExtensionType") {
+                1 => "Capture",
+                2 => "Filter",
+                3 => "Forwarding",
+                4 => "Monitoring",
+                _ => "Extension",
+            };
+            out.push(VirtualSwitchExtensionInfo {
+                name: non_empty(r.text("ElementName"), r.text("Name")),
+                vendor: r.text("Vendor").to_owned(),
+                version: r.text("Version").to_owned(),
+                extension_type: ext_type.to_owned(),
+                enabled: r.number::<u16>("EnabledState") == 2,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Rename or update notes on an existing Virtual Switch.
+    pub async fn modify_switch(&mut self, switch_id: &str, name: &str, notes: &str) -> Result<()> {
+        if name.trim().is_empty() {
+            return Err(HvError::InvalidInput("Virtual switch name cannot be empty.".to_owned()));
+        }
+        let id = switch_id.to_ascii_uppercase();
+        let rows = self
+            .wmi
+            .query(&format!(
+                "SELECT * FROM Msvm_VirtualEthernetSwitchSettingData WHERE VirtualSystemIdentifier='{id}'"
+            ))
+            .await?;
+        let sd = rows.first().ok_or(HvError::NotFound {
+            kind: "VirtualSwitchSettingData",
+            id,
+        })?;
+        let xml = self
+            .wmi
+            .row_cim_xml(
+                sd,
+                &[
+                    ("ElementName", CimValue::String(name.trim().to_owned())),
+                    ("Notes", CimValue::Array(vec![CimValue::String(notes.to_owned())])),
+                ],
+            )
+            .await?;
+        let service = self.singleton_service(SWITCH_MANAGEMENT_SERVICE).await?;
+        self.run_job(
+            &service,
+            "ModifySystemSettings",
+            &[("SystemSettings", CimValue::String(xml))],
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Delete a Virtual Switch by its WMI object path.
     pub async fn delete_switch(&mut self, switch_path: &str) -> Result<()> {
         let service = self.singleton_service(SWITCH_MANAGEMENT_SERVICE).await?;
@@ -1497,6 +2505,99 @@ impl HyperVClient {
             });
         }
         Ok(out)
+    }
+
+    /// List physical Fibre Channel HBA ports on the Hyper-V host (`Msvm_ExternalFcPort`).
+    pub async fn list_host_hba_ports(&mut self) -> Result<Vec<HostHbaPort>> {
+        let rows = self
+            .wmi
+            .query("SELECT * FROM Msvm_ExternalFcPort")
+            .await
+            .unwrap_or_default();
+        Ok(rows
+            .into_iter()
+            .map(|r| HostHbaPort {
+                path: r.path().unwrap_or_default().to_owned(),
+                name: non_empty(r.text("ElementName"), r.text("DeviceID")),
+                wwnn: r.text("WWNN").to_owned(),
+                wwpn: r.text("WWPN").to_owned(),
+            })
+            .collect())
+    }
+
+    /// Create a Virtual Fibre Channel SAN resource pool on the host.
+    pub async fn create_virtual_san(&mut self, name: &str, notes: &str, hba_paths: &[String]) -> Result<()> {
+        if name.trim().is_empty() {
+            return Err(HvError::InvalidInput("Virtual SAN name cannot be empty.".to_owned()));
+        }
+        let service = self.singleton_service(RESOURCE_POOL_SERVICE).await?;
+        let pool_xml = self
+            .wmi
+            .cim_xml(
+                "Msvm_ResourcePoolSettingData",
+                &[
+                    ("ElementName", CimValue::String(name.trim().to_owned())),
+                    ("PoolID", CimValue::String(name.trim().to_owned())),
+                    ("Notes", CimValue::String(notes.to_owned())),
+                    ("ResourceType", CimValue::Uint16(7)),
+                    (
+                        "ResourceSubType",
+                        CimValue::String("Microsoft:Hyper-V:Synthetic FibreChannel Port".to_owned()),
+                    ),
+                ],
+            )
+            .await?;
+        let mut alloc_xmls = Vec::new();
+        for hba in hba_paths {
+            if let Ok(xml) = self
+                .wmi
+                .cim_xml(
+                    "Msvm_FcPoolAllocationSettingData",
+                    &[("HostResource", CimValue::Array(vec![CimValue::String(hba.clone())]))],
+                )
+                .await
+            {
+                alloc_xmls.push(CimValue::String(xml));
+            }
+        }
+        self.run_job(
+            &service,
+            "CreatePool",
+            &[
+                ("PoolSettings", CimValue::String(pool_xml)),
+                ("ParentPools", CimValue::Array(Vec::new())),
+                ("AllocationSettings", CimValue::Array(alloc_xmls)),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Delete a Virtual Fibre Channel SAN resource pool on the host.
+    pub async fn delete_virtual_san(&mut self, san_path: &str) -> Result<()> {
+        let service = self.singleton_service(RESOURCE_POOL_SERVICE).await?;
+        self.run_job(
+            &service,
+            "DeletePool",
+            &[("Pool", CimValue::Reference(san_path.to_owned()))],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Create a blank 1.44 MB Virtual Floppy Disk (`.vfd`) on the Hyper-V host.
+    pub async fn create_virtual_floppy_disk(&mut self, path: &str) -> Result<()> {
+        if path.trim().is_empty() {
+            return Err(HvError::InvalidInput("Floppy disk path cannot be empty.".to_owned()));
+        }
+        let service = self.singleton_service(IMAGE_MANAGEMENT_SERVICE).await?;
+        self.run_job(
+            &service,
+            "CreateVirtualFloppyDisk",
+            &[("Path", CimValue::String(path.trim().to_owned()))],
+        )
+        .await?;
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
@@ -1850,6 +2951,381 @@ impl HyperVClient {
     }
 
     // -------------------------------------------------------------------------
+    // Move Virtual Machine Wizard & Hyper-V Replica
+    // -------------------------------------------------------------------------
+
+    /// Live-migrate or storage-migrate a virtual machine (`Msvm_VirtualSystemMigrationService`).
+    pub async fn move_vm(&mut self, spec: &MoveVmSpec) -> Result<()> {
+        let service = self.singleton_service(MIGRATION_SERVICE).await?;
+        match spec {
+            MoveVmSpec::MoveToHost {
+                vm_id,
+                destination_host,
+                include_storage,
+                destination_storage_path,
+            } => {
+                if destination_host.trim().is_empty() {
+                    return Err(HvError::InvalidInput(
+                        "Destination Hyper-V server name is required.".to_owned(),
+                    ));
+                }
+                let vm = self.require_vm(vm_id).await?;
+                let mig_type: u16 = if *include_storage { 32771 } else { 32768 };
+                let mig_xml = self
+                    .wmi
+                    .cim_xml(
+                        "Msvm_VirtualSystemMigrationSettingData",
+                        &[
+                            ("MigrationType", CimValue::Uint16(mig_type)),
+                            ("TransportType", CimValue::Uint16(5)),
+                        ],
+                    )
+                    .await?;
+                let mut args = vec![
+                    ("ComputerSystem", CimValue::Reference(vm.path)),
+                    ("DestinationHost", CimValue::String(destination_host.trim().to_owned())),
+                    ("MigrationSettingData", CimValue::String(mig_xml)),
+                ];
+                if *include_storage && !destination_storage_path.trim().is_empty() {
+                    let vssd = self.realized_vssd(vm_id).await?;
+                    let dest = destination_storage_path.trim().to_owned();
+                    let new_vssd = self
+                        .wmi
+                        .row_cim_xml(
+                            &vssd,
+                            &[
+                                ("ConfigurationDataRoot", CimValue::String(dest.clone())),
+                                ("SnapshotDataRoot", CimValue::String(dest.clone())),
+                                ("SwapFileDataRoot", CimValue::String(dest)),
+                            ],
+                        )
+                        .await?;
+                    args.push(("NewSystemSettingData", CimValue::String(new_vssd)));
+                }
+                self.run_job(&service, "MigrateVirtualSystemToHost", &args).await?;
+            }
+            MoveVmSpec::MoveStorage {
+                vm_id,
+                destination_root,
+                move_all_to_single_location,
+                vhd_destination,
+                snapshot_destination,
+                smart_paging_destination,
+            } => {
+                if destination_root.trim().is_empty() {
+                    return Err(HvError::InvalidInput("Destination folder path is required.".to_owned()));
+                }
+                let vm = self.require_vm(vm_id).await?;
+                let vssd = self.realized_vssd(vm_id).await?;
+                let root = destination_root.trim().to_owned();
+                let snap_dir = if *move_all_to_single_location || snapshot_destination.trim().is_empty() {
+                    root.clone()
+                } else {
+                    snapshot_destination.trim().to_owned()
+                };
+                let swap_dir = if *move_all_to_single_location || smart_paging_destination.trim().is_empty() {
+                    root.clone()
+                } else {
+                    smart_paging_destination.trim().to_owned()
+                };
+                let vhd_dir = if *move_all_to_single_location || vhd_destination.trim().is_empty() {
+                    root.clone()
+                } else {
+                    vhd_destination.trim().to_owned()
+                };
+
+                let new_vssd = self
+                    .wmi
+                    .row_cim_xml(
+                        &vssd,
+                        &[
+                            ("ConfigurationDataRoot", CimValue::String(root)),
+                            ("SnapshotDataRoot", CimValue::String(snap_dir)),
+                            ("SwapFileDataRoot", CimValue::String(swap_dir)),
+                        ],
+                    )
+                    .await?;
+
+                let mig_xml = self
+                    .wmi
+                    .cim_xml(
+                        "Msvm_VirtualSystemMigrationSettingData",
+                        &[("MigrationType", CimValue::Uint16(32769))],
+                    )
+                    .await?;
+
+                // Retarget attached VHDs into `vhd_dir`
+                let id = vm_id.to_ascii_uppercase();
+                let disks = self
+                    .wmi
+                    .query(&format!(
+                        "SELECT * FROM Msvm_StorageAllocationSettingData WHERE InstanceID LIKE 'Microsoft:{id}%' AND ResourceSubType='Microsoft:Hyper-V:Virtual Hard Disk'"
+                    ))
+                    .await
+                    .unwrap_or_default();
+                let mut new_resources = Vec::new();
+                for d in disks {
+                    if let Some(old_path) = first_string_in_array(&d, "HostResource")
+                        && let Some(file_name) = old_path.rsplit(['\\', '/']).next()
+                    {
+                        let target = format!("{}\\{file_name}", vhd_dir.trim_end_matches(['\\', '/']));
+                        if let Ok(xml) = self
+                            .wmi
+                            .row_cim_xml(&d, &[("HostResource", CimValue::Array(vec![CimValue::String(target)]))])
+                            .await
+                        {
+                            new_resources.push(CimValue::String(xml));
+                        }
+                    }
+                }
+
+                let mut args = vec![
+                    ("ComputerSystem", CimValue::Reference(vm.path)),
+                    ("MigrationSettingData", CimValue::String(mig_xml)),
+                    ("NewSystemSettingData", CimValue::String(new_vssd)),
+                ];
+                if !new_resources.is_empty() {
+                    args.push(("NewResourceSettingData", CimValue::Array(new_resources)));
+                }
+                self.run_job(&service, "MigrateVirtualSystemToHost", &args).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Enable Hyper-V Replica on a virtual machine (`Msvm_ReplicationService`).
+    pub async fn enable_replication(&mut self, spec: &EnableReplicationSpec) -> Result<()> {
+        if spec.replica_server.trim().is_empty() {
+            return Err(HvError::InvalidInput("Replica server name is required.".to_owned()));
+        }
+        let vm = self.require_vm(&spec.vm_id).await?;
+        let service = self.singleton_service(REPLICATION_SERVICE).await?;
+        let id = spec.vm_id.to_ascii_uppercase();
+
+        let existing = self
+            .wmi
+            .query(&format!(
+                "SELECT * FROM Msvm_ReplicationSettingData WHERE InstanceID LIKE 'Microsoft:{id}%'"
+            ))
+            .await
+            .unwrap_or_default();
+
+        let mut props: Vec<(&str, CimValue)> = vec![
+            (
+                "RecoveryConnectionPoint",
+                CimValue::String(spec.replica_server.trim().to_owned()),
+            ),
+            ("RecoveryServerPortNumber", CimValue::Uint16(spec.replica_port)),
+            ("AuthenticationType", CimValue::Uint16(spec.auth_type)),
+            ("CompressionEnabled", CimValue::Boolean(spec.compression_enabled)),
+            ("ReplicationInterval", CimValue::Uint16(spec.frequency_seconds)),
+            ("RecoveryHistory", CimValue::Uint16(spec.recovery_history)),
+            (
+                "ApplicationConsistentSnapshotInterval",
+                CimValue::Uint16(spec.app_consistent_interval_hours),
+            ),
+        ];
+        if !spec.cert_thumbprint.trim().is_empty() {
+            props.push((
+                "RootCertificateThumbPrint",
+                CimValue::String(spec.cert_thumbprint.trim().to_owned()),
+            ));
+        }
+
+        let rsd_xml = if let Some(row) = existing.first() {
+            self.wmi.row_cim_xml(row, &props).await?
+        } else {
+            self.wmi.cim_xml("Msvm_ReplicationSettingData", &props).await?
+        };
+
+        self.run_job(
+            &service,
+            "CreateReplicationRelationship",
+            &[
+                ("ComputerSystem", CimValue::Reference(vm.path.clone())),
+                ("ReplicationSettingData", CimValue::String(rsd_xml)),
+            ],
+        )
+        .await?;
+
+        if spec.start_immediately {
+            self.run_job(
+                &service,
+                "StartReplication",
+                &[
+                    ("ComputerSystem", CimValue::Reference(vm.path)),
+                    ("InitialReplicationType", CimValue::Uint16(1)),
+                ],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Retrieve detailed Hyper-V Replica health & statistics for a VM.
+    pub async fn get_replication_health(&mut self, vm_id: &str) -> Result<ReplicationHealthStats> {
+        let vm = self.require_vm(vm_id).await?;
+        let base = self.vm_replication_info(vm_id).await?;
+        let mut stats = ReplicationHealthStats {
+            vm_id: vm.id.clone(),
+            vm_name: vm.name.clone(),
+            enabled: base.enabled,
+            mode: base.mode,
+            state: base.state,
+            health: base.health,
+            primary_server: base.primary_server,
+            replica_server: base.replica_server,
+            last_replication_time: base.last_replication_time,
+            ..Default::default()
+        };
+
+        if !stats.enabled {
+            return Ok(stats);
+        }
+
+        if let Ok(service) = self.singleton_service(REPLICATION_SERVICE).await
+            && let Ok(out) = self
+                .wmi
+                .invoke(
+                    &service,
+                    "GetReplicationStatistics",
+                    &[("ComputerSystem", CimValue::Reference(vm.path))],
+                )
+                .await
+            && out.return_value() == Some(0)
+        {
+            let xml = out.text("ReplicationStatistics");
+            stats.successful_replications = extract_cim_xml_u64(xml, "SuccessfulReplicationCount").unwrap_or(0) as u32;
+            stats.missed_replications = extract_cim_xml_u64(xml, "ReplicationMissCount").unwrap_or(0) as u32;
+            stats.average_size_bytes = extract_cim_xml_u64(xml, "AverageReplicationSize").unwrap_or(0);
+            stats.max_size_bytes = extract_cim_xml_u64(xml, "MaxReplicationSize").unwrap_or(0);
+            stats.average_latency_secs = extract_cim_xml_u64(xml, "AverageReplicationLatency").unwrap_or(0);
+        }
+        Ok(stats)
+    }
+
+    /// Execute a Hyper-V Replica lifecycle operation (Pause, Resume, Failover, Test Failover, Reverse, Remove, etc.).
+    pub async fn replication_action(&mut self, vm_id: &str, action: &ReplicationAction) -> Result<()> {
+        let vm = self.require_vm(vm_id).await?;
+        let service = self.singleton_service(REPLICATION_SERVICE).await?;
+        match action {
+            ReplicationAction::Pause => {
+                self.run_job(
+                    &service,
+                    "SetReplicationState",
+                    &[
+                        ("ComputerSystem", CimValue::Reference(vm.path)),
+                        ("RequestedState", CimValue::Uint16(32771)),
+                    ],
+                )
+                .await?;
+            }
+            ReplicationAction::Resume => {
+                self.run_job(
+                    &service,
+                    "SetReplicationState",
+                    &[
+                        ("ComputerSystem", CimValue::Reference(vm.path)),
+                        ("RequestedState", CimValue::Uint16(32772)),
+                    ],
+                )
+                .await?;
+            }
+            ReplicationAction::PlannedFailover => {
+                self.run_job(
+                    &service,
+                    "InitiateFailover",
+                    &[("ComputerSystem", CimValue::Reference(vm.path))],
+                )
+                .await?;
+            }
+            ReplicationAction::Failover => {
+                self.run_job(
+                    &service,
+                    "InitiateFailover",
+                    &[("ComputerSystem", CimValue::Reference(vm.path))],
+                )
+                .await?;
+            }
+            ReplicationAction::CommitFailover => {
+                self.run_job(
+                    &service,
+                    "CommitFailover",
+                    &[("ComputerSystem", CimValue::Reference(vm.path))],
+                )
+                .await?;
+            }
+            ReplicationAction::CancelFailover => {
+                self.run_job(
+                    &service,
+                    "RevertFailover",
+                    &[("ComputerSystem", CimValue::Reference(vm.path))],
+                )
+                .await?;
+            }
+            ReplicationAction::TestFailover => {
+                self.run_job(
+                    &service,
+                    "TestReplicaSystem",
+                    &[("ComputerSystem", CimValue::Reference(vm.path))],
+                )
+                .await?;
+            }
+            ReplicationAction::StopTestFailover => {
+                self.vm_delete(vm_id).await?;
+            }
+            ReplicationAction::ReverseReplication => {
+                let id = vm_id.to_ascii_uppercase();
+                let rsds = self
+                    .wmi
+                    .query(&format!(
+                        "SELECT * FROM Msvm_ReplicationSettingData WHERE InstanceID LIKE 'Microsoft:{id}%'"
+                    ))
+                    .await?;
+                let rsd = rsds.first().ok_or(HvError::NotFound {
+                    kind: "ReplicationSettingData",
+                    id,
+                })?;
+                let xml = self.wmi.row_cim_xml(rsd, &[]).await?;
+                self.run_job(
+                    &service,
+                    "ReverseReplicationRelationship",
+                    &[
+                        ("ComputerSystem", CimValue::Reference(vm.path)),
+                        ("ReplicationSettingData", CimValue::String(xml)),
+                    ],
+                )
+                .await?;
+            }
+            ReplicationAction::Resynchronize => {
+                self.run_job(
+                    &service,
+                    "Resynchronize",
+                    &[("ComputerSystem", CimValue::Reference(vm.path))],
+                )
+                .await?;
+            }
+            ReplicationAction::RemoveReplication => {
+                self.run_job(
+                    &service,
+                    "RemoveReplicationRelationship",
+                    &[("ComputerSystem", CimValue::Reference(vm.path))],
+                )
+                .await?;
+            }
+            ReplicationAction::ResetStatistics => {
+                self.run_job(
+                    &service,
+                    "ResetReplicationStatistics",
+                    &[("ComputerSystem", CimValue::Reference(vm.path))],
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
     // Internal Helpers
     // -------------------------------------------------------------------------
 
@@ -2123,19 +3599,60 @@ impl HyperVClient {
         Ok(())
     }
 
-    async fn load_gen2_boot_order(&mut self, vm_id: &str) -> Vec<String> {
+    async fn load_gen2_boot_order(&mut self, vm_id: &str) -> (Vec<String>, Vec<String>) {
         let Ok(rows) = self
             .wmi
             .query(&format!(
-                "SELECT ElementName, FirmwareDevicePath, BootSourceDescription FROM Msvm_BootSourceSettingData WHERE InstanceID LIKE 'Microsoft:{vm_id}%'"
+                "SELECT * FROM Msvm_BootSourceSettingData WHERE InstanceID LIKE 'Microsoft:{vm_id}%'"
             ))
             .await
         else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
-        rows.into_iter()
-            .map(|r| non_empty(r.text("BootSourceDescription"), r.text("ElementName")))
-            .collect()
+        let mut labels = Vec::with_capacity(rows.len());
+        let mut paths = Vec::with_capacity(rows.len());
+        for r in rows {
+            labels.push(non_empty(r.text("BootSourceDescription"), r.text("ElementName")));
+            paths.push(r.path().unwrap_or_default().to_owned());
+        }
+        (labels, paths)
+    }
+
+    async fn load_floppy_path(&mut self, vm_id: &str) -> String {
+        let Ok(rows) = self
+            .wmi
+            .query(&format!(
+                "SELECT HostResource FROM Msvm_StorageAllocationSettingData WHERE InstanceID LIKE 'Microsoft:{vm_id}%' AND ResourceSubType='Microsoft:Hyper-V:Virtual Floppy Disk'"
+            ))
+            .await
+        else {
+            return String::new();
+        };
+        rows.first()
+            .and_then(|r| first_string_in_array(r, "HostResource"))
+            .unwrap_or_default()
+    }
+
+    async fn load_fc_adapters(&mut self, vm_id: &str) -> Result<Vec<VmFcAdapterInfo>> {
+        let rows = self
+            .wmi
+            .query(&format!(
+                "SELECT * FROM Msvm_SyntheticFcPortSettingData WHERE InstanceID LIKE 'Microsoft:{vm_id}%'"
+            ))
+            .await
+            .unwrap_or_default();
+        Ok(rows
+            .into_iter()
+            .map(|r| VmFcAdapterInfo {
+                path: r.path().unwrap_or_default().to_owned(),
+                name: non_empty(r.text("ElementName"), "Fibre Channel Adapter"),
+                san_pool_id: r.text("PoolID").to_owned(),
+                primary_wwnn: r.text("VirtualPortWWNN").to_owned(),
+                primary_wwpn: r.text("VirtualPortWWPN").to_owned(),
+                secondary_wwnn: r.text("SecondaryWWNN").to_owned(),
+                secondary_wwpn: r.text("SecondaryWWPN").to_owned(),
+            })
+            .collect())
     }
 
     async fn load_storage_controllers(&mut self, vm_id: &str) -> Result<Vec<VmStorageController>> {
@@ -2190,12 +3707,14 @@ impl HyperVClient {
                     .to_ascii_lowercase()
                     .contains(&drive_instance_id.to_ascii_lowercase())
             });
-            let (media_path, host_resource_path) = match media {
+            let (media_path, host_resource_path, iops_reservation, iops_limit) = match media {
                 Some(m) => (
                     m.path().map(str::to_owned),
                     first_string_in_array(m, "HostResource").unwrap_or_default(),
+                    m.number("IOPSReservation"),
+                    m.number("IOPSLimit"),
                 ),
-                None => (None, String::new()),
+                None => (None, String::new(), 0, 0),
             };
 
             if let Some(ctrl) = controllers.iter_mut().find(|c| {
@@ -2211,6 +3730,8 @@ impl HyperVClient {
                     controller_number: ctrl.controller_number,
                     controller_location: loc,
                     host_resource_path,
+                    iops_reservation,
+                    iops_limit,
                 });
             }
         }
@@ -2334,6 +3855,16 @@ fn parse_gen1_boot_order(vssd: &Row) -> Vec<String> {
             other => format!("Device {other}"),
         })
         .collect()
+}
+
+fn gen1_boot_code(label: &str) -> Option<u16> {
+    match label {
+        "Floppy" => Some(0),
+        "CD" => Some(1),
+        "IDE" => Some(2),
+        "Legacy Network Adapter" => Some(3),
+        other => other.strip_prefix("Device ").and_then(|n| n.parse().ok()),
+    }
 }
 
 fn check_return(output: &Row, method: &str) -> Result<()> {

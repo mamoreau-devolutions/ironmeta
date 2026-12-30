@@ -1,6 +1,8 @@
-//! Virtual Switch Manager dialog (`Msvm_VirtualEthernetSwitchManagementService`).
+//! Virtual Switch Manager dialog (`Msvm_VirtualEthernetSwitchManagementService` + Extensions + MAC Address Range).
 
-use hvmanager_core::{NewSwitchSpec, PhysicalNetworkAdapter, VirtualSwitchInfo, VirtualSwitchType};
+use hvmanager_core::{
+    NewSwitchSpec, PhysicalNetworkAdapter, VirtualSwitchExtensionInfo, VirtualSwitchInfo, VirtualSwitchType,
+};
 use rustolonia::{
     Border, Button, CheckBox, ComboBox, ComboBoxItem, Dock, DockPanel, FontWeight, Grid, HorizontalAlignment,
     Orientation, Result, ScrollViewer, StackPanel, TextBlock, TextBox, Thickness, Window,
@@ -11,11 +13,18 @@ use crate::icons;
 use crate::state::AppState;
 use crate::theme;
 
-/// Load virtual switches and physical NICs from WMI, then open Virtual Switch Manager.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SwitchNavItem {
+    NewSwitch,
+    Existing(String),
+    MacRange,
+}
+
+/// Load virtual switches, physical NICs, and global MAC range from WMI, then open Virtual Switch Manager.
 pub fn open_switch_manager_dialog(state: &AppState, server_key: String) {
     let st = state.clone();
-    state.dialog_handlers.borrow_mut().on_switches = Some(Box::new(move |sk, switches, physical| {
-        let _ = show_switch_manager_window(&st, sk, switches, physical);
+    state.dialog_handlers.borrow_mut().on_switches = Some(Box::new(move |sk, switches, physical, min_mac, max_mac| {
+        let _ = show_switch_manager_window(&st, sk, switches, physical, min_mac, max_mac);
     }));
     state.backend.send(BackendCmd::LoadSwitches { server_key });
 }
@@ -25,23 +34,35 @@ fn show_switch_manager_window(
     server_key: String,
     initial_switches: Vec<VirtualSwitchInfo>,
     physical_adapters: Vec<PhysicalNetworkAdapter>,
+    initial_min_mac: String,
+    initial_max_mac: String,
 ) -> Result<()> {
     let scope = state.scope.clone();
     let switches_sig = scope.signal(initial_switches);
-    let selected_id = scope.signal::<Option<String>>(None); // None == "New virtual network switch"
+    let selected_nav = scope.signal(SwitchNavItem::NewSwitch);
+    let extensions_sig = scope.signal::<Vec<VirtualSwitchExtensionInfo>>(Vec::new());
+    let mac_range_sig = scope.signal((initial_min_mac, initial_max_mac));
 
-    // Keep dialog list synchronized on create/delete
+    // Keep dialog list & extensions synchronized on async replies
     {
         let sw_sig = switches_sig;
-        state.dialog_handlers.borrow_mut().on_switches = Some(Box::new(move |_, switches, _| {
+        let mr_sig = mac_range_sig;
+        state.dialog_handlers.borrow_mut().on_switches = Some(Box::new(move |_, switches, _, min_mac, max_mac| {
             sw_sig.set(switches);
+            mr_sig.set((min_mac, max_mac));
+        }));
+    }
+    {
+        let ext_sig = extensions_sig;
+        state.dialog_handlers.borrow_mut().on_switch_extensions = Some(Box::new(move |_, exts| {
+            ext_sig.set(exts);
         }));
     }
 
     let window = Window::new()?;
     window.set_title(format!("Virtual Switch Manager for {server_key}"))?;
-    window.set_width(780.0)?;
-    window.set_height(520.0)?;
+    window.set_width(820.0)?;
+    window.set_height(560.0)?;
 
     let root = DockPanel::new()?;
 
@@ -63,9 +84,9 @@ fn show_switch_manager_window(
     DockPanel::set_dock(&footer_border, Dock::Bottom)?;
 
     let grid = Grid::new()?;
-    grid.set_column_definitions("240,*")?;
+    grid.set_column_definitions("255,*")?;
 
-    // Left list: New Virtual Switch + existing switches
+    // Left list: New Virtual Switch + existing switches + Global Network Settings -> MAC Address Range
     let left_panel = StackPanel::new()?;
     left_panel.set_orientation(Orientation::Vertical)?;
     left_panel.set_margin(Thickness::uniform(8.0))?;
@@ -74,17 +95,19 @@ fn show_switch_manager_window(
     {
         let lp = left_panel.clone();
         let sc = scope.clone();
+        let st_ext = state.clone();
+        let sk_ext = server_key.clone();
         let _ = scope.effect(move || {
             let switches = switches_sig.get();
-            let sel = selected_id.get();
+            let sel = selected_nav.get();
             let Ok(children) = lp.children() else {
                 return Ok(());
             };
             let _ = children.clear();
 
-            // "New virtual network switch" entry
+            // "New virtual network switch"
             if let Ok(btn) = Button::new() {
-                let is_new = sel.is_none();
+                let is_new = sel == SwitchNavItem::NewSwitch;
                 let _ = btn
                     .classes()
                     .and_then(|c| c.add(if is_new { "nav-item-selected" } else { "nav-item" }));
@@ -103,7 +126,7 @@ fn show_switch_manager_window(
                     }
                     let _ = btn.set_content(&row);
                 }
-                let _ = btn.on_click(&sc, move |_| selected_id.set(None));
+                let _ = btn.on_click(&sc, move |_| selected_nav.set(SwitchNavItem::NewSwitch));
                 let _ = children.add(btn);
             }
 
@@ -115,7 +138,7 @@ fn show_switch_manager_window(
             }
 
             for sw in switches {
-                let is_sel = sel.as_deref() == Some(sw.id.as_str());
+                let is_sel = sel == SwitchNavItem::Existing(sw.id.clone());
                 let Ok(btn) = Button::new() else {
                     continue;
                 };
@@ -137,7 +160,44 @@ fn show_switch_manager_window(
                     let _ = btn.set_content(&row);
                 }
                 let id = sw.id;
-                let _ = btn.on_click(&sc, move |_| selected_id.set(Some(id.clone())));
+                let st_click = st_ext.clone();
+                let sk_click = sk_ext.clone();
+                let _ = btn.on_click(&sc, move |_| {
+                    selected_nav.set(SwitchNavItem::Existing(id.clone()));
+                    st_click.backend.send(BackendCmd::LoadSwitchExtensions {
+                        server_key: sk_click.clone(),
+                        switch_id: id.clone(),
+                    });
+                });
+                let _ = children.add(btn);
+            }
+
+            if let Ok(hdr) = TextBlock::new() {
+                let _ = hdr.classes().and_then(|c| c.add("section-heading"));
+                let _ = hdr.set_margin(Thickness::new(4.0, 12.0, 4.0, 2.0));
+                let _ = hdr.set_text("Global Network Settings");
+                let _ = children.add(hdr);
+            }
+            if let Ok(btn) = Button::new() {
+                let is_mac = sel == SwitchNavItem::MacRange;
+                let _ = btn
+                    .classes()
+                    .and_then(|c| c.add(if is_mac { "nav-item-selected" } else { "nav-item" }));
+                let _ = btn.set_horizontal_alignment(HorizontalAlignment::Stretch);
+                let _ = btn.set_horizontal_content_alignment(HorizontalAlignment::Left);
+                if let Ok(row) = StackPanel::new() {
+                    let _ = row.set_orientation(Orientation::Horizontal);
+                    let _ = row.set_spacing(6.0);
+                    if let Ok(ic) = icons::icon_el(icons::SETTINGS, 13.0, None).build(&sc) {
+                        let _ = row.children().and_then(|c| c.add(ic));
+                    }
+                    if let Ok(tb) = TextBlock::new() {
+                        let _ = tb.set_text("MAC Address Range");
+                        let _ = row.children().and_then(|c| c.add(tb));
+                    }
+                    let _ = btn.set_content(&row);
+                }
+                let _ = btn.on_click(&sc, move |_| selected_nav.set(SwitchNavItem::MacRange));
                 let _ = children.add(btn);
             }
             Ok(())
@@ -151,7 +211,7 @@ fn show_switch_manager_window(
     left_border.set_child(&left_scroll)?;
     Grid::set_column(&left_border, 0)?;
 
-    // Right pane: create new switch OR inspect/delete selected switch
+    // Right pane
     let right_panel = StackPanel::new()?;
     right_panel.set_orientation(Orientation::Vertical)?;
     right_panel.set_margin(Thickness::uniform(18.0))?;
@@ -164,18 +224,26 @@ fn show_switch_manager_window(
         let phys = physical_adapters;
         let _ = scope.effect(move || {
             let switches = switches_sig.get();
-            let sel = selected_id.get();
+            let sel = selected_nav.get();
+            let exts = extensions_sig.get();
+            let (min_mac, max_mac) = mac_range_sig.get();
             let Ok(children) = rp.children() else {
                 return Ok(());
             };
             let _ = children.clear();
 
-            if let Some(sw_id) = sel
-                && let Some(sw) = switches.iter().find(|s| s.id == sw_id)
-            {
-                let _ = render_existing_switch(&st, &sk, sw, selected_id, &children);
-            } else {
-                let _ = render_new_switch_form(&st, &sk, &phys, &children);
+            match sel {
+                SwitchNavItem::NewSwitch => {
+                    let _ = render_new_switch_form(&st, &sk, &phys, &children);
+                }
+                SwitchNavItem::Existing(sw_id) => {
+                    if let Some(sw) = switches.iter().find(|s| s.id == sw_id) {
+                        let _ = render_existing_switch(&st, &sk, sw, &exts, selected_nav, &children);
+                    }
+                }
+                SwitchNavItem::MacRange => {
+                    let _ = render_mac_range_form(&st, &sk, &min_mac, &max_mac, &children);
+                }
             }
             Ok(())
         });
@@ -230,7 +298,7 @@ fn render_new_switch_form(
         item.set_content(t.label())?;
         type_combo.items()?.add(item)?;
     }
-    type_combo.set_selected_index(1)?; // Internal default
+    type_combo.set_selected_index(1)?;
     children.add(type_combo.clone())?;
 
     let nic_lbl = TextBlock::new()?;
@@ -303,7 +371,8 @@ fn render_existing_switch(
     state: &AppState,
     server_key: &str,
     sw: &VirtualSwitchInfo,
-    selected_id: rustolonia::Signal<Option<String>>,
+    extensions: &[VirtualSwitchExtensionInfo],
+    selected_nav: rustolonia::Signal<SwitchNavItem>,
     children: &rustolonia::ControlList,
 ) -> Result<()> {
     let scope = &state.scope;
@@ -312,6 +381,20 @@ fn render_existing_switch(
     title.classes()?.add("dialog-title")?;
     title.set_text(&sw.name)?;
     children.add(title)?;
+
+    let name_lbl = TextBlock::new()?;
+    name_lbl.set_text("Name:")?;
+    children.add(name_lbl)?;
+    let name_box = TextBox::new()?;
+    name_box.set_text(&sw.name)?;
+    children.add(name_box.clone())?;
+
+    let notes_lbl = TextBlock::new()?;
+    notes_lbl.set_text("Notes:")?;
+    children.add(notes_lbl)?;
+    let notes_box = TextBox::new()?;
+    notes_box.set_text(&sw.notes)?;
+    children.add(notes_box.clone())?;
 
     let details = [
         ("Switch ID:", sw.id.as_str()),
@@ -325,31 +408,136 @@ fn render_existing_switch(
             if sw.allow_management_os { "Yes" } else { "No" },
         ),
         ("SR-IOV Preferred:", if sw.iov_preferred { "Yes" } else { "No" }),
-        ("Notes:", if sw.notes.is_empty() { "—" } else { &sw.notes }),
     ];
     for (k, v) in details {
         let tb = TextBlock::new()?;
+        tb.classes()?.add("muted")?;
         tb.set_text(format!("{k}  {v}"))?;
         tb.set_text_wrapping(rustolonia::TextWrapping::Wrap)?;
         children.add(tb)?;
     }
 
+    // Switch Extensions section
+    let ext_hdr = TextBlock::new()?;
+    ext_hdr.classes()?.add("section-heading")?;
+    ext_hdr.set_margin(Thickness::new(0.0, 10.0, 0.0, 2.0))?;
+    ext_hdr.set_text("Switch Extensions")?;
+    children.add(ext_hdr)?;
+
+    if extensions.is_empty() {
+        let empty = TextBlock::new()?;
+        empty.classes()?.add("muted")?;
+        empty.set_text("No switch extensions loaded or installed on this virtual switch.")?;
+        children.add(empty)?;
+    } else {
+        for ext in extensions {
+            let row = TextBlock::new()?;
+            row.set_text(format!(
+                "• {} [{}] — {} ({})  v{}",
+                ext.name,
+                if ext.enabled { "Enabled" } else { "Disabled" },
+                ext.extension_type,
+                ext.vendor,
+                ext.version
+            ))?;
+            row.set_text_wrapping(rustolonia::TextWrapping::Wrap)?;
+            children.add(row)?;
+        }
+    }
+
+    let btn_row = StackPanel::new()?;
+    btn_row.set_orientation(Orientation::Horizontal)?;
+    btn_row.set_spacing(8.0)?;
+    btn_row.set_margin(Thickness::new(0.0, 12.0, 0.0, 0.0))?;
+
+    let save_btn = Button::new()?;
+    save_btn.classes()?.add("primary")?;
+    save_btn.set_content("Save Changes")?;
+    {
+        let st = state.clone();
+        let sk = server_key.to_owned();
+        let sid = sw.id.clone();
+        save_btn.on_click(scope, move |_| {
+            let new_name = name_box.text().ok().flatten().unwrap_or_default();
+            let new_notes = notes_box.text().ok().flatten().unwrap_or_default();
+            st.backend.send(BackendCmd::ModifySwitch {
+                server_key: sk.clone(),
+                switch_id: sid.clone(),
+                name: new_name,
+                notes: new_notes,
+            });
+        })?;
+    }
+
     let del_btn = Button::new()?;
     del_btn.classes()?.add("danger")?;
-    del_btn.set_horizontal_alignment(HorizontalAlignment::Left)?;
-    del_btn.set_margin(Thickness::new(0.0, 14.0, 0.0, 0.0))?;
     del_btn.set_content("Remove Virtual Switch")?;
+    {
+        let st = state.clone();
+        let sk = server_key.to_owned();
+        let path = sw.path.clone();
+        del_btn.on_click(scope, move |_| {
+            selected_nav.set(SwitchNavItem::NewSwitch);
+            st.backend.send(BackendCmd::DeleteSwitch {
+                server_key: sk.clone(),
+                switch_path: path.clone(),
+            });
+        })?;
+    }
 
+    btn_row.children()?.add(save_btn)?;
+    btn_row.children()?.add(del_btn)?;
+    children.add(btn_row)?;
+    Ok(())
+}
+
+fn render_mac_range_form(
+    state: &AppState,
+    server_key: &str,
+    min_mac: &str,
+    max_mac: &str,
+    children: &rustolonia::ControlList,
+) -> Result<()> {
+    let scope = &state.scope;
+
+    let title = TextBlock::new()?;
+    title.classes()?.add("dialog-title")?;
+    title.set_text("MAC Address Range")?;
+    children.add(title)?;
+
+    let sub = TextBlock::new()?;
+    sub.classes()?.add("muted")?;
+    sub.set_text("Define the pool of dynamic MAC addresses assigned to virtual network adapters on this host.")?;
+    sub.set_text_wrapping(rustolonia::TextWrapping::Wrap)?;
+    children.add(sub)?;
+
+    let min_lbl = TextBlock::new()?;
+    min_lbl.set_text("Minimum MAC address:")?;
+    children.add(min_lbl)?;
+    let min_box = TextBox::new()?;
+    min_box.set_text(min_mac)?;
+    children.add(min_box.clone())?;
+
+    let max_lbl = TextBlock::new()?;
+    max_lbl.set_text("Maximum MAC address:")?;
+    children.add(max_lbl)?;
+    let max_box = TextBox::new()?;
+    max_box.set_text(max_mac)?;
+    children.add(max_box.clone())?;
+
+    let save_btn = Button::new()?;
+    save_btn.classes()?.add("primary")?;
+    save_btn.set_horizontal_alignment(HorizontalAlignment::Left)?;
+    save_btn.set_content("Save MAC Address Range")?;
     let st = state.clone();
     let sk = server_key.to_owned();
-    let path = sw.path.clone();
-    del_btn.on_click(scope, move |_| {
-        selected_id.set(None);
-        st.backend.send(BackendCmd::DeleteSwitch {
+    save_btn.on_click(scope, move |_| {
+        st.backend.send(BackendCmd::SaveMacRange {
             server_key: sk.clone(),
-            switch_path: path.clone(),
+            min_mac: min_box.text().ok().flatten().unwrap_or_default(),
+            max_mac: max_box.text().ok().flatten().unwrap_or_default(),
         });
     })?;
-    children.add(del_btn)?;
+    children.add(save_btn)?;
     Ok(())
 }

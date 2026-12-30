@@ -16,10 +16,12 @@ pub use error::{HvError, Result};
 pub use ironwmi::{MachineAction, WmiTransport};
 pub use model::{
     AutoStartAction, AutoStopAction, CheckpointNode, CheckpointPolicy, ControllerKind, DriveKind, EditVhdOperation,
-    ExportVmSpec, HostInfo, HostSettings, ImportVmSpec, ImportVmType, IntegrationServiceSetting, NewSwitchSpec,
-    NewVhdSpec, NewVmDiskOption, NewVmSpec, PhysicalNetworkAdapter, VhdFormat, VhdType, VirtualHardDiskInfo,
-    VirtualSanInfo, VirtualSwitchInfo, VirtualSwitchType, VmComPortConfig, VmDriveAttachment, VmFullConfig,
-    VmMemoryDetails, VmNetworkAdapterInfo, VmProcessorConfig, VmReplicationInfo, VmSecurityConfig, VmState,
-    VmStorageController, VmSummary, VmThumbnail,
+    EnableReplicationSpec, ExportVmSpec, HostHbaPort, HostInfo, HostMigrationNetwork, HostReplicationSettings,
+    HostSettings, ImportVmSpec, ImportVmType, IntegrationServiceSetting, MoveVmSpec, NewSwitchSpec, NewVhdSpec,
+    NewVmDiskOption, NewVmSpec, PhysicalGpuInfo, PhysicalNetworkAdapter, ReplicationAction, ReplicationAuthEntry,
+    ReplicationHealthStats, SECURE_BOOT_TEMPLATES, SecureBootTemplate, VhdFormat, VhdType, VirtualHardDiskInfo,
+    VirtualSanInfo, VirtualSwitchExtensionInfo, VirtualSwitchInfo, VirtualSwitchType, VmComPortConfig,
+    VmDriveAttachment, VmFcAdapterInfo, VmFullConfig, VmMemoryDetails, VmNetworkAdapterInfo, VmProcessorConfig,
+    VmReplicationInfo, VmSecurityConfig, VmState, VmStorageController, VmSummary, VmThumbnail,
 };
 pub use persistence::{AppPreferences, default_config_path};

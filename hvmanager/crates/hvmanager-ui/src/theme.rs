@@ -10,6 +10,8 @@ pub const DANGER: Color = color!("#c42b1c");
 pub const MUTED: Color = color!("#6b7280");
 
 /// Build the application `StyleSheet` shared across the main window, dialogs, wizards, and console window.
+///
+/// NOTE: Rustolonia's `color!("#RRGGBBAA")` macro uses CSS `#RRGGBBAA` order (alpha LAST).
 pub fn build_stylesheet() -> StyleSheet {
     StyleSheet::from([
         // Primary action button
@@ -32,23 +34,23 @@ pub fn build_stylesheet() -> StyleSheet {
             .border_thickness(Thickness::uniform(0.0))
             .corner_radius(4.0)
             .padding(Thickness::symmetric(8.0, 5.0)),
-        Style::select("Button.toolbar:pointerover").background(color!("#18808080")),
+        Style::select("Button.toolbar:pointerover").background(color!("#8080801e")),
         // Right-pane Action link/button
         Style::select("Button.action-item")
             .background(color!("#00000000"))
             .border_thickness(Thickness::uniform(0.0))
             .corner_radius(4.0)
             .padding(Thickness::symmetric(8.0, 5.0)),
-        Style::select("Button.action-item:pointerover").background(color!("#1a0067c0")),
+        Style::select("Button.action-item:pointerover").background(color!("#0067c01c")),
         // Navigation server tree row
         Style::select("Button.nav-item")
             .background(color!("#00000000"))
             .border_thickness(Thickness::uniform(0.0))
             .corner_radius(4.0)
             .padding(Thickness::symmetric(8.0, 6.0)),
-        Style::select("Button.nav-item:pointerover").background(color!("#14808080")),
+        Style::select("Button.nav-item:pointerover").background(color!("#80808018")),
         Style::select("Button.nav-item-selected")
-            .background(color!("#260067c0"))
+            .background(color!("#0067c026"))
             .border_thickness(Thickness::uniform(0.0))
             .corner_radius(4.0)
             .padding(Thickness::symmetric(8.0, 6.0)),
@@ -58,52 +60,64 @@ pub fn build_stylesheet() -> StyleSheet {
             .border_thickness(Thickness::uniform(0.0))
             .corner_radius(2.0)
             .padding(Thickness::symmetric(8.0, 5.0)),
-        Style::select("Button.vm-row:pointerover").background(color!("#14808080")),
+        Style::select("Button.vm-row:pointerover").background(color!("#80808016")),
         Style::select("Button.vm-row-selected")
-            .background(color!("#280067c0"))
+            .background(color!("#0067c028"))
             .border_thickness(Thickness::uniform(0.0))
             .corner_radius(2.0)
             .padding(Thickness::symmetric(8.0, 5.0)),
-        // Pane container & headers
+        // Compact Fluent TabItem headers (overrides Avalonia's 24pt default)
+        Style::select("TabItem")
+            .font_size(13.0)
+            .font_weight(FontWeight::Medium)
+            .min_height(32.0)
+            .padding(Thickness::symmetric(12.0, 4.0)),
+        // Pane container, cards & headers
         Style::select("Border.pane")
-            .border_brush(color!("#33808080"))
+            .border_brush(color!("#80808033"))
             .border_thickness(Thickness::uniform(1.0)),
+        Style::select("Border.card")
+            .background(color!("#8080800f"))
+            .border_brush(color!("#80808030"))
+            .border_thickness(Thickness::uniform(1.0))
+            .corner_radius(6.0)
+            .padding(Thickness::uniform(12.0)),
         Style::select("Border.pane-header")
-            .background(color!("#12808080"))
-            .border_brush(color!("#28808080"))
+            .background(color!("#80808014"))
+            .border_brush(color!("#80808028"))
             .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
             .padding(Thickness::symmetric(10.0, 6.0)),
         Style::select("Border.toolbar-strip")
-            .background(color!("#0d808080"))
-            .border_brush(color!("#28808080"))
+            .background(color!("#8080800e"))
+            .border_brush(color!("#80808028"))
             .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
             .padding(Thickness::symmetric(8.0, 4.0)),
         Style::select("Border.status-bar")
-            .background(color!("#12808080"))
-            .border_brush(color!("#28808080"))
-            .border_thickness(Thickness::new(1.0, 1.0, 0.0, 0.0))
-            .padding(Thickness::symmetric(10.0, 4.0)),
+            .background(color!("#80808014"))
+            .border_brush(color!("#80808028"))
+            .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
+            .padding(Thickness::symmetric(10.0, 5.0)),
         Style::select("Border.error-banner")
-            .background(color!("#24c42b1c"))
+            .background(color!("#c42b1c22"))
             .border_brush(DANGER)
             .border_thickness(Thickness::uniform(1.0))
             .corner_radius(4.0)
             .padding(Thickness::symmetric(10.0, 6.0)),
         // State pill badges
         Style::select("Border.pill-running")
-            .background(color!("#24107c10"))
+            .background(color!("#107c1022"))
             .corner_radius(10.0)
             .padding(Thickness::symmetric(8.0, 2.0)),
         Style::select("Border.pill-off")
-            .background(color!("#22808080"))
+            .background(color!("#80808020"))
             .corner_radius(10.0)
             .padding(Thickness::symmetric(8.0, 2.0)),
         Style::select("Border.pill-saved")
-            .background(color!("#240067c0"))
+            .background(color!("#0067c022"))
             .corner_radius(10.0)
             .padding(Thickness::symmetric(8.0, 2.0)),
         Style::select("Border.pill-paused")
-            .background(color!("#28c19c00"))
+            .background(color!("#c19c0026"))
             .corner_radius(10.0)
             .padding(Thickness::symmetric(8.0, 2.0)),
         // Typography helpers
