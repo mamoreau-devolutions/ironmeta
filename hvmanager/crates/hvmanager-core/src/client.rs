@@ -27,7 +27,9 @@ use crate::model::{
 };
 
 mod files;
+mod keys;
 mod replication;
+mod settings;
 
 const HYPERV_NS: &str = "root\\virtualization\\v2";
 const CIMV2_NS: &str = "root\\cimv2";
@@ -71,31 +73,20 @@ impl HyperVClient {
 
         let dcom = DcomClient::new(&target, credentials.clone());
 
+        // Forced DCOM: the WinRM probe fails fast.
+        let winrm = if config.transport == TransportKind::Dcom {
+            WinRmConnector::http("127.0.0.1:1", credentials)
+        } else {
+            config.winrm_connector()?
+        };
         let wmi = match config.transport {
-            TransportKind::Auto => {
-                let winrm = WinRmConnector::http(&target, credentials);
-                WmiQueryClient::connect(winrm, dcom, HYPERV_NS).await?
-            }
-            TransportKind::WinRmHttp => {
-                let winrm = WinRmConnector::http(&target, credentials);
-                WmiQueryClient::connect_if(winrm, dcom, HYPERV_NS, ironwmi::Timeouts::default(), |_| false).await?
-            }
-            TransportKind::WinRmHttps => {
-                let tls = config.build_tls_config()?;
-                let winrm = WinRmConnector::https(&target, credentials, tls);
-                WmiQueryClient::connect_if(winrm, dcom, HYPERV_NS, ironwmi::Timeouts::default(), |_| false).await?
-            }
-            TransportKind::WinRmCredSsp => {
-                let mut winrm = WinRmConnector::credssp(&target, credentials);
-                if config.allow_ntlm_delegation {
-                    winrm = winrm.allow_ntlm_delegation();
-                }
-                WmiQueryClient::connect_if(winrm, dcom, HYPERV_NS, ironwmi::Timeouts::default(), |_| false).await?
-            }
-            TransportKind::Dcom => {
-                // Force DCOM directly by letting the WinRM probe fail fast and fall back to DCOM.
-                let winrm = WinRmConnector::http("127.0.0.1:1", credentials);
-                WmiQueryClient::connect_if(winrm, dcom, HYPERV_NS, ironwmi::Timeouts::default(), |_| true).await?
+            TransportKind::Auto => WmiQueryClient::connect(winrm, dcom, HYPERV_NS).await?,
+            transport => {
+                let falls_back = transport == TransportKind::Dcom;
+                WmiQueryClient::connect_if(winrm, dcom, HYPERV_NS, ironwmi::Timeouts::default(), move |_| {
+                    falls_back
+                })
+                .await?
             }
         };
 
@@ -1759,11 +1750,10 @@ impl HyperVClient {
                 "SELECT * FROM Msvm_StorageAllocationSettingData WHERE InstanceID LIKE 'Microsoft:{id}%'"
             ))
             .await?;
-        let existing_media = media_rows.into_iter().find(|r| {
-            r.text("Parent")
-                .to_ascii_lowercase()
-                .contains(&drive_path.to_ascii_lowercase())
-        });
+        let drive_id = settings::instance_id(drive_path);
+        let existing_media = media_rows
+            .into_iter()
+            .find(|media| settings::parent_instance_id(media).eq_ignore_ascii_case(&drive_id));
 
         match (existing_media, iso_path.filter(|p| !p.trim().is_empty())) {
             (Some(media), Some(new_iso)) => {
@@ -1910,7 +1900,7 @@ impl HyperVClient {
             });
         };
         let drive_path = row_path(drive)?;
-        let drive_iid = drive.text("InstanceID").to_ascii_lowercase();
+        let drive_id = drive.text("InstanceID");
 
         let media_rows = self
             .wmi
@@ -1921,7 +1911,7 @@ impl HyperVClient {
             .unwrap_or_default();
         let existing = media_rows
             .into_iter()
-            .find(|r| r.text("Parent").to_ascii_lowercase().contains(&drive_iid));
+            .find(|media| settings::parent_instance_id(media).eq_ignore_ascii_case(drive_id));
 
         match (existing, vfd_path.filter(|p| !p.trim().is_empty())) {
             (Some(media), Some(new_vfd)) => {
@@ -2681,7 +2671,7 @@ impl HyperVClient {
     pub async fn list_virtual_sans(&mut self) -> Result<Vec<VirtualSanInfo>> {
         let rows = self
             .wmi
-            .query("SELECT * FROM Msvm_ResourcePool WHERE ResourceSubType='Microsoft:Hyper-V:Synthetic FibreChannel Port' AND Primordial=FALSE")
+            .query("SELECT * FROM Msvm_ResourcePool WHERE ResourceSubType='Microsoft:Hyper-V:FibreChannel Connection' AND Primordial=FALSE")
             .await
             .unwrap_or_default();
         let mut out = Vec::with_capacity(rows.len());

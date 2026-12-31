@@ -30,6 +30,35 @@ async fn live_local_hyperv_read_only_smoke() {
     assert_eq!(config.name, first.name);
     let _checkpoints = client.list_checkpoints(&first.id).await.expect("list_checkpoints");
 
+    // The settings of every virtual machine and checkpoint can be read, and are accepted as they are.
+    for vm in &vms {
+        let (settings, host) = client.vm_settings(&vm.id, None).await.expect("vm_settings");
+        assert_eq!(settings.name, vm.name);
+        assert_eq!(settings.processor.count, u32::from(vm.processor_count));
+        assert!(
+            settings
+                .drives
+                .iter()
+                .all(|drive| settings.controller(&drive.controller).is_some())
+        );
+        assert_eq!(settings.problem(&settings, &host), None, "{}", vm.name);
+        if std::env::var_os("HVMANAGER_LIVE_VERBOSE").is_some() {
+            println!(
+                "{settings:#?}
+{host:#?}"
+            );
+        }
+        for checkpoint in client.list_checkpoints(&vm.id).await.expect("list_checkpoints") {
+            let (settings, _) = client
+                .vm_settings(&vm.id, Some(&checkpoint.id))
+                .await
+                .expect("checkpoint settings");
+            assert!(settings.is_checkpoint);
+            assert_eq!(settings.name, checkpoint.name);
+            assert!(!settings.drives.is_empty());
+        }
+    }
+
     // Try capturing a live thumbnail for the first running VM, if any.
     if let Some(running) = vms.iter().find(|vm| vm.state.is_running()) {
         let thumb = client.vm_thumbnail(&running.id).await.expect("vm_thumbnail");

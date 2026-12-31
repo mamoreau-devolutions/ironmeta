@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use ironwmi::{AuthPackage, Credentials, SspiBackend};
+use ironwmi::{AuthPackage, Credentials, SspiBackend, WinRmConnector};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{HvError, Result};
@@ -223,6 +223,26 @@ impl ServerConnectionConfig {
             creds = creds.with_kdc_url(kdc);
         }
         Ok(creds)
+    }
+
+    /// How to reach the WinRM service of the host. For [`TransportKind::Dcom`], that of [`TransportKind::Auto`].
+    pub(crate) fn winrm_connector(&self) -> Result<WinRmConnector> {
+        let credentials = self.to_ironwmi_credentials()?;
+        let target = self.host_with_port();
+        Ok(match self.transport {
+            TransportKind::Auto | TransportKind::WinRmHttp | TransportKind::Dcom => {
+                WinRmConnector::http(&target, credentials)
+            }
+            TransportKind::WinRmHttps => WinRmConnector::https(&target, credentials, self.build_tls_config()?),
+            TransportKind::WinRmCredSsp => {
+                let connector = WinRmConnector::credssp(&target, credentials);
+                if self.allow_ntlm_delegation {
+                    connector.allow_ntlm_delegation()
+                } else {
+                    connector
+                }
+            }
+        })
     }
 
     /// Build a `rustls::ClientConfig` for WinRM HTTPS when requested.

@@ -8,10 +8,12 @@ use serde::{Deserialize, Serialize};
 mod clock;
 mod files;
 mod replication;
+mod settings;
 
 pub use clock::*;
 pub use files::*;
 pub use replication::*;
+pub use settings::*;
 
 /// Enabled state of a Hyper-V virtual machine (`Msvm_ComputerSystem.EnabledState`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
