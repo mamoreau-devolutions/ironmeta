@@ -24,4 +24,4 @@ pub use model::{
     VmDriveAttachment, VmFcAdapterInfo, VmFullConfig, VmMemoryDetails, VmNetworkAdapterInfo, VmProcessorConfig,
     VmReplicationInfo, VmSecurityConfig, VmState, VmStorageController, VmSummary, VmThumbnail,
 };
-pub use persistence::{AppPreferences, default_config_path};
+pub use persistence::{AppPreferences, ThemePreference, default_config_path};

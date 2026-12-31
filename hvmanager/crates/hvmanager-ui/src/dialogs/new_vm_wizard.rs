@@ -54,6 +54,7 @@ pub fn open_new_vm_wizard(state: &AppState, server_key: String, switches: Vec<Vi
     }));
 
     let window = Window::new()?;
+    crate::theme::apply_app_icon(&window);
     window.set_title(format!("New Virtual Machine Wizard — {server_key}"))?;
     window.set_width(740.0)?;
     window.set_height(500.0)?;

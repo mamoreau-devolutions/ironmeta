@@ -47,6 +47,7 @@ pub fn open_confirm_dialog(
 ) -> Result<()> {
     let scope = state.scope.clone();
     let window = Window::new()?;
+    crate::theme::apply_app_icon(&window);
     window.set_title(title)?;
     window.set_width(440.0)?;
     window.set_height(190.0)?;
@@ -103,6 +104,7 @@ pub fn open_prompt_dialog(
 ) -> Result<()> {
     let scope = state.scope.clone();
     let window = Window::new()?;
+    crate::theme::apply_app_icon(&window);
     window.set_title(title)?;
     window.set_width(440.0)?;
     window.set_height(200.0)?;
@@ -161,6 +163,7 @@ pub fn open_prompt_dialog(
 pub fn open_connect_server_dialog(state: &AppState) -> Result<()> {
     let scope = state.scope.clone();
     let window = Window::new()?;
+    crate::theme::apply_app_icon(&window);
     window.set_title("Select Computer - Connect to Hyper-V Server")?;
     window.set_width(500.0)?;
     window.set_height(520.0)?;
@@ -348,6 +351,7 @@ pub fn open_connect_server_dialog(state: &AppState) -> Result<()> {
 pub fn open_about_dialog(state: &AppState) -> Result<()> {
     let scope = state.scope.clone();
     let window = Window::new()?;
+    crate::theme::apply_app_icon(&window);
     window.set_title("About Hyper-V Manager (Rust)")?;
     window.set_width(460.0)?;
     window.set_height(240.0)?;

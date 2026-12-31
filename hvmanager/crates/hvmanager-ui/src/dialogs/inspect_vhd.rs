@@ -23,6 +23,7 @@ pub fn open_inspect_vhd_dialog(state: &AppState, server_key: String) -> Result<(
     }
 
     let window = Window::new()?;
+    crate::theme::apply_app_icon(&window);
     window.set_title("Inspect Virtual Hard Disk")?;
     window.set_width(580.0)?;
     window.set_height(460.0)?;

@@ -12,6 +12,7 @@ use crate::state::AppState;
 pub fn open_new_floppy_dialog(state: &AppState, server_key: String) -> Result<()> {
     let scope = state.scope.clone();
     let window = Window::new()?;
+    crate::theme::apply_app_icon(&window);
     window.set_title("New Virtual Floppy Disk")?;
     window.set_width(520.0)?;
     window.set_height(260.0)?;

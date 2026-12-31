@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use hvmanager_core::format::{format_memory_mb, format_uptime};
-use hvmanager_core::{MachineAction, VmState, VmSummary};
+use hvmanager_core::{MachineAction, ThemePreference, VmState, VmSummary};
 use rustolonia::pixel_surface::{Interpolation, PixelFormat, Placement};
 use rustolonia::{
     Border, Button, Color, Dock, DockPanel, FontWeight, Grid, HorizontalAlignment, Key, MenuBar, Orientation,
@@ -41,7 +41,9 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
         let st_refresh = state.clone();
         let st_cols = state.clone();
         let st_autoref = state.clone();
-        let st_theme = state.clone();
+        let st_theme_sys = state.clone();
+        let st_theme_light = state.clone();
+        let st_theme_dark = state.clone();
         let st_about = state.clone();
         let st_start = state.clone();
         let st_shutdown = state.clone();
@@ -191,13 +193,15 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
                     });
                 });
                 view.separator();
-                view.action(
-                    "Toggle _Dark / Light Theme",
-                    Some(Shortcut::primary(Key::D)),
-                    move || {
-                        st_theme.toggle_theme();
-                    },
-                );
+                view.action("Theme: Follow _System (OS Default)", None, move || {
+                    st_theme_sys.set_theme(ThemePreference::System);
+                });
+                view.action("Theme: _Light", None, move || {
+                    st_theme_light.set_theme(ThemePreference::Light);
+                });
+                view.action("Theme: _Dark", Some(Shortcut::primary(Key::D)), move || {
+                    st_theme_dark.set_theme(ThemePreference::Dark);
+                });
             })
             .submenu("_Help", |help| {
                 help.action("_About Hyper-V Manager...", None, move || {
@@ -285,6 +289,7 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
     root.children()?.add(main_grid)?;
 
     let window = Window::new()?;
+    theme::apply_app_icon(&window);
     window.set_title("Hyper-V Manager")?;
     window.set_width(1380.0)?;
     window.set_height(860.0)?;
@@ -476,7 +481,7 @@ fn build_toolbar(state: &AppState) -> Result<Border> {
     }
     {
         let st = state.clone();
-        add_btn(icons::THEME, "Theme", None, Box::new(move || st.toggle_theme()))?;
+        add_btn(icons::THEME, "Theme", None, Box::new(move || st.cycle_theme()))?;
     }
 
     let border = Border::new()?;

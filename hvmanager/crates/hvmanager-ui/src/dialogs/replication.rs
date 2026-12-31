@@ -54,6 +54,7 @@ pub fn open_enable_replication_wizard(
     let draft = Rc::new(RefCell::new(ReplDraft::default()));
 
     let window = Window::new()?;
+    theme::apply_app_icon(&window);
     window.set_title(format!("Enable Replication for {vm_name}"))?;
     window.set_width(720.0)?;
     window.set_height(520.0)?;
@@ -418,6 +419,7 @@ pub fn open_replication_health_dialog(state: &AppState, server_key: String, vm_i
 fn show_replication_health_window(state: &AppState, server_key: String, stats: ReplicationHealthStats) -> Result<()> {
     let scope = state.scope.clone();
     let window = Window::new()?;
+    theme::apply_app_icon(&window);
     window.set_title(format!("Replication Health for {}", stats.vm_name))?;
     window.set_width(560.0)?;
     window.set_height(460.0)?;

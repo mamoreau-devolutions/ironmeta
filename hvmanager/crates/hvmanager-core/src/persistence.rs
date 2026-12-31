@@ -7,12 +7,40 @@ use serde::{Deserialize, Serialize};
 use crate::connection::ServerConnectionConfig;
 use crate::error::Result;
 
+/// UI color theme preference (`System` follows the OS Light/Dark setting by default).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::System => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::System,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "System (OS Default)",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+}
+
 /// Application-level user preferences persisted as JSON (without MMC registry dependency).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppPreferences {
-    /// Use dark UI theme instead of light theme.
+    /// UI color theme (`system`, `light`, or `dark`; defaults to `system` to follow the OS).
     #[serde(default)]
-    pub dark_theme: bool,
+    pub theme: ThemePreference,
     /// Auto-refresh interval in seconds (0 disables periodic refresh).
     #[serde(default = "default_refresh_interval")]
     pub refresh_interval_secs: u32,
@@ -59,7 +87,7 @@ impl Default for AppPreferences {
             servers.push(ServerConnectionConfig::local());
         }
         Self {
-            dark_theme: false,
+            theme: ThemePreference::System,
             refresh_interval_secs: default_refresh_interval(),
             confirm_destructive_actions: true,
             prefer_enhanced_session: true,
@@ -155,7 +183,7 @@ mod tests {
         let path = dir.path().join("config.json");
 
         let mut prefs = AppPreferences {
-            dark_theme: true,
+            theme: ThemePreference::Dark,
             ..Default::default()
         };
         prefs.servers.push(ServerConnectionConfig::remote(
@@ -169,7 +197,7 @@ mod tests {
         assert!(!raw.contains("SuperSecret!"));
 
         let loaded = AppPreferences::load_from(&path).expect("load");
-        assert!(loaded.dark_theme);
+        assert_eq!(loaded.theme, ThemePreference::Dark);
         assert!(
             loaded
                 .servers

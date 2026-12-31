@@ -49,6 +49,7 @@ pub fn open_move_vm_wizard(state: &AppState, server_key: String, vm_id: String, 
     let draft = Rc::new(RefCell::new(MoveDraft::default()));
 
     let window = Window::new()?;
+    theme::apply_app_icon(&window);
     window.set_title(format!("Move Virtual Machine Wizard — {vm_name}"))?;
     window.set_width(700.0)?;
     window.set_height(490.0)?;

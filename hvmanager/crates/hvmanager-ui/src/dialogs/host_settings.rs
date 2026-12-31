@@ -55,6 +55,7 @@ fn show_host_settings_window(state: &AppState, server_key: String, initial: Host
     }
 
     let window = Window::new()?;
+    theme::apply_app_icon(&window);
     window.set_title(format!("Hyper-V Settings for {}", initial.host_name))?;
     window.set_width(820.0)?;
     window.set_height(580.0)?;

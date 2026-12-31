@@ -70,6 +70,7 @@ fn show_vm_settings_window(
     }
 
     let window = Window::new()?;
+    theme::apply_app_icon(&window);
     window.set_title(format!("Settings for {} on {}", initial_config.name, server_key))?;
     window.set_width(880.0)?;
     window.set_height(640.0)?;

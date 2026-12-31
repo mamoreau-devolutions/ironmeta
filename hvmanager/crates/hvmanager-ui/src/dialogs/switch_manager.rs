@@ -60,6 +60,7 @@ fn show_switch_manager_window(
     }
 
     let window = Window::new()?;
+    theme::apply_app_icon(&window);
     window.set_title(format!("Virtual Switch Manager for {server_key}"))?;
     window.set_width(820.0)?;
     window.set_height(560.0)?;

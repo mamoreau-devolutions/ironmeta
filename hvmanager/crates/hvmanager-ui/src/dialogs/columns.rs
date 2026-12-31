@@ -32,6 +32,7 @@ pub fn open_columns_dialog(state: &AppState) -> Result<()> {
     let selected = Rc::new(RefCell::new(current));
 
     let window = Window::new()?;
+    crate::theme::apply_app_icon(&window);
     window.set_title("Add/Remove Columns")?;
     window.set_width(420.0)?;
     window.set_height(480.0)?;

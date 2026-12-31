@@ -54,6 +54,7 @@ fn show_san_manager_window(
     }
 
     let window = Window::new()?;
+    theme::apply_app_icon(&window);
     window.set_title(format!("Virtual SAN Manager for {server_key}"))?;
     window.set_width(780.0)?;
     window.set_height(500.0)?;

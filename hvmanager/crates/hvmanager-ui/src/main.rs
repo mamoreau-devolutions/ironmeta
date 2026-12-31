@@ -1,5 +1,6 @@
 //! Hyper-V Manager (`hvmanager`) — Cross-platform clean-room Rust port built with Rustolonia, ironwmi, and IronRDP.
 
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 #![expect(unreachable_pub, reason = "binary crate internal modules")]
 
 mod app_window;
@@ -13,7 +14,7 @@ mod vm_console;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use hvmanager_core::AppPreferences;
+use hvmanager_core::{AppPreferences, ThemePreference};
 use rustolonia::{App, Result, ThemeVariant};
 use tracing_subscriber::EnvFilter;
 
@@ -34,11 +35,7 @@ fn main() -> Result<()> {
     let rt_handle = tokio_rt.handle().clone();
 
     let prefs = AppPreferences::load().unwrap_or_default();
-    let initial_theme = if prefs.dark_theme {
-        ThemeVariant::Dark
-    } else {
-        ThemeVariant::Light
-    };
+    let initial_theme = theme_variant_for(prefs.theme);
 
     let app = App::load_from_env()?.with_application_name("Hyper-V Manager")?;
 
@@ -78,4 +75,12 @@ fn main() -> Result<()> {
 
     drop(tokio_rt);
     run_res
+}
+
+const fn theme_variant_for(pref: ThemePreference) -> ThemeVariant {
+    match pref {
+        ThemePreference::System => ThemeVariant::Default,
+        ThemePreference::Light => ThemeVariant::Light,
+        ThemePreference::Dark => ThemeVariant::Dark,
+    }
 }

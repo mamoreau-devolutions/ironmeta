@@ -13,6 +13,7 @@ use crate::state::AppState;
 pub fn open_edit_vhd_wizard(state: &AppState, server_key: String) -> Result<()> {
     let scope = state.scope.clone();
     let window = Window::new()?;
+    crate::theme::apply_app_icon(&window);
     window.set_title(format!("Edit Virtual Hard Disk Wizard — {server_key}"))?;
     window.set_width(580.0)?;
     window.set_height(500.0)?;

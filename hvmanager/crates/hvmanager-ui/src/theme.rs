@@ -1,6 +1,39 @@
-//! Pure-Rust Fluent-inspired styling for Hyper-V Manager (light & dark themes).
+//! Pure-Rust Fluent-inspired styling for Hyper-V Manager (light & dark themes) and embedded app icon helper.
 
-use rustolonia::{Color, FontWeight, Style, StyleSheet, Thickness, color};
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use rustolonia::{Color, FontWeight, Style, StyleSheet, Thickness, Window, color};
+
+const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/hvmanager.ico");
+static APP_ICON_PATH: OnceLock<Option<String>> = OnceLock::new();
+
+/// Materialize the embedded original `hvmanager.ico` once and apply it to `window`.
+pub fn apply_app_icon(window: &Window) {
+    let icon_path = APP_ICON_PATH.get_or_init(|| {
+        let dir = icon_cache_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("hvmanager.ico");
+        let needs_write = std::fs::metadata(&path).map_or(true, |m| m.len() != APP_ICON_BYTES.len() as u64);
+        if needs_write && std::fs::write(&path, APP_ICON_BYTES).is_err() {
+            return None;
+        }
+        Some(path.to_string_lossy().into_owned())
+    });
+    if let Some(path) = icon_path {
+        let _ = window.set_icon(path);
+    }
+}
+
+fn icon_cache_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(local).join("hvmanager");
+        }
+    }
+    std::env::temp_dir().join("hvmanager")
+}
 
 pub const ACCENT: Color = color!("#0067c0");
 pub const ACCENT_HOVER: Color = color!("#005a9e");

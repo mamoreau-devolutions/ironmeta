@@ -13,6 +13,7 @@ use crate::state::AppState;
 pub fn open_export_vm_dialog(state: &AppState, server_key: String, vm_id: String, vm_name: String) -> Result<()> {
     let scope = state.scope.clone();
     let window = Window::new()?;
+    crate::theme::apply_app_icon(&window);
     window.set_title(format!("Export Virtual Machine — {vm_name}"))?;
     window.set_width(520.0)?;
     window.set_height(220.0)?;
@@ -87,6 +88,7 @@ pub fn open_export_vm_dialog(state: &AppState, server_key: String, vm_id: String
 pub fn open_import_vm_wizard(state: &AppState, server_key: String) -> Result<()> {
     let scope = state.scope.clone();
     let window = Window::new()?;
+    crate::theme::apply_app_icon(&window);
     window.set_title(format!("Import Virtual Machine Wizard — {server_key}"))?;
     window.set_width(560.0)?;
     window.set_height(350.0)?;

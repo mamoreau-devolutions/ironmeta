@@ -219,6 +219,7 @@ pub fn open_vm_console(
     let _ = surface.set_layer_pixels(0, 640, 400, PixelFormat::Rgba8, &init_rgba);
 
     let window = Window::new()?;
+    theme::apply_app_icon(&window);
     window.set_title(format!(
         "{} on {} - Virtual Machine Connection",
         vm.name,
@@ -886,6 +887,7 @@ fn open_display_options_dialog(
 ) -> Result<()> {
     let scope = state.scope.clone();
     let window = Window::new()?;
+    theme::apply_app_icon(&window);
     window.set_title("Display Configuration - Virtual Machine Connection")?;
     window.set_width(440.0)?;
     window.set_height(290.0)?;

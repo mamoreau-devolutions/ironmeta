@@ -6,8 +6,9 @@ use std::rc::Rc;
 
 use hvmanager_core::{
     AppPreferences, CheckpointNode, HostHbaPort, HostInfo, HostSettings, MachineAction, PhysicalNetworkAdapter,
-    ReplicationHealthStats, ServerConnectionConfig, VirtualHardDiskInfo, VirtualSanInfo, VirtualSwitchExtensionInfo,
-    VirtualSwitchInfo, VmFullConfig, VmMemoryDetails, VmNetworkAdapterInfo, VmReplicationInfo, VmSummary, VmThumbnail,
+    ReplicationHealthStats, ServerConnectionConfig, ThemePreference, VirtualHardDiskInfo, VirtualSanInfo,
+    VirtualSwitchExtensionInfo, VirtualSwitchInfo, VmFullConfig, VmMemoryDetails, VmNetworkAdapterInfo,
+    VmReplicationInfo, VmSummary, VmThumbnail,
 };
 use rustolonia::{AppScope, Signal, ThemeVariant};
 
@@ -110,7 +111,7 @@ pub struct AppState {
     pub status_text: Signal<String>,
     pub busy_message: Signal<Option<String>>,
     pub error_banner: Signal<Option<String>>,
-    pub dark_theme: Signal<bool>,
+    pub theme_pref: Signal<ThemePreference>,
 
     /// Persisted preferences kept in sync with disk.
     pub preferences: Rc<RefCell<AppPreferences>>,
@@ -124,7 +125,7 @@ impl AppState {
     pub fn new(scope: &AppScope, backend: BackendHandle, prefs: AppPreferences) -> Self {
         let initial_servers: Vec<ServerEntry> = prefs.servers.iter().cloned().map(ServerEntry::new).collect();
         let initial_selected = initial_servers.first().map(|s| s.key.clone());
-        let dark = prefs.dark_theme;
+        let initial_theme = prefs.theme;
         let initial_cols = if prefs.visible_columns.is_empty() {
             AppPreferences::default().visible_columns
         } else {
@@ -152,7 +153,7 @@ impl AppState {
             status_text: scope.signal("Ready".to_owned()),
             busy_message: scope.signal(None),
             error_banner: scope.signal(None),
-            dark_theme: scope.signal(dark),
+            theme_pref: scope.signal(initial_theme),
             preferences: Rc::new(RefCell::new(prefs)),
             dialog_handlers: Rc::new(RefCell::new(PendingDialogHandlers::default())),
             thumbnail_cache: Rc::new(RefCell::new(HashMap::new())),
@@ -358,17 +359,27 @@ impl AppState {
         }
     }
 
-    /// Toggle light/dark Avalonia theme and persist preference.
-    pub fn toggle_theme(&self) {
-        let next = !self.dark_theme.get_untracked();
-        self.dark_theme.set(next);
-        let variant = if next { ThemeVariant::Dark } else { ThemeVariant::Light };
+    /// Apply a specific theme preference (`System`, `Light`, or `Dark`) and persist it.
+    pub fn set_theme(&self, pref: ThemePreference) {
+        self.theme_pref.set(pref);
+        let variant = match pref {
+            ThemePreference::System => ThemeVariant::Default,
+            ThemePreference::Light => ThemeVariant::Light,
+            ThemePreference::Dark => ThemeVariant::Dark,
+        };
         let _ = self.scope.set_requested_theme_variant(variant);
         {
             let mut prefs = self.preferences.borrow_mut();
-            prefs.dark_theme = next;
+            prefs.theme = pref;
             let _ = prefs.save();
         }
+        self.status_text.set(format!("Theme: {}", pref.label()));
+    }
+
+    /// Cycle through `System (OS Default)` → `Light` → `Dark` → `System`.
+    pub fn cycle_theme(&self) {
+        let next = self.theme_pref.get_untracked().cycle();
+        self.set_theme(next);
     }
 
     pub fn set_visible_columns(&self, cols: Vec<String>) {
