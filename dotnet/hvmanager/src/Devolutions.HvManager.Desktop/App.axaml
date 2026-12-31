@@ -1,0 +1,170 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Devolutions.HvManager.Desktop.App"
+             RequestedThemeVariant="Default">
+  <Application.Styles>
+    <FluentTheme />
+
+    <Style Selector="Button.primary">
+      <Setter Property="Background" Value="#0067C0" />
+      <Setter Property="Foreground" Value="#FFFFFF" />
+      <Setter Property="CornerRadius" Value="4" />
+      <Setter Property="Padding" Value="14,6" />
+    </Style>
+    <Style Selector="Button.primary:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#005A9E" />
+      <Setter Property="Foreground" Value="#FFFFFF" />
+    </Style>
+
+    <Style Selector="Button.danger">
+      <Setter Property="Background" Value="#C42B1C" />
+      <Setter Property="Foreground" Value="#FFFFFF" />
+      <Setter Property="CornerRadius" Value="4" />
+      <Setter Property="Padding" Value="14,6" />
+    </Style>
+    <Style Selector="Button.danger:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#A4262C" />
+      <Setter Property="Foreground" Value="#FFFFFF" />
+    </Style>
+
+    <Style Selector="Button.toolbar">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="CornerRadius" Value="4" />
+      <Setter Property="Padding" Value="8,5" />
+    </Style>
+    <Style Selector="Button.toolbar:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#1E808080" />
+    </Style>
+
+    <Style Selector="Button.action-item">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="CornerRadius" Value="4" />
+      <Setter Property="Padding" Value="8,5" />
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="HorizontalContentAlignment" Value="Left" />
+    </Style>
+    <Style Selector="Button.action-item:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#1C0067C0" />
+    </Style>
+
+    <Style Selector="Button.nav-item">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="CornerRadius" Value="4" />
+      <Setter Property="Padding" Value="8,6" />
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="HorizontalContentAlignment" Value="Left" />
+    </Style>
+    <Style Selector="Button.nav-item:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#18808080" />
+    </Style>
+
+    <Style Selector="Button.nav-item-selected">
+      <Setter Property="Background" Value="#260067C0" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="CornerRadius" Value="4" />
+      <Setter Property="Padding" Value="8,6" />
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="HorizontalContentAlignment" Value="Left" />
+    </Style>
+
+    <Style Selector="Button.vm-row">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="CornerRadius" Value="2" />
+      <Setter Property="Padding" Value="8,5" />
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+    </Style>
+    <Style Selector="Button.vm-row:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#16808080" />
+    </Style>
+
+    <Style Selector="Button.vm-row-selected">
+      <Setter Property="Background" Value="#280067C0" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="CornerRadius" Value="2" />
+      <Setter Property="Padding" Value="8,5" />
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+    </Style>
+
+    <Style Selector="TabItem">
+      <Setter Property="FontSize" Value="13" />
+      <Setter Property="FontWeight" Value="Medium" />
+      <Setter Property="MinHeight" Value="32" />
+      <Setter Property="Padding" Value="12,4" />
+    </Style>
+
+    <Style Selector="Border.pane">
+      <Setter Property="BorderBrush" Value="#33808080" />
+      <Setter Property="BorderThickness" Value="1" />
+    </Style>
+
+    <Style Selector="Border.card">
+      <Setter Property="Background" Value="#0F808080" />
+      <Setter Property="BorderBrush" Value="#30808080" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="6" />
+      <Setter Property="Padding" Value="12" />
+    </Style>
+
+    <Style Selector="Border.pane-header">
+      <Setter Property="Background" Value="#14808080" />
+      <Setter Property="BorderBrush" Value="#28808080" />
+      <Setter Property="BorderThickness" Value="0,0,0,1" />
+      <Setter Property="Padding" Value="10,6" />
+    </Style>
+
+    <Style Selector="Border.toolbar-strip">
+      <Setter Property="Background" Value="#0E808080" />
+      <Setter Property="BorderBrush" Value="#28808080" />
+      <Setter Property="BorderThickness" Value="0,0,0,1" />
+      <Setter Property="Padding" Value="8,4" />
+    </Style>
+
+    <Style Selector="Border.status-bar">
+      <Setter Property="Background" Value="#14808080" />
+      <Setter Property="BorderBrush" Value="#28808080" />
+      <Setter Property="BorderThickness" Value="0,1,0,0" />
+      <Setter Property="Padding" Value="10,5" />
+    </Style>
+
+    <Style Selector="Border.error-banner">
+      <Setter Property="Background" Value="#22C42B1C" />
+      <Setter Property="BorderBrush" Value="#C42B1C" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="4" />
+      <Setter Property="Padding" Value="10,6" />
+    </Style>
+
+    <Style Selector="TextBlock.pane-title">
+      <Setter Property="FontSize" Value="12.5" />
+      <Setter Property="FontWeight" Value="DemiBold" />
+    </Style>
+
+    <Style Selector="TextBlock.section-heading">
+      <Setter Property="FontSize" Value="11.5" />
+      <Setter Property="FontWeight" Value="DemiBold" />
+      <Setter Property="Foreground" Value="#0067C0" />
+    </Style>
+
+    <Style Selector="TextBlock.muted">
+      <Setter Property="Foreground" Value="#6B7280" />
+      <Setter Property="FontSize" Value="11.5" />
+    </Style>
+
+    <Style Selector="TextBlock.col-header">
+      <Setter Property="FontSize" Value="11.5" />
+      <Setter Property="FontWeight" Value="DemiBold" />
+      <Setter Property="Foreground" Value="#6B7280" />
+    </Style>
+
+    <Style Selector="TextBlock.dialog-title">
+      <Setter Property="FontSize" Value="17" />
+      <Setter Property="FontWeight" Value="DemiBold" />
+    </Style>
+  </Application.Styles>
+</Application>
