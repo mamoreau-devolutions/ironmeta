@@ -410,12 +410,7 @@ public static class VmConnectSession
             builder.DesktopScaleFactor = request.ScaleFactor;
         }
 
-        var perf = PerformanceFlags.NewEmpty();
-        perf.AddFlag(PerformanceFlagsType.DisableWallpaper);
-        perf.AddFlag(PerformanceFlagsType.DisableFullWindowDrag);
-        perf.AddFlag(PerformanceFlagsType.DisableMenuAnimations);
-        perf.AddFlag(PerformanceFlagsType.DisableTheming);
-        builder.PerformanceFlags = perf;
+        builder.PerformanceFlags = PerformanceFlags.NewDefault();
 
         return builder.Build();
     }

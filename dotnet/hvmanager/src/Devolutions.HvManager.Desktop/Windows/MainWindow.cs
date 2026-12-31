@@ -675,7 +675,11 @@ internal sealed class MainWindow : Window
         {
             _thumbnailImage.IsVisible = false;
             _thumbnailPlaceholder.IsVisible = true;
-            _thumbnailPlaceholder.Text = vm.State.IsRunning() ? "Loading preview..." : $"VM is {vm.State.Label()}";
+            _thumbnailPlaceholder.Text = !vm.State.IsRunning()
+                ? $"VM is {vm.State.Label()}"
+                : _controller.VmMemory is null
+                    ? "Loading preview..."
+                    : "No preview available";
         }
 
         // Summary tab
