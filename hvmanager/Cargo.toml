@@ -25,10 +25,15 @@ ironmsrpc-tokio = { path = "../ironmsrpc/crates/ironmsrpc-tokio" }
 ironrdp-async = { path = "../ironrdp/crates/ironrdp-async" }
 ironrdp-connector = { path = "../ironrdp/crates/ironrdp-connector" }
 ironrdp-core = { path = "../ironrdp/crates/ironrdp-core" }
+ironrdp-displaycontrol = { path = "../ironrdp/crates/ironrdp-displaycontrol" }
+ironrdp-dvc = { path = "../ironrdp/crates/ironrdp-dvc" }
+ironrdp-echo = { path = "../ironrdp/crates/ironrdp-echo" }
+ironrdp-egfx = { path = "../ironrdp/crates/ironrdp-egfx" }
 ironrdp-graphics = { path = "../ironrdp/crates/ironrdp-graphics" }
 ironrdp-input = { path = "../ironrdp/crates/ironrdp-input" }
 ironrdp-pdu = { path = "../ironrdp/crates/ironrdp-pdu" }
 ironrdp-session = { path = "../ironrdp/crates/ironrdp-session" }
+ironrdp-svc = { path = "../ironrdp/crates/ironrdp-svc" }
 ironrdp-tls = { path = "../ironrdp/crates/ironrdp-tls", default-features = false, features = ["rustls"] }
 ironrdp-tokio = { path = "../ironrdp/crates/ironrdp-tokio", features = ["reqwest"] }
 ironrdp-vmconnect = { path = "../ironrdp/crates/ironrdp-vmconnect" }
@@ -88,6 +93,22 @@ todo = "warn"
 
 [profile.dev]
 opt-level = 1
+
+# Keep RDP decoding, TLS, and compression fast even in debug builds.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.ironrdp-graphics]
+opt-level = 3
+
+[profile.dev.package.ironrdp-egfx]
+opt-level = 3
+
+[profile.dev.package.ironrdp-pdu]
+opt-level = 3
+
+[profile.dev.package.ironrdp-session]
+opt-level = 3
 
 # Keep sspi and picky-asn1 pinned to the same ironmeta revisions as the parent workspace.
 [patch.crates-io]

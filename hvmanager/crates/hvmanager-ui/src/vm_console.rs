@@ -1,10 +1,13 @@
 //! Embedded VMConnect Console Window powered by IronRDP (`hvmanager-rdp`) and Rustolonia `PixelSurface`.
 //!
-//! Includes full VMConnect menu bar (File, Action, Media, Clipboard, View), zoom/display options,
-//! Type Clipboard Text, Enhanced/Basic toggle, and Off/Saved/Paused overlay with direct Start/Resume.
+//! Includes full VMConnect menu bar (File, Action, Media, Clipboard, View), dynamic display resizing
+//! (MS-RDPEDISP), dirty-rect partial BGRA8 blitting, zoom/display options, Type Clipboard Text,
+//! Enhanced/Basic toggle, and Off/Saved/Paused overlay with direct Start/Resume.
 
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use hvmanager_core::{MachineAction, ServerConnectionConfig, VmSummary};
 use hvmanager_rdp::{
@@ -36,6 +39,8 @@ const RESOLUTIONS: [(u16, u16, &str); 6] = [
     (1920, 1080, "1920 x 1080 (Full HD)"),
 ];
 
+const RESIZE_DEBOUNCE_MS: u64 = 220;
+
 /// Open a standalone Rustolonia VMConnect console window for `vm` on `server`.
 pub fn open_vm_console(
     state: &AppState,
@@ -61,6 +66,8 @@ pub fn open_vm_console(
     let desired_size_sig = scope.signal((1280u16, 800u16));
     let resolution_sig = scope.signal("1280 x 800".to_owned());
     let zoom_label_sig = scope.signal("Auto".to_owned());
+    let dynamic_resize_sig = scope.signal(true);
+    let dc_ready_sig = scope.signal(false);
     let overlay_visible_sig = scope.signal(!is_initially_running);
     let overlay_text_sig = scope.signal(format!(
         "'{}' is currently {}.\nClick Start to power on the virtual machine and connect automatically.",
@@ -71,16 +78,83 @@ pub fn open_vm_console(
     let input_tx_holder: Arc<Mutex<Option<mpsc::UnboundedSender<ConsoleInput>>>> = Arc::new(Mutex::new(None));
     let surface_holder: Arc<Mutex<Option<PixelSurface>>> = Arc::new(Mutex::new(None));
     let remote_size: Arc<Mutex<(u16, u16)>> = Arc::new(Mutex::new((1280, 800)));
+    let layer_size: Arc<Mutex<(u16, u16)>> = Arc::new(Mutex::new((0, 0)));
+    let zoom_factor: Arc<Mutex<Option<f64>>> = Arc::new(Mutex::new(None));
+    let dynamic_resize_flag = Arc::new(AtomicBool::new(true));
+    let zoom_is_auto = Arc::new(AtomicBool::new(true));
+    let resize_gen = Arc::new(AtomicU64::new(0));
+
+    // Shared helper to schedule a debounced Display Control resize matching the surface viewport.
+    let schedule_resize: Arc<dyn Fn(u32, u32, u32, bool) + Send + Sync> = {
+        let runtime = state.backend.runtime().clone();
+        let input_holder = Arc::clone(&input_tx_holder);
+        let rem_sz = Arc::clone(&remote_size);
+        let dyn_flag = Arc::clone(&dynamic_resize_flag);
+        let auto_flag = Arc::clone(&zoom_is_auto);
+        let gen_counter = Arc::clone(&resize_gen);
+        Arc::new(move |width_px: u32, height_px: u32, scale_pct: u32, immediate: bool| {
+            if !dyn_flag.load(Ordering::Relaxed) || !auto_flag.load(Ordering::Relaxed) {
+                return;
+            }
+            let target_w = width_px.clamp(200, 8192) & !1;
+            let target_h = height_px.clamp(200, 8192);
+            let scale = scale_pct.clamp(100, 500);
+            let (cur_w, cur_h) = rem_sz.lock().map(|g| *g).unwrap_or((0, 0));
+            if target_w.abs_diff(u32::from(cur_w)) <= 2 && target_h.abs_diff(u32::from(cur_h)) <= 2 {
+                return;
+            }
+            let my_gen = gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let tx_holder = Arc::clone(&input_holder);
+            let gen_check = Arc::clone(&gen_counter);
+            let dyn_check = Arc::clone(&dyn_flag);
+            let auto_check = Arc::clone(&auto_flag);
+            if immediate {
+                if let Ok(guard) = tx_holder.lock()
+                    && let Some(tx) = guard.as_ref()
+                {
+                    let _ = tx.send(ConsoleInput::Resize {
+                        width: target_w,
+                        height: target_h,
+                        scale_factor: Some(scale),
+                    });
+                }
+                return;
+            }
+            runtime.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(RESIZE_DEBOUNCE_MS)).await;
+                if gen_check.load(Ordering::SeqCst) != my_gen
+                    || !dyn_check.load(Ordering::Relaxed)
+                    || !auto_check.load(Ordering::Relaxed)
+                {
+                    return;
+                }
+                if let Ok(guard) = tx_holder.lock()
+                    && let Some(tx) = guard.as_ref()
+                {
+                    let _ = tx.send(ConsoleInput::Resize {
+                        width: target_w,
+                        height: target_h,
+                        scale_factor: Some(scale),
+                    });
+                }
+            });
+        })
+    };
 
     // Create channel delivering IronRDP ConsoleEvents onto the UI thread.
     let surface_for_events = Arc::clone(&surface_holder);
     let remote_size_for_events = Arc::clone(&remote_size);
+    let layer_size_for_events = Arc::clone(&layer_size);
+    let zoom_for_events = Arc::clone(&zoom_factor);
+    let sched_for_events = Arc::clone(&schedule_resize);
     let ui_events = scope.channel(move |event: ConsoleEvent| match event {
         ConsoleEvent::Connecting(msg) => {
+            dc_ready_sig.set(false);
             status_sig.set(msg);
         }
         ConsoleEvent::Connected { width, height, mode } => {
             overlay_visible_sig.set(false);
+            mode_sig.set(mode);
             if let Ok(mut sz) = remote_size_for_events.lock() {
                 *sz = (width, height);
             }
@@ -92,21 +166,105 @@ pub fn open_vm_console(
             };
             status_sig.set(format!("Connected ({mode_label})"));
         }
-        ConsoleEvent::Frame { width, height, rgba } => {
-            overlay_visible_sig.set(false);
+        ConsoleEvent::DisplayControlReady(ready) => {
+            dc_ready_sig.set(ready);
+            if ready {
+                let mode_label = match mode_sig.get_untracked() {
+                    SessionMode::Enhanced => "Enhanced Session",
+                    SessionMode::Basic => "Basic Session",
+                    _ => "Connected",
+                };
+                status_sig.set(format!("Connected ({mode_label} • Dynamic Resize)"));
+                if let Ok(guard) = surface_for_events.lock()
+                    && let Some(surface) = guard.as_ref()
+                    && let Ok(metrics) = surface.metrics()
+                {
+                    let (pw, ph) = metrics.physical_size();
+                    let scale_pct = (metrics.scaling * 100.0).round().clamp(100.0, 500.0) as u32;
+                    if pw >= 200 && ph >= 200 {
+                        sched_for_events(pw, ph, scale_pct, true);
+                    }
+                }
+            }
+        }
+        ConsoleEvent::DesktopResized { width, height } => {
             if let Ok(mut sz) = remote_size_for_events.lock() {
                 *sz = (width, height);
+            }
+            resolution_sig.set(format!("{width} x {height}"));
+            if let Ok(guard) = surface_for_events.lock()
+                && let Some(surface) = guard.as_ref()
+                && let Ok(z) = zoom_for_events.lock()
+                && let Some(factor) = *z
+            {
+                let _ = surface.place_layer(
+                    0,
+                    Placement::Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: f64::from(width) * factor,
+                        height: f64::from(height) * factor,
+                    },
+                    Interpolation::High,
+                    1.0,
+                );
+            }
+        }
+        ConsoleEvent::FrameRegion {
+            desktop_width,
+            desktop_height,
+            x,
+            y,
+            width,
+            height,
+            bgra,
+        } => {
+            overlay_visible_sig.set(false);
+            let mut size_changed = false;
+            if let Ok(mut sz) = remote_size_for_events.lock()
+                && *sz != (desktop_width, desktop_height)
+            {
+                *sz = (desktop_width, desktop_height);
+                size_changed = true;
+            }
+            if size_changed {
+                resolution_sig.set(format!("{desktop_width} x {desktop_height}"));
             }
             if let Ok(guard) = surface_for_events.lock()
                 && let Some(surface) = guard.as_ref()
             {
-                let _ = surface.set_layer_pixels(0, u32::from(width), u32::from(height), PixelFormat::Rgba8, &rgba);
+                let need_alloc = layer_size_for_events
+                    .lock()
+                    .map(|g| *g != (desktop_width, desktop_height))
+                    .unwrap_or(true);
+                if need_alloc {
+                    let _ = surface.set_layer(
+                        0,
+                        u32::from(desktop_width),
+                        u32::from(desktop_height),
+                        PixelFormat::Bgra8,
+                    );
+                    if let Ok(mut lsz) = layer_size_for_events.lock() {
+                        *lsz = (desktop_width, desktop_height);
+                    }
+                }
+                let _ = surface.write_layer(
+                    0,
+                    i32::from(x),
+                    i32::from(y),
+                    u32::from(width),
+                    u32::from(height),
+                    &bgra,
+                    usize::from(width) * 4,
+                );
             }
         }
         ConsoleEvent::Disconnected(reason) => {
+            dc_ready_sig.set(false);
             status_sig.set(format!("Disconnected: {reason}"));
         }
         ConsoleEvent::Error(err) => {
+            dc_ready_sig.set(false);
             status_sig.set(format!("Console error: {err}"));
         }
     });
@@ -117,6 +275,9 @@ pub fn open_vm_console(
         let vm_id = vm.id.clone();
         let vm_name = vm.name.clone();
         let input_holder = Arc::clone(&input_tx_holder);
+        let surface_ref = Arc::clone(&surface_holder);
+        let dyn_flag = Arc::clone(&dynamic_resize_flag);
+        let auto_flag = Arc::clone(&zoom_is_auto);
         Rc::new(move |mode: SessionMode, width: u16, height: u16| {
             if let Ok(mut guard) = input_holder.lock()
                 && let Some(old_tx) = guard.take()
@@ -129,10 +290,28 @@ pub fn open_vm_console(
                 *guard = Some(in_tx);
             }
 
+            let mut req_w = width;
+            let mut req_h = height;
+            let mut req_scale = 100u32;
+            if let Ok(guard) = surface_ref.lock()
+                && let Some(surface) = guard.as_ref()
+                && let Ok(metrics) = surface.metrics()
+            {
+                req_scale = (metrics.scaling * 100.0).round().clamp(100.0, 500.0) as u32;
+                if dyn_flag.load(Ordering::Relaxed) && auto_flag.load(Ordering::Relaxed) {
+                    let (pw, ph) = metrics.physical_size();
+                    if pw >= 320 && ph >= 240 {
+                        req_w = u16::try_from(pw.clamp(200, 8192) & !1).unwrap_or(width);
+                        req_h = u16::try_from(ph.clamp(200, 8192)).unwrap_or(height);
+                    }
+                }
+            }
+
             let mut req = VmConnectRequest::new(server.clone(), vm_id.clone(), vm_name.clone());
             req.mode = mode;
-            req.width = width;
-            req.height = height;
+            req.width = req_w;
+            req.height = req_h;
+            req.scale_factor = req_scale;
 
             let ui_forward = ui_events.clone();
             backend.runtime().spawn(async move {
@@ -144,12 +323,26 @@ pub fn open_vm_console(
         })
     };
 
-    // Build PixelSurface forwarding pointer & keyboard input to IronRDP.
+    // Build PixelSurface forwarding pointer, keyboard, and dynamic viewport resize events to IronRDP.
     let surface = {
         let input_holder = Arc::clone(&input_tx_holder);
         let surface_ref = Arc::clone(&surface_holder);
         let remote_size_input = Arc::clone(&remote_size);
+        let sched_resize = Arc::clone(&schedule_resize);
         scope.create_pixel_surface(move |input| {
+            match input {
+                SurfaceInput::Resize(metrics) => {
+                    let (pw, ph) = metrics.physical_size();
+                    let scale_pct = (metrics.scaling * 100.0).round().clamp(100.0, 500.0) as u32;
+                    if pw >= 200 && ph >= 200 {
+                        sched_resize(pw, ph, scale_pct, false);
+                    }
+                    return Ok(false);
+                }
+                SurfaceInput::Text(_) => return Ok(false),
+                _ => {}
+            }
+
             let Some(tx) = input_holder.lock().ok().and_then(|g| g.clone()) else {
                 return Ok(false);
             };
@@ -215,8 +408,11 @@ pub fn open_vm_console(
     }
 
     // Paint an opaque dark waiting canvas until the first RDP frame arrives.
-    let init_rgba: Vec<u8> = [20u8, 20, 24, 255].repeat(640 * 400);
-    let _ = surface.set_layer_pixels(0, 640, 400, PixelFormat::Rgba8, &init_rgba);
+    let init_bgra: Vec<u8> = [24u8, 20, 20, 255].repeat(640 * 400);
+    let _ = surface.set_layer_pixels(0, 640, 400, PixelFormat::Bgra8, &init_bgra);
+    if let Ok(mut lsz) = layer_size.lock() {
+        *lsz = (640, 400);
+    }
 
     let window = Window::new()?;
     theme::apply_app_icon(&window);
@@ -232,11 +428,25 @@ pub fn open_vm_console(
     let apply_zoom: Rc<dyn Fn(Option<f64>, &'static str)> = {
         let surf = surface.clone();
         let rem_sz = Arc::clone(&remote_size);
+        let z_holder = Arc::clone(&zoom_factor);
+        let auto_flag = Arc::clone(&zoom_is_auto);
+        let sched = Arc::clone(&schedule_resize);
         Rc::new(move |scale: Option<f64>, label: &'static str| {
             zoom_label_sig.set(label.to_owned());
+            if let Ok(mut z) = z_holder.lock() {
+                *z = scale;
+            }
+            auto_flag.store(scale.is_none(), Ordering::Relaxed);
             match scale {
                 None => {
                     let _ = surf.place_layer(0, Placement::Fill, Interpolation::High, 1.0);
+                    if let Ok(metrics) = surf.metrics() {
+                        let (pw, ph) = metrics.physical_size();
+                        let scale_pct = (metrics.scaling * 100.0).round().clamp(100.0, 500.0) as u32;
+                        if pw >= 200 && ph >= 200 {
+                            sched(pw, ph, scale_pct, true);
+                        }
+                    }
                 }
                 Some(factor) => {
                     let (rw, rh) = rem_sz.lock().map(|g| *g).unwrap_or((1280, 800));
@@ -278,7 +488,7 @@ pub fn open_vm_console(
             });
             let tx = ui_delay.clone();
             backend.runtime().spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
                 let _ = tx.send(());
             });
         })
@@ -294,6 +504,7 @@ pub fn open_vm_console(
 
         let st_disp = state.clone();
         let starter_disp = Rc::clone(&start_session);
+        let dyn_flag_disp = Arc::clone(&dynamic_resize_flag);
 
         let win_exit = window.clone();
 
@@ -351,6 +562,9 @@ pub fn open_vm_console(
         let clip_holder = Arc::clone(&input_tx_holder);
 
         let starter_mode = Rc::clone(&start_session);
+        let dyn_flag_menu = Arc::clone(&dynamic_resize_flag);
+        let surf_menu = surface.clone();
+        let sched_menu = Arc::clone(&schedule_resize);
         let win_fs = window.clone();
         let z_auto = Rc::clone(&apply_zoom);
         let z_50 = Rc::clone(&apply_zoom);
@@ -366,7 +580,14 @@ pub fn open_vm_console(
                     dialogs::open_vm_settings_dialog(&st_settings, sk_settings.clone(), vid_settings.clone());
                 });
                 file.action("_Display Options...", None, move || {
-                    let _ = open_display_options_dialog(&st_disp, mode_sig, desired_size_sig, Rc::clone(&starter_disp));
+                    let _ = open_display_options_dialog(
+                        &st_disp,
+                        mode_sig,
+                        desired_size_sig,
+                        dynamic_resize_sig,
+                        Arc::clone(&dyn_flag_disp),
+                        Rc::clone(&starter_disp),
+                    );
                 });
                 file.separator();
                 file.action("E_xit", Some(Shortcut::primary(Key::W)), move || {
@@ -500,6 +721,18 @@ pub fn open_vm_console(
                     mode_sig.set(next);
                     let (w, h) = desired_size_sig.get_untracked();
                     starter_mode(next, w, h);
+                });
+                view.action("Toggle _Dynamic Resize (Fit Window)", None, move || {
+                    let next = !dynamic_resize_sig.get_untracked();
+                    dynamic_resize_sig.set(next);
+                    dyn_flag_menu.store(next, Ordering::Relaxed);
+                    if next && let Ok(metrics) = surf_menu.metrics() {
+                        let (pw, ph) = metrics.physical_size();
+                        let scale_pct = (metrics.scaling * 100.0).round().clamp(100.0, 500.0) as u32;
+                        if pw >= 200 && ph >= 200 {
+                            sched_menu(pw, ph, scale_pct, true);
+                        }
+                    }
                 });
                 view.action("_Full Screen", Some(Shortcut::primary(Key::F)), move || {
                     let is_fs = matches!(win_fs.window_state(), Ok(WindowState::FullScreen));
@@ -719,13 +952,21 @@ pub fn open_vm_console(
     {
         let st_d = state.clone();
         let starter = Rc::clone(&start_session);
+        let dyn_flag = Arc::clone(&dynamic_resize_flag);
         add_tb_btn(
             &toolbar,
             icons::SETTINGS,
             "Display",
             None,
             Box::new(move || {
-                let _ = open_display_options_dialog(&st_d, mode_sig, desired_size_sig, Rc::clone(&starter));
+                let _ = open_display_options_dialog(
+                    &st_d,
+                    mode_sig,
+                    desired_size_sig,
+                    dynamic_resize_sig,
+                    Arc::clone(&dyn_flag),
+                    Rc::clone(&starter),
+                );
             }),
         )?;
     }
@@ -769,7 +1010,18 @@ pub fn open_vm_console(
         Ok(())
     });
     let _ = scope.effect(move || {
-        let _ = res_tb.set_text(format!("{}  •  Zoom: {}", resolution_sig.get(), zoom_label_sig.get()));
+        let dyn_label = if dynamic_resize_sig.get() && dc_ready_sig.get() {
+            "  •  Dynamic Resize"
+        } else if dynamic_resize_sig.get() {
+            "  •  Auto-Fit"
+        } else {
+            ""
+        };
+        let _ = res_tb.set_text(format!(
+            "{}{dyn_label}  •  Zoom: {}",
+            resolution_sig.get(),
+            zoom_label_sig.get()
+        ));
         Ok(())
     });
 
@@ -883,14 +1135,16 @@ fn open_display_options_dialog(
     state: &AppState,
     mode_sig: rustolonia::Signal<SessionMode>,
     desired_size_sig: rustolonia::Signal<(u16, u16)>,
+    dynamic_resize_sig: rustolonia::Signal<bool>,
+    dynamic_resize_flag: Arc<AtomicBool>,
     start_session: Rc<dyn Fn(SessionMode, u16, u16)>,
 ) -> Result<()> {
     let scope = state.scope.clone();
     let window = Window::new()?;
     theme::apply_app_icon(&window);
     window.set_title("Display Configuration - Virtual Machine Connection")?;
-    window.set_width(440.0)?;
-    window.set_height(290.0)?;
+    window.set_width(450.0)?;
+    window.set_height(320.0)?;
 
     let root = DockPanel::new()?;
     let body = StackPanel::new()?;
@@ -904,7 +1158,7 @@ fn open_display_options_dialog(
     body.children()?.add(title)?;
 
     let lbl = TextBlock::new()?;
-    lbl.set_text("Desktop resolution (Enhanced Session):")?;
+    lbl.set_text("Desktop resolution (when dynamic resize is off):")?;
     body.children()?.add(lbl)?;
 
     let (cur_w, cur_h) = desired_size_sig.get_untracked();
@@ -920,6 +1174,11 @@ fn open_display_options_dialog(
     }
     res_combo.set_selected_index(sel)?;
     body.children()?.add(res_combo.clone())?;
+
+    let dyn_cb = CheckBox::new()?;
+    dyn_cb.set_content("Dynamically resize desktop to match window size (MS-RDPEDISP)")?;
+    dyn_cb.set_checked(Some(dynamic_resize_sig.get_untracked()))?;
+    body.children()?.add(dyn_cb.clone())?;
 
     let esm_cb = CheckBox::new()?;
     esm_cb.set_content("Use Enhanced Session Mode (RDP over VMBus)")?;
@@ -942,6 +1201,7 @@ fn open_display_options_dialog(
             let idx = usize::try_from(res_combo.selected_index().unwrap_or(2)).unwrap_or(2);
             let (w, h, _) = *RESOLUTIONS.get(idx).unwrap_or(&(1280, 800, ""));
             let enhanced = esm_cb.is_checked().ok().flatten() == Some(true);
+            let dyn_resize = dyn_cb.is_checked().ok().flatten() == Some(true);
             let next_mode = if enhanced {
                 SessionMode::Enhanced
             } else {
@@ -949,6 +1209,8 @@ fn open_display_options_dialog(
             };
             desired_size_sig.set((w, h));
             mode_sig.set(next_mode);
+            dynamic_resize_sig.set(dyn_resize);
+            dynamic_resize_flag.store(dyn_resize, Ordering::Relaxed);
             {
                 let mut prefs = st.preferences.borrow_mut();
                 prefs.prefer_enhanced_session = enhanced;
