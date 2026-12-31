@@ -11,11 +11,7 @@ use crate::state::AppState;
 use crate::theme;
 
 /// Open the Quick Create Virtual Machine dialog for `server_key`.
-pub fn open_quick_create_dialog(
-    state: &AppState,
-    server_key: String,
-    switches: Vec<VirtualSwitchInfo>,
-) -> Result<()> {
+pub fn open_quick_create_dialog(state: &AppState, server_key: String, switches: Vec<VirtualSwitchInfo>) -> Result<()> {
     let scope = state.scope.clone();
     let window = Window::new()?;
     theme::apply_app_icon(&window);

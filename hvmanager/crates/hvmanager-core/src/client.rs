@@ -17,15 +17,17 @@ use crate::format::{
 };
 use crate::model::{
     AutoStartAction, AutoStopAction, CheckpointDetails, CheckpointNode, CheckpointPolicy, ControllerKind, DriveKind,
-    EditVhdOperation, EnableReplicationSpec, ExportVmSpec, HostEventLogEntry, HostHbaPort, HostInfo,
-    HostMigrationNetwork, HostReplicationSettings, HostSettings, HyperVJobInfo, ImportVmSpec, ImportVmType,
+    EditVhdOperation, ExportVmSpec, HostEventLogEntry, HostHbaPort, HostInfo, HostMigrationNetwork,
+    HostReplicationSettings, HostSettings, HostTime, HyperVJobInfo, ImportVmSpec, ImportVmType,
     IntegrationServiceSetting, MoveVmSpec, NewSwitchSpec, NewVhdSpec, NewVmDiskOption, NewVmSpec, PhysicalGpuInfo,
-    PhysicalNetworkAdapter, QuickCreateSpec, ReplicationAction, ReplicationAuthEntry, ReplicationHealthStats,
-    VhdFormat, VhdType, VirtualHardDiskInfo, VirtualSanInfo, VirtualSwitchExtensionInfo, VirtualSwitchInfo,
-    VirtualSwitchType, VmComPortConfig, VmDriveAttachment, VmFcAdapterInfo, VmFullConfig, VmMemoryDetails,
-    VmNetworkAdapterInfo, VmProcessorConfig, VmReplicationInfo, VmSecurityConfig, VmState, VmStorageController,
-    VmSummary, VmThumbnail,
+    PhysicalNetworkAdapter, QuickCreateSpec, VhdFormat, VhdType, VirtualHardDiskInfo, VirtualSanInfo,
+    VirtualSwitchExtensionInfo, VirtualSwitchInfo, VirtualSwitchType, VmComPortConfig, VmDriveAttachment,
+    VmFcAdapterInfo, VmFullConfig, VmMemoryDetails, VmNetworkAdapterInfo, VmProcessorConfig, VmSecurityConfig, VmState,
+    VmStorageController, VmSummary, VmThumbnail,
 };
+
+mod files;
+mod replication;
 
 const HYPERV_NS: &str = "root\\virtualization\\v2";
 const CIMV2_NS: &str = "root\\cimv2";
@@ -37,6 +39,14 @@ const REPLICATION_SERVICE: &str = "Msvm_ReplicationService";
 const RESOURCE_POOL_SERVICE: &str = "Msvm_ResourcePoolConfigurationService";
 const SECURITY_SERVICE: &str = "Msvm_SecurityService";
 const REALIZED_SYSTEM: &str = "Microsoft:Hyper-V:System:Realized";
+
+/// Tag of the networks for live migration that an administrator chose.
+const MIGRATION_NETWORK_TAG: &str = "Microsoft:UserManaged";
+/// Tag of the two networks, one for each version of IP, that stand for "any network".
+const ANY_MIGRATION_NETWORK_TAG: &str = "Microsoft:UserManagedAllNetworks";
+
+/// An upper-case virtual machine identifier.
+type SummaryKey = String;
 
 /// Active connection to a Hyper-V host's WMI endpoint (`root\virtualization\v2` and `root\cimv2`).
 pub struct HyperVClient {
@@ -178,6 +188,31 @@ impl HyperVClient {
         })
     }
 
+    /// The clock of the host.
+    pub async fn host_time(&mut self) -> Result<HostTime> {
+        let rows = self.wmi.query_in(CIMV2_NS, "SELECT * FROM Win32_LocalTime").await?;
+        let now = rows.first().ok_or_else(|| HvError::NotFound {
+            kind: "Clock",
+            id: self.config.host.clone(),
+        })?;
+        let mut time = HostTime {
+            year: now.number("Year"),
+            month: now.number("Month"),
+            day: now.number("Day"),
+            hour: now.number("Hour"),
+            minute: now.number("Minute"),
+            utc_offset_mins: 0,
+        };
+        let rows = self
+            .wmi
+            .query_in(CIMV2_NS, "SELECT CurrentTimeZone FROM Win32_OperatingSystem")
+            .await?;
+        if let Some(system) = rows.first() {
+            time.utc_offset_mins = system.number("CurrentTimeZone");
+        }
+        Ok(time)
+    }
+
     /// Start or stop the Hyper-V Virtual Machine Management Service (`vmms`).
     pub async fn set_vmms_service_running(&mut self, start: bool) -> Result<()> {
         let method = if start { "StartService" } else { "StopService" };
@@ -231,6 +266,7 @@ impl HyperVClient {
             live_migration_compression: false,
             live_migration_smb: false,
             live_migration_auth_type: 1,
+            uses_any_migration_network: false,
             migration_networks: Vec::new(),
             physical_gpus: Vec::new(),
             replication: HostReplicationSettings::default(),
@@ -252,53 +288,30 @@ impl HyperVClient {
             settings.live_migration_auth_type = mig.number("AuthenticationType");
         }
 
-        if let Ok(net_rows) = self
-            .wmi
-            .query("SELECT * FROM Msvm_VirtualSystemMigrationNetworkSettingData")
-            .await
-        {
-            for r in net_rows {
+        for row in self.migration_network_rows().await? {
+            let tags = array_strings(&row, "Tags");
+            if tags.iter().any(|tag| tag == ANY_MIGRATION_NETWORK_TAG) {
+                settings.uses_any_migration_network = true;
+            }
+            if tags.iter().any(|tag| tag == MIGRATION_NETWORK_TAG) {
                 settings.migration_networks.push(HostMigrationNetwork {
-                    path: r.path().unwrap_or_default().to_owned(),
-                    subnet_number: r.text("SubnetNumber").to_owned(),
-                    prefix_length: r.number("PrefixLength"),
-                    metric: r.number("Metric"),
+                    path: row_path(&row)?,
+                    subnet_number: row.text("SubnetNumber").to_owned(),
+                    prefix_length: row.number("PrefixLength"),
+                    metric: row.number("Metric"),
                 });
             }
         }
+        settings.migration_networks.sort_by_key(|network| network.metric);
 
         settings.physical_gpus = self.list_physical_gpus().await.unwrap_or_default();
 
-        if let Ok(rep_rows) = self.wmi.query("SELECT * FROM Msvm_ReplicationServiceSettingData").await
-            && let Some(rep) = rep_rows.first()
-        {
-            let allowed_auth: u16 = rep.number("AllowedAuthenticationType");
-            settings.replication = HostReplicationSettings {
-                setting_path: rep.path().unwrap_or_default().to_owned(),
-                recovery_server_enabled: row_bool(rep, "RecoveryServerEnabled"),
-                kerberos_http_enabled: allowed_auth == 1 || allowed_auth == 3,
-                http_port: rep.number("HttpPort"),
-                cert_https_enabled: allowed_auth == 2 || allowed_auth == 3,
-                https_port: rep.number("HttpsPort"),
-                cert_thumbprint: rep.text("CertificateThumbPrint").to_owned(),
-                allow_any_authenticated_server: row_bool(rep, "AllowAnyAuthenticatedServer"),
-                default_storage_location: rep.text("DefaultStorageLocation").to_owned(),
-            };
-        }
-
-        if let Ok(auth_rows) = self
-            .wmi
-            .query("SELECT * FROM Msvm_ReplicationAuthorizationSettingData")
-            .await
-        {
-            for r in auth_rows {
-                settings.replication_auth_entries.push(ReplicationAuthEntry {
-                    path: r.path().unwrap_or_default().to_owned(),
-                    allowed_primary_server: r.text("AllowedPrimarySystem").to_owned(),
-                    storage_location: r.text("StorageLocaction").to_owned(),
-                    trust_group: r.text("TrustGroup").to_owned(),
-                });
+        match self.replica_server_settings().await {
+            Ok((replication, entries)) => {
+                settings.replication = replication;
+                settings.replication_auth_entries = entries;
             }
+            Err(err) => warn!(%err, "Cannot read the Replica server settings"),
         }
 
         Ok(settings)
@@ -374,9 +387,8 @@ impl HyperVClient {
         )
         .await?;
 
-        if let Some(mig_path) = &settings.migration_setting_path
-            && let Ok(mig_row) = self.wmi.get(mig_path).await
-        {
+        if let Some(mig_path) = &settings.migration_setting_path {
+            let mig_row = self.wmi.get(mig_path).await?;
             let mig_changes = [
                 (
                     "EnableVirtualSystemMigration",
@@ -397,7 +409,7 @@ impl HyperVClient {
                 ("EnableSmbTransport", CimValue::Boolean(settings.live_migration_smb)),
                 (
                     "AuthenticationType",
-                    CimValue::Uint16(settings.live_migration_auth_type),
+                    CimValue::Uint32(settings.live_migration_auth_type),
                 ),
             ];
             let mig_xml = self.wmi.row_cim_xml(&mig_row, &mig_changes).await?;
@@ -405,156 +417,96 @@ impl HyperVClient {
             self.run_job(
                 &mig_service,
                 "ModifyServiceSettings",
-                &[("SettingData", CimValue::String(mig_xml))],
+                &[("ServiceSettingData", CimValue::String(mig_xml))],
             )
             .await?;
+            self.save_migration_networks(&mig_service, settings).await?;
         }
 
-        if !settings.replication.setting_path.is_empty()
-            && let Ok(rep_row) = self.wmi.get(&settings.replication.setting_path).await
-        {
-            let auth_type: u16 = match (
-                settings.replication.kerberos_http_enabled,
-                settings.replication.cert_https_enabled,
-            ) {
-                (true, true) => 3,
-                (false, true) => 2,
-                _ => 1,
+        if !settings.replication.setting_path.is_empty() {
+            self.save_replica_server_settings(&settings.replication, &settings.replication_auth_entries)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn migration_network_rows(&mut self) -> Result<Vec<Row>> {
+        Ok(self
+            .wmi
+            .query("SELECT * FROM Msvm_VirtualSystemMigrationNetworkSettingData")
+            .await?)
+    }
+
+    /// Make the networks for incoming live migrations those of `settings`, changing only what differs.
+    async fn save_migration_networks(&mut self, service: &str, settings: &HostSettings) -> Result<()> {
+        let mut removed = Vec::new();
+        let mut added = Vec::new();
+        let mut has_any = false;
+        for row in self.migration_network_rows().await? {
+            let path = row_path(&row)?;
+            let tags = array_strings(&row, "Tags");
+            if tags.iter().any(|tag| tag == ANY_MIGRATION_NETWORK_TAG) {
+                has_any = true;
+                if !settings.uses_any_migration_network {
+                    removed.push(CimValue::Reference(path));
+                }
+                continue;
+            }
+            if !tags.iter().any(|tag| tag == MIGRATION_NETWORK_TAG) {
+                continue;
+            }
+            let Some(network) = settings.migration_networks.iter().find(|network| network.path == path) else {
+                removed.push(CimValue::Reference(path));
+                continue;
             };
-            let rep_changes = [
-                (
-                    "RecoveryServerEnabled",
-                    CimValue::Boolean(settings.replication.recovery_server_enabled),
-                ),
-                ("AllowedAuthenticationType", CimValue::Uint16(auth_type)),
-                ("HttpPort", CimValue::Uint16(settings.replication.http_port)),
-                ("HttpsPort", CimValue::Uint16(settings.replication.https_port)),
-                (
-                    "CertificateThumbPrint",
-                    CimValue::String(settings.replication.cert_thumbprint.clone()),
-                ),
-                (
-                    "AllowAnyAuthenticatedServer",
-                    CimValue::Boolean(settings.replication.allow_any_authenticated_server),
-                ),
-                (
-                    "DefaultStorageLocation",
-                    CimValue::String(settings.replication.default_storage_location.clone()),
-                ),
-            ];
-            let rep_xml = self.wmi.row_cim_xml(&rep_row, &rep_changes).await?;
-            if let Ok(rep_svc) = self.singleton_service(REPLICATION_SERVICE).await {
+            let current = (
+                row.text("SubnetNumber"),
+                row.number::<u8>("PrefixLength"),
+                row.number::<u32>("Metric"),
+            );
+            if current != (network.subnet_number.as_str(), network.prefix_length, network.metric) {
+                let changes = migration_network_properties(network);
+                let xml = self.wmi.row_cim_xml(&row, &changes).await?;
                 self.run_job(
-                    &rep_svc,
-                    "ModifyServiceSettings",
-                    &[("SettingData", CimValue::String(rep_xml))],
+                    service,
+                    "ModifyNetworkSettings",
+                    &[("NetworkSettings", CimValue::Array(vec![CimValue::String(xml)]))],
                 )
                 .await?;
             }
         }
-        Ok(())
-    }
 
-    /// Add a Replica server authorization entry for a specific primary Hyper-V server.
-    pub async fn add_replication_auth_entry(
-        &mut self,
-        primary_server: &str,
-        storage_location: &str,
-        trust_group: &str,
-    ) -> Result<()> {
-        if primary_server.trim().is_empty() || storage_location.trim().is_empty() {
-            return Err(HvError::InvalidInput(
-                "Primary server and storage location are required.".to_owned(),
-            ));
+        let mut new_networks: Vec<(HostMigrationNetwork, &str)> = settings
+            .migration_networks
+            .iter()
+            .filter(|network| network.path.is_empty())
+            .map(|network| (network.clone(), MIGRATION_NETWORK_TAG))
+            .collect();
+        if settings.uses_any_migration_network && !has_any {
+            new_networks.extend(["0.0.0.0", "::"].map(|subnet| {
+                let network = HostMigrationNetwork {
+                    subnet_number: subnet.to_owned(),
+                    ..Default::default()
+                };
+                (network, ANY_MIGRATION_NETWORK_TAG)
+            }));
         }
-        let service = self.singleton_service(REPLICATION_SERVICE).await?;
-        let xml = self
-            .wmi
-            .cim_xml(
-                "Msvm_ReplicationAuthorizationSettingData",
-                &[
-                    (
-                        "AllowedPrimarySystem",
-                        CimValue::String(primary_server.trim().to_owned()),
-                    ),
-                    ("StorageLocaction", CimValue::String(storage_location.trim().to_owned())),
-                    ("TrustGroup", CimValue::String(trust_group.trim().to_owned())),
-                ],
-            )
-            .await?;
-        self.run_job(
-            &service,
-            "AddAuthorizationEntry",
-            &[("AuthorizationEntry", CimValue::String(xml))],
-        )
-        .await?;
-        Ok(())
-    }
-
-    /// Remove a Replica server authorization entry.
-    pub async fn remove_replication_auth_entry(&mut self, allowed_primary_server: &str) -> Result<()> {
-        let service = self.singleton_service(REPLICATION_SERVICE).await?;
-        self.run_job(
-            &service,
-            "RemoveAuthorizationEntry",
-            &[(
-                "AllowedPrimarySystem",
-                CimValue::String(allowed_primary_server.to_owned()),
-            )],
-        )
-        .await?;
-        Ok(())
-    }
-
-    /// Add a Live Migration network subnet (`Msvm_VirtualSystemMigrationService::AddNetworkSettings`).
-    pub async fn add_migration_network(&mut self, subnet: &str, prefix_length: u8, metric: u32) -> Result<()> {
-        let subnet = subnet.trim();
-        if subnet.is_empty() {
-            return Err(HvError::InvalidInput("Migration subnet cannot be empty.".to_owned()));
+        for (network, tag) in new_networks {
+            let mut properties = migration_network_properties(&network);
+            properties.push(("Tags", CimValue::Array(vec![CimValue::String(tag.to_owned())])));
+            let xml = self
+                .wmi
+                .cim_xml("Msvm_VirtualSystemMigrationNetworkSettingData", &properties)
+                .await?;
+            added.push(CimValue::String(xml));
         }
-        if prefix_length > 128 {
-            return Err(HvError::InvalidInput("Prefix length must be 0..=128.".to_owned()));
+        // Add first: a host without any network refuses incoming migrations.
+        for (method, items) in [("AddNetworkSettings", added), ("RemoveNetworkSettings", removed)] {
+            if !items.is_empty() {
+                self.run_job(service, method, &[("NetworkSettings", CimValue::Array(items))])
+                    .await?;
+            }
         }
-        let service = self.singleton_service(MIGRATION_SERVICE).await?;
-        let xml = self
-            .wmi
-            .cim_xml(
-                "Msvm_VirtualSystemMigrationNetworkSettingData",
-                &[
-                    ("SubnetNumber", CimValue::String(subnet.to_owned())),
-                    ("PrefixLength", CimValue::Uint8(prefix_length)),
-                    ("Metric", CimValue::Uint32(metric)),
-                    (
-                        "Tags",
-                        CimValue::Array(vec![CimValue::String("Microsoft:MigrationNetwork".to_owned())]),
-                    ),
-                ],
-            )
-            .await?;
-        self.run_job(
-            &service,
-            "AddNetworkSettings",
-            &[("NetworkSettings", CimValue::Array(vec![CimValue::String(xml)]))],
-        )
-        .await?;
-        Ok(())
-    }
-
-    /// Remove a Live Migration network subnet (`Msvm_VirtualSystemMigrationService::RemoveNetworkSettings`).
-    pub async fn remove_migration_network(&mut self, network_path: &str) -> Result<()> {
-        if network_path.trim().is_empty() {
-            return Err(HvError::InvalidInput("Migration network path is missing.".to_owned()));
-        }
-        let service = self.singleton_service(MIGRATION_SERVICE).await?;
-        self.run_job(
-            &service,
-            "RemoveNetworkSettings",
-            &[(
-                "NetworkSettings",
-                CimValue::Array(vec![CimValue::Reference(network_path.to_owned())]),
-            )],
-        )
-        .await?;
         Ok(())
     }
 
@@ -599,7 +551,11 @@ impl HyperVClient {
         }
         let out = self
             .wmi
-            .invoke(job_path, "RequestStateChange", &[("RequestedState", CimValue::Uint16(4))])
+            .invoke(
+                job_path,
+                "RequestStateChange",
+                &[("RequestedState", CimValue::Uint16(4))],
+            )
             .await?;
         check_return(&out, "RequestStateChange")?;
         Ok(())
@@ -611,11 +567,7 @@ impl HyperVClient {
         let query = format!(
             "SELECT RecordNumber, Logfile, SourceName, EventCode, Type, TimeGenerated, Message FROM Win32_NTLogEvent WHERE Logfile='System' AND TimeGenerated >= '{since}' AND (SourceName LIKE '%Hyper-V%' OR SourceName LIKE '%vmms%' OR SourceName LIKE '%vmsmp%' OR SourceName LIKE '%vhdmp%' OR SourceName LIKE '%vmbus%')"
         );
-        let rows = self
-            .wmi
-            .query_in(CIMV2_NS, &query)
-            .await
-            .unwrap_or_default();
+        let rows = self.wmi.query_in(CIMV2_NS, &query).await.unwrap_or_default();
         let mut entries = Vec::with_capacity(rows.len());
         for r in rows {
             let raw_time = r.text("TimeGenerated").to_owned();
@@ -724,22 +676,13 @@ impl HyperVClient {
             }
         }
 
-        // Load replication summary if available.
-        let mut repl_by_id: BTreeMap<String, (String, String)> = BTreeMap::new();
-        if let Ok(rows) = self
-            .wmi
-            .query("SELECT Name, ReplicationState, ReplicationHealth FROM Msvm_ComputerSystem")
-            .await
-        {
-            for row in rows {
-                let id = row.text("Name").to_ascii_uppercase();
-                if is_guid(&id) {
-                    let r_state = replication_state_label(row.number("ReplicationState")).to_owned();
-                    let r_health = replication_health_label(row.number("ReplicationHealth")).to_owned();
-                    repl_by_id.insert(id, (r_state, r_health));
-                }
+        let mut replication_by_id = match self.replication_summaries().await {
+            Ok(summaries) => summaries,
+            Err(err) => {
+                warn!(%err, "Cannot read the replication states");
+                BTreeMap::new()
             }
-        }
+        };
 
         let mut list = Vec::with_capacity(summaries.len());
         for s in summaries {
@@ -760,10 +703,7 @@ impl HyperVClient {
             let creation_time = format_dmtf_datetime(s.row.text("CreationTime"));
             let memory_demand_mb: u64 = s.row.number("MemoryUsage");
             let ips = addresses.get(&id_upper).cloned().unwrap_or_default();
-            let (replication_state, replication_health) = repl_by_id
-                .get(&id_upper)
-                .cloned()
-                .unwrap_or_else(|| ("Disabled".to_owned(), "Not Applicable".to_owned()));
+            let replication = replication_by_id.remove(&id_upper).unwrap_or_default();
 
             list.push(VmSummary {
                 id: s.id,
@@ -783,8 +723,7 @@ impl HyperVClient {
                 creation_time,
                 notes,
                 heartbeat,
-                replication_state,
-                replication_health,
+                replication,
                 active_task: String::new(),
             });
         }
@@ -1062,58 +1001,6 @@ impl HyperVClient {
         Ok(adapters)
     }
 
-    /// Fetch replication details for a VM.
-    pub async fn vm_replication_info(&mut self, vm_id: &str) -> Result<VmReplicationInfo> {
-        let id = vm_id.to_ascii_uppercase();
-        let rows = self
-            .wmi
-            .query(&format!(
-                "SELECT ReplicationMode, ReplicationState, ReplicationHealth FROM Msvm_ComputerSystem WHERE Name='{id}'"
-            ))
-            .await?;
-        let Some(vm) = rows.first() else {
-            return Ok(VmReplicationInfo::default());
-        };
-        let mode_code: u16 = vm.number("ReplicationMode");
-        let enabled = mode_code != 0 && mode_code != 1;
-        let mut info = VmReplicationInfo {
-            enabled,
-            mode: replication_mode_label(mode_code).to_owned(),
-            state: replication_state_label(vm.number("ReplicationState")).to_owned(),
-            health: replication_health_label(vm.number("ReplicationHealth")).to_owned(),
-            primary_server: String::new(),
-            replica_server: String::new(),
-            last_replication_time: String::new(),
-        };
-
-        if enabled
-            && let Ok(rels) = self
-                .wmi
-                .query(&format!(
-                    "SELECT * FROM Msvm_ReplicationRelationship WHERE InstanceID LIKE 'Microsoft:{id}%'"
-                ))
-                .await
-            && let Some(rel) = rels.first()
-        {
-            info.last_replication_time = format_dmtf_datetime(rel.text("LastReplicationTime"));
-        }
-
-        if enabled
-            && let Ok(settings) = self
-                .wmi
-                .query(&format!(
-                    "SELECT * FROM Msvm_ReplicationSettingData WHERE InstanceID LIKE 'Microsoft:{id}%'"
-                ))
-                .await
-            && let Some(rsd) = settings.first()
-        {
-            info.primary_server = rsd.text("PrimaryConnectionPoint").to_owned();
-            info.replica_server = rsd.text("RecoveryConnectionPoint").to_owned();
-        }
-
-        Ok(info)
-    }
-
     // -------------------------------------------------------------------------
     // VM Power & Lifecycle Actions
     // -------------------------------------------------------------------------
@@ -1285,9 +1172,7 @@ impl HyperVClient {
     /// Load detailed metadata and hardware snapshot summary for the Checkpoint Settings dialog.
     pub async fn get_checkpoint_details(&mut self, vm_id: &str, checkpoint_id: &str) -> Result<CheckpointDetails> {
         let cp = self.find_checkpoint(vm_id, checkpoint_id).await?;
-        let snap_guid = extract_guid(&cp.id)
-            .unwrap_or(&cp.id)
-            .to_ascii_uppercase();
+        let snap_guid = extract_guid(&cp.id).unwrap_or(&cp.id).to_ascii_uppercase();
 
         let mut memory_mb = 0u64;
         let mut dynamic_memory = false;
@@ -3184,8 +3069,7 @@ impl HyperVClient {
         }
         let src = spec.install_source_path.trim();
         let src_lower = src.to_ascii_lowercase();
-        let is_disk_image =
-            src_lower.ends_with(".vhdx") || src_lower.ends_with(".vhd") || src_lower.ends_with(".vhds");
+        let is_disk_image = src_lower.ends_with(".vhdx") || src_lower.ends_with(".vhd") || src_lower.ends_with(".vhds");
 
         let (disk_option, install_iso_path) = if is_disk_image {
             (NewVmDiskOption::UseExisting { path: src.to_owned() }, None)
@@ -3199,12 +3083,15 @@ impl HyperVClient {
                 .unwrap_or_else(|| r"C:\ProgramData\Microsoft\Windows\Hyper-V\Virtual Hard Disks".to_owned());
             let safe_name: String = vm_name
                 .chars()
-                .map(|c| if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
+                .map(|c| {
+                    if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
                 .collect();
-            let vhd_path = format!(
-                "{}\\{safe_name}.vhdx",
-                default_vhd_dir.trim_end_matches(['\\', '/'])
-            );
+            let vhd_path = format!("{}\\{safe_name}.vhdx", default_vhd_dir.trim_end_matches(['\\', '/']));
             let iso = if src.is_empty() { None } else { Some(src.to_owned()) };
             (
                 NewVmDiskOption::CreateNew {
@@ -3500,238 +3387,6 @@ impl HyperVClient {
         Ok(())
     }
 
-    /// Enable Hyper-V Replica on a virtual machine (`Msvm_ReplicationService`).
-    pub async fn enable_replication(&mut self, spec: &EnableReplicationSpec) -> Result<()> {
-        if spec.replica_server.trim().is_empty() {
-            return Err(HvError::InvalidInput("Replica server name is required.".to_owned()));
-        }
-        let vm = self.require_vm(&spec.vm_id).await?;
-        let service = self.singleton_service(REPLICATION_SERVICE).await?;
-        let id = spec.vm_id.to_ascii_uppercase();
-
-        let existing = self
-            .wmi
-            .query(&format!(
-                "SELECT * FROM Msvm_ReplicationSettingData WHERE InstanceID LIKE 'Microsoft:{id}%'"
-            ))
-            .await
-            .unwrap_or_default();
-
-        let mut props: Vec<(&str, CimValue)> = vec![
-            (
-                "RecoveryConnectionPoint",
-                CimValue::String(spec.replica_server.trim().to_owned()),
-            ),
-            ("RecoveryServerPortNumber", CimValue::Uint16(spec.replica_port)),
-            ("AuthenticationType", CimValue::Uint16(spec.auth_type)),
-            ("CompressionEnabled", CimValue::Boolean(spec.compression_enabled)),
-            ("ReplicationInterval", CimValue::Uint16(spec.frequency_seconds)),
-            ("RecoveryHistory", CimValue::Uint16(spec.recovery_history)),
-            (
-                "ApplicationConsistentSnapshotInterval",
-                CimValue::Uint16(spec.app_consistent_interval_hours),
-            ),
-        ];
-        if !spec.cert_thumbprint.trim().is_empty() {
-            props.push((
-                "RootCertificateThumbPrint",
-                CimValue::String(spec.cert_thumbprint.trim().to_owned()),
-            ));
-        }
-
-        let rsd_xml = if let Some(row) = existing.first() {
-            self.wmi.row_cim_xml(row, &props).await?
-        } else {
-            self.wmi.cim_xml("Msvm_ReplicationSettingData", &props).await?
-        };
-
-        self.run_job(
-            &service,
-            "CreateReplicationRelationship",
-            &[
-                ("ComputerSystem", CimValue::Reference(vm.path.clone())),
-                ("ReplicationSettingData", CimValue::String(rsd_xml)),
-            ],
-        )
-        .await?;
-
-        if spec.start_immediately {
-            self.run_job(
-                &service,
-                "StartReplication",
-                &[
-                    ("ComputerSystem", CimValue::Reference(vm.path)),
-                    ("InitialReplicationType", CimValue::Uint16(1)),
-                ],
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
-    /// Retrieve detailed Hyper-V Replica health & statistics for a VM.
-    pub async fn get_replication_health(&mut self, vm_id: &str) -> Result<ReplicationHealthStats> {
-        let vm = self.require_vm(vm_id).await?;
-        let base = self.vm_replication_info(vm_id).await?;
-        let mut stats = ReplicationHealthStats {
-            vm_id: vm.id.clone(),
-            vm_name: vm.name.clone(),
-            enabled: base.enabled,
-            mode: base.mode,
-            state: base.state,
-            health: base.health,
-            primary_server: base.primary_server,
-            replica_server: base.replica_server,
-            last_replication_time: base.last_replication_time,
-            ..Default::default()
-        };
-
-        if !stats.enabled {
-            return Ok(stats);
-        }
-
-        if let Ok(service) = self.singleton_service(REPLICATION_SERVICE).await
-            && let Ok(out) = self
-                .wmi
-                .invoke(
-                    &service,
-                    "GetReplicationStatistics",
-                    &[("ComputerSystem", CimValue::Reference(vm.path))],
-                )
-                .await
-            && out.return_value() == Some(0)
-        {
-            let xml = out.text("ReplicationStatistics");
-            stats.successful_replications = extract_cim_xml_u64(xml, "SuccessfulReplicationCount").unwrap_or(0) as u32;
-            stats.missed_replications = extract_cim_xml_u64(xml, "ReplicationMissCount").unwrap_or(0) as u32;
-            stats.average_size_bytes = extract_cim_xml_u64(xml, "AverageReplicationSize").unwrap_or(0);
-            stats.max_size_bytes = extract_cim_xml_u64(xml, "MaxReplicationSize").unwrap_or(0);
-            stats.average_latency_secs = extract_cim_xml_u64(xml, "AverageReplicationLatency").unwrap_or(0);
-        }
-        Ok(stats)
-    }
-
-    /// Execute a Hyper-V Replica lifecycle operation (Pause, Resume, Failover, Test Failover, Reverse, Remove, etc.).
-    pub async fn replication_action(&mut self, vm_id: &str, action: &ReplicationAction) -> Result<()> {
-        let vm = self.require_vm(vm_id).await?;
-        let service = self.singleton_service(REPLICATION_SERVICE).await?;
-        match action {
-            ReplicationAction::Pause => {
-                self.run_job(
-                    &service,
-                    "SetReplicationState",
-                    &[
-                        ("ComputerSystem", CimValue::Reference(vm.path)),
-                        ("RequestedState", CimValue::Uint16(32771)),
-                    ],
-                )
-                .await?;
-            }
-            ReplicationAction::Resume => {
-                self.run_job(
-                    &service,
-                    "SetReplicationState",
-                    &[
-                        ("ComputerSystem", CimValue::Reference(vm.path)),
-                        ("RequestedState", CimValue::Uint16(32772)),
-                    ],
-                )
-                .await?;
-            }
-            ReplicationAction::PlannedFailover => {
-                self.run_job(
-                    &service,
-                    "InitiateFailover",
-                    &[("ComputerSystem", CimValue::Reference(vm.path))],
-                )
-                .await?;
-            }
-            ReplicationAction::Failover => {
-                self.run_job(
-                    &service,
-                    "InitiateFailover",
-                    &[("ComputerSystem", CimValue::Reference(vm.path))],
-                )
-                .await?;
-            }
-            ReplicationAction::CommitFailover => {
-                self.run_job(
-                    &service,
-                    "CommitFailover",
-                    &[("ComputerSystem", CimValue::Reference(vm.path))],
-                )
-                .await?;
-            }
-            ReplicationAction::CancelFailover => {
-                self.run_job(
-                    &service,
-                    "RevertFailover",
-                    &[("ComputerSystem", CimValue::Reference(vm.path))],
-                )
-                .await?;
-            }
-            ReplicationAction::TestFailover => {
-                self.run_job(
-                    &service,
-                    "TestReplicaSystem",
-                    &[("ComputerSystem", CimValue::Reference(vm.path))],
-                )
-                .await?;
-            }
-            ReplicationAction::StopTestFailover => {
-                self.vm_delete(vm_id).await?;
-            }
-            ReplicationAction::ReverseReplication => {
-                let id = vm_id.to_ascii_uppercase();
-                let rsds = self
-                    .wmi
-                    .query(&format!(
-                        "SELECT * FROM Msvm_ReplicationSettingData WHERE InstanceID LIKE 'Microsoft:{id}%'"
-                    ))
-                    .await?;
-                let rsd = rsds.first().ok_or(HvError::NotFound {
-                    kind: "ReplicationSettingData",
-                    id,
-                })?;
-                let xml = self.wmi.row_cim_xml(rsd, &[]).await?;
-                self.run_job(
-                    &service,
-                    "ReverseReplicationRelationship",
-                    &[
-                        ("ComputerSystem", CimValue::Reference(vm.path)),
-                        ("ReplicationSettingData", CimValue::String(xml)),
-                    ],
-                )
-                .await?;
-            }
-            ReplicationAction::Resynchronize => {
-                self.run_job(
-                    &service,
-                    "Resynchronize",
-                    &[("ComputerSystem", CimValue::Reference(vm.path))],
-                )
-                .await?;
-            }
-            ReplicationAction::RemoveReplication => {
-                self.run_job(
-                    &service,
-                    "RemoveReplicationRelationship",
-                    &[("ComputerSystem", CimValue::Reference(vm.path))],
-                )
-                .await?;
-            }
-            ReplicationAction::ResetStatistics => {
-                self.run_job(
-                    &service,
-                    "ResetReplicationStatistics",
-                    &[("ComputerSystem", CimValue::Reference(vm.path))],
-                )
-                .await?;
-            }
-        }
-        Ok(())
-    }
-
     // -------------------------------------------------------------------------
     // Internal Helpers
     // -------------------------------------------------------------------------
@@ -3825,6 +3480,42 @@ impl HyperVClient {
         })
     }
 
+    /// Start an operation that can last for hours. Only a failure within its first seconds is reported here: the rest is
+    /// followed as a Hyper-V task.
+    async fn start_job(&mut self, target_path: &str, method: &str, arguments: &[(&str, CimValue)]) -> Result<()> {
+        const GRACE: Duration = Duration::from_secs(4);
+
+        let output = self.wmi.invoke(target_path, method, arguments).await?;
+        match u32::try_from(output.return_value().unwrap_or(0)).unwrap_or(u32::MAX) {
+            0 => Ok(()),
+            4096 => {
+                let Some(job_path) = output.reference("Job") else {
+                    return Ok(());
+                };
+                match tokio::time::timeout(GRACE, self.wait_for_job(&job_path)).await {
+                    Ok(status) => {
+                        let status = status?;
+                        if status.is_successful() {
+                            Ok(())
+                        } else {
+                            Err(HvError::OperationFailed {
+                                operation: method.to_owned(),
+                                code: status.error_code,
+                                message: status.to_string(),
+                            })
+                        }
+                    }
+                    Err(_still_running) => Ok(()),
+                }
+            }
+            code => Err(HvError::OperationFailed {
+                operation: method.to_owned(),
+                code,
+                message: format!("Method {method} returned error code {code}"),
+            }),
+        }
+    }
+
     async fn wait_for_job(&mut self, job_path: &str) -> Result<JobStatus> {
         loop {
             let row = self.wmi.get(job_path).await?;
@@ -3889,7 +3580,7 @@ impl HyperVClient {
         })?;
         let cap_path = row_path(cap)?;
         // WQL `REFERENCES OF {...}` requires a namespace-relative object path (`Class.Key="Val"`).
-        let rel_path = cap_path.split_once(':').map_or(cap_path.as_str(), |(_, rel)| rel);
+        let rel_path = relative_object_path(&cap_path);
         let refs = self
             .wmi
             .query(&format!(
@@ -4223,6 +3914,43 @@ fn non_empty(primary: &str, fallback: &str) -> String {
     }
 }
 
+/// All the strings of an array property.
+fn array_strings(row: &Row, prop: &str) -> Vec<String> {
+    match row.get(prop) {
+        Some(CimValue::Array(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                CimValue::Reference(text) => Some(text.clone()),
+                item => item.as_str().map(str::to_owned),
+            })
+            .collect(),
+        Some(CimValue::String(text)) if !text.is_empty() => vec![text.clone()],
+        _ => Vec::new(),
+    }
+}
+
+/// A path without its namespace, for the `ASSOCIATORS OF` and `REFERENCES OF` queries.
+fn relative_object_path(path: &str) -> &str {
+    match path.split_once(':') {
+        // A colon in a key is not the end of a namespace.
+        Some((namespace, relative)) if !namespace.contains(['"', '=']) => relative,
+        _ => path,
+    }
+}
+
+/// The path of an object with its server, as Hyper-V wants it inside a string.
+fn full_object_path(row: &Row) -> Option<String> {
+    let path = row.path()?;
+    if path.starts_with(r"\\") {
+        return Some(path.to_owned());
+    }
+    Some(format!(r"\\{}\{path}", row.server_name()))
+}
+
+fn state_of(vm: &ironwmi::VirtualMachine) -> VmState {
+    VmState::from_cim(vm.state)
+}
+
 fn first_string_in_array(row: &Row, prop: &str) -> Option<String> {
     match row.get(prop) {
         Some(CimValue::Array(items)) => items.first().and_then(|v| v.as_str()).map(str::to_owned),
@@ -4316,18 +4044,34 @@ fn extract_guid(text: &str) -> Option<&str> {
     None
 }
 
+fn migration_network_properties(network: &HostMigrationNetwork) -> Vec<(&'static str, CimValue)> {
+    vec![
+        ("SubnetNumber", CimValue::String(network.subnet_number.clone())),
+        ("PrefixLength", CimValue::Uint8(network.prefix_length)),
+        ("Metric", CimValue::Uint32(network.metric)),
+    ]
+}
+
+/// The value of a property in the CIM-XML of an instance; `None` when it has none.
 fn extract_cim_xml_prop(xml: &str, name: &str) -> Option<String> {
-    let marker = format!("NAME=\"{name}\"");
-    let pos = xml.find(&marker)?;
-    let rest = &xml[pos..];
-    let val_start = rest.find("<VALUE>")? + "<VALUE>".len();
-    let val_end = rest[val_start..].find("</VALUE>")?;
+    let marker = format!(" NAME=\"{name}\"");
+    let rest = &xml[xml.find(&marker)?..];
+    let (tag, body) = rest.split_once('>')?;
+    if tag.ends_with('/') {
+        return None;
+    }
+    // A property without value must not take that of the next one.
+    let body = &body[..body.find("</PROPERTY>").unwrap_or(body.len())];
+    let value = &body[body.find("<VALUE>")? + "<VALUE>".len()..];
+    let value = &value[..value.find("</VALUE>")?];
+    // `&amp;` comes last: what it gives is not to be unescaped again.
     Some(
-        rest[val_start..val_start + val_end]
-            .replace("&amp;", "&")
+        value
             .replace("&lt;", "<")
             .replace("&gt;", ">")
-            .replace("&quot;", "\""),
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&"),
     )
 }
 
@@ -4357,51 +4101,6 @@ const fn heartbeat_label(code: u16) -> &'static str {
         12 => "No Contact",
         13 => "Lost Communication",
         _ => "",
-    }
-}
-
-const fn replication_mode_label(code: u16) -> &'static str {
-    match code {
-        0 | 1 => "Not Enabled",
-        2 => "Primary",
-        3 => "Replica",
-        4 => "Test Replica",
-        5 => "Extended Replica",
-        _ => "Unknown",
-    }
-}
-
-const fn replication_state_label(code: u16) -> &'static str {
-    match code {
-        0 => "Disabled",
-        1 => "Ready for initial replication",
-        2 => "Initial replication in progress",
-        3 => "Waiting to complete initial replication",
-        4 => "Replicating",
-        5 => "Synced replication complete",
-        6 => "Recovered",
-        7 => "Committed",
-        8 => "Suspended",
-        9 => "Critical",
-        10 => "Waiting for start resynchronize",
-        11 => "Resynchronizing",
-        12 => "Resynchronize suspended",
-        13 => "Failover in progress",
-        14 => "Failback in progress",
-        15 => "Failback complete",
-        16 => "Waiting for update replication",
-        17 => "Error",
-        _ => "Unknown",
-    }
-}
-
-const fn replication_health_label(code: u16) -> &'static str {
-    match code {
-        0 => "Not Applicable",
-        1 => "Normal",
-        2 => "Warning",
-        3 => "Critical",
-        _ => "Unknown",
     }
 }
 
@@ -4468,5 +4167,23 @@ mod tests {
         );
         assert_eq!(extract_cim_xml_u64(xml, "Format"), Some(3));
         assert_eq!(extract_cim_xml_u64(xml, "MaxInternalSize"), Some(136_365_211_648));
+    }
+
+    #[test]
+    fn a_property_without_value_does_not_take_the_next_one() {
+        let xml = r#"<INSTANCE CLASSNAME="X"><PROPERTY NAME="A" TYPE="string"></PROPERTY><PROPERTY NAME="B" TYPE="string"/><PROPERTY NAME="C" TYPE="string"><VALUE>&amp;lt;</VALUE></PROPERTY></INSTANCE>"#;
+        assert_eq!(extract_cim_xml_prop(xml, "A"), None);
+        assert_eq!(extract_cim_xml_prop(xml, "B"), None);
+        assert_eq!(extract_cim_xml_prop(xml, "C").as_deref(), Some("&lt;"));
+    }
+
+    #[test]
+    fn relative_paths_keep_the_colons_of_keys() {
+        let relative = r#"Msvm_X.InstanceID="Microsoft:1""#;
+        assert_eq!(
+            relative_object_path(&format!(r"root\virtualization\v2:{relative}")),
+            relative
+        );
+        assert_eq!(relative_object_path(relative), relative);
     }
 }

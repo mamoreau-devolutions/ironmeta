@@ -1556,7 +1556,9 @@ fn read_os_clipboard_text() -> Option<String> {
 #[cfg(target_os = "macos")]
 fn read_os_clipboard_text() -> Option<String> {
     let out = std::process::Command::new("pbpaste").output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -1584,7 +1586,13 @@ fn save_bgra_screenshot_png(vm_name: &str, width: u16, height: u16, bgra: &[u8])
         .unwrap_or_else(std::env::temp_dir);
     let safe_name: String = vm_name
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)

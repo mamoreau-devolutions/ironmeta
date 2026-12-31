@@ -86,6 +86,15 @@ pub fn format_dmtf_datetime(raw: &str) -> String {
     trimmed.to_owned()
 }
 
+/// As [`format_dmtf_datetime`], but empty for the zero of Windows file times: Hyper-V gives it for "never".
+pub fn format_optional_datetime(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("1601") || trimmed.starts_with("1600-12-31") || trimmed.starts_with("16001231") {
+        return String::new();
+    }
+    format_dmtf_datetime(trimmed)
+}
+
 /// Parse an ISO-8601 duration (`P0DT0H0M30S`) or DMTF interval (`00000000000030.000000:000`) into seconds.
 pub fn parse_wmi_interval_seconds(raw: &str) -> u32 {
     let trimmed = raw.trim();
@@ -170,6 +179,16 @@ mod tests {
         assert_eq!(parse_wmi_interval_seconds("00000000000045.000000:000"), 45);
         assert_eq!(format_dmtf_interval_seconds(95), "00000000000135.000000:000");
         assert_eq!(parse_wmi_interval_seconds(&format_dmtf_interval_seconds(3725)), 3725);
+    }
+
+    #[test]
+    fn the_zero_of_file_times_is_never() {
+        assert_eq!(format_optional_datetime("16010101000000.000000-000"), "");
+        assert_eq!(format_optional_datetime("16001231190000.000000-300"), "");
+        assert_eq!(
+            format_optional_datetime("20261230143025.000000-300"),
+            "2026-12-30 14:30:25"
+        );
     }
 
     #[test]

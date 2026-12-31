@@ -1,22 +1,45 @@
 //! Async background Tokio worker managing `HyperVClient` connections and WMI jobs off the UI thread.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 
 use hvmanager_core::{
-    CheckpointDetails, CheckpointNode, EditVhdOperation, EnableReplicationSpec, ExportVmSpec, HostEventLogEntry,
-    HostHbaPort, HostInfo, HostSettings, HyperVClient, HyperVJobInfo, ImportVmSpec, MachineAction, MoveVmSpec,
-    NewSwitchSpec, NewVhdSpec, NewVmSpec, PhysicalNetworkAdapter, QuickCreateSpec, ReplicationAction,
-    ReplicationHealthStats, ServerConnectionConfig, VirtualHardDiskInfo, VirtualSanInfo, VirtualSwitchExtensionInfo,
-    VirtualSwitchInfo, VmDriveAttachment, VmFullConfig, VmMemoryDetails, VmNetworkAdapterInfo, VmReplicationInfo,
-    VmSummary, VmThumbnail,
+    CheckpointDetails, CheckpointNode, EditVhdOperation, ExportVmSpec, HostEventLogEntry, HostHbaPort, HostInfo,
+    HvError, HyperVClient, HyperVJobInfo, ImportVmSpec, MachineAction, MoveVmSpec, NewSwitchSpec, NewVhdSpec,
+    NewVmSpec, PhysicalNetworkAdapter, QuickCreateSpec, ServerConnectionConfig, VirtualHardDiskInfo, VirtualSanInfo,
+    VirtualSwitchExtensionInfo, VirtualSwitchInfo, VmDriveAttachment, VmFullConfig, VmMemoryDetails,
+    VmNetworkAdapterInfo, VmReplicationInfo, VmSummary, VmThumbnail,
 };
 use rustolonia::UiSender;
 use tokio::sync::mpsc;
 use tracing::{error, info};
 
+/// What an operation on a client returns: `Box::pin(async move { … })`.
+pub type ClientFuture<'a, T> = Pin<Box<dyn Future<Output = hvmanager_core::Result<T>> + Send + 'a>>;
+
+/// An operation sent by [`crate::state::AppState::run`]. It gets the error when there is no connection to use.
+pub type ClientJob = Box<
+    dyn for<'a> FnOnce(hvmanager_core::Result<&'a mut HyperVClient>) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>
+        + Send,
+>;
+
+/// The connection that an operation runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    /// The one that serves the window: later operations wait for this one.
+    Shared,
+    /// One of its own, for what can take minutes.
+    Dedicated,
+}
+
 /// Commands sent from the Rustolonia UI thread to the background Tokio WMI actor.
-#[derive(Debug)]
 pub enum BackendCmd {
+    Run {
+        server_key: String,
+        lane: Lane,
+        job: ClientJob,
+    },
     ConnectServer {
         server_key: String,
         config: ServerConnectionConfig,
@@ -169,23 +192,6 @@ pub enum BackendCmd {
         vm_id: String,
         vfd_path: Option<String>,
     },
-    LoadHostSettings {
-        server_key: String,
-    },
-    SaveHostSettings {
-        server_key: String,
-        settings: Box<HostSettings>,
-    },
-    AddReplicationAuthEntry {
-        server_key: String,
-        primary_server: String,
-        storage_location: String,
-        trust_group: String,
-    },
-    RemoveReplicationAuthEntry {
-        server_key: String,
-        primary_server: String,
-    },
     LoadSwitches {
         server_key: String,
     },
@@ -263,19 +269,6 @@ pub enum BackendCmd {
         server_key: String,
         spec: MoveVmSpec,
     },
-    EnableReplication {
-        server_key: String,
-        spec: EnableReplicationSpec,
-    },
-    LoadReplicationHealth {
-        server_key: String,
-        vm_id: String,
-    },
-    ReplicationOp {
-        server_key: String,
-        vm_id: String,
-        action: ReplicationAction,
-    },
     QuickCreateVm {
         server_key: String,
         spec: QuickCreateSpec,
@@ -308,16 +301,6 @@ pub enum BackendCmd {
         switch_id: String,
         extension_path: String,
         enabled: bool,
-    },
-    AddMigrationNetwork {
-        server_key: String,
-        subnet: String,
-        prefix_length: u8,
-        metric: u32,
-    },
-    RemoveMigrationNetwork {
-        server_key: String,
-        network_path: String,
     },
     LoadVmDvdDrives {
         server_key: String,
@@ -369,10 +352,6 @@ pub enum UiEvent {
         config: Box<VmFullConfig>,
         switches: Vec<VirtualSwitchInfo>,
     },
-    HostSettingsLoaded {
-        server_key: String,
-        settings: Box<HostSettings>,
-    },
     SwitchesLoaded {
         server_key: String,
         switches: Vec<VirtualSwitchInfo>,
@@ -394,10 +373,6 @@ pub enum UiEvent {
     },
     VhdInspected {
         info: Box<VirtualHardDiskInfo>,
-    },
-    ReplicationHealthLoaded {
-        server_key: String,
-        stats: Box<ReplicationHealthStats>,
     },
     CheckpointDetailsLoaded {
         server_key: String,
@@ -457,6 +432,32 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
 
     while let Some(cmd) = rx.recv().await {
         match cmd {
+            BackendCmd::Run { server_key, lane, job } => {
+                let Some(client) = clients.get_mut(&server_key) else {
+                    job(Err(HvError::NotFound {
+                        kind: "Connection to the server",
+                        id: server_key,
+                    }))
+                    .await;
+                    continue;
+                };
+                match lane {
+                    Lane::Shared => job(Ok(client)).await,
+                    Lane::Dedicated => {
+                        let config = client.config().clone();
+                        tokio::spawn(async move {
+                            match HyperVClient::connect(config).await {
+                                Ok(mut client) => {
+                                    job(Ok(&mut client)).await;
+                                    let _ = client.close().await;
+                                }
+                                Err(err) => job(Err(err)).await,
+                            }
+                        });
+                    }
+                }
+            }
+
             BackendCmd::ConnectServer { server_key, config } => {
                 let label = config.label().to_owned();
                 let _ = ui.send(UiEvent::Busy(Some(format!("Connecting to {label}..."))));
@@ -1103,96 +1104,6 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
                 }
             }
 
-            BackendCmd::LoadHostSettings { server_key } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Loading Hyper-V host settings...".to_owned())));
-                    match client.host_settings().await {
-                        Ok(settings) => {
-                            let _ = ui.send(UiEvent::HostSettingsLoaded {
-                                server_key,
-                                settings: Box::new(settings),
-                            });
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Failed to load host settings: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::SaveHostSettings { server_key, settings } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Saving Hyper-V host settings...".to_owned())));
-                    match client.save_host_settings(&settings).await {
-                        Ok(()) => {
-                            let _ = ui.send(UiEvent::OperationCompleted {
-                                message: "Hyper-V host settings saved.".to_owned(),
-                            });
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Failed to save host settings: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::AddReplicationAuthEntry {
-                server_key,
-                primary_server,
-                storage_location,
-                trust_group,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some(
-                        "Adding replication authorization entry...".to_owned(),
-                    )));
-                    match client
-                        .add_replication_auth_entry(&primary_server, &storage_location, &trust_group)
-                        .await
-                    {
-                        Ok(()) => {
-                            if let Ok(settings) = client.host_settings().await {
-                                let _ = ui.send(UiEvent::HostSettingsLoaded {
-                                    server_key: server_key.clone(),
-                                    settings: Box::new(settings),
-                                });
-                            }
-                            let _ = ui.send(UiEvent::Status("Authorization entry added.".to_owned()));
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Failed to add authorization entry: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::RemoveReplicationAuthEntry {
-                server_key,
-                primary_server,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Removing authorization entry...".to_owned())));
-                    match client.remove_replication_auth_entry(&primary_server).await {
-                        Ok(()) => {
-                            if let Ok(settings) = client.host_settings().await {
-                                let _ = ui.send(UiEvent::HostSettingsLoaded {
-                                    server_key: server_key.clone(),
-                                    settings: Box::new(settings),
-                                });
-                            }
-                            let _ = ui.send(UiEvent::Status("Authorization entry removed.".to_owned()));
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Failed to remove authorization entry: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
             BackendCmd::LoadSwitches { server_key } => {
                 if let Some(client) = clients.get_mut(&server_key) {
                     let _ = ui.send(UiEvent::Busy(Some("Loading virtual switches...".to_owned())));
@@ -1491,66 +1402,6 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
                 }
             }
 
-            BackendCmd::EnableReplication { server_key, spec } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Enabling Hyper-V Replication...".to_owned())));
-                    match client.enable_replication(&spec).await {
-                        Ok(()) => {
-                            let _ = ui.send(UiEvent::OperationCompleted {
-                                message: format!("Replication enabled to '{}'.", spec.replica_server),
-                            });
-                            refresh_and_emit(client, &server_key, &ui).await;
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Enable replication failed: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::LoadReplicationHealth { server_key, vm_id } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Loading replication health...".to_owned())));
-                    match client.get_replication_health(&vm_id).await {
-                        Ok(stats) => {
-                            let _ = ui.send(UiEvent::ReplicationHealthLoaded {
-                                server_key,
-                                stats: Box::new(stats),
-                            });
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Failed to load replication health: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::ReplicationOp {
-                server_key,
-                vm_id,
-                action,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some(format!(
-                        "Running replication action ({action:?})..."
-                    ))));
-                    match client.replication_action(&vm_id, &action).await {
-                        Ok(()) => {
-                            let _ = ui.send(UiEvent::OperationCompleted {
-                                message: format!("Replication operation ({action:?}) succeeded."),
-                            });
-                            refresh_and_emit(client, &server_key, &ui).await;
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Replication operation failed: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
             BackendCmd::QuickCreateVm { server_key, spec } => {
                 if let Some(client) = clients.get_mut(&server_key) {
                     let _ = ui.send(UiEvent::Busy(Some(format!(
@@ -1689,56 +1540,6 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
                         }
                         Err(err) => {
                             let _ = ui.send(UiEvent::Error(format!("Failed to update switch extension: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::AddMigrationNetwork {
-                server_key,
-                subnet,
-                prefix_length,
-                metric,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Adding live migration network...".to_owned())));
-                    match client.add_migration_network(&subnet, prefix_length, metric).await {
-                        Ok(()) => {
-                            if let Ok(settings) = client.host_settings().await {
-                                let _ = ui.send(UiEvent::HostSettingsLoaded {
-                                    server_key: server_key.clone(),
-                                    settings: Box::new(settings),
-                                });
-                            }
-                            let _ = ui.send(UiEvent::Status("Live migration network added.".to_owned()));
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Failed to add migration network: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::RemoveMigrationNetwork {
-                server_key,
-                network_path,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Removing live migration network...".to_owned())));
-                    match client.remove_migration_network(&network_path).await {
-                        Ok(()) => {
-                            if let Ok(settings) = client.host_settings().await {
-                                let _ = ui.send(UiEvent::HostSettingsLoaded {
-                                    server_key: server_key.clone(),
-                                    settings: Box::new(settings),
-                                });
-                            }
-                            let _ = ui.send(UiEvent::Status("Live migration network removed.".to_owned()));
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Failed to remove migration network: {err}")));
                         }
                     }
                     let _ = ui.send(UiEvent::Busy(None));

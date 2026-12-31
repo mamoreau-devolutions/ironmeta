@@ -54,7 +54,6 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
         let st_cp = state.clone();
         let st_move = state.clone();
         let st_repl = state.clone();
-        let st_repl_health = state.clone();
         let st_console = state.clone();
         let st_vm_cfg = state.clone();
         let quit_scope = scope.clone();
@@ -149,17 +148,9 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
                         let _ = dialogs::open_move_vm_wizard(&st_move, srv.key, vm.id, vm.name);
                     }
                 });
-                action.action("Enable _Replication...", None, move || {
+                action.action("_Replication...", None, move || {
                     if let (Some(srv), Some(vm)) = (st_repl.active_server_untracked(), st_repl.active_vm_untracked()) {
-                        let _ = dialogs::open_enable_replication_wizard(&st_repl, srv.key, vm.id, vm.name);
-                    }
-                });
-                action.action("View Replication _Health...", None, move || {
-                    if let (Some(srv), Some(vm)) = (
-                        st_repl_health.active_server_untracked(),
-                        st_repl_health.active_vm_untracked(),
-                    ) {
-                        dialogs::open_replication_health_dialog(&st_repl_health, srv.key, vm.id);
+                        let _ = dialogs::open_replication_menu(&st_repl, &srv.key, &vm);
                     }
                 });
                 action.separator();
@@ -974,7 +965,11 @@ fn build_vm_row(
                 grid.children()?.add(tb)?;
             }
             "ReplicationHealth" => {
-                let tb = cell_text(&vm.replication_health)?;
+                let tb = cell_text(if vm.replication.is_enabled() {
+                    vm.replication.relationship.health.label()
+                } else {
+                    ""
+                })?;
                 Grid::set_column(&tb, col_idx)?;
                 grid.children()?.add(tb)?;
             }
@@ -1356,19 +1351,30 @@ fn build_details_pane(state: &AppState) -> Result<Border> {
                 let _ = add_muted(&children, "Select a virtual machine to view replication status.");
                 return Ok(());
             };
-            if !r.enabled {
+            if !r.is_enabled() {
                 let _ = add_muted(&children, "Replication is not enabled for this virtual machine.");
                 return Ok(());
             }
-            let _ = add_kv_row(&children, "Mode:", &r.mode);
-            let _ = add_kv_row(&children, "State:", &r.state);
-            let _ = add_kv_row(&children, "Health:", &r.health);
-            let _ = add_kv_row(
-                &children,
-                "Primary / Replica:",
-                &format!("{} → {}", r.primary_server, r.replica_server),
+            let _ = add_kv_row(&children, "Mode:", r.mode.label());
+            let links = std::iter::once((&r.relationship, &r.primary_server, &r.replica_server)).chain(
+                r.extended
+                    .iter()
+                    .map(|extended| (extended, &r.replica_server, &r.extended_replica_server)),
             );
-            let _ = add_kv_row(&children, "Last Replication:", &r.last_replication_time);
+            for (link, from, to) in links {
+                let _ = add_kv_row(&children, "Servers:", &format!("{from} → {to}"));
+                let _ = add_kv_row(&children, "State:", link.state.label());
+                let _ = add_kv_row(&children, "Health:", link.health.label());
+                let last = if link.last_replication_time.is_empty() {
+                    "Never"
+                } else {
+                    link.last_replication_time.as_str()
+                };
+                let _ = add_kv_row(&children, "Last replication:", last);
+            }
+            if r.test_replica_id.is_some() {
+                let _ = add_kv_row(&children, "Test failover:", "In progress");
+            }
             Ok(())
         });
     }
@@ -1839,36 +1845,11 @@ fn build_right_actions_pane(state: &AppState) -> Result<Border> {
                     let _ = dialogs::open_move_vm_wizard(&st_mv, sk.clone(), vid.clone(), vname.clone());
                 });
             }
-            {
-                let st_rp = st.clone();
-                let sk = srv.key.clone();
-                let vid = vm.id.clone();
-                let vname = vm.name.clone();
-                let _ = add_action_btn(
-                    &st.scope,
-                    &children,
-                    icons::SHIELD,
-                    "Enable Replication...",
-                    None,
-                    move || {
-                        let _ = dialogs::open_enable_replication_wizard(&st_rp, sk.clone(), vid.clone(), vname.clone());
-                    },
-                );
-            }
-            {
-                let st_rh = st.clone();
-                let sk = srv.key.clone();
-                let vid = vm.id.clone();
-                let _ = add_action_btn(
-                    &st.scope,
-                    &children,
-                    icons::INSPECT,
-                    "View Replication Health...",
-                    None,
-                    move || {
-                        dialogs::open_replication_health_dialog(&st_rh, sk.clone(), vid.clone());
-                    },
-                );
+            for action in vm.replication.available_actions(vm.state == VmState::Paused) {
+                let (st_rp, sk, target) = (st.clone(), srv.key.clone(), vm.clone());
+                let _ = add_action_btn(&st.scope, &children, icons::SHIELD, action.label(), None, move || {
+                    let _ = dialogs::open_replication_action(&st_rp, &sk, &target, action);
+                });
             }
             {
                 let st_rn = st.clone();
@@ -2192,7 +2173,10 @@ fn build_status_bar(state: &AppState) -> Result<Border> {
     let ls = left_status.clone();
     let hm = host_meta.clone();
     let _ = scope.effect(move || {
-        let busy = st.busy_message.get();
+        let busy = st
+            .busy_message
+            .get()
+            .or_else(|| st.activities.get().last().map(|(_, label)| label.clone()));
         let status = st.status_text.get();
         let _ = ls.set_text(busy.as_deref().unwrap_or(&status));
 
@@ -2663,22 +2647,11 @@ fn build_vm_context_menu(state: &AppState, vm: &VmSummary) -> Result<ContextMenu
         })?;
     }
     add_ctx_sep(&menu)?;
-    {
-        let st = state.clone();
-        let id = vid.clone();
-        let name = vname.clone();
-        add_ctx_item(scope, &menu, "Enable Replication...", move || {
+    for action in vm.replication.available_actions(vm.state == VmState::Paused) {
+        let (st, target) = (state.clone(), vm.clone());
+        add_ctx_item(scope, &menu, action.label(), move || {
             if let Some(srv) = st.active_server_untracked() {
-                let _ = dialogs::open_enable_replication_wizard(&st, srv.key, id.clone(), name.clone());
-            }
-        })?;
-    }
-    {
-        let st = state.clone();
-        let id = vid.clone();
-        add_ctx_item(scope, &menu, "View Replication Health...", move || {
-            if let Some(srv) = st.active_server_untracked() {
-                dialogs::open_replication_health_dialog(&st, srv.key, id.clone());
+                let _ = dialogs::open_replication_action(&st, &srv.key, &target, action);
             }
         })?;
     }

@@ -1,858 +1,814 @@
-//! 2-pane Hyper-V Host Settings dialog (Server + User sections, matching Hyper-V Manager parity).
+//! Settings of a Hyper-V host, and those of this application for its user.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::net::IpAddr;
 
-use hvmanager_core::HostSettings;
-use rustolonia::{
-    Border, Button, CheckBox, ComboBox, ComboBoxItem, Dock, DockPanel, FontWeight, Grid, HorizontalAlignment,
-    Orientation, Result, ScrollViewer, StackPanel, TextBlock, TextBox, Thickness, Window,
+use hvmanager_core::format::format_bytes;
+use hvmanager_core::{
+    AppPreferences, HostCertificate, HostMigrationNetwork, HostSettings, KeyboardMode, MOUSE_RELEASE_KEYS,
+    ReplicationAuthEntry, ReplicationAuthentication,
 };
+use rustolonia::Result;
 
-use crate::backend::BackendCmd;
+use super::browse::PathKind;
+use super::form::{Dialog, Form, Page, open_dialog};
+use super::replication::certificate_choice;
+use super::sections::{Section, SectionDialog, open_sections};
+use crate::backend::Lane;
 use crate::icons;
 use crate::state::AppState;
-use crate::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HostSection {
+enum Key {
     VirtualHardDisks,
     VirtualMachines,
-    PhysicalGpus,
-    NumaSpanning,
+    Gpus,
+    Numa,
     LiveMigrations,
     StorageMigrations,
     EnhancedSessionPolicy,
-    ReplicationConfig,
-    UserKeyboard,
-    UserMouseRelease,
-    UserEnhancedSession,
-    UserResetCheckboxes,
+    Replication,
+    Keyboard,
+    MouseRelease,
+    EnhancedSession,
+    ResetChecks,
 }
 
-/// Load host settings over WMI and open the 2-pane Hyper-V Settings dialog.
+struct HostDraft {
+    /// As read from the host, to know what changed.
+    saved: HostSettings,
+    settings: HostSettings,
+    preferences: AppPreferences,
+    certificates: Vec<HostCertificate>,
+}
+
+/// Read the settings of a host and open their dialog.
 pub fn open_host_settings_dialog(state: &AppState, server_key: String) {
-    let st = state.clone();
-    state.dialog_handlers.borrow_mut().on_host_settings = Some(Box::new(move |sk, settings| {
-        let _ = show_host_settings_window(&st, sk, settings);
-    }));
-    state.backend.send(BackendCmd::LoadHostSettings { server_key });
+    let key = server_key.clone();
+    state.run(
+        &server_key,
+        Lane::Shared,
+        "Reading the Hyper-V settings…",
+        |client| {
+            Box::pin(async move {
+                let settings = client.host_settings().await?;
+                let certificates = client.replication_certificates().await.unwrap_or_default();
+                Ok((settings, certificates))
+            })
+        },
+        move |state, result| {
+            let shown = result
+                .map_err(|err| err.to_string())
+                .and_then(|(settings, certificates)| {
+                    show(state, &key, settings, certificates).map_err(|err| err.to_string())
+                });
+            if let Err(err) = shown {
+                state.report_error(err);
+            }
+        },
+    );
 }
 
-fn show_host_settings_window(state: &AppState, server_key: String, initial: HostSettings) -> Result<()> {
-    let scope = state.scope.clone();
-    let settings = Rc::new(RefCell::new(initial.clone()));
-    let section_sig = scope.signal(HostSection::VirtualHardDisks);
-    let rev_sig = scope.signal(0u64);
+fn show(state: &AppState, server_key: &str, settings: HostSettings, certificates: Vec<HostCertificate>) -> Result<()> {
+    let draft = HostDraft {
+        saved: settings.clone(),
+        settings,
+        preferences: state.preferences.borrow().clone(),
+        certificates,
+    };
+    open_sections(
+        state,
+        server_key,
+        SectionDialog {
+            title: format!("Hyper-V Settings of {}", draft.settings.host_name),
+            size: (900.0, 640.0),
+            sections,
+            render,
+            problem,
+            save,
+        },
+        draft,
+        Key::VirtualHardDisks,
+    )?;
+    Ok(())
+}
 
-    // Keep dialog updated if Replication Auth Entries are added/removed
+fn save(form: &Form<HostDraft>, closes: bool) {
     {
-        let s_ref = Rc::clone(&settings);
-        state.dialog_handlers.borrow_mut().on_host_settings = Some(Box::new(move |_, updated| {
-            *s_ref.borrow_mut() = updated;
-            rev_sig.update(|r| *r += 1);
-        }));
+        let draft = form.draft();
+        let mut preferences = form.state.preferences.borrow_mut();
+        // Only what this dialog edits: the rest may have changed since it opened.
+        preferences.keyboard_mode = draft.preferences.keyboard_mode;
+        preferences
+            .vmconnect_release_key
+            .clone_from(&draft.preferences.vmconnect_release_key);
+        preferences.prefer_enhanced_session = draft.preferences.prefer_enhanced_session;
+        preferences.confirm_destructive_actions = draft.preferences.confirm_destructive_actions;
+        if let Err(err) = preferences.save() {
+            form.show_error(format!("Cannot save the user settings: {err}"));
+            return;
+        }
     }
+    let settings = form.draft().settings.clone();
+    if settings == form.draft().saved {
+        if closes {
+            form.close();
+        } else {
+            form.show_message("The settings are saved.");
+        }
+        return;
+    }
+    let reminder = firewall_reminder(&form.draft().saved, &settings);
+    let done = reminder.unwrap_or_else(|| "The Hyper-V settings are saved.".to_owned());
+    let state = form.state.clone();
+    form.submit_then(
+        Lane::Shared,
+        "Saving the Hyper-V settings…",
+        done.clone(),
+        move |client| {
+            Box::pin(async move {
+                client.save_host_settings(&settings).await?;
+                client.host_settings().await
+            })
+        },
+        move |form, settings| {
+            if closes {
+                form.close();
+                state.status_text.set(done);
+            } else {
+                form.change(|draft| {
+                    draft.saved = settings.clone();
+                    draft.settings = settings;
+                });
+            }
+        },
+    );
+}
 
-    let window = Window::new()?;
-    theme::apply_app_icon(&window);
-    window.set_title(format!("Hyper-V Settings for {}", initial.host_name))?;
-    window.set_width(820.0)?;
-    window.set_height(580.0)?;
+/// The firewall of the host is not changed: say which port it has to let in.
+fn firewall_reminder(old: &HostSettings, new: &HostSettings) -> Option<String> {
+    let ports = |settings: &HostSettings| {
+        let replica = &settings.replication;
+        let mut ports = Vec::new();
+        if replica.recovery_server_enabled && replica.kerberos_http_enabled {
+            ports.push(replica.http_port);
+        }
+        if replica.recovery_server_enabled && replica.cert_https_enabled {
+            ports.push(replica.https_port);
+        }
+        ports
+    };
+    let before = ports(old);
+    let opened: Vec<String> = ports(new)
+        .into_iter()
+        .filter(|port| !before.contains(port))
+        .map(|port| port.to_string())
+        .collect();
+    (!opened.is_empty()).then(|| {
+        format!(
+            "Saved. Check that the firewall of the server lets in TCP port {}: Windows has a \"Hyper-V Replica\" listener rule for it, off by default.",
+            opened.join(" and ")
+        )
+    })
+}
 
-    let root = DockPanel::new()?;
-
-    // Footer buttons (OK / Apply / Cancel)
-    let footer = StackPanel::new()?;
-    footer.set_orientation(Orientation::Horizontal)?;
-    footer.set_horizontal_alignment(HorizontalAlignment::Right)?;
-    footer.set_spacing(8.0)?;
-    footer.set_margin(Thickness::uniform(12.0))?;
-
-    let ok_btn = Button::new()?;
-    ok_btn.classes()?.add("primary")?;
-    ok_btn.set_content("OK")?;
+fn problem(draft: &HostDraft) -> Option<(Key, String)> {
+    let settings = &draft.settings;
+    if settings.default_vhd_path.trim().is_empty() {
+        return Some((Key::VirtualHardDisks, "Enter a folder.".to_owned()));
+    }
+    if settings.default_vm_path.trim().is_empty() {
+        return Some((Key::VirtualMachines, "Enter a folder.".to_owned()));
+    }
+    if settings.live_migration_enabled && !settings.uses_any_migration_network && settings.migration_networks.is_empty()
     {
-        let st = state.clone();
-        let sk = server_key.clone();
-        let s_ref = Rc::clone(&settings);
-        let win = window.clone();
-        ok_btn.on_click(&scope, move |_| {
-            st.backend.send(BackendCmd::SaveHostSettings {
-                server_key: sk.clone(),
-                settings: Box::new(s_ref.borrow().clone()),
-            });
-            let _ = win.close();
-        })?;
+        return Some((
+            Key::LiveMigrations,
+            "Add a network for incoming live migrations, or accept any network.".to_owned(),
+        ));
     }
+    settings
+        .replication
+        .problem(&settings.replication_auth_entries)
+        .map(|text| (Key::Replication, text.to_owned()))
+}
 
-    let apply_btn = Button::new()?;
-    apply_btn.set_content("Apply")?;
-    {
-        let st = state.clone();
-        let sk = server_key.clone();
-        let s_ref = Rc::clone(&settings);
-        apply_btn.on_click(&scope, move |_| {
-            st.backend.send(BackendCmd::SaveHostSettings {
-                server_key: sk.clone(),
-                settings: Box::new(s_ref.borrow().clone()),
-            });
-        })?;
-    }
+const fn yes_no(value: bool, yes: &'static str, no: &'static str) -> &'static str {
+    if value { yes } else { no }
+}
 
-    let cancel_btn = Button::new()?;
-    cancel_btn.set_content("Cancel")?;
-    {
-        let win = window.clone();
-        cancel_btn.on_click(&scope, move |_| {
-            let _ = win.close();
-        })?;
-    }
-
-    footer.children()?.add(ok_btn)?;
-    footer.children()?.add(apply_btn)?;
-    footer.children()?.add(cancel_btn)?;
-    let footer_border = Border::new()?;
-    footer_border.classes()?.add("status-bar")?;
-    footer_border.set_child(&footer)?;
-    DockPanel::set_dock(&footer_border, Dock::Bottom)?;
-
-    // Two-pane body
-    let body = Grid::new()?;
-    body.set_column_definitions("240,*")?;
-
-    let nav_panel = StackPanel::new()?;
-    nav_panel.set_orientation(Orientation::Vertical)?;
-    nav_panel.set_margin(Thickness::uniform(8.0))?;
-    nav_panel.set_spacing(2.0)?;
-
-    type HostNavEntry = (&'static str, &'static str, HostSection);
-    type HostNavGroup = (&'static str, &'static [HostNavEntry]);
-    let nav_groups: &[HostNavGroup] = &[
-        (
-            "Server",
-            &[
-                ("Virtual Hard Disks", icons::DISK, HostSection::VirtualHardDisks),
-                ("Virtual Machines", icons::VM, HostSection::VirtualMachines),
-                ("Physical GPUs", icons::CPU, HostSection::PhysicalGpus),
-                ("NUMA Spanning", icons::MEMORY, HostSection::NumaSpanning),
-                ("Live Migrations", icons::SWITCH, HostSection::LiveMigrations),
-                ("Storage Migrations", icons::DISK, HostSection::StorageMigrations),
-                (
-                    "Enhanced Session Policy",
-                    icons::CONNECT_CONSOLE,
-                    HostSection::EnhancedSessionPolicy,
-                ),
-                (
-                    "Replication Configuration",
-                    icons::SHIELD,
-                    HostSection::ReplicationConfig,
-                ),
-            ],
+fn sections(draft: &HostDraft) -> Vec<Section<Key>> {
+    let settings = &draft.settings;
+    let preferences = &draft.preferences;
+    vec![
+        Section::group("Server"),
+        Section::new(Key::VirtualHardDisks, icons::DISK, "Virtual Hard Disks").summary(&settings.default_vhd_path),
+        Section::new(Key::VirtualMachines, icons::VM, "Virtual Machines").summary(&settings.default_vm_path),
+        Section::new(Key::Gpus, icons::CPU, "Physical GPUs").summary(format!("{} found", settings.physical_gpus.len())),
+        Section::new(Key::Numa, icons::MEMORY, "NUMA Spanning").summary(yes_no(
+            settings.numa_spanning_enabled,
+            "Allowed",
+            "Not allowed",
+        )),
+        Section::new(Key::LiveMigrations, icons::SWITCH, "Live Migrations").summary(
+            if settings.live_migration_enabled {
+                format!("{} at a time", settings.max_live_migrations)
+            } else {
+                "Off".to_owned()
+            },
         ),
-        (
-            "User",
-            &[
-                ("Keyboard", icons::SETTINGS, HostSection::UserKeyboard),
-                ("Mouse Release Key", icons::SETTINGS, HostSection::UserMouseRelease),
-                (
-                    "Enhanced Session Mode",
-                    icons::CONNECT_CONSOLE,
-                    HostSection::UserEnhancedSession,
-                ),
-                ("Reset Check Boxes", icons::REFRESH, HostSection::UserResetCheckboxes),
-            ],
-        ),
-    ];
+        Section::new(Key::StorageMigrations, icons::DISK, "Storage Migrations")
+            .summary(format!("{} at a time", settings.max_storage_migrations)),
+        Section::new(
+            Key::EnhancedSessionPolicy,
+            icons::CONNECT_CONSOLE,
+            "Enhanced Session Mode Policy",
+        )
+        .summary(yes_no(settings.enhanced_session_mode_enabled, "Allowed", "Not allowed")),
+        Section::new(Key::Replication, icons::SHIELD, "Replication").summary(yes_no(
+            settings.replication.recovery_server_enabled,
+            "Replica server",
+            "Not a Replica server",
+        )),
+        Section::group("User"),
+        Section::new(Key::Keyboard, icons::SETTINGS, "Keyboard").summary(preferences.keyboard_mode.label()),
+        Section::new(Key::MouseRelease, icons::SETTINGS, "Mouse Release Key")
+            .summary(&preferences.vmconnect_release_key),
+        Section::new(Key::EnhancedSession, icons::CONNECT_CONSOLE, "Enhanced Session Mode").summary(yes_no(
+            preferences.prefer_enhanced_session,
+            "Used when available",
+            "Not used",
+        )),
+        Section::new(Key::ResetChecks, icons::REFRESH, "Reset Check Boxes"),
+    ]
+}
 
-    {
-        let nav_ref = nav_panel.clone();
-        let sc = scope.clone();
-        let _ = scope.effect(move || {
-            let active = section_sig.get();
-            let Ok(children) = nav_ref.children() else {
-                return Ok(());
-            };
-            let _ = children.clear();
-            for (group, entries) in nav_groups {
-                if let Ok(hdr) = TextBlock::new() {
-                    let _ = hdr.classes().and_then(|c| c.add("section-heading"));
-                    let _ = hdr.set_margin(Thickness::new(4.0, 8.0, 4.0, 2.0));
-                    let _ = hdr.set_text(*group);
-                    let _ = children.add(hdr);
+fn render(form: &Form<HostDraft>, key: &Key) -> Result<()> {
+    let settings = form.draft().settings.clone();
+    match key {
+        Key::VirtualHardDisks => {
+            form.title("Virtual Hard Disks")?;
+            form.note("Where new virtual hard disks are stored unless another folder is chosen.")?;
+            form.path(
+                "Folder:",
+                &settings.default_vhd_path,
+                PathKind::Folder,
+                |draft, value| draft.settings.default_vhd_path = value,
+            )
+        }
+        Key::VirtualMachines => {
+            form.title("Virtual Machines")?;
+            form.note("Where the configuration of new virtual machines is stored unless another folder is chosen.")?;
+            form.path(
+                "Folder:",
+                &settings.default_vm_path,
+                PathKind::Folder,
+                |draft, value| draft.settings.default_vm_path = value,
+            )
+        }
+        Key::Gpus => {
+            form.title("Physical GPUs")?;
+            form.note("Graphics processors of the server, and whether they can be shared between virtual machines.")?;
+            if settings.physical_gpus.is_empty() {
+                form.note("None was found.")?;
+            }
+            for gpu in &settings.physical_gpus {
+                form.heading(&gpu.name)?;
+                form.fact(
+                    "Partitions:",
+                    &if gpu.partitionable {
+                        format!("Up to {}", gpu.max_partitions)
+                    } else {
+                        "Cannot be partitioned".to_owned()
+                    },
+                )?;
+                form.fact("Memory:", &format_bytes(gpu.available_vram_mb * 1024 * 1024))?;
+                form.fact("Device:", &gpu.device_path)?;
+            }
+            Ok(())
+        }
+        Key::Numa => {
+            form.title("NUMA Spanning")?;
+            form.note("Lets a virtual machine use memory of several NUMA nodes. More virtual machines can run at once, some of them slower.")?;
+            form.toggle(
+                "Allow virtual machines to span NUMA nodes",
+                settings.numa_spanning_enabled,
+                |draft, value| draft.settings.numa_spanning_enabled = value,
+            )?;
+            form.note("A change applies once the Virtual Machine Management service restarts.")
+        }
+        Key::LiveMigrations => live_migrations(form, &settings),
+        Key::StorageMigrations => {
+            form.title("Storage Migrations")?;
+            form.number(
+                "Storage migrations at the same time:",
+                u64::from(settings.max_storage_migrations),
+                1..=100,
+                |draft, value| draft.settings.max_storage_migrations = u32::try_from(value).unwrap_or(1),
+            )?;
+            Ok(())
+        }
+        Key::EnhancedSessionPolicy => {
+            form.title("Enhanced Session Mode Policy")?;
+            form.note("An enhanced session signs in to the guest with Remote Desktop: it has audio, the clipboard and local drives.")?;
+            form.toggle(
+                "Allow enhanced session mode on this server",
+                settings.enhanced_session_mode_enabled,
+                |draft, value| draft.settings.enhanced_session_mode_enabled = value,
+            )
+        }
+        Key::Replication => replication(form, &settings),
+        Key::Keyboard => {
+            form.title("Keyboard")?;
+            form.note("Where Windows key combinations such as Alt+Tab go while a virtual machine has the focus.")?;
+            let current = form.draft().preferences.keyboard_mode;
+            let options = KeyboardMode::ALL.map(|mode| (mode, mode.label()));
+            form.choices(&options, &current, |draft, value| {
+                draft.preferences.keyboard_mode = value
+            })
+        }
+        Key::MouseRelease => {
+            form.title("Mouse Release Key")?;
+            form.note(
+                "Keys that give the mouse back when a virtual machine without integration services captured it.",
+            )?;
+            let current = form.draft().preferences.vmconnect_release_key.clone();
+            let options: Vec<String> = MOUSE_RELEASE_KEYS.map(str::to_owned).into();
+            let selected = options.iter().position(|key| *key == current);
+            form.select("Release key:", &options, selected, |form, index| {
+                if let Some(key) = MOUSE_RELEASE_KEYS.get(index) {
+                    (*key).clone_into(&mut form.draft_mut().preferences.vmconnect_release_key);
                 }
-                for (label, svg, sec) in *entries {
-                    let is_sel = *sec == active;
-                    let Ok(btn) = Button::new() else {
-                        continue;
+            })?;
+            Ok(())
+        }
+        Key::EnhancedSession => {
+            form.title("Enhanced Session Mode")?;
+            let current = form.draft().preferences.prefer_enhanced_session;
+            form.toggle(
+                "Use an enhanced session when the guest offers it",
+                current,
+                |draft, value| draft.preferences.prefer_enhanced_session = value,
+            )
+        }
+        Key::ResetChecks => {
+            form.title("Reset Check Boxes")?;
+            form.note("Asks again the questions that were hidden with \"Do not ask again\".")?;
+            let is_asking = form.draft().preferences.confirm_destructive_actions;
+            if is_asking {
+                form.note("Every question is asked now.")
+            } else {
+                form.buttons(vec![(
+                    "Reset",
+                    Box::new(|form| form.change(|draft| draft.preferences.confirm_destructive_actions = true)),
+                )])
+            }
+        }
+    }
+}
+
+fn live_migrations(form: &Form<HostDraft>, settings: &HostSettings) -> Result<()> {
+    form.title("Live Migrations")?;
+    form.toggle(
+        "Allow live migrations from and to this server",
+        settings.live_migration_enabled,
+        |draft, value| {
+            let settings = &mut draft.settings;
+            settings.live_migration_enabled = value;
+            if value && settings.migration_networks.is_empty() {
+                settings.uses_any_migration_network = true;
+            }
+        },
+    )?;
+    if !settings.live_migration_enabled {
+        return Ok(());
+    }
+    form.number(
+        "Live migrations at the same time:",
+        u64::from(settings.max_live_migrations),
+        1..=100,
+        |draft, value| draft.settings.max_live_migrations = u32::try_from(value).unwrap_or(1),
+    )?;
+
+    form.heading("Authentication")?;
+    form.choices(
+        &[
+            (
+                0,
+                "CredSSP: a move can be started only by a user signed in to the source server",
+            ),
+            (
+                1,
+                "Kerberos: moves can be started remotely, with constrained delegation set up in the domain",
+            ),
+        ],
+        &settings.live_migration_auth_type,
+        |draft, value| draft.settings.live_migration_auth_type = value,
+    )?;
+
+    form.heading("Performance")?;
+    let transport = match (settings.live_migration_compression, settings.live_migration_smb) {
+        (_, true) => 2,
+        (true, false) => 1,
+        (false, false) => 0,
+    };
+    form.choices(
+        &[
+            (0, "TCP/IP: the memory is copied as it is"),
+            (
+                1,
+                "Compression: the memory is compressed first, which uses the processor",
+            ),
+            (
+                2,
+                "SMB: the memory is copied over SMB, with RDMA when the network has it",
+            ),
+        ],
+        &transport,
+        |draft, value| {
+            draft.settings.live_migration_compression = value == 1;
+            draft.settings.live_migration_smb = value == 2;
+        },
+    )?;
+
+    form.heading("Incoming live migrations")?;
+    form.choices(
+        &[
+            (true, "Use any available network"),
+            (false, "Use these networks, in this order"),
+        ],
+        &settings.uses_any_migration_network,
+        |draft, value| draft.settings.uses_any_migration_network = value,
+    )?;
+    if settings.uses_any_migration_network {
+        return Ok(());
+    }
+    for (index, network) in settings.migration_networks.iter().enumerate() {
+        form.item(
+            &format!("{}/{}", network.subnet_number, network.prefix_length),
+            vec![
+                (
+                    "▲",
+                    Box::new(move |form| move_network(form, index, index.checked_sub(1))),
+                ),
+                (
+                    "▼",
+                    Box::new(move |form| move_network(form, index, index.checked_add(1))),
+                ),
+                ("Edit…", Box::new(move |form| edit_network(form, Some(index)))),
+                (
+                    "Remove",
+                    Box::new(move |form| {
+                        form.change(|draft| {
+                            draft.settings.migration_networks.remove(index);
+                        });
+                    }),
+                ),
+            ],
+        )?;
+    }
+    form.buttons(vec![("Add…", Box::new(|form| edit_network(form, None)))])
+}
+
+fn move_network(form: &Form<HostDraft>, from: usize, to: Option<usize>) {
+    form.change(|draft| {
+        let networks = &mut draft.settings.migration_networks;
+        if let Some(to) = to.filter(|to| *to < networks.len()) {
+            networks.swap(from, to);
+            number_networks(networks);
+        }
+    });
+}
+
+/// The metric is the order of preference.
+fn number_networks(networks: &mut [HostMigrationNetwork]) {
+    for (network, metric) in networks.iter_mut().zip(1..) {
+        network.metric = metric;
+    }
+}
+
+struct NetworkDraft {
+    /// Of the settings dialog, that gets the network.
+    owner: Form<HostDraft>,
+    index: Option<usize>,
+    text: String,
+}
+
+fn edit_network(owner: &Form<HostDraft>, index: Option<usize>) {
+    let text = index
+        .and_then(|index| {
+            let draft = owner.draft();
+            let network = draft.settings.migration_networks.get(index)?;
+            Some(format!("{}/{}", network.subnet_number, network.prefix_length))
+        })
+        .unwrap_or_default();
+    let opened = open_dialog(
+        &owner.state,
+        &owner.server_key,
+        Dialog {
+            title: "Live Migration Network".to_owned(),
+            size: (460.0, 240.0),
+            accept: "OK",
+            is_danger: false,
+            pages: vec![
+                Page::new("Network", |form: &Form<NetworkDraft>| {
+                    form.note(
+                        "An IPv4 or IPv6 address of this server, or a network with its prefix length: 10.0.10.0/24.",
+                    )?;
+                    let text = form.draft().text.clone();
+                    form.text("Address:", &text, |draft, value| draft.text = value)?;
+                    Ok(())
+                })
+                .checked(|draft| {
+                    let network = match parse_network(&draft.text) {
+                        Ok(network) => network,
+                        Err(problem) => return Some(problem.to_owned()),
                     };
-                    let _ = btn
-                        .classes()
-                        .and_then(|c| c.add(if is_sel { "nav-item-selected" } else { "nav-item" }));
-                    let _ = btn.set_horizontal_alignment(HorizontalAlignment::Stretch);
-                    let _ = btn.set_horizontal_content_alignment(HorizontalAlignment::Left);
-                    if let Ok(row) = StackPanel::new() {
-                        let _ = row.set_orientation(Orientation::Horizontal);
-                        let _ = row.set_spacing(6.0);
-                        let tint = if is_sel { Some(theme::ACCENT) } else { None };
-                        if let Ok(ic) = icons::icon_el(svg, 13.0, tint).build(&sc) {
-                            let _ = row.children().and_then(|c| c.add(ic));
-                        }
-                        if let Ok(tb) = TextBlock::new() {
-                            let _ = tb.set_text(*label);
-                            if is_sel {
-                                let _ = tb.set_font_weight(FontWeight::DemiBold);
+                    let settings = &draft.owner.draft().settings;
+                    settings
+                        .migration_networks
+                        .iter()
+                        .enumerate()
+                        .any(|(index, other)| {
+                            Some(index) != draft.index
+                                && (&other.subnet_number, other.prefix_length) == (&network.0, network.1)
+                        })
+                        .then(|| "This network is in the list already.".to_owned())
+                }),
+            ],
+            submit: |form| {
+                {
+                    let draft = form.draft();
+                    if let Ok((subnet_number, prefix_length)) = parse_network(&draft.text) {
+                        draft.owner.change(|host| {
+                            let networks = &mut host.settings.migration_networks;
+                            match draft.index.and_then(|index| networks.get_mut(index)) {
+                                Some(network) => {
+                                    network.subnet_number = subnet_number;
+                                    network.prefix_length = prefix_length;
+                                }
+                                None => {
+                                    networks.push(HostMigrationNetwork {
+                                        subnet_number,
+                                        prefix_length,
+                                        ..Default::default()
+                                    });
+                                    number_networks(networks);
+                                }
                             }
-                            let _ = row.children().and_then(|c| c.add(tb));
-                        }
-                        let _ = btn.set_content(&row);
+                        });
                     }
-                    let target = *sec;
-                    let _ = btn.on_click(&sc, move |_| section_sig.set(target));
-                    let _ = children.add(btn);
                 }
-            }
-            Ok(())
-        });
+                form.close();
+            },
+        },
+        NetworkDraft {
+            owner: owner.clone(),
+            index,
+            text,
+        },
+    );
+    if let Err(err) = opened {
+        owner.show_error(err.to_string());
     }
-
-    let nav_scroll = ScrollViewer::new()?;
-    nav_scroll.set_content(&nav_panel)?;
-    let nav_border = Border::new()?;
-    nav_border.classes()?.add("pane")?;
-    nav_border.set_child(&nav_scroll)?;
-    Grid::set_column(&nav_border, 0)?;
-
-    let page_panel = StackPanel::new()?;
-    page_panel.set_orientation(Orientation::Vertical)?;
-    page_panel.set_margin(Thickness::uniform(18.0))?;
-    page_panel.set_spacing(10.0)?;
-
-    {
-        let page_ref = page_panel.clone();
-        let st = state.clone();
-        let sk = server_key;
-        let s_ref = Rc::clone(&settings);
-        let _ = scope.effect(move || {
-            let active = section_sig.get();
-            let _ = rev_sig.get();
-            let Ok(children) = page_ref.children() else {
-                return Ok(());
-            };
-            let _ = children.clear();
-            let _ = render_host_section(&st, &sk, &s_ref, active, &children);
-            Ok(())
-        });
-    }
-
-    let page_scroll = ScrollViewer::new()?;
-    page_scroll.set_content(&page_panel)?;
-    Grid::set_column(&page_scroll, 1)?;
-
-    body.children()?.add(nav_border)?;
-    body.children()?.add(page_scroll)?;
-
-    root.children()?.add(footer_border)?;
-    root.children()?.add(body)?;
-    window.set_content(&root)?;
-    scope.mount(window)?;
-    Ok(())
 }
 
-fn render_host_section(
-    state: &AppState,
-    server_key: &str,
-    settings: &Rc<RefCell<HostSettings>>,
-    section: HostSection,
-    children: &rustolonia::ControlList,
-) -> Result<()> {
-    let scope = &state.scope;
-    let snap = settings.borrow().clone();
+/// An address, or a network in CIDR notation. An address alone is a network of one.
+fn parse_network(text: &str) -> std::result::Result<(String, u8), &'static str> {
+    let text = text.trim();
+    let (address, prefix) = match text.split_once('/') {
+        Some((address, prefix)) => (address.trim(), Some(prefix.trim())),
+        None => (text, None),
+    };
+    let address: IpAddr = address.parse().map_err(|_| "This is not an IP address.")?;
+    let longest = if address.is_ipv4() { 32 } else { 128 };
+    let prefix = match prefix {
+        Some(prefix) => prefix
+            .parse::<u8>()
+            .ok()
+            .filter(|prefix| *prefix <= longest)
+            .ok_or("The prefix length is not valid.")?,
+        None => longest,
+    };
+    let is_link_local = match address {
+        IpAddr::V4(address) => address.is_link_local(),
+        IpAddr::V6(address) => address.is_unicast_link_local(),
+    };
+    if address.is_loopback() || address.is_multicast() || is_link_local {
+        return Err("Hyper-V does not accept loopback, link-local and multicast addresses.");
+    }
+    Ok((address.to_string(), prefix))
+}
 
-    match section {
-        HostSection::VirtualHardDisks => {
-            add_title(
-                children,
-                "Virtual Hard Disks",
-                "Specify the default folder on this server to store virtual hard disk files (.vhdx / .vhd).",
-            )?;
-            add_text(scope, children, "Default folder:", &snap.default_vhd_path, {
-                let s = Rc::clone(settings);
-                move |v| s.borrow_mut().default_vhd_path = v
-            })?;
-        }
-        HostSection::VirtualMachines => {
-            add_title(
-                children,
-                "Virtual Machines",
-                "Specify the default folder on this server to store virtual machine configuration files.",
-            )?;
-            add_text(scope, children, "Default folder:", &snap.default_vm_path, {
-                let s = Rc::clone(settings);
-                move |v| s.borrow_mut().default_vm_path = v
-            })?;
-        }
-        HostSection::PhysicalGpus => {
-            add_title(
-                children,
-                "Physical GPUs",
-                "Graphics processors detected on this Hyper-V host (GPU Partitioning / RemoteFX).",
-            )?;
-            if snap.physical_gpus.is_empty() {
-                add_muted(children, "No physical GPUs were reported by this Hyper-V host.")?;
-            } else {
-                for gpu in &snap.physical_gpus {
-                    let card = Border::new()?;
-                    card.classes()?.add("card")?;
-                    let stack = StackPanel::new()?;
-                    stack.set_orientation(Orientation::Vertical)?;
-                    stack.set_spacing(4.0)?;
-                    let title = TextBlock::new()?;
-                    title.set_font_weight(FontWeight::DemiBold)?;
-                    title.set_text(&gpu.name)?;
-                    let meta = TextBlock::new()?;
-                    meta.classes()?.add("muted")?;
-                    meta.set_text(format!(
-                        "GPU Partitionable: {}  •  VRAM: {} MB  •  Max Partitions: {}\nDevice: {}",
-                        if gpu.partitionable { "Yes" } else { "No" },
-                        gpu.available_vram_mb,
-                        gpu.max_partitions,
-                        gpu.device_path
-                    ))?;
-                    meta.set_text_wrapping(rustolonia::TextWrapping::Wrap)?;
-                    stack.children()?.add(title)?;
-                    stack.children()?.add(meta)?;
-                    card.set_child(&stack)?;
-                    children.add(card)?;
-                }
+fn replication(form: &Form<HostDraft>, settings: &HostSettings) -> Result<()> {
+    let replica = &settings.replication;
+    form.title("Replication")?;
+    if replica.setting_path.is_empty() {
+        return form.warning("The replication settings of this server cannot be read.");
+    }
+    form.toggle(
+        "Use this computer as a Replica server",
+        replica.recovery_server_enabled,
+        |draft, value| draft.settings.replication.recovery_server_enabled = value,
+    )?;
+    if !replica.recovery_server_enabled {
+        return Ok(());
+    }
+
+    form.heading("Authentication and ports")?;
+    form.toggle(
+        "Kerberos, over HTTP: the data is not encrypted",
+        replica.kerberos_http_enabled,
+        |draft, value| {
+            let replica = &mut draft.settings.replication;
+            replica.kerberos_http_enabled = value;
+            if replica.http_port == 0 {
+                replica.http_port = ReplicationAuthentication::Kerberos.default_port();
             }
-        }
-        HostSection::NumaSpanning => {
-            add_title(
-                children,
-                "NUMA Spanning",
-                "Allow virtual machines to span non-uniform memory architecture (NUMA) nodes.",
-            )?;
-            let cb = CheckBox::new()?;
-            cb.set_content("Allow virtual machines to span physical NUMA nodes")?;
-            cb.set_checked(Some(snap.numa_spanning_enabled))?;
-            let s = Rc::clone(settings);
-            let r = cb.clone();
-            cb.on_is_checked_changed(scope, move |_| {
-                s.borrow_mut().numa_spanning_enabled = r.is_checked().ok().flatten() == Some(true);
-            })?;
-            children.add(cb)?;
-        }
-        HostSection::LiveMigrations => {
-            add_title(
-                children,
-                "Live Migrations",
-                "Configure incoming and outgoing live migrations, authentication protocol, and performance options.",
-            )?;
-            let lm_cb = CheckBox::new()?;
-            lm_cb.set_content("Enable incoming and outgoing live migrations")?;
-            lm_cb.set_checked(Some(snap.live_migration_enabled))?;
-            {
-                let s = Rc::clone(settings);
-                let r = lm_cb.clone();
-                lm_cb.on_is_checked_changed(scope, move |_| {
-                    s.borrow_mut().live_migration_enabled = r.is_checked().ok().flatten() == Some(true);
-                })?;
+        },
+    )?;
+    if replica.kerberos_http_enabled {
+        form.number("HTTP port:", u64::from(replica.http_port), 1..=65535, |draft, value| {
+            draft.settings.replication.http_port = u16::try_from(value).unwrap_or(u16::MAX);
+        })?;
+    }
+    form.toggle(
+        "Certificates, over HTTPS: the data is encrypted",
+        replica.cert_https_enabled,
+        |draft, value| {
+            let replica = &mut draft.settings.replication;
+            replica.cert_https_enabled = value;
+            if replica.https_port == 0 {
+                replica.https_port = ReplicationAuthentication::Certificate.default_port();
             }
-            children.add(lm_cb)?;
+        },
+    )?;
+    if replica.cert_https_enabled {
+        form.number(
+            "HTTPS port:",
+            u64::from(replica.https_port),
+            1..=65535,
+            |draft, value| draft.settings.replication.https_port = u16::try_from(value).unwrap_or(u16::MAX),
+        )?;
+        let certificates = form.draft().certificates.clone();
+        certificate_choice(form, &certificates, &replica.cert_thumbprint, |draft, thumbprint| {
+            draft.settings.replication.cert_thumbprint = thumbprint;
+        })?;
+    }
 
-            let lbl_auth = TextBlock::new()?;
-            lbl_auth.set_text("Authentication protocol:")?;
-            children.add(lbl_auth)?;
-            let auth_combo = ComboBox::new()?;
-            for opt in ["Use Credential Security Support Provider (CredSSP)", "Use Kerberos"] {
-                let item = ComboBoxItem::new()?;
-                item.set_content(opt)?;
-                auth_combo.items()?.add(item)?;
-            }
-            auth_combo.set_selected_index(if snap.live_migration_auth_type == 1 { 1 } else { 0 })?;
-            {
-                let s = Rc::clone(settings);
-                let r = auth_combo.clone();
-                auth_combo.on_selection_changed(scope, move |_| {
-                    s.borrow_mut().live_migration_auth_type = if r.selected_index().unwrap_or(0) == 1 { 1 } else { 0 };
-                })?;
-            }
-            children.add(auth_combo)?;
-
-            add_text(
-                scope,
-                children,
-                "Simultaneous live migrations:",
-                &snap.max_live_migrations.to_string(),
-                {
-                    let s = Rc::clone(settings);
-                    move |v| {
-                        if let Ok(n) = v.trim().parse::<u32>() {
-                            s.borrow_mut().max_live_migrations = n;
-                        }
-                    }
-                },
-            )?;
-
-            let comp_cb = CheckBox::new()?;
-            comp_cb.set_content("Use Compression during live migration")?;
-            comp_cb.set_checked(Some(snap.live_migration_compression))?;
-            {
-                let s = Rc::clone(settings);
-                let r = comp_cb.clone();
-                comp_cb.on_is_checked_changed(scope, move |_| {
-                    s.borrow_mut().live_migration_compression = r.is_checked().ok().flatten() == Some(true);
-                })?;
-            }
-            children.add(comp_cb)?;
-
-            let smb_cb = CheckBox::new()?;
-            smb_cb.set_content("Use SMB Direct / SMB transport for live migration")?;
-            smb_cb.set_checked(Some(snap.live_migration_smb))?;
-            {
-                let s = Rc::clone(settings);
-                let r = smb_cb.clone();
-                smb_cb.on_is_checked_changed(scope, move |_| {
-                    s.borrow_mut().live_migration_smb = r.is_checked().ok().flatten() == Some(true);
-                })?;
-            }
-            children.add(smb_cb)?;
-
-            let net_hdr = TextBlock::new()?;
-            net_hdr.classes()?.add("section-heading")?;
-            net_hdr.set_margin(Thickness::new(0.0, 10.0, 0.0, 2.0))?;
-            net_hdr.set_text("Allowed Live Migration Networks")?;
-            children.add(net_hdr)?;
-
-            if snap.migration_networks.is_empty() {
-                add_muted(children, "All available networks are used for live migration (no subnet restriction).")?;
-            } else {
-                for net in &snap.migration_networks {
-                    let row = StackPanel::new()?;
-                    row.set_orientation(Orientation::Horizontal)?;
-                    row.set_spacing(8.0)?;
-                    let tb = TextBlock::new()?;
-                    tb.set_text(format!(
-                        "• {}/{}  (Metric {})",
-                        net.subnet_number, net.prefix_length, net.metric
-                    ))?;
-                    row.children()?.add(tb)?;
-                    if !net.path.is_empty() {
-                        let rm = Button::new()?;
-                        rm.classes()?.add("danger")?;
-                        rm.set_content("Remove")?;
-                        let st_r = state.clone();
-                        let sk_r = server_key.to_owned();
-                        let np = net.path.clone();
-                        rm.on_click(scope, move |_| {
-                            st_r.backend.send(BackendCmd::RemoveMigrationNetwork {
-                                server_key: sk_r.clone(),
-                                network_path: np.clone(),
-                            });
-                        })?;
-                        row.children()?.add(rm)?;
-                    }
-                    children.add(row)?;
-                }
-            }
-
-            let add_row = StackPanel::new()?;
-            add_row.set_orientation(Orientation::Horizontal)?;
-            add_row.set_spacing(6.0)?;
-            let sub_box = TextBox::new()?;
-            sub_box.set_width(160.0)?;
-            sub_box.set_placeholder_text("Subnet (e.g. 10.0.10.0)")?;
-            let pfx_box = TextBox::new()?;
-            pfx_box.set_width(60.0)?;
-            pfx_box.set_text("24")?;
-            let met_box = TextBox::new()?;
-            met_box.set_width(70.0)?;
-            met_box.set_text("100")?;
-            let add_btn = Button::new()?;
-            add_btn.classes()?.add("primary")?;
-            add_btn.set_content("Add Subnet")?;
-            {
-                let st_a = state.clone();
-                let sk_a = server_key.to_owned();
-                let sb = sub_box.clone();
-                let pb = pfx_box.clone();
-                let mb = met_box.clone();
-                add_btn.on_click(scope, move |_| {
-                    let subnet = sb.text().ok().flatten().unwrap_or_default().trim().to_owned();
-                    if subnet.is_empty() {
-                        return;
-                    }
-                    let prefix_length = pb
-                        .text()
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default()
-                        .trim()
-                        .parse::<u8>()
-                        .unwrap_or(24);
-                    let metric = mb
-                        .text()
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default()
-                        .trim()
-                        .parse::<u32>()
-                        .unwrap_or(100);
-                    st_a.backend.send(BackendCmd::AddMigrationNetwork {
-                        server_key: sk_a.clone(),
-                        subnet,
-                        prefix_length,
-                        metric,
-                    });
-                })?;
-            }
-            add_row.children()?.add(sub_box)?;
-            add_row.children()?.add(pfx_box)?;
-            add_row.children()?.add(met_box)?;
-            add_row.children()?.add(add_btn)?;
-            children.add(add_row)?;
-        }
-        HostSection::StorageMigrations => {
-            add_title(
-                children,
-                "Storage Migrations",
-                "Specify how many simultaneous storage migrations can run on this server.",
-            )?;
-            add_text(
-                scope,
-                children,
-                "Simultaneous storage migrations:",
-                &snap.max_storage_migrations.to_string(),
-                {
-                    let s = Rc::clone(settings);
-                    move |v| {
-                        if let Ok(n) = v.trim().parse::<u32>() {
-                            s.borrow_mut().max_storage_migrations = n;
-                        }
-                    }
-                },
-            )?;
-        }
-        HostSection::EnhancedSessionPolicy => {
-            add_title(
-                children,
-                "Enhanced Session Mode Policy",
-                "Control whether VMConnect clients may connect using Enhanced Session Mode (RDP over VMBus).",
-            )?;
-            let cb = CheckBox::new()?;
-            cb.set_content("Allow enhanced session mode on this server")?;
-            cb.set_checked(Some(snap.enhanced_session_mode_enabled))?;
-            let s = Rc::clone(settings);
-            let r = cb.clone();
-            cb.on_is_checked_changed(scope, move |_| {
-                s.borrow_mut().enhanced_session_mode_enabled = r.is_checked().ok().flatten() == Some(true);
-            })?;
-            children.add(cb)?;
-        }
-        HostSection::ReplicationConfig => {
-            add_title(
-                children,
-                "Replication Configuration",
-                "Configure this Hyper-V host as a Replica server receiving replicated virtual machines.",
-            )?;
-            let rep = snap.replication;
-            let en_cb = CheckBox::new()?;
-            en_cb.set_content("Enable this computer as a Replica server")?;
-            en_cb.set_checked(Some(rep.recovery_server_enabled))?;
-            {
-                let s = Rc::clone(settings);
-                let r = en_cb.clone();
-                en_cb.on_is_checked_changed(scope, move |_| {
-                    s.borrow_mut().replication.recovery_server_enabled = r.is_checked().ok().flatten() == Some(true);
-                })?;
-            }
-            children.add(en_cb)?;
-
-            let kerb_cb = CheckBox::new()?;
-            kerb_cb.set_content("Use Kerberos (HTTP)")?;
-            kerb_cb.set_checked(Some(rep.kerberos_http_enabled))?;
-            {
-                let s = Rc::clone(settings);
-                let r = kerb_cb.clone();
-                kerb_cb.on_is_checked_changed(scope, move |_| {
-                    s.borrow_mut().replication.kerberos_http_enabled = r.is_checked().ok().flatten() == Some(true);
-                })?;
-            }
-            children.add(kerb_cb)?;
-
-            add_text(scope, children, "HTTP Port:", &rep.http_port.to_string(), {
-                let s = Rc::clone(settings);
-                move |v| {
-                    if let Ok(p) = v.trim().parse::<u16>() {
-                        s.borrow_mut().replication.http_port = p;
-                    }
-                }
-            })?;
-
-            let cert_cb = CheckBox::new()?;
-            cert_cb.set_content("Use certificate-based authentication (HTTPS)")?;
-            cert_cb.set_checked(Some(rep.cert_https_enabled))?;
-            {
-                let s = Rc::clone(settings);
-                let r = cert_cb.clone();
-                cert_cb.on_is_checked_changed(scope, move |_| {
-                    s.borrow_mut().replication.cert_https_enabled = r.is_checked().ok().flatten() == Some(true);
-                })?;
-            }
-            children.add(cert_cb)?;
-
-            add_text(scope, children, "HTTPS Port:", &rep.https_port.to_string(), {
-                let s = Rc::clone(settings);
-                move |v| {
-                    if let Ok(p) = v.trim().parse::<u16>() {
-                        s.borrow_mut().replication.https_port = p;
-                    }
-                }
-            })?;
-
-            add_text(scope, children, "Certificate thumbprint:", &rep.cert_thumbprint, {
-                let s = Rc::clone(settings);
-                move |v| s.borrow_mut().replication.cert_thumbprint = v
-            })?;
-
-            let any_cb = CheckBox::new()?;
-            any_cb.set_content("Allow replication from any authenticated server")?;
-            any_cb.set_checked(Some(rep.allow_any_authenticated_server))?;
-            {
-                let s = Rc::clone(settings);
-                let r = any_cb.clone();
-                any_cb.on_is_checked_changed(scope, move |_| {
-                    s.borrow_mut().replication.allow_any_authenticated_server =
-                        r.is_checked().ok().flatten() == Some(true);
-                })?;
-            }
-            children.add(any_cb)?;
-
-            add_text(
-                scope,
-                children,
-                "Default location to store Replica files:",
-                &rep.default_storage_location,
-                {
-                    let s = Rc::clone(settings);
-                    move |v| s.borrow_mut().replication.default_storage_location = v
-                },
-            )?;
-
-            // Specific server authorization entries
-            let auth_hdr = TextBlock::new()?;
-            auth_hdr.classes()?.add("section-heading")?;
-            auth_hdr.set_margin(Thickness::new(0.0, 8.0, 0.0, 2.0))?;
-            auth_hdr.set_text("Authorized Primary Servers")?;
-            children.add(auth_hdr)?;
-
-            for entry in &snap.replication_auth_entries {
-                let row = StackPanel::new()?;
-                row.set_orientation(Orientation::Horizontal)?;
-                row.set_spacing(8.0)?;
-                let lbl = TextBlock::new()?;
-                lbl.set_text(format!(
-                    "{}  →  {}  (Trust Group: {})",
-                    entry.allowed_primary_server, entry.storage_location, entry.trust_group
-                ))?;
-                let rm = Button::new()?;
-                rm.classes()?.add("danger")?;
-                rm.set_content("Remove")?;
-                let st = state.clone();
-                let sk = server_key.to_owned();
-                let srv = entry.allowed_primary_server.clone();
-                rm.on_click(scope, move |_| {
-                    st.backend.send(BackendCmd::RemoveReplicationAuthEntry {
-                        server_key: sk.clone(),
-                        primary_server: srv.clone(),
-                    });
-                })?;
-                row.children()?.add(lbl)?;
-                row.children()?.add(rm)?;
-                children.add(row)?;
-            }
-
-            let add_row = StackPanel::new()?;
-            add_row.set_orientation(Orientation::Horizontal)?;
-            add_row.set_spacing(6.0)?;
-            let srv_box = TextBox::new()?;
-            srv_box.set_width(150.0)?;
-            srv_box.set_placeholder_text("Primary server FQDN")?;
-            let dir_box = TextBox::new()?;
-            dir_box.set_width(170.0)?;
-            dir_box.set_placeholder_text("Replica folder path")?;
-            let grp_box = TextBox::new()?;
-            grp_box.set_width(100.0)?;
-            grp_box.set_placeholder_text("Trust group")?;
-            let add_btn = Button::new()?;
-            add_btn.set_content("Add")?;
-            {
-                let st = state.clone();
-                let sk = server_key.to_owned();
-                let s_b = srv_box.clone();
-                let d_b = dir_box.clone();
-                let g_b = grp_box.clone();
-                add_btn.on_click(scope, move |_| {
-                    st.backend.send(BackendCmd::AddReplicationAuthEntry {
-                        server_key: sk.clone(),
-                        primary_server: s_b.text().ok().flatten().unwrap_or_default(),
-                        storage_location: d_b.text().ok().flatten().unwrap_or_default(),
-                        trust_group: g_b.text().ok().flatten().unwrap_or_default(),
-                    });
-                })?;
-            }
-            add_row.children()?.add(srv_box)?;
-            add_row.children()?.add(dir_box)?;
-            add_row.children()?.add(grp_box)?;
-            add_row.children()?.add(add_btn)?;
-            children.add(add_row)?;
-        }
-        HostSection::UserKeyboard => {
-            add_title(
-                children,
-                "Keyboard",
-                "Specify how Windows key combinations are handled in Virtual Machine Connection windows.",
-            )?;
-            let modes = [
-                ("host", "Use on the physical computer"),
-                ("vm", "Use on the virtual machine"),
+    form.heading("Servers that may replicate to this one")?;
+    form.choices(
+        &[(true, "Any server that authenticates"), (false, "Only these servers")],
+        &replica.allow_any_authenticated_server,
+        |draft, value| draft.settings.replication.allow_any_authenticated_server = value,
+    )?;
+    if replica.allow_any_authenticated_server {
+        return form.path(
+            "Folder for the replicas:",
+            &replica.default_storage_location,
+            PathKind::Folder,
+            |draft, value| draft.settings.replication.default_storage_location = value,
+        );
+    }
+    for (index, entry) in settings.replication_auth_entries.iter().enumerate() {
+        form.item(
+            &format!(
+                "{} — {} (trust group {})",
+                entry.allowed_primary_server, entry.storage_location, entry.trust_group
+            ),
+            vec![
+                ("Edit…", Box::new(move |form| edit_entry(form, Some(index)))),
                 (
-                    "fullscreen_only",
-                    "Use on the virtual machine, only when running full screen",
+                    "Remove",
+                    Box::new(move |form| {
+                        form.change(|draft| {
+                            draft.settings.replication_auth_entries.remove(index);
+                        });
+                    }),
                 ),
-            ];
-            let cur = state.preferences.borrow().vmconnect_keyboard_mode.clone();
-            let combo = ComboBox::new()?;
-            let mut sel = 2i32;
-            for (i, (key, label)) in modes.iter().enumerate() {
-                let item = ComboBoxItem::new()?;
-                item.set_content(*label)?;
-                combo.items()?.add(item)?;
-                if cur == *key {
-                    sel = i as i32;
+            ],
+        )?;
+    }
+    form.buttons(vec![("Add…", Box::new(|form| edit_entry(form, None)))])
+}
+
+struct EntryDraft {
+    owner: Form<HostDraft>,
+    index: Option<usize>,
+    entry: ReplicationAuthEntry,
+}
+
+fn entry_problem(draft: &EntryDraft) -> Option<String> {
+    let entry = &draft.entry;
+    let server = entry.allowed_primary_server.trim();
+    if server.is_empty() {
+        return Some("Enter the name of the primary server.".to_owned());
+    }
+    if !server.contains('.') {
+        return Some("Enter the full name of the server, with its domain.".to_owned());
+    }
+    if entry.storage_location.trim().is_empty() {
+        return Some("Enter the folder for its replicas.".to_owned());
+    }
+    if entry.trust_group.trim().is_empty() {
+        return Some("Enter a trust group.".to_owned());
+    }
+    let settings = &draft.owner.draft().settings;
+    settings
+        .replication_auth_entries
+        .iter()
+        .enumerate()
+        .any(|(index, other)| Some(index) != draft.index && other.allowed_primary_server.eq_ignore_ascii_case(server))
+        .then(|| "This server is in the list already.".to_owned())
+}
+
+fn edit_entry(owner: &Form<HostDraft>, index: Option<usize>) {
+    let entry = index
+        .and_then(|index| owner.draft().settings.replication_auth_entries.get(index).cloned())
+        .unwrap_or_else(|| ReplicationAuthEntry {
+            storage_location: owner.draft().settings.replication.default_storage_location.clone(),
+            ..Default::default()
+        });
+    let opened = open_dialog(
+        &owner.state,
+        &owner.server_key,
+        Dialog {
+            title: "Primary Server".to_owned(),
+            size: (520.0, 380.0),
+            accept: "OK",
+            is_danger: false,
+            pages: vec![
+                Page::new("Server", |form: &Form<EntryDraft>| {
+                    let entry = form.draft().entry.clone();
+                    form.text(
+                        "Primary server (*.example.com stands for a whole domain):",
+                        &entry.allowed_primary_server,
+                        |draft, value| draft.entry.allowed_primary_server = value,
+                    )?;
+                    form.path(
+                        "Folder for its replicas:",
+                        &entry.storage_location,
+                        PathKind::Folder,
+                        |draft, value| draft.entry.storage_location = value,
+                    )?;
+                    form.text("Trust group:", &entry.trust_group, |draft, value| {
+                        draft.entry.trust_group = value;
+                    })?;
+                    form.note("Give the same trust group to the servers between which a virtual machine may move, such as the nodes of a cluster.")
+                })
+                .checked(entry_problem),
+            ],
+            submit: |form| {
+                {
+                    let draft = form.draft();
+                    let mut entry = draft.entry.clone();
+                    for text in [
+                        &mut entry.allowed_primary_server,
+                        &mut entry.storage_location,
+                        &mut entry.trust_group,
+                    ] {
+                        *text = text.trim().to_owned();
+                    }
+                    draft.owner.change(|host| {
+                        let entries = &mut host.settings.replication_auth_entries;
+                        match draft.index.and_then(|index| entries.get_mut(index)) {
+                            Some(old) => *old = entry,
+                            None => entries.push(entry),
+                        }
+                    });
                 }
-            }
-            combo.set_selected_index(sel)?;
-            let st = state.clone();
-            let r = combo.clone();
-            combo.on_selection_changed(scope, move |_| {
-                let idx = usize::try_from(r.selected_index().unwrap_or(2)).unwrap_or(2);
-                if let Some((key, _)) = modes.get(idx) {
-                    let mut prefs = st.preferences.borrow_mut();
-                    prefs.vmconnect_keyboard_mode = (*key).to_owned();
-                    let _ = prefs.save();
-                }
-            })?;
-            children.add(combo)?;
-        }
-        HostSection::UserMouseRelease => {
-            add_title(
-                children,
-                "Mouse Release Key",
-                "Select the key combination that releases mouse capture from a basic VMConnect console.",
-            )?;
-            let keys = ["Ctrl+Alt+Left", "Ctrl+Alt+Right", "Ctrl+Alt+Space", "Ctrl+Alt+Shift"];
-            let cur = state.preferences.borrow().vmconnect_release_key.clone();
-            let combo = ComboBox::new()?;
-            let mut sel = 0i32;
-            for (i, label) in keys.iter().enumerate() {
-                let item = ComboBoxItem::new()?;
-                item.set_content(*label)?;
-                combo.items()?.add(item)?;
-                if cur == *label {
-                    sel = i as i32;
-                }
-            }
-            combo.set_selected_index(sel)?;
-            let st = state.clone();
-            let r = combo.clone();
-            combo.on_selection_changed(scope, move |_| {
-                let idx = usize::try_from(r.selected_index().unwrap_or(0)).unwrap_or(0);
-                if let Some(label) = keys.get(idx) {
-                    let mut prefs = st.preferences.borrow_mut();
-                    prefs.vmconnect_release_key = (*label).to_owned();
-                    let _ = prefs.save();
-                }
-            })?;
-            children.add(combo)?;
-        }
-        HostSection::UserEnhancedSession => {
-            add_title(
-                children,
-                "Enhanced Session Mode (User)",
-                "Choose whether Virtual Machine Connection opens in Enhanced Session Mode by default.",
-            )?;
-            let cb = CheckBox::new()?;
-            cb.set_content("Use Enhanced Session Mode")?;
-            cb.set_checked(Some(state.preferences.borrow().prefer_enhanced_session))?;
-            let st = state.clone();
-            let r = cb.clone();
-            cb.on_is_checked_changed(scope, move |_| {
-                let mut prefs = st.preferences.borrow_mut();
-                prefs.prefer_enhanced_session = r.is_checked().ok().flatten() == Some(true);
-                let _ = prefs.save();
-            })?;
-            children.add(cb)?;
-        }
-        HostSection::UserResetCheckboxes => {
-            add_title(
-                children,
-                "Reset Check Boxes",
-                "Restore all confirmation prompts and 'Do not ask me again' dialogs to their default state.",
-            )?;
-            let btn = Button::new()?;
-            btn.set_horizontal_alignment(HorizontalAlignment::Left)?;
-            btn.set_content("Reset")?;
-            let st = state.clone();
-            btn.on_click(scope, move |_| {
-                let mut prefs = st.preferences.borrow_mut();
-                prefs.confirm_destructive_actions = true;
-                let _ = prefs.save();
-                st.status_text
-                    .set("Confirmation prompts restored to defaults.".to_owned());
-            })?;
-            children.add(btn)?;
+                form.close();
+            },
+        },
+        EntryDraft {
+            owner: owner.clone(),
+            index,
+            entry,
+        },
+    );
+    if let Err(err) = opened {
+        owner.show_error(err.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn networks_are_addresses_or_cidr() {
+        assert_eq!(parse_network(" 10.0.10.0/24 "), Ok(("10.0.10.0".to_owned(), 24)));
+        assert_eq!(parse_network("10.0.10.5"), Ok(("10.0.10.5".to_owned(), 32)));
+        assert_eq!(parse_network("2001:db8::/64"), Ok(("2001:db8::".to_owned(), 64)));
+        for wrong in [
+            "",
+            "host",
+            "10.0.0.0/33",
+            "10.0.0.0/x",
+            "127.0.0.1",
+            "169.254.1.1",
+            "fe80::1",
+        ] {
+            assert!(parse_network(wrong).is_err(), "{wrong}");
         }
     }
-    Ok(())
-}
-
-fn add_title(children: &rustolonia::ControlList, title: &str, subtitle: &str) -> Result<()> {
-    let t = TextBlock::new()?;
-    t.classes()?.add("dialog-title")?;
-    t.set_text(title)?;
-    children.add(t)?;
-    add_muted(children, subtitle)
-}
-
-fn add_muted(children: &rustolonia::ControlList, text: &str) -> Result<()> {
-    let tb = TextBlock::new()?;
-    tb.classes()?.add("muted")?;
-    tb.set_text(text)?;
-    tb.set_text_wrapping(rustolonia::TextWrapping::Wrap)?;
-    children.add(tb)?;
-    Ok(())
-}
-
-fn add_text(
-    scope: &rustolonia::AppScope,
-    children: &rustolonia::ControlList,
-    label: &str,
-    initial: &str,
-    mut on_change: impl FnMut(String) + 'static,
-) -> Result<()> {
-    let lbl = TextBlock::new()?;
-    lbl.set_text(label)?;
-    children.add(lbl)?;
-    let tb = TextBox::new()?;
-    tb.set_text(initial)?;
-    let tb_ref = tb.clone();
-    tb.on_text_changed(scope, move |_| {
-        if let Ok(Some(val)) = tb_ref.text() {
-            on_change(val);
-        }
-    })?;
-    children.add(tb)?;
-    Ok(())
 }

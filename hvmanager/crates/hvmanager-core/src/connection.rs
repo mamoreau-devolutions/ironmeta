@@ -155,6 +155,16 @@ impl ServerConnectionConfig {
         }
     }
 
+    /// The same credentials and transport for another host, such as the other side of a replication.
+    #[must_use]
+    pub fn for_host(&self, host: &str) -> Self {
+        Self {
+            host: host.trim().to_owned(),
+            display_name: Some(host.trim().to_owned()),
+            ..self.clone()
+        }
+    }
+
     /// Label shown in the server navigation tree.
     pub fn label(&self) -> &str {
         self.display_name

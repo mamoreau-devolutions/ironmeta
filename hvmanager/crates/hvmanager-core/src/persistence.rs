@@ -35,6 +35,31 @@ impl ThemePreference {
     }
 }
 
+/// Where the console sends Windows key combinations such as Alt+Tab.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyboardMode {
+    Host,
+    Vm,
+    #[default]
+    FullscreenOnly,
+}
+
+impl KeyboardMode {
+    pub const ALL: [Self; 3] = [Self::Host, Self::Vm, Self::FullscreenOnly];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Host => "To this computer",
+            Self::Vm => "To the virtual machine",
+            Self::FullscreenOnly => "To the virtual machine, only in full screen",
+        }
+    }
+}
+
+/// Key combinations that can release a captured mouse. The first is the default.
+pub const MOUSE_RELEASE_KEYS: [&str; 4] = ["Ctrl+Alt+Left", "Ctrl+Alt+Right", "Ctrl+Alt+Space", "Ctrl+Alt+Shift"];
+
 /// Application-level user preferences persisted as JSON (without MMC registry dependency).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppPreferences {
@@ -50,9 +75,9 @@ pub struct AppPreferences {
     /// Prefer Enhanced Session Mode when opening VMConnect consoles.
     #[serde(default = "default_true")]
     pub prefer_enhanced_session: bool,
-    /// Keyboard capture target for VMConnect (`host`, `vm`, or `fullscreen_only`).
-    #[serde(default = "default_keyboard_mode")]
-    pub vmconnect_keyboard_mode: String,
+    /// Where the console sends Windows key combinations.
+    #[serde(default, rename = "vmconnect_keyboard_mode")]
+    pub keyboard_mode: KeyboardMode,
     /// Mouse release key combination label (`Ctrl+Alt+Left`).
     #[serde(default = "default_release_key")]
     pub vmconnect_release_key: String,
@@ -72,12 +97,8 @@ const fn default_true() -> bool {
     true
 }
 
-fn default_keyboard_mode() -> String {
-    "fullscreen_only".to_owned()
-}
-
 fn default_release_key() -> String {
-    "Ctrl+Alt+Left".to_owned()
+    MOUSE_RELEASE_KEYS[0].to_owned()
 }
 
 impl Default for AppPreferences {
@@ -91,7 +112,7 @@ impl Default for AppPreferences {
             refresh_interval_secs: default_refresh_interval(),
             confirm_destructive_actions: true,
             prefer_enhanced_session: true,
-            vmconnect_keyboard_mode: default_keyboard_mode(),
+            keyboard_mode: KeyboardMode::default(),
             vmconnect_release_key: default_release_key(),
             visible_columns: vec![
                 "Name".to_owned(),

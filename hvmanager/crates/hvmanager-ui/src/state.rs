@@ -1,18 +1,18 @@
 //! Reactive UI state shared across the main Hyper-V Manager window and its dialogs.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use hvmanager_core::{
-    AppPreferences, CheckpointDetails, CheckpointNode, HostEventLogEntry, HostHbaPort, HostInfo, HostSettings,
-    HyperVJobInfo, MachineAction, PhysicalNetworkAdapter, ReplicationHealthStats, ServerConnectionConfig,
-    ThemePreference, VirtualHardDiskInfo, VirtualSanInfo, VirtualSwitchExtensionInfo, VirtualSwitchInfo,
-    VmDriveAttachment, VmFullConfig, VmMemoryDetails, VmNetworkAdapterInfo, VmReplicationInfo, VmSummary, VmThumbnail,
+    AppPreferences, CheckpointDetails, CheckpointNode, HostEventLogEntry, HostHbaPort, HostInfo, HyperVClient,
+    HyperVJobInfo, MachineAction, PhysicalNetworkAdapter, ServerConnectionConfig, ThemePreference, VirtualHardDiskInfo,
+    VirtualSanInfo, VirtualSwitchExtensionInfo, VirtualSwitchInfo, VmDriveAttachment, VmFullConfig, VmMemoryDetails,
+    VmNetworkAdapterInfo, VmReplicationInfo, VmSummary, VmThumbnail,
 };
 use rustolonia::{AppScope, Signal, ThemeVariant};
 
-use crate::backend::{BackendCmd, BackendHandle, UiEvent};
+use crate::backend::{BackendCmd, BackendHandle, ClientFuture, Lane, UiEvent};
 
 /// Connection lifecycle state for a server entry in the left navigation tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,12 +65,10 @@ pub enum SortColumn {
 }
 
 pub type VmConfigHandler = Box<dyn FnMut(String, VmFullConfig, Vec<VirtualSwitchInfo>)>;
-pub type HostSettingsHandler = Box<dyn FnMut(String, HostSettings)>;
 pub type SwitchesHandler = Box<dyn FnMut(String, Vec<VirtualSwitchInfo>, Vec<PhysicalNetworkAdapter>, String, String)>;
 pub type SwitchExtensionsHandler = Box<dyn FnMut(String, Vec<VirtualSwitchExtensionInfo>)>;
 pub type SansHandler = Box<dyn FnMut(String, Vec<VirtualSanInfo>, Vec<HostHbaPort>, String, String, String)>;
 pub type VhdInspectedHandler = Box<dyn FnMut(VirtualHardDiskInfo)>;
-pub type ReplicationHealthHandler = Box<dyn FnMut(String, ReplicationHealthStats)>;
 pub type CheckpointDetailsHandler = Box<dyn FnMut(String, CheckpointDetails)>;
 pub type JobsHandler = Box<dyn FnMut(String, Vec<HyperVJobInfo>)>;
 pub type EventsHandler = Box<dyn FnMut(String, Vec<HostEventLogEntry>)>;
@@ -81,12 +79,10 @@ pub type DeleteVmDisksHandler = Box<dyn FnMut(String, String, String, Vec<String
 #[derive(Default)]
 pub struct PendingDialogHandlers {
     pub on_vm_config: Option<VmConfigHandler>,
-    pub on_host_settings: Option<HostSettingsHandler>,
     pub on_switches: Option<SwitchesHandler>,
     pub on_switch_extensions: Option<SwitchExtensionsHandler>,
     pub on_sans: Option<SansHandler>,
     pub on_vhd_inspected: Option<VhdInspectedHandler>,
-    pub on_replication_health: Option<ReplicationHealthHandler>,
     pub on_checkpoint_details: Option<CheckpointDetailsHandler>,
     pub on_jobs: Option<JobsHandler>,
     pub on_events: Option<EventsHandler>,
@@ -120,6 +116,9 @@ pub struct AppState {
 
     pub status_text: Signal<String>,
     pub busy_message: Signal<Option<String>>,
+    /// Operations started with [`AppState::run`] that have not finished, with their number.
+    pub activities: Signal<Vec<(u64, String)>>,
+    next_activity: Rc<Cell<u64>>,
     pub error_banner: Signal<Option<String>>,
     pub theme_pref: Signal<ThemePreference>,
 
@@ -162,6 +161,8 @@ impl AppState {
             vm_thumbnail: scope.signal(None),
             status_text: scope.signal("Ready".to_owned()),
             busy_message: scope.signal(None),
+            activities: scope.signal(Vec::new()),
+            next_activity: Rc::default(),
             error_banner: scope.signal(None),
             theme_pref: scope.signal(initial_theme),
             preferences: Rc::new(RefCell::new(prefs)),
@@ -242,6 +243,87 @@ impl AppState {
                 self.connect_server_by_key(&key);
             }
         }
+    }
+
+    /// Run `work` on a connection of the host, then `done` on the UI thread. `label` is in the status bar meanwhile.
+    pub fn run<T, W>(
+        &self,
+        server_key: &str,
+        lane: Lane,
+        label: impl Into<String>,
+        work: W,
+        done: impl FnOnce(&Self, hvmanager_core::Result<T>) + 'static,
+    ) where
+        T: Send + 'static,
+        W: for<'a> FnOnce(&'a mut HyperVClient) -> ClientFuture<'a, T> + Send + 'static,
+    {
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        self.backend.send(BackendCmd::Run {
+            server_key: server_key.to_owned(),
+            lane,
+            job: Box::new(move |client| {
+                Box::pin(async move {
+                    let result = match client {
+                        Ok(client) => work(client).await,
+                        Err(err) => Err(err),
+                    };
+                    // The window that asked may be gone.
+                    let _ = result_tx.send(result);
+                })
+            }),
+        });
+
+        let id = self.next_activity.get();
+        self.next_activity.set(id + 1);
+        let label = label.into();
+        self.activities.update(|list| list.push((id, label)));
+        let state = self.clone();
+        let waiting = self.scope.spawn_local(async move {
+            let result = result_rx.await;
+            state.activities.update(|list| list.retain(|(other, _)| *other != id));
+            // An error means that the backend stopped: the application is closing.
+            if let Ok(result) = result {
+                done(&state, result);
+            }
+        });
+        if let Err(err) = waiting {
+            self.report_error(format!("Cannot follow the operation: {err}"));
+        }
+    }
+
+    /// Run an operation that returns nothing, then refresh the host.
+    pub fn run_operation<W>(
+        &self,
+        server_key: &str,
+        lane: Lane,
+        label: impl Into<String>,
+        done: impl Into<String>,
+        work: W,
+    ) where
+        W: for<'a> FnOnce(&'a mut HyperVClient) -> ClientFuture<'a, ()> + Send + 'static,
+    {
+        let (key, done) = (server_key.to_owned(), done.into());
+        self.run(server_key, lane, label, work, move |state, result| match result {
+            Ok(()) => {
+                state.error_banner.set(None);
+                state.status_text.set(done);
+                state.refresh_server(&key);
+            }
+            Err(err) => state.report_error(err.to_string()),
+        });
+    }
+
+    pub fn report_error(&self, message: impl Into<String>) {
+        let message = message.into();
+        self.error_banner.set(Some(message.clone()));
+        self.status_text.set(message);
+    }
+
+    /// Load the host's virtual machines again.
+    pub fn refresh_server(&self, server_key: &str) {
+        self.backend.send(BackendCmd::RefreshServer {
+            server_key: server_key.to_owned(),
+        });
     }
 
     /// Select a VM and asynchronously load its checkpoints, memory, adapters, replication, and thumbnail.
@@ -334,7 +416,11 @@ impl AppState {
                 SortColumn::Status => a.status.cmp(&b.status),
                 SortColumn::Version => a.configuration_version.cmp(&b.configuration_version),
                 SortColumn::Generation => a.generation.cmp(&b.generation),
-                SortColumn::ReplicationHealth => a.replication_health.cmp(&b.replication_health),
+                SortColumn::ReplicationHealth => a
+                    .replication
+                    .relationship
+                    .health
+                    .cmp(&b.replication.relationship.health),
                 SortColumn::GuestOs => a.guest_os.to_ascii_lowercase().cmp(&b.guest_os.to_ascii_lowercase()),
                 SortColumn::IpAddresses => {
                     let ai = a.ip_addresses.first().map(ToString::to_string).unwrap_or_default();
@@ -528,16 +614,6 @@ impl AppState {
                     }
                 }
             }
-            UiEvent::HostSettingsLoaded { server_key, settings } => {
-                let cb = self.dialog_handlers.borrow_mut().on_host_settings.take();
-                if let Some(mut cb) = cb {
-                    cb(server_key, *settings);
-                    let mut guard = self.dialog_handlers.borrow_mut();
-                    if guard.on_host_settings.is_none() {
-                        guard.on_host_settings = Some(cb);
-                    }
-                }
-            }
             UiEvent::SwitchesLoaded {
                 server_key,
                 switches,
@@ -588,16 +664,6 @@ impl AppState {
                     let mut guard = self.dialog_handlers.borrow_mut();
                     if guard.on_vhd_inspected.is_none() {
                         guard.on_vhd_inspected = Some(cb);
-                    }
-                }
-            }
-            UiEvent::ReplicationHealthLoaded { server_key, stats } => {
-                let cb = self.dialog_handlers.borrow_mut().on_replication_health.take();
-                if let Some(mut cb) = cb {
-                    cb(server_key, *stats);
-                    let mut guard = self.dialog_handlers.borrow_mut();
-                    if guard.on_replication_health.is_none() {
-                        guard.on_replication_health = Some(cb);
                     }
                 }
             }

@@ -1275,7 +1275,8 @@ fn render_settings_section(
                     let nd = Rc::clone(&nic_draft);
                     let r = pm_combo.clone();
                     pm_combo.on_selection_changed(scope, move |_| {
-                        nd.borrow_mut().port_mirroring_mode = u16::try_from(r.selected_index().unwrap_or(0)).unwrap_or(0);
+                        nd.borrow_mut().port_mirroring_mode =
+                            u16::try_from(r.selected_index().unwrap_or(0)).unwrap_or(0);
                     })?;
                 }
                 pm_row.children()?.add(pm_lbl)?;

@@ -23,11 +23,7 @@ pub fn open_checkpoint_settings_dialog(state: &AppState, server_key: String, vm_
     });
 }
 
-fn show_checkpoint_settings_window(
-    state: &AppState,
-    server_key: String,
-    details: CheckpointDetails,
-) -> Result<()> {
+fn show_checkpoint_settings_window(state: &AppState, server_key: String, details: CheckpointDetails) -> Result<()> {
     let scope = state.scope.clone();
     let window = Window::new()?;
     theme::apply_app_icon(&window);
@@ -81,13 +77,20 @@ fn show_checkpoint_settings_window(
             "Status:",
             format!(
                 "{}{}",
-                if details.is_current { "Active (Now)" } else { "Historical" },
+                if details.is_current {
+                    "Active (Now)"
+                } else {
+                    "Historical"
+                },
                 if details.is_automatic { "  •  Automatic" } else { "" }
             ),
         ),
         (
             "Generation / Version:",
-            format!("Generation {}  •  v{}", details.generation, details.configuration_version),
+            format!(
+                "Generation {}  •  v{}",
+                details.generation, details.configuration_version
+            ),
         ),
         (
             "Memory:",

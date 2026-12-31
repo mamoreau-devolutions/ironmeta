@@ -113,7 +113,11 @@ fn show_jobs_window(state: &AppState, server_key: String, initial_jobs: Vec<Hype
                     let _ = meta.set_text(format!(
                         "Status: {}  •  Started: {}",
                         if job.status.is_empty() { "—" } else { &job.status },
-                        if job.start_time.is_empty() { "—" } else { &job.start_time }
+                        if job.start_time.is_empty() {
+                            "—"
+                        } else {
+                            &job.start_time
+                        }
                     ));
                     let _ = stack.children().and_then(|c| c.add(meta));
                 }

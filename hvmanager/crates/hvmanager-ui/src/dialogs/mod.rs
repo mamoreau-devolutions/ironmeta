@@ -1,9 +1,11 @@
 //! Management dialogs and wizards for Hyper-V Manager.
 
+pub mod browse;
 pub mod checkpoint_settings;
 pub mod columns;
 pub mod edit_vhd_wizard;
 pub mod export_import;
+pub mod form;
 pub mod host_settings;
 pub mod inspect_vhd;
 pub mod jobs_and_events;
@@ -13,7 +15,9 @@ pub mod new_vhd_wizard;
 pub mod new_vm_wizard;
 pub mod quick_create;
 pub mod replication;
+mod replication_health;
 pub mod san_manager;
+mod sections;
 pub mod switch_manager;
 pub mod vm_settings;
 
@@ -29,7 +33,7 @@ pub use new_floppy::open_new_floppy_dialog;
 pub use new_vhd_wizard::open_new_vhd_wizard;
 pub use new_vm_wizard::open_new_vm_wizard;
 pub use quick_create::open_quick_create_dialog;
-pub use replication::{open_enable_replication_wizard, open_replication_health_dialog};
+pub use replication::{open_replication_action, open_replication_menu};
 pub use san_manager::open_san_manager_dialog;
 pub use switch_manager::open_switch_manager_dialog;
 pub use vm_settings::open_vm_settings_dialog;
@@ -421,9 +425,11 @@ pub fn open_delete_vm_dialog(state: &AppState, server_key: String, vm_id: String
             });
         });
     }));
-    state.backend.send(crate::backend::BackendCmd::LoadVmHardDisksForDelete {
-        server_key,
-        vm_id,
-        vm_name,
-    });
+    state
+        .backend
+        .send(crate::backend::BackendCmd::LoadVmHardDisksForDelete {
+            server_key,
+            vm_id,
+            vm_name,
+        });
 }

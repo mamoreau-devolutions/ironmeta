@@ -9,11 +9,13 @@ rust-version.workspace = true
 description = "Cross-platform Hyper-V WMI management client and domain model built on ironwmi"
 
 [dependencies]
+base64.workspace = true
 ironmsrpc-tokio.workspace = true
 ironwmi.workspace = true
 ironwmi-connector.workspace = true
 ironwmi-pdu.workspace = true
 ironwmi-wmio.workspace = true
+picky.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

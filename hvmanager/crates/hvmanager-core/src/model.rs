@@ -5,6 +5,14 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+mod clock;
+mod files;
+mod replication;
+
+pub use clock::*;
+pub use files::*;
+pub use replication::*;
+
 /// Enabled state of a Hyper-V virtual machine (`Msvm_ComputerSystem.EnabledState`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VmState {
@@ -195,10 +203,7 @@ pub struct VmSummary {
     pub notes: String,
     /// Heartbeat status label.
     pub heartbeat: String,
-    /// Replication state label.
-    pub replication_state: String,
-    /// Replication health label.
-    pub replication_health: String,
+    pub replication: VmReplicationInfo,
     /// Whether the VM is currently running an active job/task.
     pub active_task: String,
 }
@@ -266,18 +271,6 @@ pub struct VmNetworkAdapterInfo {
     pub min_bandwidth_mbps: u64,
     /// Maximum bandwidth in Mbps (0 = unlimited).
     pub max_bandwidth_mbps: u64,
-}
-
-/// Replication information for the bottom Replication tab.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct VmReplicationInfo {
-    pub enabled: bool,
-    pub mode: String,
-    pub state: String,
-    pub health: String,
-    pub primary_server: String,
-    pub replica_server: String,
-    pub last_replication_time: String,
 }
 
 /// Checkpoint tree node displayed in the Checkpoints pane.
@@ -607,35 +600,12 @@ pub struct PhysicalGpuInfo {
 }
 
 /// Live migration network subnet entry (`Msvm_VirtualSystemMigrationNetworkSettingData`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostMigrationNetwork {
     pub path: String,
     pub subnet_number: String,
     pub prefix_length: u8,
     pub metric: u32,
-}
-
-/// Hyper-V Replica host server configuration (`Msvm_ReplicationServiceSettingData`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HostReplicationSettings {
-    pub setting_path: String,
-    pub recovery_server_enabled: bool,
-    pub kerberos_http_enabled: bool,
-    pub http_port: u16,
-    pub cert_https_enabled: bool,
-    pub https_port: u16,
-    pub cert_thumbprint: String,
-    pub allow_any_authenticated_server: bool,
-    pub default_storage_location: String,
-}
-
-/// Allowed primary server authorization entry (`Msvm_ReplicationAuthorizationSettingData`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReplicationAuthEntry {
-    pub path: String,
-    pub allowed_primary_server: String,
-    pub storage_location: String,
-    pub trust_group: String,
 }
 
 /// Hyper-V Host Settings (`Msvm_VirtualSystemManagementServiceSettingData` + migration + replication).
@@ -659,7 +629,9 @@ pub struct HostSettings {
     pub live_migration_compression: bool,
     pub live_migration_smb: bool,
     /// `0` = CredSSP, `1` = Kerberos.
-    pub live_migration_auth_type: u16,
+    pub live_migration_auth_type: u32,
+    /// Accept live migrations on any network; `migration_networks` are not used then.
+    pub uses_any_migration_network: bool,
     pub migration_networks: Vec<HostMigrationNetwork>,
     pub physical_gpus: Vec<PhysicalGpuInfo>,
     pub replication: HostReplicationSettings,
@@ -983,63 +955,6 @@ pub enum MoveVmSpec {
         snapshot_destination: String,
         smart_paging_destination: String,
     },
-}
-
-/// Specification for the Enable Replication Wizard (`Msvm_ReplicationService`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EnableReplicationSpec {
-    pub vm_id: String,
-    pub replica_server: String,
-    pub replica_port: u16,
-    /// `1` = Kerberos (HTTP), `2` = Certificate (HTTPS).
-    pub auth_type: u16,
-    pub cert_thumbprint: String,
-    pub compression_enabled: bool,
-    /// Replication frequency in seconds (`30`, `300`, or `900`).
-    pub frequency_seconds: u16,
-    /// Number of additional recovery points (`0` = latest only, `1..=24`).
-    pub recovery_history: u16,
-    /// Application-consistent VSS snapshot frequency in hours (`0` = disabled, `1..=12`).
-    pub app_consistent_interval_hours: u16,
-    /// Automatically start initial replication over the network.
-    pub start_immediately: bool,
-}
-
-/// Detailed Hyper-V Replica health & statistics (`Msvm_ReplicationService::GetReplicationStatistics`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ReplicationHealthStats {
-    pub vm_id: String,
-    pub vm_name: String,
-    pub enabled: bool,
-    pub mode: String,
-    pub state: String,
-    pub health: String,
-    pub primary_server: String,
-    pub replica_server: String,
-    pub last_replication_time: String,
-    pub successful_replications: u32,
-    pub missed_replications: u32,
-    pub average_size_bytes: u64,
-    pub max_size_bytes: u64,
-    pub average_latency_secs: u64,
-    pub errors: Vec<String>,
-}
-
-/// Hyper-V Replica lifecycle operations on a replicated VM.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReplicationAction {
-    Pause,
-    Resume,
-    PlannedFailover,
-    Failover,
-    CommitFailover,
-    CancelFailover,
-    TestFailover,
-    StopTestFailover,
-    ReverseReplication,
-    Resynchronize,
-    RemoveReplication,
-    ResetStatistics,
 }
 
 /// Specification submitted by the Quick Create Virtual Machine dialog.
