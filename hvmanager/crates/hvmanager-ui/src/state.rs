@@ -5,10 +5,10 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use hvmanager_core::{
-    AppPreferences, CheckpointNode, HostHbaPort, HostInfo, HostSettings, MachineAction, PhysicalNetworkAdapter,
-    ReplicationHealthStats, ServerConnectionConfig, ThemePreference, VirtualHardDiskInfo, VirtualSanInfo,
-    VirtualSwitchExtensionInfo, VirtualSwitchInfo, VmFullConfig, VmMemoryDetails, VmNetworkAdapterInfo,
-    VmReplicationInfo, VmSummary, VmThumbnail,
+    AppPreferences, CheckpointDetails, CheckpointNode, HostEventLogEntry, HostHbaPort, HostInfo, HostSettings,
+    HyperVJobInfo, MachineAction, PhysicalNetworkAdapter, ReplicationHealthStats, ServerConnectionConfig,
+    ThemePreference, VirtualHardDiskInfo, VirtualSanInfo, VirtualSwitchExtensionInfo, VirtualSwitchInfo,
+    VmDriveAttachment, VmFullConfig, VmMemoryDetails, VmNetworkAdapterInfo, VmReplicationInfo, VmSummary, VmThumbnail,
 };
 use rustolonia::{AppScope, Signal, ThemeVariant};
 
@@ -71,6 +71,11 @@ pub type SwitchExtensionsHandler = Box<dyn FnMut(String, Vec<VirtualSwitchExtens
 pub type SansHandler = Box<dyn FnMut(String, Vec<VirtualSanInfo>, Vec<HostHbaPort>, String, String, String)>;
 pub type VhdInspectedHandler = Box<dyn FnMut(VirtualHardDiskInfo)>;
 pub type ReplicationHealthHandler = Box<dyn FnMut(String, ReplicationHealthStats)>;
+pub type CheckpointDetailsHandler = Box<dyn FnMut(String, CheckpointDetails)>;
+pub type JobsHandler = Box<dyn FnMut(String, Vec<HyperVJobInfo>)>;
+pub type EventsHandler = Box<dyn FnMut(String, Vec<HostEventLogEntry>)>;
+pub type VmDvdDrivesHandler = Box<dyn FnMut(String, String, Vec<VmDriveAttachment>)>;
+pub type DeleteVmDisksHandler = Box<dyn FnMut(String, String, String, Vec<String>)>;
 
 /// Callbacks for modal/secondary dialog events delivered asynchronously from WMI.
 #[derive(Default)]
@@ -82,6 +87,11 @@ pub struct PendingDialogHandlers {
     pub on_sans: Option<SansHandler>,
     pub on_vhd_inspected: Option<VhdInspectedHandler>,
     pub on_replication_health: Option<ReplicationHealthHandler>,
+    pub on_checkpoint_details: Option<CheckpointDetailsHandler>,
+    pub on_jobs: Option<JobsHandler>,
+    pub on_events: Option<EventsHandler>,
+    pub on_vm_dvd_drives: Option<VmDvdDrivesHandler>,
+    pub on_delete_vm_disks: Option<DeleteVmDisksHandler>,
 }
 
 /// Central UI-thread reactive application state (`Clone` is cheap: all `Signal`s are `Copy`).
@@ -589,6 +599,61 @@ impl AppState {
                     if guard.on_replication_health.is_none() {
                         guard.on_replication_health = Some(cb);
                     }
+                }
+            }
+            UiEvent::CheckpointDetailsLoaded { server_key, details } => {
+                let cb = self.dialog_handlers.borrow_mut().on_checkpoint_details.take();
+                if let Some(mut cb) = cb {
+                    cb(server_key, *details);
+                    let mut guard = self.dialog_handlers.borrow_mut();
+                    if guard.on_checkpoint_details.is_none() {
+                        guard.on_checkpoint_details = Some(cb);
+                    }
+                }
+            }
+            UiEvent::JobsLoaded { server_key, jobs } => {
+                let cb = self.dialog_handlers.borrow_mut().on_jobs.take();
+                if let Some(mut cb) = cb {
+                    cb(server_key, jobs);
+                    let mut guard = self.dialog_handlers.borrow_mut();
+                    if guard.on_jobs.is_none() {
+                        guard.on_jobs = Some(cb);
+                    }
+                }
+            }
+            UiEvent::EventsLoaded { server_key, events } => {
+                let cb = self.dialog_handlers.borrow_mut().on_events.take();
+                if let Some(mut cb) = cb {
+                    cb(server_key, events);
+                    let mut guard = self.dialog_handlers.borrow_mut();
+                    if guard.on_events.is_none() {
+                        guard.on_events = Some(cb);
+                    }
+                }
+            }
+            UiEvent::VmDvdDrivesLoaded {
+                server_key,
+                vm_id,
+                drives,
+            } => {
+                let cb = self.dialog_handlers.borrow_mut().on_vm_dvd_drives.take();
+                if let Some(mut cb) = cb {
+                    cb(server_key, vm_id, drives);
+                    let mut guard = self.dialog_handlers.borrow_mut();
+                    if guard.on_vm_dvd_drives.is_none() {
+                        guard.on_vm_dvd_drives = Some(cb);
+                    }
+                }
+            }
+            UiEvent::VmHardDisksForDeleteLoaded {
+                server_key,
+                vm_id,
+                vm_name,
+                disk_paths,
+            } => {
+                let cb = self.dialog_handlers.borrow_mut().on_delete_vm_disks.take();
+                if let Some(mut cb) = cb {
+                    cb(server_key, vm_id, vm_name, disk_paths);
                 }
             }
             UiEvent::OperationCompleted { message } => {

@@ -846,8 +846,15 @@ fn render_settings_section(
                         {
                             let st = state.clone();
                             let sk = server_key.to_owned();
+                            let c = Rc::clone(cfg);
                             edit_b.on_click(scope, move |_| {
-                                let _ = dialogs::open_edit_vhd_wizard(&st, sk.clone());
+                                let disk_path = c
+                                    .borrow()
+                                    .controllers
+                                    .get(c_idx)
+                                    .and_then(|ct| ct.drives.get(d_idx))
+                                    .map(|d| d.host_resource_path.clone());
+                                let _ = dialogs::open_edit_vhd_wizard_with_path(&st, sk.clone(), disk_path);
                             })?;
                         }
                         let insp_b = Button::new()?;
@@ -855,8 +862,15 @@ fn render_settings_section(
                         {
                             let st = state.clone();
                             let sk = server_key.to_owned();
+                            let c = Rc::clone(cfg);
                             insp_b.on_click(scope, move |_| {
-                                let _ = dialogs::open_inspect_vhd_dialog(&st, sk.clone());
+                                let disk_path = c
+                                    .borrow()
+                                    .controllers
+                                    .get(c_idx)
+                                    .and_then(|ct| ct.drives.get(d_idx))
+                                    .map(|d| d.host_resource_path.clone());
+                                let _ = dialogs::open_inspect_vhd_dialog_with_path(&st, sk.clone(), disk_path);
                             })?;
                         }
                         let rm_b = Button::new()?;
@@ -1242,6 +1256,31 @@ fn render_settings_section(
                     move |v| nd.borrow_mut().nic_teaming_allowed = v
                 })?;
                 stack.children()?.add(adv_row2)?;
+
+                // Port Mirroring Mode row
+                let pm_row = StackPanel::new()?;
+                pm_row.set_orientation(Orientation::Horizontal)?;
+                pm_row.set_spacing(8.0)?;
+                let pm_lbl = TextBlock::new()?;
+                pm_lbl.classes()?.add("muted")?;
+                pm_lbl.set_text("Port mirroring:")?;
+                let pm_combo = ComboBox::new()?;
+                for opt in ["None", "Destination", "Source"] {
+                    let item = ComboBoxItem::new()?;
+                    item.set_content(opt)?;
+                    pm_combo.items()?.add(item)?;
+                }
+                pm_combo.set_selected_index(i32::from(nic.port_mirroring_mode.min(2)))?;
+                {
+                    let nd = Rc::clone(&nic_draft);
+                    let r = pm_combo.clone();
+                    pm_combo.on_selection_changed(scope, move |_| {
+                        nd.borrow_mut().port_mirroring_mode = u16::try_from(r.selected_index().unwrap_or(0)).unwrap_or(0);
+                    })?;
+                }
+                pm_row.children()?.add(pm_lbl)?;
+                pm_row.children()?.add(pm_combo)?;
+                stack.children()?.add(pm_row)?;
 
                 // Bandwidth Management row
                 let bw_row = StackPanel::new()?;

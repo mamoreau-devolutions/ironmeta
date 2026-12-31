@@ -51,6 +51,7 @@ internal sealed class MainWindow : Window
     private readonly StackPanel _actionsPanel;
     private readonly TextBlock _statusText;
     private readonly TextBlock _busyText;
+    private readonly TextBlock _hostMetaText;
     private readonly TextBlock _themeText;
     private readonly DispatcherTimer _autoRefreshTimer;
 
@@ -61,7 +62,7 @@ internal sealed class MainWindow : Window
     {
         _controller = controller;
         Title = "Hyper-V Manager";
-        Width = 1380;
+        Width = 1440;
         Height = 860;
         Icons.ApplyAppIcon(this);
 
@@ -118,6 +119,8 @@ internal sealed class MainWindow : Window
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(12, 0),
         };
+        _hostMetaText = new TextBlock { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0) };
+        _hostMetaText.Classes.Add("muted");
         _themeText = new TextBlock { VerticalAlignment = VerticalAlignment.Center };
         _themeText.Classes.Add("muted");
 
@@ -183,6 +186,7 @@ internal sealed class MainWindow : Window
         fileMenu.Items.Add(UiKit.MakeMenuItem("E_xit", Close, "Ctrl+Q"));
 
         var actionMenu = new MenuItem { Header = "_Action" };
+        actionMenu.Items.Add(UiKit.MakeMenuItem("_Quick Create...", OpenQuickCreate));
         actionMenu.Items.Add(UiKit.MakeMenuItem("_New Virtual Machine...", OpenNewVmWizard, "Ctrl+N"));
         actionMenu.Items.Add(UiKit.MakeMenuItem("New Virtual _Hard Disk...", () => WithServer(s => StorageWizards.OpenNewVhd(this, _controller, s.Key))));
         actionMenu.Items.Add(UiKit.MakeMenuItem("New _Floppy Disk...", () => WithServer(s => StorageWizards.OpenNewFloppy(this, _controller, s.Key))));
@@ -193,6 +197,8 @@ internal sealed class MainWindow : Window
         actionMenu.Items.Add(UiKit.MakeMenuItem("Virtual S_AN Manager...", () => WithServer(s => _ = SanManagerWindow.OpenAsync(this, _controller, s.Key))));
         actionMenu.Items.Add(UiKit.MakeMenuItem("_Edit Disk...", () => WithServer(s => StorageWizards.OpenEditVhd(this, _controller, s.Key))));
         actionMenu.Items.Add(UiKit.MakeMenuItem("Ins_pect Disk...", () => WithServer(s => StorageWizards.OpenInspectVhd(this, _controller, s.Key))));
+        actionMenu.Items.Add(UiKit.MakeMenuItem("Active _Jobs / Tasks...", () => WithServer(s => _ = JobsAndEventsWindows.OpenJobsAsync(this, _controller, s.Key))));
+        actionMenu.Items.Add(UiKit.MakeMenuItem("Hyper-V Event _Logs...", () => WithServer(s => _ = JobsAndEventsWindows.OpenEventsAsync(this, _controller, s.Key))));
         actionMenu.Items.Add(new Separator());
         actionMenu.Items.Add(UiKit.MakeMenuItem("_Connect Console...", LaunchSelectedConsole));
         actionMenu.Items.Add(UiKit.MakeMenuItem("VM S_ettings...", () => WithVm((s, vm) => _ = VmSettingsWindow.OpenAsync(this, _controller, s.Key, vm.Id))));
@@ -202,6 +208,7 @@ internal sealed class MainWindow : Window
         actionMenu.Items.Add(new Separator());
         actionMenu.Items.Add(UiKit.MakeMenuItem("_Start", () => WithVm((s, vm) => _ = _controller.VmPowerAsync(s.Key, vm.Id, vm.Name, VirtualMachineAction.Start))));
         actionMenu.Items.Add(UiKit.MakeMenuItem("Shut _Down", () => WithVm((s, vm) => _ = _controller.VmShutDownAsync(s.Key, vm.Id, vm.Name))));
+        actionMenu.Items.Add(UiKit.MakeMenuItem("Restart _Guest", () => WithVm((s, vm) => _ = _controller.VmRestartGuestAsync(s.Key, vm.Id, vm.Name))));
         actionMenu.Items.Add(UiKit.MakeMenuItem("Turn _Off", () => ConfirmAndPower(VirtualMachineAction.TurnOff, "Turn Off Virtual Machine", "Are you sure you want to turn off this virtual machine? Unsaved data may be lost.")));
         actionMenu.Items.Add(new Separator());
         actionMenu.Items.Add(UiKit.MakeMenuItem("_Checkpoint", () => WithVm((s, vm) => _ = _controller.RunOnClientAsync(s.Key, $"Creating checkpoint for '{vm.Name}'...", c => c.CreateCheckpointAsync(vm.Id, null), $"Created checkpoint for '{vm.Name}'."))));
@@ -233,8 +240,9 @@ internal sealed class MainWindow : Window
 
     private Border BuildToolbar()
     {
-        var strip = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
+        var strip = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2 };
         strip.Children.Add(UiKit.MakeIconButton("toolbar", Icons.Server, "Connect to Server...", UiKit.Accent, () => CommonDialogs.OpenConnectServer(this, _controller)));
+        strip.Children.Add(UiKit.MakeIconButton("toolbar", Icons.Plus, "Quick Create", UiKit.Accent, OpenQuickCreate));
         strip.Children.Add(UiKit.MakeIconButton("toolbar", Icons.Plus, "New VM", UiKit.Accent, OpenNewVmWizard));
         strip.Children.Add(UiKit.MakeIconButton("toolbar", Icons.Refresh, "Refresh", null, () => _ = _controller.RefreshSelectedServerAsync()));
         strip.Children.Add(UiKit.MakeIconButton("toolbar", Icons.ConnectConsole, "Connect", UiKit.Accent, LaunchSelectedConsole));
@@ -257,8 +265,10 @@ internal sealed class MainWindow : Window
     {
         var dock = new DockPanel();
         DockPanel.SetDock(_themeText, Dock.Right);
+        DockPanel.SetDock(_hostMetaText, Dock.Right);
         DockPanel.SetDock(_busyText, Dock.Right);
         dock.Children.Add(_themeText);
+        dock.Children.Add(_hostMetaText);
         dock.Children.Add(_busyText);
         dock.Children.Add(_statusText);
 
@@ -412,6 +422,9 @@ internal sealed class MainWindow : Window
         _errorText.Text = _controller.ErrorBanner ?? "";
         _statusText.Text = _controller.StatusText;
         _busyText.Text = _controller.BusyMessage ?? "";
+        _hostMetaText.Text = _controller.ActiveServer?.HostInfo is { } info
+            ? $"{info.TransportLabel} • {info.LogicalProcessors} vCPUs • {info.TotalMemoryMb / 1024} GB RAM • {info.OsCaption}"
+            : "";
         _themeText.Text = $"Theme: {_controller.Preferences.Theme.Label()}";
 
         RenderServerTree();
@@ -476,6 +489,7 @@ internal sealed class MainWindow : Window
             AutomationProperties.SetName(btn, entry.Config.Label);
             var key = entry.Key;
             btn.Click += (_, _) => _controller.SelectServer(key);
+            btn.ContextMenu = BuildServerContextMenu(entry);
             _serverListPanel.Children.Add(btn);
         }
     }
@@ -587,6 +601,7 @@ internal sealed class MainWindow : Window
                     LaunchSelectedConsole();
                 }
             };
+            btn.ContextMenu = BuildVmContextMenu(vm);
             _vmRowsPanel.Children.Add(btn);
         }
     }
@@ -640,6 +655,7 @@ internal sealed class MainWindow : Window
             btn.Classes.Add(isSel ? "nav-item-selected" : "nav-item");
             var cpId = cp.Id;
             btn.Click += (_, _) => _controller.SelectCheckpoint(cpId);
+            btn.ContextMenu = BuildCheckpointContextMenu(cp);
             _checkpointsPanel.Children.Add(btn);
         }
     }
@@ -785,6 +801,7 @@ internal sealed class MainWindow : Window
 
         // Server actions
         _actionsPanel.Children.Add(UiKit.MakeSectionHeading(srv.Config.Label, new Thickness(4, 4, 4, 2)));
+        _actionsPanel.Children.Add(UiKit.MakeIconButton("action-item", Icons.Plus, "Quick Create...", UiKit.Accent, OpenQuickCreate));
         _actionsPanel.Children.Add(UiKit.MakeIconButton("action-item", Icons.Plus, "New Virtual Machine...", UiKit.Accent, OpenNewVmWizard));
         _actionsPanel.Children.Add(UiKit.MakeIconButton("action-item", Icons.Disk, "New Hard Disk...", null, () => StorageWizards.OpenNewVhd(this, _controller, srv.Key)));
         _actionsPanel.Children.Add(UiKit.MakeIconButton("action-item", Icons.Disk, "New Floppy Disk...", null, () => StorageWizards.OpenNewFloppy(this, _controller, srv.Key)));
@@ -794,6 +811,8 @@ internal sealed class MainWindow : Window
         _actionsPanel.Children.Add(UiKit.MakeIconButton("action-item", Icons.San, "Virtual SAN Manager...", null, () => _ = SanManagerWindow.OpenAsync(this, _controller, srv.Key)));
         _actionsPanel.Children.Add(UiKit.MakeIconButton("action-item", Icons.Disk, "Edit Disk...", null, () => StorageWizards.OpenEditVhd(this, _controller, srv.Key)));
         _actionsPanel.Children.Add(UiKit.MakeIconButton("action-item", Icons.Inspect, "Inspect Disk...", null, () => StorageWizards.OpenInspectVhd(this, _controller, srv.Key)));
+        _actionsPanel.Children.Add(UiKit.MakeIconButton("action-item", Icons.Refresh, "Active Jobs...", null, () => _ = JobsAndEventsWindows.OpenJobsAsync(this, _controller, srv.Key)));
+        _actionsPanel.Children.Add(UiKit.MakeIconButton("action-item", Icons.Inspect, "Hyper-V Event Logs...", null, () => _ = JobsAndEventsWindows.OpenEventsAsync(this, _controller, srv.Key)));
 
         var vmmsRunning = srv.HostInfo?.VmmsRunning ?? true;
         _actionsPanel.Children.Add(UiKit.MakeIconButton(
@@ -831,6 +850,7 @@ internal sealed class MainWindow : Window
             if (vm.State.CanShutDown())
             {
                 _actionsPanel.Children.Add(UiKit.MakeIconButton("action-item", Icons.Power, "Shut Down...", null, () => _ = _controller.VmShutDownAsync(srv.Key, vm.Id, vm.Name)));
+                _actionsPanel.Children.Add(UiKit.MakeIconButton("action-item", Icons.Reset, "Restart Guest", null, () => _ = _controller.VmRestartGuestAsync(srv.Key, vm.Id, vm.Name)));
             }
 
             if (vm.State.CanSave())
@@ -884,8 +904,7 @@ internal sealed class MainWindow : Window
             if (vm.State.CanDelete())
             {
                 _actionsPanel.Children.Add(UiKit.MakeIconButton("action-item", Icons.Delete, "Delete...", UiKit.Danger, () =>
-                    CommonDialogs.OpenConfirm(this, "Delete Virtual Machine", $"Permanently delete '{vm.Name}'? Virtual hard disks on disk will not be deleted.", "Delete", true, () =>
-                        _ = _controller.RunOnClientAsync(srv.Key, $"Deleting '{vm.Name}'...", c => c.VmDeleteAsync(vm.Id), $"Deleted '{vm.Name}'."))));
+                    _ = OpenDeleteVmDialogAsync(srv.Key, vm.Id, vm.Name)));
             }
         }
 
@@ -894,6 +913,8 @@ internal sealed class MainWindow : Window
         if (vm is not null && cp is not null)
         {
             _actionsPanel.Children.Add(UiKit.MakeSectionHeading($"Checkpoint: {cp.Name}"));
+            _actionsPanel.Children.Add(UiKit.MakeIconButton("action-item", Icons.Settings, "Settings...", null, () =>
+                _ = CheckpointSettingsWindow.OpenAsync(this, _controller, srv.Key, vm.Id, cp.Id)));
             _actionsPanel.Children.Add(UiKit.MakeIconButton("action-item", Icons.Revert, "Apply...", UiKit.Accent, () =>
                 CommonDialogs.OpenConfirm(this, "Apply Checkpoint", $"Apply checkpoint '{cp.Name}' to '{vm.Name}'?", "Apply", true, () =>
                     _ = _controller.RunOnClientAsync(srv.Key, $"Applying checkpoint '{cp.Name}'...", c => c.ApplyCheckpointAsync(vm.Id, cp.Id), $"Applied checkpoint '{cp.Name}'."))));
@@ -930,6 +951,166 @@ internal sealed class MainWindow : Window
 
     private void OpenNewVmWizard() =>
         WithServer(s => VmWizards.OpenNewVm(this, _controller, s.Key, s.Switches));
+
+    private void OpenQuickCreate() =>
+        WithServer(s => QuickCreateWindow.Open(this, _controller, s.Key, s.Switches));
+
+    private async Task OpenDeleteVmDialogAsync(string serverKey, string vmId, string vmName)
+    {
+        var diskPaths = await _controller.QueryClientAsync(
+            serverKey, $"Checking disks for '{vmName}'...", c => c.ListVmHardDiskPathsAsync(vmId)) ?? [];
+        var msg = $"Are you sure you want to permanently delete virtual machine '{vmName}'?\n\n"
+            + "The virtual machine configuration will be deleted. Attached virtual hard disks remain on disk:";
+        msg += diskPaths.Count == 0
+            ? "\n  • (No attached virtual hard disks)"
+            : string.Concat(diskPaths.Select(p => $"\n  • {p}"));
+        CommonDialogs.OpenConfirm(this, "Delete Virtual Machine", msg, "Delete", true, () =>
+            _ = _controller.RunOnClientAsync(serverKey, $"Deleting '{vmName}'...", c => c.VmDeleteAsync(vmId), $"Deleted '{vmName}'."));
+    }
+
+    private ContextMenu BuildServerContextMenu(ServerEntry entry)
+    {
+        var menu = new ContextMenu();
+        var connected = entry.Status == ServerConnectionStatus.Connected;
+        var sk = entry.Key;
+        menu.Items.Add(UiKit.MakeMenuItem(connected ? "Refresh" : "Connect", () =>
+        {
+            _controller.SelectServer(sk);
+            _ = _controller.RefreshServerAsync(sk);
+        }));
+        if (connected)
+        {
+            menu.Items.Add(new Separator());
+            menu.Items.Add(UiKit.MakeMenuItem("Quick Create...", () => QuickCreateWindow.Open(this, _controller, sk, entry.Switches)));
+            menu.Items.Add(UiKit.MakeMenuItem("New Virtual Machine...", () => VmWizards.OpenNewVm(this, _controller, sk, entry.Switches)));
+            menu.Items.Add(UiKit.MakeMenuItem("Import Virtual Machine...", () => VmWizards.OpenImportVm(this, _controller, sk)));
+            menu.Items.Add(new Separator());
+            menu.Items.Add(UiKit.MakeMenuItem("Hyper-V Settings...", () => _ = HostSettingsWindow.OpenAsync(this, _controller, sk)));
+            menu.Items.Add(UiKit.MakeMenuItem("Virtual Switch Manager...", () => _ = SwitchManagerWindow.OpenAsync(this, _controller, sk)));
+            menu.Items.Add(UiKit.MakeMenuItem("Virtual SAN Manager...", () => _ = SanManagerWindow.OpenAsync(this, _controller, sk)));
+            menu.Items.Add(new Separator());
+            menu.Items.Add(UiKit.MakeMenuItem("Active Jobs / Tasks...", () => _ = JobsAndEventsWindows.OpenJobsAsync(this, _controller, sk)));
+            menu.Items.Add(UiKit.MakeMenuItem("Hyper-V Event Logs...", () => _ = JobsAndEventsWindows.OpenEventsAsync(this, _controller, sk)));
+            menu.Items.Add(new Separator());
+            var vmmsRunning = entry.HostInfo?.VmmsRunning ?? true;
+            menu.Items.Add(UiKit.MakeMenuItem(
+                vmmsRunning ? "Stop Service (vmms)" : "Start Service (vmms)",
+                () => _ = _controller.RunOnClientAsync(
+                    sk,
+                    vmmsRunning ? "Stopping vmms service..." : "Starting vmms service...",
+                    c => c.SetVmmsServiceRunningAsync(!vmmsRunning),
+                    vmmsRunning ? "Stopped vmms service." : "Started vmms service.")));
+        }
+
+        menu.Items.Add(new Separator());
+        menu.Items.Add(UiKit.MakeMenuItem("Remove Server", () => _ = _controller.RemoveServerAsync(sk)));
+        return menu;
+    }
+
+    private ContextMenu BuildVmContextMenu(VmSummary vm)
+    {
+        var menu = new ContextMenu();
+        var vid = vm.Id;
+        var vname = vm.Name;
+        var vstate = vm.State;
+
+        menu.Items.Add(UiKit.MakeMenuItem("Connect...", () =>
+        {
+            _controller.SelectVm(vid);
+            LaunchSelectedConsole();
+        }));
+        menu.Items.Add(UiKit.MakeMenuItem("Settings...", () => WithServer(s => _ = VmSettingsWindow.OpenAsync(this, _controller, s.Key, vid))));
+        menu.Items.Add(new Separator());
+
+        if (vstate.CanStart() || vstate.CanResume())
+        {
+            menu.Items.Add(UiKit.MakeMenuItem(vstate.CanResume() ? "Resume" : "Start", () =>
+                WithServer(s => _ = _controller.VmPowerAsync(s.Key, vid, vname, VirtualMachineAction.Start))));
+        }
+
+        if (vstate.CanShutDown())
+        {
+            menu.Items.Add(UiKit.MakeMenuItem("Shut Down...", () => WithServer(s => _ = _controller.VmShutDownAsync(s.Key, vid, vname))));
+            menu.Items.Add(UiKit.MakeMenuItem("Restart Guest", () => WithServer(s => _ = _controller.VmRestartGuestAsync(s.Key, vid, vname))));
+        }
+
+        if (vstate.CanTurnOff())
+        {
+            menu.Items.Add(UiKit.MakeMenuItem("Turn Off...", () =>
+            {
+                _controller.SelectVm(vid);
+                ConfirmAndPower(VirtualMachineAction.TurnOff, "Turn Off Virtual Machine", $"Turn off '{vname}' immediately? Unsaved data may be lost.");
+            }));
+        }
+
+        if (vstate.CanSave())
+        {
+            menu.Items.Add(UiKit.MakeMenuItem("Save", () => WithServer(s => _ = _controller.VmPowerAsync(s.Key, vid, vname, VirtualMachineAction.Save))));
+        }
+
+        if (vstate.CanPause())
+        {
+            menu.Items.Add(UiKit.MakeMenuItem("Pause", () => WithServer(s => _ = _controller.VmPowerAsync(s.Key, vid, vname, VirtualMachineAction.Pause))));
+        }
+
+        if (vstate.CanReset())
+        {
+            menu.Items.Add(UiKit.MakeMenuItem("Reset...", () =>
+            {
+                _controller.SelectVm(vid);
+                ConfirmAndPower(VirtualMachineAction.Reset, "Reset Virtual Machine", $"Hard reset '{vname}'?");
+            }));
+        }
+
+        menu.Items.Add(new Separator());
+        menu.Items.Add(UiKit.MakeMenuItem("Checkpoint", () => WithServer(s =>
+            _ = _controller.RunOnClientAsync(s.Key, $"Creating checkpoint for '{vname}'...", c => c.CreateCheckpointAsync(vid, null), $"Created checkpoint for '{vname}'."))));
+        menu.Items.Add(UiKit.MakeMenuItem("Export...", () => WithServer(s => VmWizards.OpenExportVm(this, _controller, s.Key, vid, vname))));
+        menu.Items.Add(UiKit.MakeMenuItem("Move...", () => WithServer(s => VmWizards.OpenMoveVm(this, _controller, s.Key, vid, vname))));
+        menu.Items.Add(UiKit.MakeMenuItem("Rename...", () => WithServer(s =>
+            CommonDialogs.OpenPrompt(this, "Rename Virtual Machine", "New virtual machine name:", vname, "Rename", newName =>
+                _ = _controller.RunOnClientAsync(s.Key, $"Renaming '{vname}'...", c => c.VmRenameAsync(vid, newName), $"Renamed VM to '{newName}'.")))));
+        menu.Items.Add(new Separator());
+        menu.Items.Add(UiKit.MakeMenuItem("Enable Replication...", () => WithServer(s => VmWizards.OpenEnableReplication(this, _controller, s.Key, vid, vname))));
+        menu.Items.Add(UiKit.MakeMenuItem("View Replication Health...", () => WithServer(s => _ = VmWizards.OpenReplicationHealthAsync(this, _controller, s.Key, vid))));
+        menu.Items.Add(UiKit.MakeMenuItem("Upgrade Configuration Version...", () => WithServer(s =>
+            CommonDialogs.OpenConfirm(this, "Upgrade Configuration Version", $"Upgrade '{vname}' to the host's latest Hyper-V configuration version?", "Upgrade", false, () =>
+                _ = _controller.RunOnClientAsync(s.Key, $"Upgrading '{vname}'...", c => c.VmUpgradeVersionAsync(vid), $"Upgraded '{vname}'.")))));
+
+        if (vstate.CanDelete())
+        {
+            menu.Items.Add(new Separator());
+            menu.Items.Add(UiKit.MakeMenuItem("Delete...", () => WithServer(s => _ = OpenDeleteVmDialogAsync(s.Key, vid, vname))));
+        }
+
+        return menu;
+    }
+
+    private ContextMenu BuildCheckpointContextMenu(CheckpointNode cp)
+    {
+        var menu = new ContextMenu();
+        var cid = cp.Id;
+        var cname = cp.Name;
+        menu.Items.Add(UiKit.MakeMenuItem("Settings...", () => WithVm((s, vm) =>
+            _ = CheckpointSettingsWindow.OpenAsync(this, _controller, s.Key, vm.Id, cid))));
+        menu.Items.Add(UiKit.MakeMenuItem("Apply...", () => WithVm((s, vm) =>
+            CommonDialogs.OpenConfirm(this, "Apply Checkpoint", $"Apply checkpoint '{cname}' to '{vm.Name}'?", "Apply", true, () =>
+                _ = _controller.RunOnClientAsync(s.Key, $"Applying checkpoint '{cname}'...", c => c.ApplyCheckpointAsync(vm.Id, cid), $"Applied checkpoint '{cname}'.")))));
+        menu.Items.Add(UiKit.MakeMenuItem("Rename...", () => WithVm((s, vm) =>
+            CommonDialogs.OpenPrompt(this, "Rename Checkpoint", "New checkpoint name:", cname, "Rename", newName =>
+                _ = _controller.RunOnClientAsync(s.Key, "Renaming checkpoint...", c => c.RenameCheckpointAsync(vm.Id, cid, newName), $"Renamed checkpoint to '{newName}'.")))));
+        menu.Items.Add(UiKit.MakeMenuItem("Export...", () => WithVm((s, vm) =>
+            CommonDialogs.OpenPrompt(this, "Export Checkpoint", "Destination directory on Hyper-V host:", @"C:\HyperV-Exports", "Export", dest =>
+                _ = _controller.RunOnClientAsync(s.Key, $"Exporting checkpoint '{cname}'...", c => c.ExportCheckpointAsync(vm.Id, cid, dest), $"Exported checkpoint '{cname}'.")))));
+        menu.Items.Add(new Separator());
+        menu.Items.Add(UiKit.MakeMenuItem("Delete Checkpoint...", () => WithVm((s, vm) =>
+            CommonDialogs.OpenConfirm(this, "Delete Checkpoint", $"Delete checkpoint '{cname}'?", "Delete", true, () =>
+                _ = _controller.RunOnClientAsync(s.Key, $"Deleting checkpoint '{cname}'...", c => c.DeleteCheckpointAsync(vm.Id, cid, false), $"Deleted checkpoint '{cname}'.")))));
+        menu.Items.Add(UiKit.MakeMenuItem("Delete Checkpoint Subtree...", () => WithVm((s, vm) =>
+            CommonDialogs.OpenConfirm(this, "Delete Checkpoint Subtree", $"Delete checkpoint '{cname}' and ALL child checkpoints?", "Delete Subtree", true, () =>
+                _ = _controller.RunOnClientAsync(s.Key, "Deleting checkpoint subtree...", c => c.DeleteCheckpointAsync(vm.Id, cid, true), $"Deleted checkpoint subtree '{cname}'.")))));
+        return menu;
+    }
 
     private void LaunchSelectedConsole() =>
         WithVm((srv, vm) =>

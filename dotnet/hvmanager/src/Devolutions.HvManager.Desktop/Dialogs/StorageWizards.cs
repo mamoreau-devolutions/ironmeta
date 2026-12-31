@@ -19,6 +19,7 @@ internal static class StorageWizards
         var fmtCombo = new ComboBox();
         fmtCombo.Items.Add("VHDX (Recommended, up to 64 TB)");
         fmtCombo.Items.Add("VHD (Legacy, up to 2040 GB)");
+        fmtCombo.Items.Add("VHD Set (.vhds, shared virtual disks for clusters)");
         fmtCombo.SelectedIndex = 0;
 
         var typeCombo = new ComboBox();
@@ -35,7 +36,12 @@ internal static class StorageWizards
         createBtn.Classes.Add("primary");
         createBtn.Click += (_, _) =>
         {
-            var fmt = fmtCombo.SelectedIndex == 1 ? VhdFormat.Vhd : VhdFormat.Vhdx;
+            var fmt = fmtCombo.SelectedIndex switch
+            {
+                1 => VhdFormat.Vhd,
+                2 => VhdFormat.Vhds,
+                _ => VhdFormat.Vhdx,
+            };
             var diskType = typeCombo.SelectedIndex switch
             {
                 1 => VhdType.Fixed,
@@ -88,12 +94,16 @@ internal static class StorageWizards
         win.Show(owner);
     }
 
-    public static void OpenEditVhd(Window owner, HvManagerController controller, string serverKey)
+    public static void OpenEditVhd(Window owner, HvManagerController controller, string serverKey, string? initialPath = null)
     {
         var win = new Window { Title = "Edit Virtual Hard Disk Wizard", Width = 560, Height = 510 };
         Icons.ApplyAppIcon(win);
 
-        var srcBox = new TextBox { Watermark = @"C:\VMs\disk.vhdx" };
+        var srcBox = new TextBox
+        {
+            Text = initialPath ?? "",
+            Watermark = @"C:\VMs\disk.vhdx",
+        };
         var actionCombo = new ComboBox();
         actionCombo.Items.Add("Compact (reclaim unused space)");
         actionCombo.Items.Add("Expand (increase capacity)");
@@ -106,6 +116,7 @@ internal static class StorageWizards
         var fmtCombo = new ComboBox();
         fmtCombo.Items.Add("VHDX");
         fmtCombo.Items.Add("VHD");
+        fmtCombo.Items.Add("VHD Set (VHDS)");
         fmtCombo.SelectedIndex = 0;
 
         var typeCombo = new ComboBox();
@@ -123,7 +134,12 @@ internal static class StorageWizards
                 return;
             }
 
-            var fmt = fmtCombo.SelectedIndex == 1 ? VhdFormat.Vhd : VhdFormat.Vhdx;
+            var fmt = fmtCombo.SelectedIndex switch
+            {
+                1 => VhdFormat.Vhd,
+                2 => VhdFormat.Vhds,
+                _ => VhdFormat.Vhdx,
+            };
             var diskType = typeCombo.SelectedIndex == 1 ? VhdType.Fixed : VhdType.Dynamic;
             _ = ulong.TryParse((sizeBox.Text ?? "128").Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var gb);
 
@@ -174,17 +190,15 @@ internal static class StorageWizards
         win.Show(owner);
     }
 
-    public static void OpenInspectVhd(Window owner, HvManagerController controller, string serverKey)
+    public static void OpenInspectVhd(Window owner, HvManagerController controller, string serverKey, string? initialPath = null)
     {
         var win = new Window { Title = "Inspect Virtual Hard Disk", Width = 540, Height = 460 };
         Icons.ApplyAppIcon(win);
 
-        var pathBox = new TextBox { Watermark = @"C:\VMs\disk.vhdx" };
+        var pathBox = new TextBox { Text = initialPath ?? "", Watermark = @"C:\VMs\disk.vhdx" };
         var resultPanel = new StackPanel { Spacing = 4 };
 
-        var inspectBtn = new Button { Content = "Inspect" };
-        inspectBtn.Classes.Add("primary");
-        inspectBtn.Click += async (_, _) =>
+        async Task RunInspectAsync()
         {
             var path = (pathBox.Text ?? "").Trim();
             if (path.Length == 0)
@@ -210,7 +224,16 @@ internal static class StorageWizards
             resultPanel.Children.Add(UiKit.MakeKeyValueRow("Block Size:", Formatting.FormatBytes(info.BlockSizeBytes)));
             resultPanel.Children.Add(UiKit.MakeKeyValueRow("Sector Size (Logical / Physical):", $"{info.LogicalSectorSize} B / {info.PhysicalSectorSize} B"));
             resultPanel.Children.Add(UiKit.MakeKeyValueRow("In Use:", info.InUse ? "Yes" : "No"));
-        };
+        }
+
+        var inspectBtn = new Button { Content = "Inspect" };
+        inspectBtn.Classes.Add("primary");
+        inspectBtn.Click += async (_, _) => await RunInspectAsync();
+
+        if (!string.IsNullOrWhiteSpace(initialPath))
+        {
+            win.Opened += async (_, _) => await RunInspectAsync();
+        }
 
         var closeBtn = new Button { Content = "Close", HorizontalAlignment = HorizontalAlignment.Right };
         closeBtn.Click += (_, _) => win.Close();

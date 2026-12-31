@@ -3,6 +3,7 @@ using System.Threading.Channels;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Input.Platform;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
@@ -72,8 +73,8 @@ internal sealed class VmConsoleWindow : Window
         _mode = controller.Preferences.PreferEnhancedSession ? SessionMode.Enhanced : SessionMode.Basic;
 
         Title = $"{vm.Name} on {server.Label} - Virtual Machine Connection";
-        Width = 1140;
-        Height = 760;
+        Width = 1380;
+        Height = 780;
         Icons.ApplyAppIcon(this);
 
         _statusText = new TextBlock
@@ -186,7 +187,7 @@ internal sealed class VmConsoleWindow : Window
         action.Items.Add(UiKit.MakeMenuItem("R_evert", () => _ = _controller.RunOnClientAsync(_serverKey, $"Reverting '{_vm.Name}'...", c => c.RevertToCurrentCheckpointAsync(_vm.Id), "Reverted to checkpoint.")));
 
         var media = new MenuItem { Header = "_Media" };
-        media.Items.Add(UiKit.MakeMenuItem("DVD Drive — Manage ISO in _Settings...", () => _ = VmSettingsWindow.OpenAsync(this, _controller, _serverKey, _vm.Id)));
+        media.Items.Add(UiKit.MakeMenuItem("DVD Drive — _Insert / Eject Disk (.iso)...", () => _ = OpenDvdMediaDialogAsync()));
         media.Items.Add(new Separator());
         media.Items.Add(UiKit.MakeMenuItem("Diskette Drive — Insert _Floppy (.vfd)...", () =>
             CommonDialogs.OpenPrompt(this, "Insert Virtual Floppy Disk", "Virtual floppy disk path (.vfd) on Hyper-V host:", "", "Insert", path =>
@@ -195,9 +196,12 @@ internal sealed class VmConsoleWindow : Window
             _ = _controller.RunOnClientAsync(_serverKey, "Ejecting floppy media...", c => c.SetFloppyMediaAsync(_vm.Id, null), "Ejected floppy media.")));
 
         var clip = new MenuItem { Header = "_Clipboard" };
-        clip.Items.Add(UiKit.MakeMenuItem("_Type Text into Virtual Machine...", () =>
+        clip.Items.Add(UiKit.MakeMenuItem("_Type Clipboard Text", () => _ = TypeOsClipboardTextAsync()));
+        clip.Items.Add(UiKit.MakeMenuItem("Type _Custom Text...", () =>
             CommonDialogs.OpenPrompt(this, "Type Text into VM Console", "Text to type as virtual keyboard scancodes:", "", "Type Text", text =>
                 SendInput(new ConsoleInput.TypeText(text)))));
+        clip.Items.Add(new Separator());
+        clip.Items.Add(UiKit.MakeMenuItem("Capture _Screen (Save PNG)...", CaptureScreenPng));
 
         var view = new MenuItem { Header = "_View" };
         view.Items.Add(UiKit.MakeMenuItem("_Toggle Enhanced / Basic Session", ToggleSessionMode));
@@ -212,18 +216,22 @@ internal sealed class VmConsoleWindow : Window
         view.Items.Add(UiKit.MakeMenuItem("Zoom: 150%", () => ApplyZoom(1.5, "150%")));
         view.Items.Add(UiKit.MakeMenuItem("Zoom: 200%", () => ApplyZoom(2.0, "200%")));
 
+        var help = new MenuItem { Header = "_Help" };
+        help.Items.Add(UiKit.MakeMenuItem("_About Virtual Machine Connection...", () => CommonDialogs.OpenAbout(this)));
+
         var menu = new Menu();
         menu.Items.Add(file);
         menu.Items.Add(action);
         menu.Items.Add(media);
         menu.Items.Add(clip);
         menu.Items.Add(view);
+        menu.Items.Add(help);
         return menu;
     }
 
     private Border BuildToolbar()
     {
-        var strip = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
+        var strip = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2 };
         strip.Children.Add(UiKit.MakeIconButton("toolbar", Icons.Shield, "Ctrl+Alt+Del", UiKit.Accent, () => SendInput(new ConsoleInput.SendCtrlAltDel())));
         strip.Children.Add(UiKit.MakeIconButton("toolbar", Icons.Play, "Start", UiKit.Success, TriggerStartAndConnect));
         strip.Children.Add(UiKit.MakeIconButton("toolbar", Icons.Stop, "Turn Off", UiKit.Danger, () => _ = _controller.VmPowerAsync(_serverKey, _vm.Id, _vm.Name, VirtualMachineAction.TurnOff)));
@@ -232,8 +240,11 @@ internal sealed class VmConsoleWindow : Window
         strip.Children.Add(UiKit.MakeIconButton("toolbar", Icons.Pause, "Pause", UiKit.Warning, () => _ = _controller.VmPowerAsync(_serverKey, _vm.Id, _vm.Name, VirtualMachineAction.Pause)));
         strip.Children.Add(UiKit.MakeIconButton("toolbar", Icons.Reset, "Reset", null, () => _ = _controller.VmPowerAsync(_serverKey, _vm.Id, _vm.Name, VirtualMachineAction.Reset)));
         strip.Children.Add(UiKit.MakeIconButton("toolbar", Icons.Checkpoint, "Checkpoint", null, () => _ = _controller.RunOnClientAsync(_serverKey, $"Creating checkpoint...", c => c.CreateCheckpointAsync(_vm.Id, null), "Checkpoint created.")));
+        strip.Children.Add(UiKit.MakeIconButton("toolbar", Icons.Revert, "Revert", UiKit.Warning, () => _ = _controller.RunOnClientAsync(_serverKey, $"Reverting '{_vm.Name}'...", c => c.RevertToCurrentCheckpointAsync(_vm.Id), "Reverted to checkpoint.")));
         strip.Children.Add(UiKit.MakeIconButton("toolbar", Icons.ConnectConsole, "Enhanced/Basic", UiKit.Accent, ToggleSessionMode));
-        strip.Children.Add(UiKit.MakeIconButton("toolbar", Icons.Settings, "Display...", null, OpenDisplayOptionsDialog));
+        strip.Children.Add(UiKit.MakeIconButton("toolbar", Icons.Settings, "Display", null, OpenDisplayOptionsDialog));
+        strip.Children.Add(UiKit.MakeIconButton("toolbar", Icons.Refresh, "Reconnect", null, () => StartSession(_mode, _desiredWidth, _desiredHeight)));
+        strip.Children.Add(UiKit.MakeIconButton("toolbar", Icons.ConnectConsole, "Full Screen", null, ToggleFullScreen));
         strip.Children.Add(UiKit.MakeIconButton("toolbar", Icons.Settings, "Settings", null, () => _ = VmSettingsWindow.OpenAsync(this, _controller, _serverKey, _vm.Id)));
 
         var border = new Border { Child = strip };
@@ -697,6 +708,145 @@ internal sealed class VmConsoleWindow : Window
                 },
             },
         };
+        win.Show(this);
+    }
+
+    private async Task TypeOsClipboardTextAsync()
+    {
+        var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
+        if (clipboard is null)
+        {
+            _statusText.Text = "Clipboard is unavailable.";
+            return;
+        }
+
+        var text = await clipboard.TryGetTextAsync();
+        if (!string.IsNullOrEmpty(text))
+        {
+            SendInput(new ConsoleInput.TypeText(text));
+            _statusText.Text = "Typed OS clipboard text into virtual machine.";
+        }
+        else
+        {
+            _statusText.Text = "Clipboard does not contain text.";
+        }
+    }
+
+    private void CaptureScreenPng()
+    {
+        if (_bitmap is null)
+        {
+            _statusText.Text = "No rendered frame available to capture yet.";
+            return;
+        }
+
+        try
+        {
+            var pictures = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
+            if (string.IsNullOrWhiteSpace(pictures) || !Directory.Exists(pictures))
+            {
+                pictures = Path.GetTempPath();
+            }
+
+            var safeName = string.Concat(_vm.Name.Select(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' ? c : '_'));
+            var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var path = Path.Combine(pictures, $"VMConnect-{safeName}-{ts}.png");
+            _bitmap.Save(path);
+            _statusText.Text = $"Screenshot saved to {path}";
+        }
+        catch (Exception ex)
+        {
+            _statusText.Text = $"Failed to save screenshot: {ex.Message}";
+        }
+    }
+
+    private async Task OpenDvdMediaDialogAsync()
+    {
+        var drives = await _controller.QueryClientAsync(
+            _serverKey, "Loading DVD drives...", c => c.ListVmDvdDrivesAsync(_vm.Id)) ?? [];
+
+        var win = new Window
+        {
+            Title = $"DVD Drive Media — {_vm.Name}",
+            Width = 560,
+            Height = 360,
+        };
+        Icons.ApplyAppIcon(win);
+
+        var body = new StackPanel
+        {
+            Margin = new Thickness(18),
+            Spacing = 10,
+            Children = { UiKit.MakeDialogTitle("DVD Drive Media") },
+        };
+
+        if (drives.Count == 0)
+        {
+            body.Children.Add(UiKit.MakeMuted(
+                "No DVD drives are attached to this virtual machine. Add a DVD drive in VM Settings first."));
+        }
+        else
+        {
+            foreach (var drv in drives)
+            {
+                var isoBox = new TextBox
+                {
+                    Text = drv.HostResourcePath,
+                    Watermark = @"C:\ISOs\image.iso on Hyper-V host",
+                };
+                var dp = drv.DrivePath;
+                var insertBtn = new Button { Content = "Insert Disk (.iso)" };
+                insertBtn.Classes.Add("primary");
+                insertBtn.Click += (_, _) =>
+                {
+                    var path = (isoBox.Text ?? "").Trim();
+                    if (path.Length > 0)
+                    {
+                        _ = _controller.RunOnClientAsync(
+                            _serverKey, "Mounting ISO image...", c => c.SetDvdMediaAsync(_vm.Id, dp, path), "Mounted ISO image.", false);
+                    }
+                };
+
+                var ejectBtn = new Button { Content = "Eject" };
+                ejectBtn.Click += (_, _) =>
+                {
+                    isoBox.Text = "";
+                    _ = _controller.RunOnClientAsync(
+                        _serverKey, "Ejecting DVD media...", c => c.SetDvdMediaAsync(_vm.Id, dp, null), "Ejected DVD media.", false);
+                };
+
+                var card = new Border
+                {
+                    Child = new StackPanel
+                    {
+                        Spacing = 6,
+                        Children =
+                        {
+                            new TextBlock
+                            {
+                                Text = $"{drv.ControllerKind.Label()} {drv.ControllerNumber} Location {drv.ControllerLocation} (DVD Drive)",
+                                FontWeight = FontWeight.DemiBold,
+                            },
+                            isoBox,
+                            new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { insertBtn, ejectBtn } },
+                        },
+                    },
+                };
+                card.Classes.Add("card");
+                body.Children.Add(card);
+            }
+        }
+
+        var closeBtn = new Button { Content = "Close", HorizontalAlignment = HorizontalAlignment.Right };
+        closeBtn.Click += (_, _) => win.Close();
+        var footer = new Border { Child = closeBtn, Padding = new Thickness(10) };
+        footer.Classes.Add("status-bar");
+        DockPanel.SetDock(footer, Dock.Bottom);
+
+        var root = new DockPanel();
+        root.Children.Add(footer);
+        root.Children.Add(new ScrollViewer { Content = body });
+        win.Content = root;
         win.Show(this);
     }
 }

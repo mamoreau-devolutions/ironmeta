@@ -427,7 +427,7 @@ public sealed record PhysicalGpuInfo
     public uint MaxPartitions { get; init; }
 }
 
-public sealed record HostMigrationNetwork(string SubnetNumber, byte PrefixLength, uint Metric);
+public sealed record HostMigrationNetwork(string Path, string SubnetNumber, byte PrefixLength, uint Metric);
 
 public sealed record HostReplicationSettings
 {
@@ -471,7 +471,7 @@ public sealed record HostSettings
 }
 
 public sealed record VirtualSwitchExtensionInfo(
-    string Name, string Vendor, string Version, string ExtensionType, bool Enabled);
+    string Path, string Name, string Vendor, string Version, string ExtensionType, bool Enabled);
 
 public sealed record HostHbaPort(string Path, string Name, string Wwnn, string Wwpn);
 
@@ -532,6 +532,7 @@ public enum VhdFormat : ushort
 {
     Vhd = 2,
     Vhdx = 3,
+    Vhds = 4,
 }
 
 public enum VhdType : ushort
@@ -543,9 +544,26 @@ public enum VhdType : ushort
 
 public static class VhdEnumExtensions
 {
-    public static VhdFormat FormatFromCim(ushort v) => v == 2 ? VhdFormat.Vhd : VhdFormat.Vhdx;
-    public static string Label(this VhdFormat f) => f == VhdFormat.Vhd ? "VHD" : "VHDX";
-    public static string Extension(this VhdFormat f) => f == VhdFormat.Vhd ? "vhd" : "vhdx";
+    public static VhdFormat FormatFromCim(ushort v) => v switch
+    {
+        2 => VhdFormat.Vhd,
+        4 => VhdFormat.Vhds,
+        _ => VhdFormat.Vhdx,
+    };
+
+    public static string Label(this VhdFormat f) => f switch
+    {
+        VhdFormat.Vhd => "VHD",
+        VhdFormat.Vhds => "VHD Set (VHDS)",
+        _ => "VHDX",
+    };
+
+    public static string Extension(this VhdFormat f) => f switch
+    {
+        VhdFormat.Vhd => "vhd",
+        VhdFormat.Vhds => "vhds",
+        _ => "vhdx",
+    };
 
     public static VhdType TypeFromCim(ushort v) => v switch
     {
@@ -719,3 +737,69 @@ public sealed record VmDetailsSnapshot(
     IReadOnlyList<VmNetworkAdapterInfo> Adapters,
     VmReplicationInfo Replication,
     VmThumbnail? Thumbnail);
+
+/// <summary>Specification submitted by the Quick Create Virtual Machine dialog.</summary>
+public sealed record QuickCreateSpec
+{
+    public required string Name { get; init; }
+    public byte Generation { get; init; } = 2;
+    public ulong StartupMemoryMb { get; init; } = 4096;
+    public uint VirtualProcessors { get; init; } = 2;
+    public string? SwitchId { get; init; }
+    public string InstallSourcePath { get; init; } = "";
+    public ulong NewDiskSizeGb { get; init; } = 64;
+    public bool EnableSecureBoot { get; init; } = true;
+    public string SecureBootTemplateId { get; init; } = "";
+    public bool StartAfterCreate { get; init; }
+}
+
+/// <summary>Detailed metadata and editable properties for a Hyper-V checkpoint.</summary>
+public sealed record CheckpointDetails
+{
+    public string VmId { get; init; } = "";
+    public string CheckpointId { get; init; } = "";
+    public string Path { get; init; } = "";
+    public string Name { get; init; } = "";
+    public string Notes { get; init; } = "";
+    public string CreationTime { get; init; } = "";
+    public string Kind { get; init; } = "";
+    public bool IsCurrent { get; init; }
+    public bool IsAutomatic { get; init; }
+    public byte Generation { get; init; } = 1;
+    public string ConfigurationVersion { get; init; } = "";
+    public ulong MemoryMb { get; init; }
+    public bool DynamicMemory { get; init; }
+    public uint VirtualProcessors { get; init; }
+    public IReadOnlyList<string> Disks { get; init; } = [];
+    public IReadOnlyList<string> NetworkAdapters { get; init; } = [];
+}
+
+/// <summary>Active or recent Hyper-V background job (<c>Msvm_ConcreteJob</c>).</summary>
+public sealed record HyperVJobInfo
+{
+    public string InstanceId { get; init; } = "";
+    public string Path { get; init; } = "";
+    public string Name { get; init; } = "";
+    public string Description { get; init; } = "";
+    public ushort JobState { get; init; }
+    public string StateLabel { get; init; } = "";
+    public string Status { get; init; } = "";
+    public ushort PercentComplete { get; init; }
+    public string StartTime { get; init; } = "";
+    public string ElapsedTime { get; init; } = "";
+    public uint ErrorCode { get; init; }
+    public string ErrorDescription { get; init; } = "";
+    public bool Cancellable { get; init; }
+}
+
+/// <summary>Hyper-V / VMMS event log entry retrieved over WMI (<c>Win32_NTLogEvent</c>).</summary>
+public sealed record HostEventLogEntry
+{
+    public ulong RecordNumber { get; init; }
+    public string LogFile { get; init; } = "";
+    public string SourceName { get; init; } = "";
+    public uint EventCode { get; init; }
+    public string EventType { get; init; } = "";
+    public string TimeGenerated { get; init; } = "";
+    public string Message { get; init; } = "";
+}

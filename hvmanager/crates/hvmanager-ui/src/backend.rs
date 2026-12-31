@@ -3,11 +3,12 @@
 use std::collections::HashMap;
 
 use hvmanager_core::{
-    CheckpointNode, EditVhdOperation, EnableReplicationSpec, ExportVmSpec, HostHbaPort, HostInfo, HostSettings,
-    HyperVClient, ImportVmSpec, MachineAction, MoveVmSpec, NewSwitchSpec, NewVhdSpec, NewVmSpec,
-    PhysicalNetworkAdapter, ReplicationAction, ReplicationHealthStats, ServerConnectionConfig, VirtualHardDiskInfo,
-    VirtualSanInfo, VirtualSwitchExtensionInfo, VirtualSwitchInfo, VmFullConfig, VmMemoryDetails, VmNetworkAdapterInfo,
-    VmReplicationInfo, VmSummary, VmThumbnail,
+    CheckpointDetails, CheckpointNode, EditVhdOperation, EnableReplicationSpec, ExportVmSpec, HostEventLogEntry,
+    HostHbaPort, HostInfo, HostSettings, HyperVClient, HyperVJobInfo, ImportVmSpec, MachineAction, MoveVmSpec,
+    NewSwitchSpec, NewVhdSpec, NewVmSpec, PhysicalNetworkAdapter, QuickCreateSpec, ReplicationAction,
+    ReplicationHealthStats, ServerConnectionConfig, VirtualHardDiskInfo, VirtualSanInfo, VirtualSwitchExtensionInfo,
+    VirtualSwitchInfo, VmDriveAttachment, VmFullConfig, VmMemoryDetails, VmNetworkAdapterInfo, VmReplicationInfo,
+    VmSummary, VmThumbnail,
 };
 use rustolonia::UiSender;
 use tokio::sync::mpsc;
@@ -275,6 +276,58 @@ pub enum BackendCmd {
         vm_id: String,
         action: ReplicationAction,
     },
+    QuickCreateVm {
+        server_key: String,
+        spec: QuickCreateSpec,
+    },
+    LoadCheckpointDetails {
+        server_key: String,
+        vm_id: String,
+        checkpoint_id: String,
+    },
+    UpdateCheckpointSettings {
+        server_key: String,
+        vm_id: String,
+        checkpoint_id: String,
+        name: String,
+        notes: String,
+    },
+    LoadJobs {
+        server_key: String,
+    },
+    CancelJob {
+        server_key: String,
+        job_path: String,
+    },
+    LoadHyperVEvents {
+        server_key: String,
+        max_count: usize,
+    },
+    SetSwitchExtensionEnabled {
+        server_key: String,
+        switch_id: String,
+        extension_path: String,
+        enabled: bool,
+    },
+    AddMigrationNetwork {
+        server_key: String,
+        subnet: String,
+        prefix_length: u8,
+        metric: u32,
+    },
+    RemoveMigrationNetwork {
+        server_key: String,
+        network_path: String,
+    },
+    LoadVmDvdDrives {
+        server_key: String,
+        vm_id: String,
+    },
+    LoadVmHardDisksForDelete {
+        server_key: String,
+        vm_id: String,
+        vm_name: String,
+    },
 }
 
 /// Events pushed back to the Rustolonia UI thread.
@@ -345,6 +398,29 @@ pub enum UiEvent {
     ReplicationHealthLoaded {
         server_key: String,
         stats: Box<ReplicationHealthStats>,
+    },
+    CheckpointDetailsLoaded {
+        server_key: String,
+        details: Box<CheckpointDetails>,
+    },
+    JobsLoaded {
+        server_key: String,
+        jobs: Vec<HyperVJobInfo>,
+    },
+    EventsLoaded {
+        server_key: String,
+        events: Vec<HostEventLogEntry>,
+    },
+    VmDvdDrivesLoaded {
+        server_key: String,
+        vm_id: String,
+        drives: Vec<VmDriveAttachment>,
+    },
+    VmHardDisksForDeleteLoaded {
+        server_key: String,
+        vm_id: String,
+        vm_name: String,
+        disk_paths: Vec<String>,
     },
     OperationCompleted {
         message: String,
@@ -1472,6 +1548,227 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
                         }
                     }
                     let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::QuickCreateVm { server_key, spec } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some(format!(
+                        "Quick-creating virtual machine '{}'...",
+                        spec.name
+                    ))));
+                    match client.quick_create_vm(&spec).await {
+                        Ok(vm_id) => {
+                            let _ = ui.send(UiEvent::OperationCompleted {
+                                message: format!("Quick-created virtual machine '{}' ({vm_id}).", spec.name),
+                            });
+                            refresh_and_emit(client, &server_key, &ui).await;
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Quick Create VM failed: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::LoadCheckpointDetails {
+                server_key,
+                vm_id,
+                checkpoint_id,
+            } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some("Loading checkpoint settings...".to_owned())));
+                    match client.get_checkpoint_details(&vm_id, &checkpoint_id).await {
+                        Ok(details) => {
+                            let _ = ui.send(UiEvent::CheckpointDetailsLoaded {
+                                server_key,
+                                details: Box::new(details),
+                            });
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Failed to load checkpoint settings: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::UpdateCheckpointSettings {
+                server_key,
+                vm_id,
+                checkpoint_id,
+                name,
+                notes,
+            } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some("Saving checkpoint settings...".to_owned())));
+                    match client
+                        .update_checkpoint_settings(&vm_id, &checkpoint_id, &name, &notes)
+                        .await
+                    {
+                        Ok(()) => {
+                            let _ = ui.send(UiEvent::OperationCompleted {
+                                message: format!("Checkpoint '{name}' settings saved."),
+                            });
+                            refresh_and_emit(client, &server_key, &ui).await;
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Save checkpoint settings failed: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::LoadJobs { server_key } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some("Querying Hyper-V jobs...".to_owned())));
+                    match client.list_jobs().await {
+                        Ok(jobs) => {
+                            let _ = ui.send(UiEvent::JobsLoaded { server_key, jobs });
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Failed to query Hyper-V jobs: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::CancelJob { server_key, job_path } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some("Cancelling Hyper-V job...".to_owned())));
+                    match client.cancel_job(&job_path).await {
+                        Ok(()) => {
+                            let _ = ui.send(UiEvent::Status("Job cancellation requested.".to_owned()));
+                            if let Ok(jobs) = client.list_jobs().await {
+                                let _ = ui.send(UiEvent::JobsLoaded {
+                                    server_key: server_key.clone(),
+                                    jobs,
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Failed to cancel job: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::LoadHyperVEvents { server_key, max_count } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some("Querying Hyper-V event logs...".to_owned())));
+                    match client.list_hyperv_events(max_count).await {
+                        Ok(events) => {
+                            let _ = ui.send(UiEvent::EventsLoaded { server_key, events });
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Failed to query Hyper-V events: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::SetSwitchExtensionEnabled {
+                server_key,
+                switch_id,
+                extension_path,
+                enabled,
+            } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let verb = if enabled { "Enabling" } else { "Disabling" };
+                    let _ = ui.send(UiEvent::Busy(Some(format!("{verb} switch extension..."))));
+                    match client.set_switch_extension_enabled(&extension_path, enabled).await {
+                        Ok(()) => {
+                            let extensions = client.list_switch_extensions(&switch_id).await.unwrap_or_default();
+                            let _ = ui.send(UiEvent::SwitchExtensionsLoaded { switch_id, extensions });
+                            let _ = ui.send(UiEvent::Status("Switch extension state updated.".to_owned()));
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Failed to update switch extension: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::AddMigrationNetwork {
+                server_key,
+                subnet,
+                prefix_length,
+                metric,
+            } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some("Adding live migration network...".to_owned())));
+                    match client.add_migration_network(&subnet, prefix_length, metric).await {
+                        Ok(()) => {
+                            if let Ok(settings) = client.host_settings().await {
+                                let _ = ui.send(UiEvent::HostSettingsLoaded {
+                                    server_key: server_key.clone(),
+                                    settings: Box::new(settings),
+                                });
+                            }
+                            let _ = ui.send(UiEvent::Status("Live migration network added.".to_owned()));
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Failed to add migration network: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::RemoveMigrationNetwork {
+                server_key,
+                network_path,
+            } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let _ = ui.send(UiEvent::Busy(Some("Removing live migration network...".to_owned())));
+                    match client.remove_migration_network(&network_path).await {
+                        Ok(()) => {
+                            if let Ok(settings) = client.host_settings().await {
+                                let _ = ui.send(UiEvent::HostSettingsLoaded {
+                                    server_key: server_key.clone(),
+                                    settings: Box::new(settings),
+                                });
+                            }
+                            let _ = ui.send(UiEvent::Status("Live migration network removed.".to_owned()));
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiEvent::Error(format!("Failed to remove migration network: {err}")));
+                        }
+                    }
+                    let _ = ui.send(UiEvent::Busy(None));
+                }
+            }
+
+            BackendCmd::LoadVmDvdDrives { server_key, vm_id } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let drives = client.list_vm_dvd_drives(&vm_id).await.unwrap_or_default();
+                    let _ = ui.send(UiEvent::VmDvdDrivesLoaded {
+                        server_key,
+                        vm_id,
+                        drives,
+                    });
+                }
+            }
+
+            BackendCmd::LoadVmHardDisksForDelete {
+                server_key,
+                vm_id,
+                vm_name,
+            } => {
+                if let Some(client) = clients.get_mut(&server_key) {
+                    let disk_paths = client.list_vm_hard_disk_paths(&vm_id).await.unwrap_or_default();
+                    let _ = ui.send(UiEvent::VmHardDisksForDeleteLoaded {
+                        server_key,
+                        vm_id,
+                        vm_name,
+                        disk_paths,
+                    });
                 }
             }
         }

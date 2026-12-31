@@ -419,21 +419,99 @@ fn render_host_section(
             }
             children.add(smb_cb)?;
 
-            if !snap.migration_networks.is_empty() {
-                let net_hdr = TextBlock::new()?;
-                net_hdr.classes()?.add("section-heading")?;
-                net_hdr.set_text("Allowed Live Migration Networks")?;
-                children.add(net_hdr)?;
+            let net_hdr = TextBlock::new()?;
+            net_hdr.classes()?.add("section-heading")?;
+            net_hdr.set_margin(Thickness::new(0.0, 10.0, 0.0, 2.0))?;
+            net_hdr.set_text("Allowed Live Migration Networks")?;
+            children.add(net_hdr)?;
+
+            if snap.migration_networks.is_empty() {
+                add_muted(children, "All available networks are used for live migration (no subnet restriction).")?;
+            } else {
                 for net in &snap.migration_networks {
-                    add_muted(
-                        children,
-                        &format!(
-                            "  • {}/{} (Metric {})",
-                            net.subnet_number, net.prefix_length, net.metric
-                        ),
-                    )?;
+                    let row = StackPanel::new()?;
+                    row.set_orientation(Orientation::Horizontal)?;
+                    row.set_spacing(8.0)?;
+                    let tb = TextBlock::new()?;
+                    tb.set_text(format!(
+                        "• {}/{}  (Metric {})",
+                        net.subnet_number, net.prefix_length, net.metric
+                    ))?;
+                    row.children()?.add(tb)?;
+                    if !net.path.is_empty() {
+                        let rm = Button::new()?;
+                        rm.classes()?.add("danger")?;
+                        rm.set_content("Remove")?;
+                        let st_r = state.clone();
+                        let sk_r = server_key.to_owned();
+                        let np = net.path.clone();
+                        rm.on_click(scope, move |_| {
+                            st_r.backend.send(BackendCmd::RemoveMigrationNetwork {
+                                server_key: sk_r.clone(),
+                                network_path: np.clone(),
+                            });
+                        })?;
+                        row.children()?.add(rm)?;
+                    }
+                    children.add(row)?;
                 }
             }
+
+            let add_row = StackPanel::new()?;
+            add_row.set_orientation(Orientation::Horizontal)?;
+            add_row.set_spacing(6.0)?;
+            let sub_box = TextBox::new()?;
+            sub_box.set_width(160.0)?;
+            sub_box.set_placeholder_text("Subnet (e.g. 10.0.10.0)")?;
+            let pfx_box = TextBox::new()?;
+            pfx_box.set_width(60.0)?;
+            pfx_box.set_text("24")?;
+            let met_box = TextBox::new()?;
+            met_box.set_width(70.0)?;
+            met_box.set_text("100")?;
+            let add_btn = Button::new()?;
+            add_btn.classes()?.add("primary")?;
+            add_btn.set_content("Add Subnet")?;
+            {
+                let st_a = state.clone();
+                let sk_a = server_key.to_owned();
+                let sb = sub_box.clone();
+                let pb = pfx_box.clone();
+                let mb = met_box.clone();
+                add_btn.on_click(scope, move |_| {
+                    let subnet = sb.text().ok().flatten().unwrap_or_default().trim().to_owned();
+                    if subnet.is_empty() {
+                        return;
+                    }
+                    let prefix_length = pb
+                        .text()
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default()
+                        .trim()
+                        .parse::<u8>()
+                        .unwrap_or(24);
+                    let metric = mb
+                        .text()
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default()
+                        .trim()
+                        .parse::<u32>()
+                        .unwrap_or(100);
+                    st_a.backend.send(BackendCmd::AddMigrationNetwork {
+                        server_key: sk_a.clone(),
+                        subnet,
+                        prefix_length,
+                        metric,
+                    });
+                })?;
+            }
+            add_row.children()?.add(sub_box)?;
+            add_row.children()?.add(pfx_box)?;
+            add_row.children()?.add(met_box)?;
+            add_row.children()?.add(add_btn)?;
+            children.add(add_row)?;
         }
         HostSection::StorageMigrations => {
             add_title(

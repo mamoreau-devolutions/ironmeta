@@ -609,6 +609,7 @@ pub struct PhysicalGpuInfo {
 /// Live migration network subnet entry (`Msvm_VirtualSystemMigrationNetworkSettingData`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostMigrationNetwork {
+    pub path: String,
     pub subnet_number: String,
     pub prefix_length: u8,
     pub metric: u32,
@@ -668,6 +669,7 @@ pub struct HostSettings {
 /// Installed or attached Virtual Switch extension (`Msvm_EthernetSwitchExtension`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtualSwitchExtensionInfo {
+    pub path: String,
     pub name: String,
     pub vendor: String,
     pub version: String,
@@ -765,12 +767,14 @@ pub enum VhdFormat {
     Vhd = 2,
     #[default]
     Vhdx = 3,
+    Vhds = 4,
 }
 
 impl VhdFormat {
     pub const fn from_cim(v: u16) -> Self {
         match v {
             2 => Self::Vhd,
+            4 => Self::Vhds,
             _ => Self::Vhdx,
         }
     }
@@ -779,6 +783,7 @@ impl VhdFormat {
         match self {
             Self::Vhd => "VHD",
             Self::Vhdx => "VHDX",
+            Self::Vhds => "VHD Set (VHDS)",
         }
     }
 
@@ -786,8 +791,11 @@ impl VhdFormat {
         match self {
             Self::Vhd => "vhd",
             Self::Vhdx => "vhdx",
+            Self::Vhds => "vhds",
         }
     }
+
+    pub const ALL: [Self; 3] = [Self::Vhdx, Self::Vhd, Self::Vhds];
 }
 
 /// Virtual hard disk allocation type.
@@ -1032,4 +1040,72 @@ pub enum ReplicationAction {
     Resynchronize,
     RemoveReplication,
     ResetStatistics,
+}
+
+/// Specification submitted by the Quick Create Virtual Machine dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickCreateSpec {
+    pub name: String,
+    pub generation: u8,
+    pub startup_memory_mb: u64,
+    pub virtual_processors: u32,
+    pub switch_id: Option<String>,
+    /// Local installation source path (`.iso` image or existing `.vhdx`/`.vhd` disk).
+    pub install_source_path: String,
+    /// Size in GB when creating a new virtual hard disk (used for `.iso` or blank VM).
+    pub new_disk_size_gb: u64,
+    pub enable_secure_boot: bool,
+    pub secure_boot_template_id: String,
+    pub start_after_create: bool,
+}
+
+/// Detailed metadata and editable properties for a Hyper-V checkpoint (`Checkpoint Settings`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointDetails {
+    pub vm_id: String,
+    pub checkpoint_id: String,
+    pub path: String,
+    pub name: String,
+    pub notes: String,
+    pub creation_time: String,
+    pub kind: String,
+    pub is_current: bool,
+    pub is_automatic: bool,
+    pub generation: u8,
+    pub configuration_version: String,
+    pub memory_mb: u64,
+    pub dynamic_memory: bool,
+    pub virtual_processors: u32,
+    pub disks: Vec<String>,
+    pub network_adapters: Vec<String>,
+}
+
+/// Active or recent Hyper-V background job (`Msvm_ConcreteJob`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HyperVJobInfo {
+    pub instance_id: String,
+    pub path: String,
+    pub name: String,
+    pub description: String,
+    pub job_state: u16,
+    pub state_label: String,
+    pub status: String,
+    pub percent_complete: u16,
+    pub start_time: String,
+    pub elapsed_time: String,
+    pub error_code: u32,
+    pub error_description: String,
+    pub cancellable: bool,
+}
+
+/// Hyper-V / VMMS event log entry retrieved over WMI (`Win32_NTLogEvent`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostEventLogEntry {
+    pub record_number: u64,
+    pub log_file: String,
+    pub source_name: String,
+    pub event_code: u32,
+    pub event_type: String,
+    pub time_generated: String,
+    pub message: String,
 }

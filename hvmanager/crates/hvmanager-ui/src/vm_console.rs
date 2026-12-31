@@ -4,12 +4,13 @@
 //! (MS-RDPEDISP), dirty-rect partial BGRA8 blitting, zoom/display options, Type Clipboard Text,
 //! Enhanced/Basic toggle, and Off/Saved/Paused overlay with direct Start/Resume.
 
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hvmanager_core::{MachineAction, ServerConnectionConfig, VmSummary};
+use hvmanager_core::{MachineAction, ServerConnectionConfig, VmDriveAttachment, VmSummary};
 use hvmanager_rdp::{
     ConsoleEvent, ConsoleInput, MouseButton as RdpMouseButton, SessionMode, VmConnectRequest, key_name_to_scancode,
     spawn_vmconnect_session,
@@ -79,6 +80,7 @@ pub fn open_vm_console(
     let surface_holder: Arc<Mutex<Option<PixelSurface>>> = Arc::new(Mutex::new(None));
     let remote_size: Arc<Mutex<(u16, u16)>> = Arc::new(Mutex::new((1280, 800)));
     let layer_size: Arc<Mutex<(u16, u16)>> = Arc::new(Mutex::new((0, 0)));
+    let framebuffer: Arc<Mutex<(u16, u16, Vec<u8>)>> = Arc::new(Mutex::new((0, 0, Vec::new())));
     let zoom_factor: Arc<Mutex<Option<f64>>> = Arc::new(Mutex::new(None));
     let dynamic_resize_flag = Arc::new(AtomicBool::new(true));
     let zoom_is_auto = Arc::new(AtomicBool::new(true));
@@ -145,6 +147,7 @@ pub fn open_vm_console(
     let surface_for_events = Arc::clone(&surface_holder);
     let remote_size_for_events = Arc::clone(&remote_size);
     let layer_size_for_events = Arc::clone(&layer_size);
+    let fb_for_events = Arc::clone(&framebuffer);
     let zoom_for_events = Arc::clone(&zoom_factor);
     let sched_for_events = Arc::clone(&schedule_resize);
     let ui_events = scope.channel(move |event: ConsoleEvent| match event {
@@ -257,6 +260,28 @@ pub fn open_vm_console(
                     &bgra,
                     usize::from(width) * 4,
                 );
+            }
+            if let Ok(mut fb) = fb_for_events.lock() {
+                let need_len = usize::from(desktop_width) * usize::from(desktop_height) * 4;
+                if fb.0 != desktop_width || fb.1 != desktop_height || fb.2.len() != need_len {
+                    fb.0 = desktop_width;
+                    fb.1 = desktop_height;
+                    fb.2 = vec![0u8; need_len];
+                }
+                let dst_stride = usize::from(desktop_width) * 4;
+                let src_stride = usize::from(width) * 4;
+                for row in 0..usize::from(height) {
+                    let dy = usize::from(y) + row;
+                    if dy >= usize::from(desktop_height) {
+                        break;
+                    }
+                    let dst_off = dy * dst_stride + usize::from(x) * 4;
+                    let src_off = row * src_stride;
+                    let copy_len = src_stride.min(dst_stride.saturating_sub(usize::from(x) * 4));
+                    if src_off + copy_len <= bgra.len() && dst_off + copy_len <= fb.2.len() {
+                        fb.2[dst_off..dst_off + copy_len].copy_from_slice(&bgra[src_off..src_off + copy_len]);
+                    }
+                }
             }
         }
         ConsoleEvent::Disconnected(reason) => {
@@ -421,8 +446,8 @@ pub fn open_vm_console(
         vm.name,
         server.label()
     ))?;
-    window.set_width(1140.0)?;
-    window.set_height(760.0)?;
+    window.set_width(1300.0)?;
+    window.set_height(780.0)?;
 
     // Helper to apply zoom factor to PixelSurface placement
     let apply_zoom: Rc<dyn Fn(Option<f64>, &'static str)> = {
@@ -549,6 +574,7 @@ pub fn open_vm_console(
         let st_iso = state.clone();
         let sk_iso = server_key.clone();
         let vid_iso = vm.id.clone();
+        let vname_iso = vm.name.clone();
 
         let st_fd = state.clone();
         let sk_fd = server_key.clone();
@@ -560,6 +586,10 @@ pub fn open_vm_console(
 
         let st_clip = state.clone();
         let clip_holder = Arc::clone(&input_tx_holder);
+        let clip_os_holder = Arc::clone(&input_tx_holder);
+        let fb_capture = Arc::clone(&framebuffer);
+        let vname_capture = vm.name.clone();
+        let st_about = state.clone();
 
         let starter_mode = Rc::clone(&start_session);
         let dyn_flag_menu = Arc::clone(&dynamic_resize_flag);
@@ -662,8 +692,8 @@ pub fn open_vm_console(
                 });
             })
             .submenu("_Media", |media| {
-                media.action("DVD Drive — Manage ISO in _Settings...", None, move || {
-                    dialogs::open_vm_settings_dialog(&st_iso, sk_iso.clone(), vid_iso.clone());
+                media.action("DVD Drive — _Insert / Eject Disk (.iso)...", None, move || {
+                    open_dvd_media_dialog(&st_iso, sk_iso.clone(), vid_iso.clone(), vname_iso.clone());
                 });
                 media.separator();
                 media.action("Diskette Drive — Insert _Floppy (.vfd)...", None, move || {
@@ -694,7 +724,21 @@ pub fn open_vm_console(
                 });
             })
             .submenu("_Clipboard", |clip| {
-                clip.action("_Type Text into Virtual Machine...", None, move || {
+                clip.action("_Type Clipboard Text", None, move || {
+                    if let Some(text) = read_os_clipboard_text()
+                        && !text.is_empty()
+                    {
+                        if let Ok(guard) = clip_os_holder.lock()
+                            && let Some(tx) = guard.as_ref()
+                        {
+                            let _ = tx.send(ConsoleInput::TypeText(text));
+                            status_sig.set("Typed OS clipboard text into virtual machine.".to_owned());
+                        }
+                    } else {
+                        status_sig.set("Clipboard does not contain text.".to_owned());
+                    }
+                });
+                clip.action("Type _Custom Text...", None, move || {
                     let holder = Arc::clone(&clip_holder);
                     let _ = dialogs::open_prompt_dialog(
                         &st_clip,
@@ -710,6 +754,22 @@ pub fn open_vm_console(
                             }
                         },
                     );
+                });
+                clip.separator();
+                clip.action("Capture _Screen (Save PNG)...", None, move || {
+                    let snapshot = fb_capture.lock().ok().map(|g| (g.0, g.1, g.2.clone()));
+                    if let Some((w, h, bgra)) = snapshot
+                        && w > 0
+                        && h > 0
+                        && bgra.len() == usize::from(w) * usize::from(h) * 4
+                    {
+                        match save_bgra_screenshot_png(&vname_capture, w, h, &bgra) {
+                            Ok(path) => status_sig.set(format!("Screenshot saved to {}", path.display())),
+                            Err(err) => status_sig.set(format!("Failed to save screenshot: {err}")),
+                        }
+                    } else {
+                        status_sig.set("No rendered frame available to capture yet.".to_owned());
+                    }
                 });
             })
             .submenu("_View", |view| {
@@ -751,6 +811,11 @@ pub fn open_vm_console(
                 view.action("Zoom: 150%", None, move || z_150(Some(1.5), "150%"));
                 view.action("Zoom: 200%", None, move || z_200(Some(2.0), "200%"));
             })
+            .submenu("_Help", |help| {
+                help.action("_About Virtual Machine Connection...", None, move || {
+                    let _ = dialogs::open_about_dialog(&st_about);
+                });
+            })
     };
 
     // -------------------------------------------------------------------------
@@ -758,7 +823,7 @@ pub fn open_vm_console(
     // -------------------------------------------------------------------------
     let toolbar = StackPanel::new()?;
     toolbar.set_orientation(Orientation::Horizontal)?;
-    toolbar.set_spacing(4.0)?;
+    toolbar.set_spacing(2.0)?;
 
     let add_tb_btn = |panel: &StackPanel,
                       svg: &'static str,
@@ -913,7 +978,7 @@ pub fn open_vm_console(
     }
     {
         let backend = state.backend.clone();
-        let sk = server_key;
+        let sk = server_key.clone();
         let vid = vm.id.clone();
         let vname = vm.name.clone();
         add_tb_btn(
@@ -927,6 +992,25 @@ pub fn open_vm_console(
                     vm_id: vid.clone(),
                     vm_name: vname.clone(),
                     name: None,
+                });
+            }),
+        )?;
+    }
+    {
+        let backend = state.backend.clone();
+        let sk = server_key.clone();
+        let vid = vm.id.clone();
+        let vname = vm.name.clone();
+        add_tb_btn(
+            &toolbar,
+            icons::REVERT,
+            "Revert",
+            Some(theme::WARNING),
+            Box::new(move || {
+                backend.send(BackendCmd::RevertCurrentCheckpoint {
+                    server_key: sk.clone(),
+                    vm_id: vid.clone(),
+                    vm_name: vname.clone(),
                 });
             }),
         )?;
@@ -980,6 +1064,37 @@ pub fn open_vm_console(
             Box::new(move || {
                 let (w, h) = desired_size_sig.get_untracked();
                 starter(mode_sig.get_untracked(), w, h);
+            }),
+        )?;
+    }
+    {
+        let win_fs = window.clone();
+        add_tb_btn(
+            &toolbar,
+            icons::CONNECT_CONSOLE,
+            "Full Screen",
+            None,
+            Box::new(move || {
+                let is_fs = matches!(win_fs.window_state(), Ok(WindowState::FullScreen));
+                let _ = win_fs.set_window_state(if is_fs {
+                    WindowState::Normal
+                } else {
+                    WindowState::FullScreen
+                });
+            }),
+        )?;
+    }
+    {
+        let st_s = state.clone();
+        let sk_s = server_key;
+        let vid_s = vm.id.clone();
+        add_tb_btn(
+            &toolbar,
+            icons::SETTINGS,
+            "Settings",
+            None,
+            Box::new(move || {
+                dialogs::open_vm_settings_dialog(&st_s, sk_s.clone(), vid_s.clone());
             }),
         )?;
     }
@@ -1253,4 +1368,303 @@ const fn map_mouse_button(button: UiMouseButton) -> Option<RdpMouseButton> {
         UiMouseButton::X2 => Some(RdpMouseButton::X2),
         UiMouseButton::None => None,
     }
+}
+
+/// Direct VMConnect DVD Drive Media manager (Insert `.iso` or Eject without opening full VM Settings).
+fn open_dvd_media_dialog(state: &AppState, server_key: String, vm_id: String, vm_name: String) {
+    let st = state.clone();
+    state.dialog_handlers.borrow_mut().on_vm_dvd_drives = Some(Box::new(move |sk, vid, drives| {
+        let _ = show_dvd_media_window(&st, sk, vid, &vm_name, drives);
+    }));
+    state.backend.send(BackendCmd::LoadVmDvdDrives { server_key, vm_id });
+}
+
+fn show_dvd_media_window(
+    state: &AppState,
+    server_key: String,
+    vm_id: String,
+    vm_name: &str,
+    drives: Vec<VmDriveAttachment>,
+) -> Result<()> {
+    let scope = state.scope.clone();
+    let window = Window::new()?;
+    theme::apply_app_icon(&window);
+    window.set_title(format!("DVD Drive Media — {vm_name}"))?;
+    window.set_width(560.0)?;
+    window.set_height(360.0)?;
+
+    let root = DockPanel::new()?;
+    let body = StackPanel::new()?;
+    body.set_orientation(Orientation::Vertical)?;
+    body.set_margin(Thickness::uniform(18.0))?;
+    body.set_spacing(10.0)?;
+
+    let title = TextBlock::new()?;
+    title.classes()?.add("dialog-title")?;
+    title.set_text("DVD Drive Media")?;
+    body.children()?.add(title)?;
+
+    if drives.is_empty() {
+        let empty = TextBlock::new()?;
+        empty.classes()?.add("muted")?;
+        empty.set_text("No DVD drives are attached to this virtual machine. Add a DVD drive in VM Settings first.")?;
+        empty.set_text_wrapping(rustolonia::TextWrapping::Wrap)?;
+        body.children()?.add(empty)?;
+    } else {
+        for drv in drives {
+            let card = Border::new()?;
+            card.classes()?.add("card")?;
+            let stack = StackPanel::new()?;
+            stack.set_orientation(Orientation::Vertical)?;
+            stack.set_spacing(6.0)?;
+
+            let hdr = TextBlock::new()?;
+            hdr.set_text(format!(
+                "{} {} Location {} (DVD Drive)",
+                drv.controller_kind.label(),
+                drv.controller_number,
+                drv.controller_location
+            ))?;
+            stack.children()?.add(hdr)?;
+
+            let iso_box = rustolonia::TextBox::new()?;
+            iso_box.set_text(&drv.host_resource_path)?;
+            iso_box.set_placeholder_text(r"C:\ISOs\image.iso on Hyper-V host")?;
+            stack.children()?.add(iso_box.clone())?;
+
+            let btn_row = StackPanel::new()?;
+            btn_row.set_orientation(Orientation::Horizontal)?;
+            btn_row.set_spacing(8.0)?;
+
+            let insert_btn = Button::new()?;
+            insert_btn.classes()?.add("primary")?;
+            insert_btn.set_content("Insert Disk (.iso)")?;
+            {
+                let st = state.clone();
+                let sk = server_key.clone();
+                let vid = vm_id.clone();
+                let dp = drv.drive_path.clone();
+                let ib = iso_box.clone();
+                insert_btn.on_click(&scope, move |_| {
+                    let path = ib.text().ok().flatten().unwrap_or_default().trim().to_owned();
+                    if !path.is_empty() {
+                        st.backend.send(BackendCmd::SetDvdMedia {
+                            server_key: sk.clone(),
+                            vm_id: vid.clone(),
+                            drive_path: dp.clone(),
+                            iso_path: Some(path),
+                        });
+                    }
+                })?;
+            }
+
+            let eject_btn = Button::new()?;
+            eject_btn.set_content("Eject")?;
+            {
+                let st = state.clone();
+                let sk = server_key.clone();
+                let vid = vm_id.clone();
+                let dp = drv.drive_path;
+                let ib = iso_box;
+                eject_btn.on_click(&scope, move |_| {
+                    let _ = ib.set_text("");
+                    st.backend.send(BackendCmd::SetDvdMedia {
+                        server_key: sk.clone(),
+                        vm_id: vid.clone(),
+                        drive_path: dp.clone(),
+                        iso_path: None,
+                    });
+                })?;
+            }
+
+            btn_row.children()?.add(insert_btn)?;
+            btn_row.children()?.add(eject_btn)?;
+            stack.children()?.add(btn_row)?;
+            card.set_child(&stack)?;
+            body.children()?.add(card)?;
+        }
+    }
+
+    let footer = StackPanel::new()?;
+    footer.set_orientation(Orientation::Horizontal)?;
+    footer.set_horizontal_alignment(HorizontalAlignment::Right)?;
+    footer.set_margin(Thickness::uniform(10.0))?;
+    let close_btn = Button::new()?;
+    close_btn.set_content("Close")?;
+    let win = window.clone();
+    close_btn.on_click(&scope, move |_| {
+        let _ = win.close();
+    })?;
+    footer.children()?.add(close_btn)?;
+    let footer_border = Border::new()?;
+    footer_border.classes()?.add("status-bar")?;
+    footer_border.set_child(&footer)?;
+    DockPanel::set_dock(&footer_border, Dock::Bottom)?;
+
+    let scroller = rustolonia::ScrollViewer::new()?;
+    scroller.set_content(&body)?;
+    root.children()?.add(footer_border)?;
+    root.children()?.add(scroller)?;
+    window.set_content(&root)?;
+    scope.mount(window)?;
+    Ok(())
+}
+
+/// Read plain text from the host OS clipboard (Windows native API, macOS `pbpaste`, Linux `wl-paste`/`xclip`).
+#[cfg(windows)]
+fn read_os_clipboard_text() -> Option<String> {
+    const CF_UNICODETEXT: u32 = 13;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(hwnd: *mut std::ffi::c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut std::ffi::c_void;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalLock(hmem: *mut std::ffi::c_void) -> *const u16;
+        fn GlobalUnlock(hmem: *mut std::ffi::c_void) -> i32;
+    }
+    // SAFETY: Passing NULL opens the clipboard associated with the current task.
+    if unsafe { OpenClipboard(std::ptr::null_mut()) } == 0 {
+        return None;
+    }
+    // SAFETY: Clipboard is open; requesting standard CF_UNICODETEXT handle.
+    let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
+    let mut out = None;
+    if !handle.is_null() {
+        // SAFETY: Valid global memory handle returned by GetClipboardData while clipboard is open.
+        let ptr = unsafe { GlobalLock(handle) };
+        if !ptr.is_null() {
+            let mut len = 0usize;
+            // SAFETY: CF_UNICODETEXT buffer is guaranteed NUL-terminated UTF-16 by Win32.
+            while unsafe { *ptr.add(len) } != 0 && len < 65_536 {
+                len += 1;
+            }
+            // SAFETY: Slice covers `len` valid UTF-16 code units before the NUL terminator.
+            let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+            out = Some(String::from_utf16_lossy(slice));
+            // SAFETY: Balances the matching GlobalLock call above.
+            let _ = unsafe { GlobalUnlock(handle) };
+        }
+    }
+    // SAFETY: Balances the matching OpenClipboard call above.
+    let _ = unsafe { CloseClipboard() };
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn read_os_clipboard_text() -> Option<String> {
+    let out = std::process::Command::new("pbpaste").output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn read_os_clipboard_text() -> Option<String> {
+    for (cmd, args) in [
+        ("wl-paste", &["--no-newline"][..]),
+        ("xclip", &["-o", "-selection", "clipboard"][..]),
+        ("xsel", &["-ob"][..]),
+    ] {
+        if let Ok(out) = std::process::Command::new(cmd).args(args).output()
+            && out.status.success()
+        {
+            return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+        }
+    }
+    None
+}
+
+/// Save a BGRA8 framebuffer to a valid PNG file in the user's Pictures directory (or temp dir fallback).
+fn save_bgra_screenshot_png(vm_name: &str, width: u16, height: u16, bgra: &[u8]) -> std::io::Result<PathBuf> {
+    let dir = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|h| PathBuf::from(h).join("Pictures"))
+        .filter(|p| p.exists() || std::fs::create_dir_all(p).is_ok())
+        .unwrap_or_else(std::env::temp_dir);
+    let safe_name: String = vm_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = dir.join(format!("VMConnect-{safe_name}-{ts}.png"));
+    let png = encode_bgra_png(u32::from(width), u32::from(height), bgra);
+    std::fs::write(&path, png)?;
+    Ok(path)
+}
+
+/// Zero-dependency pure-Rust PNG encoder (RGBA8 via stored zlib blocks).
+fn encode_bgra_png(width: u32, height: u32, bgra: &[u8]) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let mut raw = Vec::with_capacity(h * (1 + w * 4));
+    for y in 0..h {
+        raw.push(0); // filter type 0 (None)
+        let row = &bgra[y * w * 4..(y + 1) * w * 4];
+        for px in row.chunks_exact(4) {
+            raw.extend_from_slice(&[px[2], px[1], px[0], 255]);
+        }
+    }
+
+    // Wrap raw scanlines in valid zlib stream using uncompressed DEFLATE stored blocks.
+    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65_535 + 1) * 5 + 6);
+    zlib.extend_from_slice(&[0x78, 0x01]);
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let remaining = raw.len() - offset;
+        let block_len = remaining.min(65_535);
+        let is_final = offset + block_len == raw.len();
+        zlib.push(u8::from(is_final));
+        let len16 = block_len as u16;
+        zlib.extend_from_slice(&len16.to_le_bytes());
+        zlib.extend_from_slice(&(!len16).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + block_len]);
+        offset += block_len;
+    }
+    let adler = adler32(&raw);
+    zlib.extend_from_slice(&adler.to_be_bytes());
+
+    let mut out = Vec::with_capacity(zlib.len() + 64);
+    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+    write_png_chunk(&mut out, b"IHDR", &ihdr);
+    write_png_chunk(&mut out, b"IDAT", &zlib);
+    write_png_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(data);
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in tag.iter().chain(data.iter()) {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    out.extend_from_slice(&(!crc).to_be_bytes());
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65_521;
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in data {
+        s1 = (s1 + u32::from(b)) % MOD;
+        s2 = (s2 + s1) % MOD;
+    }
+    (s2 << 16) | s1
 }

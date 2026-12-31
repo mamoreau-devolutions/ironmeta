@@ -60,6 +60,7 @@ public sealed partial class HyperVClient
         foreach (var r in migNets)
         {
             settings.MigrationNetworks.Add(new HostMigrationNetwork(
+                r.Path ?? "",
                 Text(r, "SubnetNumber"),
                 (byte)Uint16(r, "PrefixLength"),
                 Uint32(r, "Metric")));
@@ -241,6 +242,53 @@ public sealed partial class HyperVClient
             service,
             "RemoveAuthorizationEntry",
             [("AllowedPrimarySystem", allowedPrimaryServer)],
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task AddMigrationNetworkAsync(
+        string subnet, byte prefixLength, uint metric, CancellationToken cancellationToken = default)
+    {
+        var trimmed = subnet.Trim();
+        if (trimmed.Length == 0)
+        {
+            throw new ArgumentException("Migration subnet cannot be empty.", nameof(subnet));
+        }
+
+        if (prefixLength > 128)
+        {
+            throw new ArgumentOutOfRangeException(nameof(prefixLength), "Prefix length must be 0..128.");
+        }
+
+        var service = await SingletonServiceAsync(MigrationService, cancellationToken).ConfigureAwait(false);
+        var xml = await CimXmlAsync(
+            "Msvm_VirtualSystemMigrationNetworkSettingData",
+            [
+                ("SubnetNumber", trimmed),
+                ("PrefixLength", prefixLength),
+                ("Metric", metric),
+                ("Tags", new[] { "Microsoft:MigrationNetwork" }),
+            ],
+            cancellationToken).ConfigureAwait(false);
+        await _jobs.RunAsync(
+            service,
+            "AddNetworkSettings",
+            [("NetworkSettings", new[] { xml })],
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task RemoveMigrationNetworkAsync(
+        string networkPath, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(networkPath))
+        {
+            throw new ArgumentException("Migration network path is missing.", nameof(networkPath));
+        }
+
+        var service = await SingletonServiceAsync(MigrationService, cancellationToken).ConfigureAwait(false);
+        await _jobs.RunAsync(
+            service,
+            "RemoveNetworkSettings",
+            [("NetworkSettings", new[] { networkPath })],
             cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 

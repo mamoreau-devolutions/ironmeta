@@ -16,14 +16,15 @@ use crate::format::{
     format_dmtf_datetime, format_dmtf_interval_seconds, format_mac_address, parse_wmi_interval_seconds,
 };
 use crate::model::{
-    AutoStartAction, AutoStopAction, CheckpointNode, CheckpointPolicy, ControllerKind, DriveKind, EditVhdOperation,
-    EnableReplicationSpec, ExportVmSpec, HostHbaPort, HostInfo, HostMigrationNetwork, HostReplicationSettings,
-    HostSettings, ImportVmSpec, ImportVmType, IntegrationServiceSetting, MoveVmSpec, NewSwitchSpec, NewVhdSpec,
-    NewVmDiskOption, NewVmSpec, PhysicalGpuInfo, PhysicalNetworkAdapter, ReplicationAction, ReplicationAuthEntry,
-    ReplicationHealthStats, VhdFormat, VhdType, VirtualHardDiskInfo, VirtualSanInfo, VirtualSwitchExtensionInfo,
-    VirtualSwitchInfo, VirtualSwitchType, VmComPortConfig, VmDriveAttachment, VmFcAdapterInfo, VmFullConfig,
-    VmMemoryDetails, VmNetworkAdapterInfo, VmProcessorConfig, VmReplicationInfo, VmSecurityConfig, VmState,
-    VmStorageController, VmSummary, VmThumbnail,
+    AutoStartAction, AutoStopAction, CheckpointDetails, CheckpointNode, CheckpointPolicy, ControllerKind, DriveKind,
+    EditVhdOperation, EnableReplicationSpec, ExportVmSpec, HostEventLogEntry, HostHbaPort, HostInfo,
+    HostMigrationNetwork, HostReplicationSettings, HostSettings, HyperVJobInfo, ImportVmSpec, ImportVmType,
+    IntegrationServiceSetting, MoveVmSpec, NewSwitchSpec, NewVhdSpec, NewVmDiskOption, NewVmSpec, PhysicalGpuInfo,
+    PhysicalNetworkAdapter, QuickCreateSpec, ReplicationAction, ReplicationAuthEntry, ReplicationHealthStats,
+    VhdFormat, VhdType, VirtualHardDiskInfo, VirtualSanInfo, VirtualSwitchExtensionInfo, VirtualSwitchInfo,
+    VirtualSwitchType, VmComPortConfig, VmDriveAttachment, VmFcAdapterInfo, VmFullConfig, VmMemoryDetails,
+    VmNetworkAdapterInfo, VmProcessorConfig, VmReplicationInfo, VmSecurityConfig, VmState, VmStorageController,
+    VmSummary, VmThumbnail,
 };
 
 const HYPERV_NS: &str = "root\\virtualization\\v2";
@@ -258,6 +259,7 @@ impl HyperVClient {
         {
             for r in net_rows {
                 settings.migration_networks.push(HostMigrationNetwork {
+                    path: r.path().unwrap_or_default().to_owned(),
                     subnet_number: r.text("SubnetNumber").to_owned(),
                     prefix_length: r.number("PrefixLength"),
                     metric: r.number("Metric"),
@@ -502,6 +504,137 @@ impl HyperVClient {
         )
         .await?;
         Ok(())
+    }
+
+    /// Add a Live Migration network subnet (`Msvm_VirtualSystemMigrationService::AddNetworkSettings`).
+    pub async fn add_migration_network(&mut self, subnet: &str, prefix_length: u8, metric: u32) -> Result<()> {
+        let subnet = subnet.trim();
+        if subnet.is_empty() {
+            return Err(HvError::InvalidInput("Migration subnet cannot be empty.".to_owned()));
+        }
+        if prefix_length > 128 {
+            return Err(HvError::InvalidInput("Prefix length must be 0..=128.".to_owned()));
+        }
+        let service = self.singleton_service(MIGRATION_SERVICE).await?;
+        let xml = self
+            .wmi
+            .cim_xml(
+                "Msvm_VirtualSystemMigrationNetworkSettingData",
+                &[
+                    ("SubnetNumber", CimValue::String(subnet.to_owned())),
+                    ("PrefixLength", CimValue::Uint8(prefix_length)),
+                    ("Metric", CimValue::Uint32(metric)),
+                    (
+                        "Tags",
+                        CimValue::Array(vec![CimValue::String("Microsoft:MigrationNetwork".to_owned())]),
+                    ),
+                ],
+            )
+            .await?;
+        self.run_job(
+            &service,
+            "AddNetworkSettings",
+            &[("NetworkSettings", CimValue::Array(vec![CimValue::String(xml)]))],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Remove a Live Migration network subnet (`Msvm_VirtualSystemMigrationService::RemoveNetworkSettings`).
+    pub async fn remove_migration_network(&mut self, network_path: &str) -> Result<()> {
+        if network_path.trim().is_empty() {
+            return Err(HvError::InvalidInput("Migration network path is missing.".to_owned()));
+        }
+        let service = self.singleton_service(MIGRATION_SERVICE).await?;
+        self.run_job(
+            &service,
+            "RemoveNetworkSettings",
+            &[(
+                "NetworkSettings",
+                CimValue::Array(vec![CimValue::Reference(network_path.to_owned())]),
+            )],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// List active and recent Hyper-V background jobs (`Msvm_ConcreteJob`).
+    pub async fn list_jobs(&mut self) -> Result<Vec<HyperVJobInfo>> {
+        let rows = self
+            .wmi
+            .query("SELECT * FROM Msvm_ConcreteJob")
+            .await
+            .unwrap_or_default();
+        let mut jobs = Vec::with_capacity(rows.len());
+        for r in rows {
+            let job_state: u16 = r.number("JobState");
+            jobs.push(HyperVJobInfo {
+                instance_id: r.text("InstanceID").to_owned(),
+                path: r.path().unwrap_or_default().to_owned(),
+                name: non_empty(r.text("Caption"), r.text("ElementName")),
+                description: r.text("Description").to_owned(),
+                job_state,
+                state_label: job_state_label(job_state).to_owned(),
+                status: r.text("JobStatus").to_owned(),
+                percent_complete: r.number("PercentComplete"),
+                start_time: format_dmtf_datetime(r.text("StartTime")),
+                elapsed_time: format_dmtf_datetime(r.text("ElapsedTime")),
+                error_code: r.number("ErrorCode"),
+                error_description: non_empty(r.text("ErrorDescription"), r.text("ErrorSummaryDescription")),
+                cancellable: row_bool(&r, "Cancellable"),
+            });
+        }
+        jobs.sort_by(|a, b| {
+            let a_active = matches!(a.job_state, 2..=6);
+            let b_active = matches!(b.job_state, 2..=6);
+            b_active.cmp(&a_active).then_with(|| b.start_time.cmp(&a.start_time))
+        });
+        Ok(jobs)
+    }
+
+    /// Request cancellation of a running Hyper-V background job (`Msvm_ConcreteJob::RequestStateChange(4)`).
+    pub async fn cancel_job(&mut self, job_path: &str) -> Result<()> {
+        if job_path.trim().is_empty() {
+            return Err(HvError::InvalidInput("Job path is missing.".to_owned()));
+        }
+        let out = self
+            .wmi
+            .invoke(job_path, "RequestStateChange", &[("RequestedState", CimValue::Uint16(4))])
+            .await?;
+        check_return(&out, "RequestStateChange")?;
+        Ok(())
+    }
+
+    /// Query recent Hyper-V and VMMS event log entries from `root\cimv2` (`Win32_NTLogEvent`, last 7 days).
+    pub async fn list_hyperv_events(&mut self, max_count: usize) -> Result<Vec<HostEventLogEntry>> {
+        let since = dmtf_utc_days_ago(7);
+        let query = format!(
+            "SELECT RecordNumber, Logfile, SourceName, EventCode, Type, TimeGenerated, Message FROM Win32_NTLogEvent WHERE Logfile='System' AND TimeGenerated >= '{since}' AND (SourceName LIKE '%Hyper-V%' OR SourceName LIKE '%vmms%' OR SourceName LIKE '%vmsmp%' OR SourceName LIKE '%vhdmp%' OR SourceName LIKE '%vmbus%')"
+        );
+        let rows = self
+            .wmi
+            .query_in(CIMV2_NS, &query)
+            .await
+            .unwrap_or_default();
+        let mut entries = Vec::with_capacity(rows.len());
+        for r in rows {
+            let raw_time = r.text("TimeGenerated").to_owned();
+            entries.push((
+                raw_time.clone(),
+                HostEventLogEntry {
+                    record_number: r.number("RecordNumber"),
+                    log_file: r.text("Logfile").to_owned(),
+                    source_name: r.text("SourceName").to_owned(),
+                    event_code: r.number("EventCode"),
+                    event_type: non_empty(r.text("Type"), "Information"),
+                    time_generated: format_dmtf_datetime(&raw_time),
+                    message: r.text("Message").trim().to_owned(),
+                },
+            ));
+        }
+        entries.sort_by(|a, b| b.0.cmp(&a.0));
+        entries.truncate(max_count.max(1));
+        Ok(entries.into_iter().map(|(_, e)| e).collect())
     }
 
     /// Save global MAC address range (`MinimumMacAddress` / `MaximumMacAddress`) from Virtual Switch Manager.
@@ -1147,6 +1280,161 @@ impl HyperVClient {
             .rename_checkpoint(&cp, new_name.trim(), |_| {})
             .await?;
         Ok(())
+    }
+
+    /// Load detailed metadata and hardware snapshot summary for the Checkpoint Settings dialog.
+    pub async fn get_checkpoint_details(&mut self, vm_id: &str, checkpoint_id: &str) -> Result<CheckpointDetails> {
+        let cp = self.find_checkpoint(vm_id, checkpoint_id).await?;
+        let snap_guid = extract_guid(&cp.id)
+            .unwrap_or(&cp.id)
+            .to_ascii_uppercase();
+
+        let mut memory_mb = 0u64;
+        let mut dynamic_memory = false;
+        if let Ok(rows) = self
+            .wmi
+            .query(&format!(
+                "SELECT * FROM Msvm_MemorySettingData WHERE InstanceID LIKE 'Microsoft:{snap_guid}%'"
+            ))
+            .await
+            && let Some(row) = rows.first()
+        {
+            memory_mb = row.number("VirtualQuantity");
+            dynamic_memory = row_bool(row, "DynamicMemoryEnabled");
+        }
+
+        let mut virtual_processors = 0u32;
+        if let Ok(rows) = self
+            .wmi
+            .query(&format!(
+                "SELECT * FROM Msvm_ProcessorSettingData WHERE InstanceID LIKE 'Microsoft:{snap_guid}%'"
+            ))
+            .await
+            && let Some(row) = rows.first()
+        {
+            virtual_processors = row.number("VirtualQuantity");
+        }
+
+        let mut disks = Vec::new();
+        if let Ok(rows) = self
+            .wmi
+            .query(&format!(
+                "SELECT HostResource, ResourceSubType FROM Msvm_StorageAllocationSettingData WHERE InstanceID LIKE 'Microsoft:{snap_guid}%'"
+            ))
+            .await
+        {
+            for r in rows {
+                if let Some(p) = first_string_in_array(&r, "HostResource")
+                    && !p.is_empty()
+                {
+                    let kind = if r.text("ResourceSubType").contains("DVD") {
+                        "DVD"
+                    } else {
+                        "Disk"
+                    };
+                    disks.push(format!("[{kind}] {p}"));
+                }
+            }
+        }
+
+        let mut network_adapters = Vec::new();
+        for class in [
+            "Msvm_SyntheticEthernetPortSettingData",
+            "Msvm_EmulatedEthernetPortSettingData",
+        ] {
+            if let Ok(rows) = self
+                .wmi
+                .query(&format!(
+                    "SELECT ElementName, Address FROM {class} WHERE InstanceID LIKE 'Microsoft:{snap_guid}%'"
+                ))
+                .await
+            {
+                for r in rows {
+                    let name = non_empty(r.text("ElementName"), "Network Adapter");
+                    let mac = format_mac_address(r.text("Address"));
+                    network_adapters.push(if mac.is_empty() {
+                        name
+                    } else {
+                        format!("{name} ({mac})")
+                    });
+                }
+            }
+        }
+
+        Ok(CheckpointDetails {
+            vm_id: vm_id.to_owned(),
+            checkpoint_id: cp.id,
+            path: cp.path,
+            name: cp.name,
+            notes: cp.row.text("Notes").to_owned(),
+            creation_time: format_dmtf_datetime(cp.row.text("CreationTime")),
+            kind: cp.kind,
+            is_current: cp.is_current,
+            is_automatic: cp.is_automatic,
+            generation: parse_generation(cp.row.text("VirtualSystemSubType")),
+            configuration_version: cp.row.text("Version").to_owned(),
+            memory_mb,
+            dynamic_memory,
+            virtual_processors,
+            disks,
+            network_adapters,
+        })
+    }
+
+    /// Update a checkpoint's Name and Notes via `Msvm_VirtualSystemManagementService::ModifySystemSettings`.
+    pub async fn update_checkpoint_settings(
+        &mut self,
+        vm_id: &str,
+        checkpoint_id: &str,
+        name: &str,
+        notes: &str,
+    ) -> Result<()> {
+        if name.trim().is_empty() {
+            return Err(HvError::InvalidInput("Checkpoint name cannot be empty.".to_owned()));
+        }
+        let cp = self.find_checkpoint(vm_id, checkpoint_id).await?;
+        let row = self.wmi.get(&cp.path).await?;
+        let xml = self
+            .wmi
+            .row_cim_xml(
+                &row,
+                &[
+                    ("ElementName", CimValue::String(name.trim().to_owned())),
+                    ("Notes", CimValue::String(notes.to_owned())),
+                ],
+            )
+            .await?;
+        let service = self.singleton_service(VM_MANAGEMENT_SERVICE).await?;
+        self.run_job(
+            &service,
+            "ModifySystemSettings",
+            &[("SystemSettings", CimValue::String(xml))],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// List all DVD drives attached to a VM (used by VMConnect Media menu).
+    pub async fn list_vm_dvd_drives(&mut self, vm_id: &str) -> Result<Vec<VmDriveAttachment>> {
+        let id = vm_id.to_ascii_uppercase();
+        let controllers = self.load_storage_controllers(&id).await?;
+        Ok(controllers
+            .into_iter()
+            .flat_map(|c| c.drives.into_iter())
+            .filter(|d| d.kind == DriveKind::DvdDrive)
+            .collect())
+    }
+
+    /// List paths of all virtual hard disks attached to a VM (for Delete VM confirmation).
+    pub async fn list_vm_hard_disk_paths(&mut self, vm_id: &str) -> Result<Vec<String>> {
+        let id = vm_id.to_ascii_uppercase();
+        let controllers = self.load_storage_controllers(&id).await?;
+        Ok(controllers
+            .into_iter()
+            .flat_map(|c| c.drives.into_iter())
+            .filter(|d| d.kind == DriveKind::HardDrive && !d.host_resource_path.trim().is_empty())
+            .map(|d| d.host_resource_path)
+            .collect())
     }
 
     /// Export a specific checkpoint to a destination directory on the Hyper-V host.
@@ -2426,6 +2714,7 @@ impl HyperVClient {
                 _ => "Extension",
             };
             out.push(VirtualSwitchExtensionInfo {
+                path: r.path().unwrap_or_default().to_owned(),
                 name: non_empty(r.text("ElementName"), r.text("Name")),
                 vendor: r.text("Vendor").to_owned(),
                 version: r.text("Version").to_owned(),
@@ -2434,6 +2723,21 @@ impl HyperVClient {
             });
         }
         Ok(out)
+    }
+
+    /// Enable or disable a Virtual Switch extension (`Msvm_EthernetSwitchExtension::RequestStateChange`).
+    pub async fn set_switch_extension_enabled(&mut self, extension_path: &str, enabled: bool) -> Result<()> {
+        if extension_path.trim().is_empty() {
+            return Err(HvError::InvalidInput("Extension path is missing.".to_owned()));
+        }
+        let requested_state: u16 = if enabled { 2 } else { 3 };
+        self.run_job(
+            extension_path,
+            "RequestStateChange",
+            &[("RequestedState", CimValue::Uint16(requested_state))],
+        )
+        .await?;
+        Ok(())
     }
 
     /// Rename or update notes on an existing Virtual Switch.
@@ -2870,7 +3174,109 @@ impl HyperVClient {
         Ok(vm_id)
     }
 
-    /// Export a virtual machine to a directory on the Hyper-V host.
+    /// Quick Create a VM from a local installation source (`.iso`, `.vhdx`, or `.vhd`) with sensible defaults.
+    pub async fn quick_create_vm(&mut self, spec: &QuickCreateSpec) -> Result<String> {
+        let vm_name = spec.name.trim();
+        if vm_name.is_empty() {
+            return Err(HvError::InvalidInput(
+                "Virtual machine name cannot be empty.".to_owned(),
+            ));
+        }
+        let src = spec.install_source_path.trim();
+        let src_lower = src.to_ascii_lowercase();
+        let is_disk_image =
+            src_lower.ends_with(".vhdx") || src_lower.ends_with(".vhd") || src_lower.ends_with(".vhds");
+
+        let (disk_option, install_iso_path) = if is_disk_image {
+            (NewVmDiskOption::UseExisting { path: src.to_owned() }, None)
+        } else {
+            let default_vhd_dir = self
+                .host_settings()
+                .await
+                .ok()
+                .map(|s| s.default_vhd_path)
+                .filter(|p| !p.trim().is_empty())
+                .unwrap_or_else(|| r"C:\ProgramData\Microsoft\Windows\Hyper-V\Virtual Hard Disks".to_owned());
+            let safe_name: String = vm_name
+                .chars()
+                .map(|c| if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
+                .collect();
+            let vhd_path = format!(
+                "{}\\{safe_name}.vhdx",
+                default_vhd_dir.trim_end_matches(['\\', '/'])
+            );
+            let iso = if src.is_empty() { None } else { Some(src.to_owned()) };
+            (
+                NewVmDiskOption::CreateNew {
+                    path: vhd_path,
+                    size_gb: spec.new_disk_size_gb.max(16),
+                },
+                iso,
+            )
+        };
+
+        let vm_id = self
+            .create_vm(&NewVmSpec {
+                name: vm_name.to_owned(),
+                store_path: None,
+                generation: if spec.generation == 1 { 1 } else { 2 },
+                startup_memory_mb: spec.startup_memory_mb.max(512),
+                dynamic_memory: true,
+                switch_id: spec.switch_id.clone(),
+                disk_option,
+                install_iso_path,
+            })
+            .await?;
+
+        let service = self.singleton_service(VM_MANAGEMENT_SERVICE).await?;
+        let id_upper = vm_id.to_ascii_uppercase();
+
+        if spec.virtual_processors > 1
+            && let Ok(proc_rows) = self
+                .wmi
+                .query(&format!(
+                    "SELECT * FROM Msvm_ProcessorSettingData WHERE InstanceID LIKE 'Microsoft:{id_upper}%'"
+                ))
+                .await
+            && let Some(proc_row) = proc_rows.first()
+        {
+            let proc_xml = self
+                .wmi
+                .row_cim_xml(
+                    proc_row,
+                    &[("VirtualQuantity", CimValue::Uint64(u64::from(spec.virtual_processors)))],
+                )
+                .await?;
+            let _ = self.modify_resource_settings(&service, vec![proc_xml]).await;
+        }
+
+        if spec.generation != 1
+            && let Ok(vssd) = self.realized_vssd(&id_upper).await
+        {
+            let mut changes = vec![("SecureBootEnabled", CimValue::Boolean(spec.enable_secure_boot))];
+            if !spec.secure_boot_template_id.trim().is_empty() {
+                changes.push((
+                    "SecureBootTemplateId",
+                    CimValue::String(spec.secure_boot_template_id.trim().to_owned()),
+                ));
+            }
+            if let Ok(xml) = self.wmi.row_cim_xml(&vssd, &changes).await {
+                let _ = self
+                    .run_job(
+                        &service,
+                        "ModifySystemSettings",
+                        &[("SystemSettings", CimValue::String(xml))],
+                    )
+                    .await;
+            }
+        }
+
+        if spec.start_after_create {
+            let _ = self.vm_power_action(&vm_id, MachineAction::Start).await;
+        }
+
+        Ok(vm_id)
+    }
     pub async fn export_vm(&mut self, spec: &ExportVmSpec) -> Result<()> {
         if spec.destination_directory.trim().is_empty() {
             return Err(HvError::InvalidInput(
@@ -3997,6 +4403,45 @@ const fn replication_health_label(code: u16) -> &'static str {
         3 => "Critical",
         _ => "Unknown",
     }
+}
+
+const fn job_state_label(code: u16) -> &'static str {
+    match code {
+        2 => "New",
+        3 => "Starting",
+        4 => "Running",
+        5 => "Suspended",
+        6 => "Shutting Down",
+        7 => "Completed",
+        8 => "Terminated",
+        9 => "Killed",
+        10 => "Exception",
+        11 => "Service",
+        _ => "Unknown",
+    }
+}
+
+fn dmtf_utc_days_ago(days: u64) -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        .saturating_sub(days.saturating_mul(86_400));
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let tod = secs % 86_400;
+    let hh = tod / 3600;
+    let mm = (tod % 3600) / 60;
+    let ss = tod % 60;
+    format!("{year:04}{m:02}{d:02}{hh:02}{mm:02}{ss:02}.000000+000")
 }
 
 #[cfg(test)]

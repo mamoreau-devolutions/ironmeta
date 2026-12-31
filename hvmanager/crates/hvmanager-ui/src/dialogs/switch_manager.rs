@@ -432,16 +432,38 @@ fn render_existing_switch(
         children.add(empty)?;
     } else {
         for ext in extensions {
-            let row = TextBlock::new()?;
-            row.set_text(format!(
-                "• {} [{}] — {} ({})  v{}",
+            let row = StackPanel::new()?;
+            row.set_orientation(Orientation::Horizontal)?;
+            row.set_spacing(8.0)?;
+            let toggle = Button::new()?;
+            toggle.set_content(if ext.enabled { "Disable" } else { "Enable" })?;
+            {
+                let st_e = state.clone();
+                let sk_e = server_key.to_owned();
+                let sw_id = sw.id.clone();
+                let ep = ext.path.clone();
+                let next_enabled = !ext.enabled;
+                toggle.on_click(scope, move |_| {
+                    st_e.backend.send(BackendCmd::SetSwitchExtensionEnabled {
+                        server_key: sk_e.clone(),
+                        switch_id: sw_id.clone(),
+                        extension_path: ep.clone(),
+                        enabled: next_enabled,
+                    });
+                })?;
+            }
+            let lbl = TextBlock::new()?;
+            lbl.set_text(format!(
+                "{} [{}] — {} ({})  v{}",
                 ext.name,
                 if ext.enabled { "Enabled" } else { "Disabled" },
                 ext.extension_type,
                 ext.vendor,
                 ext.version
             ))?;
-            row.set_text_wrapping(rustolonia::TextWrapping::Wrap)?;
+            lbl.set_text_wrapping(rustolonia::TextWrapping::Wrap)?;
+            row.children()?.add(toggle)?;
+            row.children()?.add(lbl)?;
             children.add(row)?;
         }
     }

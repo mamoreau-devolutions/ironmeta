@@ -593,6 +593,14 @@ internal sealed class HvManagerController : IAsyncDisposable
             c => c.VmShutDownAsync(vmId, force, "Hyper-V Manager"),
             $"Shut down initiated for '{vmName}'.");
 
+    public Task VmRestartGuestAsync(string serverKey, string vmId, string vmName, bool force = false) =>
+        RunOnClientAsync(
+            serverKey,
+            $"Restarting guest OS of '{vmName}'...",
+            c => c.VmRestartGuestAsync(vmId, force, "Hyper-V Manager"),
+            $"Restart requested for '{vmName}'.",
+            refreshAfter: false);
+
     private void SetBusy(string? message)
     {
         Dispatcher.UIThread.Post(() =>

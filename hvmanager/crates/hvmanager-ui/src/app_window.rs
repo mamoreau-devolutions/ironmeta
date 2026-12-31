@@ -8,9 +8,9 @@ use hvmanager_core::format::{format_memory_mb, format_uptime};
 use hvmanager_core::{MachineAction, ThemePreference, VmState, VmSummary};
 use rustolonia::pixel_surface::{Interpolation, PixelFormat, Placement};
 use rustolonia::{
-    Border, Button, Color, Dock, DockPanel, FontWeight, Grid, HorizontalAlignment, Key, MenuBar, Orientation,
-    PixelSurface, Result, ScrollViewer, Shortcut, StackPanel, TabControl, TabItem, TextBlock, TextBox, Thickness,
-    VerticalAlignment, Window,
+    Border, Button, Color, ContextMenu, Dock, DockPanel, FontWeight, Grid, HorizontalAlignment, Key, MenuBar, MenuItem,
+    Orientation, PixelSurface, Result, ScrollViewer, Separator, Shortcut, StackPanel, TabControl, TabItem, TextBlock,
+    TextBox, Thickness, VerticalAlignment, Window,
 };
 
 use crate::backend::BackendCmd;
@@ -29,6 +29,7 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
     // -------------------------------------------------------------------------
     let menu_bar = {
         let st_connect = state.clone();
+        let st_quick = state.clone();
         let st_new_vm = state.clone();
         let st_new_vhd = state.clone();
         let st_new_vfd = state.clone();
@@ -38,6 +39,8 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
         let st_san = state.clone();
         let st_edit_vhd = state.clone();
         let st_inspect_vhd = state.clone();
+        let st_jobs = state.clone();
+        let st_events = state.clone();
         let st_refresh = state.clone();
         let st_cols = state.clone();
         let st_autoref = state.clone();
@@ -69,6 +72,11 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
                 file.action("E_xit", Some(Shortcut::primary(Key::Q)), move || quit_scope.shutdown());
             })
             .submenu("_Action", |action| {
+                action.action("_Quick Create...", None, move || {
+                    if let Some(srv) = st_quick.active_server_untracked() {
+                        let _ = dialogs::open_quick_create_dialog(&st_quick, srv.key, srv.switches);
+                    }
+                });
                 action.action("_New Virtual Machine...", Some(Shortcut::primary(Key::N)), move || {
                     if let Some(srv) = st_new_vm.active_server_untracked() {
                         let _ = dialogs::open_new_vm_wizard(&st_new_vm, srv.key, srv.switches);
@@ -113,6 +121,16 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
                 action.action("Ins_pect Disk...", None, move || {
                     if let Some(srv) = st_inspect_vhd.active_server_untracked() {
                         let _ = dialogs::open_inspect_vhd_dialog(&st_inspect_vhd, srv.key);
+                    }
+                });
+                action.action("Active _Jobs / Tasks...", None, move || {
+                    if let Some(srv) = st_jobs.active_server_untracked() {
+                        dialogs::open_jobs_dialog(&st_jobs, srv.key);
+                    }
+                });
+                action.action("Hyper-V Event _Logs...", None, move || {
+                    if let Some(srv) = st_events.active_server_untracked() {
+                        dialogs::open_events_dialog(&st_events, srv.key);
                     }
                 });
                 action.separator();
@@ -291,7 +309,7 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
     let window = Window::new()?;
     theme::apply_app_icon(&window);
     window.set_title("Hyper-V Manager")?;
-    window.set_width(1380.0)?;
+    window.set_width(1440.0)?;
     window.set_height(860.0)?;
     window.set_content(&root)?;
     let native_menu = menu_bar.build(&scope)?;
@@ -340,6 +358,19 @@ fn build_toolbar(state: &AppState) -> Result<Border> {
             Some(theme::ACCENT),
             Box::new(move || {
                 let _ = dialogs::open_connect_server_dialog(&st);
+            }),
+        )?;
+    }
+    {
+        let st = state.clone();
+        add_btn(
+            icons::PLUS,
+            "Quick Create",
+            Some(theme::ACCENT),
+            Box::new(move || {
+                if let Some(srv) = st.active_server_untracked() {
+                    let _ = dialogs::open_quick_create_dialog(&st, srv.key, srv.switches);
+                }
             }),
         )?;
     }
@@ -582,11 +613,14 @@ fn build_left_server_pane(state: &AppState) -> Result<Border> {
             }
 
             let st_click = st.clone();
-            let key = entry.key;
+            let key = entry.key.clone();
             let _ = btn.on_click(&st.scope, move |_| {
                 st_click.selected_server_key.set(Some(key.clone()));
                 st_click.clear_vm_selection();
             });
+            if let Ok(ctx) = build_server_context_menu(&st, &entry) {
+                let _ = btn.set_context_menu(Some(&ctx));
+            }
             let _ = children.add(btn);
         }
         Ok(())
@@ -984,6 +1018,9 @@ fn build_vm_row(
             st_click.select_vm(Some(vm_id.clone()));
         }
     })?;
+    if let Ok(ctx) = build_vm_context_menu(state, vm) {
+        let _ = btn.set_context_menu(Some(&ctx));
+    }
     Ok(btn)
 }
 
@@ -1056,10 +1093,13 @@ fn build_checkpoints_pane(state: &AppState) -> Result<Border> {
             }
 
             let st_click = st.clone();
-            let cp_id = cp.id;
+            let cp_id = cp.id.clone();
             let _ = btn.on_click(&st.scope, move |_| {
                 st_click.selected_checkpoint_id.set(Some(cp_id.clone()));
             });
+            if let Ok(ctx) = build_checkpoint_context_menu(&st, &cp) {
+                let _ = btn.set_context_menu(Some(&ctx));
+            }
             let _ = children.add(btn);
         }
         Ok(())
@@ -1411,6 +1451,21 @@ fn build_right_actions_pane(state: &AppState) -> Result<Border> {
                         &st.scope,
                         &children,
                         icons::PLUS,
+                        "Quick Create...",
+                        Some(theme::ACCENT),
+                        move || {
+                            let _ = dialogs::open_quick_create_dialog(&st_n, sk_n.clone(), sw_n.clone());
+                        },
+                    );
+                }
+                {
+                    let st_n = st.clone();
+                    let sk_n = sk.clone();
+                    let sw_n = srv.switches.clone();
+                    let _ = add_action_btn(
+                        &st.scope,
+                        &children,
+                        icons::PLUS,
                         "New Virtual Machine...",
                         Some(theme::ACCENT),
                         move || {
@@ -1513,6 +1568,34 @@ fn build_right_actions_pane(state: &AppState) -> Result<Border> {
                         None,
                         move || {
                             let _ = dialogs::open_inspect_vhd_dialog(&st_n, sk_n.clone());
+                        },
+                    );
+                }
+                {
+                    let st_j = st.clone();
+                    let sk_j = sk.clone();
+                    let _ = add_action_btn(
+                        &st.scope,
+                        &children,
+                        icons::REFRESH,
+                        "Active Jobs...",
+                        None,
+                        move || {
+                            dialogs::open_jobs_dialog(&st_j, sk_j.clone());
+                        },
+                    );
+                }
+                {
+                    let st_e = st.clone();
+                    let sk_e = sk.clone();
+                    let _ = add_action_btn(
+                        &st.scope,
+                        &children,
+                        icons::INSPECT,
+                        "Hyper-V Event Logs...",
+                        None,
+                        move || {
+                            dialogs::open_events_dialog(&st_e, sk_e.clone());
                         },
                     );
                 }
@@ -1892,26 +1975,7 @@ fn build_right_actions_pane(state: &AppState) -> Result<Border> {
                     "Delete...",
                     Some(theme::DANGER),
                     move || {
-                        let st_ok = st_del.clone();
-                        let sk = sk.clone();
-                        let vid = vid.clone();
-                        let vname = vname.clone();
-                        let _ = dialogs::open_confirm_dialog(
-                            &st_del,
-                            "Delete Virtual Machine",
-                            &format!(
-                                "Permanently delete virtual machine '{vname}'? Virtual hard disks will not be removed."
-                            ),
-                            "Delete",
-                            true,
-                            move || {
-                                st_ok.backend.send(BackendCmd::VmDelete {
-                                    server_key: sk.clone(),
-                                    vm_id: vid.clone(),
-                                    vm_name: vname.clone(),
-                                });
-                            },
-                        );
+                        dialogs::open_delete_vm_dialog(&st_del, sk.clone(), vid.clone(), vname.clone());
                     },
                 );
             }
@@ -1921,6 +1985,15 @@ fn build_right_actions_pane(state: &AppState) -> Result<Border> {
                 && let Some(cp) = cps.iter().find(|c| c.id == cp_id)
             {
                 let _ = add_section_heading(&children, &format!("Checkpoint: {}", cp.name));
+                {
+                    let st_cs = st.clone();
+                    let sk = srv.key.clone();
+                    let vid = vm.id.clone();
+                    let cid = cp.id.clone();
+                    let _ = add_action_btn(&st.scope, &children, icons::SETTINGS, "Settings...", None, move || {
+                        dialogs::open_checkpoint_settings_dialog(&st_cs, sk.clone(), vid.clone(), cid.clone());
+                    });
+                }
                 {
                     let st_ap = st.clone();
                     let sk = srv.key.clone();
@@ -2283,4 +2356,522 @@ const fn state_pill_class(state: VmState) -> &'static str {
     } else {
         "pill-off"
     }
+}
+
+fn add_ctx_item(
+    scope: &rustolonia::AppScope,
+    menu: &ContextMenu,
+    header: &str,
+    mut on_click: impl FnMut() + 'static,
+) -> Result<()> {
+    let item = MenuItem::new()?;
+    item.set_header(header)?;
+    item.on_click(scope, move |_| on_click())?;
+    menu.items()?.add(item)?;
+    Ok(())
+}
+
+fn add_ctx_sep(menu: &ContextMenu) -> Result<()> {
+    let sep = Separator::new()?;
+    menu.items()?.add(sep)?;
+    Ok(())
+}
+
+fn build_server_context_menu(state: &AppState, entry: &crate::state::ServerEntry) -> Result<ContextMenu> {
+    let scope = &state.scope;
+    let menu = ContextMenu::new()?;
+    let sk = entry.key.clone();
+    let switches = entry.switches.clone();
+    let connected = matches!(entry.status, ServerStatus::Connected { .. });
+
+    {
+        let st = state.clone();
+        let k = sk.clone();
+        add_ctx_item(scope, &menu, if connected { "Refresh" } else { "Connect" }, move || {
+            st.selected_server_key.set(Some(k.clone()));
+            st.refresh_selected_server();
+        })?;
+    }
+    if connected {
+        add_ctx_sep(&menu)?;
+        {
+            let st = state.clone();
+            let k = sk.clone();
+            let sw = switches.clone();
+            add_ctx_item(scope, &menu, "Quick Create...", move || {
+                let _ = dialogs::open_quick_create_dialog(&st, k.clone(), sw.clone());
+            })?;
+        }
+        {
+            let st = state.clone();
+            let k = sk.clone();
+            let sw = switches;
+            add_ctx_item(scope, &menu, "New Virtual Machine...", move || {
+                let _ = dialogs::open_new_vm_wizard(&st, k.clone(), sw.clone());
+            })?;
+        }
+        {
+            let st = state.clone();
+            let k = sk.clone();
+            add_ctx_item(scope, &menu, "Import Virtual Machine...", move || {
+                let _ = dialogs::open_import_vm_wizard(&st, k.clone());
+            })?;
+        }
+        add_ctx_sep(&menu)?;
+        {
+            let st = state.clone();
+            let k = sk.clone();
+            add_ctx_item(scope, &menu, "Hyper-V Settings...", move || {
+                dialogs::open_host_settings_dialog(&st, k.clone());
+            })?;
+        }
+        {
+            let st = state.clone();
+            let k = sk.clone();
+            add_ctx_item(scope, &menu, "Virtual Switch Manager...", move || {
+                dialogs::open_switch_manager_dialog(&st, k.clone());
+            })?;
+        }
+        {
+            let st = state.clone();
+            let k = sk.clone();
+            add_ctx_item(scope, &menu, "Virtual SAN Manager...", move || {
+                dialogs::open_san_manager_dialog(&st, k.clone());
+            })?;
+        }
+        add_ctx_sep(&menu)?;
+        {
+            let st = state.clone();
+            let k = sk.clone();
+            add_ctx_item(scope, &menu, "Active Jobs / Tasks...", move || {
+                dialogs::open_jobs_dialog(&st, k.clone());
+            })?;
+        }
+        {
+            let st = state.clone();
+            let k = sk.clone();
+            add_ctx_item(scope, &menu, "Hyper-V Event Logs...", move || {
+                dialogs::open_events_dialog(&st, k.clone());
+            })?;
+        }
+        add_ctx_sep(&menu)?;
+        {
+            let vmms_running = entry.host_info.as_ref().is_none_or(|h| h.vmms_running);
+            let st = state.clone();
+            let k = sk.clone();
+            add_ctx_item(
+                scope,
+                &menu,
+                if vmms_running { "Stop Service" } else { "Start Service" },
+                move || {
+                    st.backend.send(BackendCmd::SetVmmsRunning {
+                        server_key: k.clone(),
+                        start: !vmms_running,
+                    });
+                },
+            )?;
+        }
+    }
+    add_ctx_sep(&menu)?;
+    {
+        let st = state.clone();
+        add_ctx_item(scope, &menu, "Remove Server", move || {
+            st.remove_server(&sk);
+        })?;
+    }
+    Ok(menu)
+}
+
+fn build_vm_context_menu(state: &AppState, vm: &VmSummary) -> Result<ContextMenu> {
+    let scope = &state.scope;
+    let menu = ContextMenu::new()?;
+    let vid = vm.id.clone();
+    let vname = vm.name.clone();
+    let vstate = vm.state;
+
+    {
+        let st = state.clone();
+        let id = vid.clone();
+        add_ctx_item(scope, &menu, "Connect...", move || {
+            st.select_vm(Some(id.clone()));
+            launch_console_for_selected(&st);
+        })?;
+    }
+    {
+        let st = state.clone();
+        let id = vid.clone();
+        add_ctx_item(scope, &menu, "Settings...", move || {
+            if let Some(srv) = st.active_server_untracked() {
+                dialogs::open_vm_settings_dialog(&st, srv.key, id.clone());
+            }
+        })?;
+    }
+    add_ctx_sep(&menu)?;
+    if vstate.can_start() || vstate.can_resume() {
+        let st = state.clone();
+        let id = vid.clone();
+        let label = if vstate.can_resume() { "Resume" } else { "Start" };
+        add_ctx_item(scope, &menu, label, move || {
+            st.select_vm(Some(id.clone()));
+            st.send_vm_power(MachineAction::Start);
+        })?;
+    }
+    if vstate.can_shut_down() {
+        let st = state.clone();
+        let id = vid.clone();
+        let name = vname.clone();
+        add_ctx_item(scope, &menu, "Shut Down...", move || {
+            if let Some(srv) = st.active_server_untracked() {
+                let st_ok = st.clone();
+                let sk = srv.key;
+                let id_c = id.clone();
+                let name_c = name.clone();
+                let _ = dialogs::open_confirm_dialog(
+                    &st,
+                    "Shut Down Virtual Machine",
+                    &format!("Send a graceful OS shutdown request to '{name}'?"),
+                    "Shut Down",
+                    false,
+                    move || {
+                        st_ok.backend.send(BackendCmd::VmShutDown {
+                            server_key: sk.clone(),
+                            vm_id: id_c.clone(),
+                            vm_name: name_c.clone(),
+                            force: false,
+                        });
+                    },
+                );
+            }
+        })?;
+    }
+    if vstate.can_turn_off() {
+        let st = state.clone();
+        let id = vid.clone();
+        add_ctx_item(scope, &menu, "Turn Off...", move || {
+            st.select_vm(Some(id.clone()));
+            confirm_and_power(
+                &st,
+                MachineAction::TurnOff,
+                "Turn Off Virtual Machine",
+                "Cutting power may cause unsaved data loss. Continue?",
+            );
+        })?;
+    }
+    if vstate.can_save() {
+        let st = state.clone();
+        let id = vid.clone();
+        add_ctx_item(scope, &menu, "Save", move || {
+            st.select_vm(Some(id.clone()));
+            st.send_vm_power(MachineAction::Save);
+        })?;
+    }
+    if vstate.can_pause() {
+        let st = state.clone();
+        let id = vid.clone();
+        add_ctx_item(scope, &menu, "Pause", move || {
+            st.select_vm(Some(id.clone()));
+            st.send_vm_power(MachineAction::Pause);
+        })?;
+    }
+    if vstate.can_reset() {
+        let st = state.clone();
+        let id = vid.clone();
+        add_ctx_item(scope, &menu, "Reset...", move || {
+            st.select_vm(Some(id.clone()));
+            confirm_and_power(
+                &st,
+                MachineAction::Reset,
+                "Reset Virtual Machine",
+                "Hard-resetting the virtual machine may cause unsaved data loss. Continue?",
+            );
+        })?;
+    }
+    if vstate.can_shut_down() {
+        let st = state.clone();
+        let id = vid.clone();
+        let name = vname.clone();
+        add_ctx_item(scope, &menu, "Restart Guest", move || {
+            if let Some(srv) = st.active_server_untracked() {
+                st.backend.send(BackendCmd::VmRestartGuest {
+                    server_key: srv.key,
+                    vm_id: id.clone(),
+                    vm_name: name.clone(),
+                });
+            }
+        })?;
+    }
+    add_ctx_sep(&menu)?;
+    {
+        let st = state.clone();
+        let id = vid.clone();
+        let name = vname.clone();
+        add_ctx_item(scope, &menu, "Checkpoint", move || {
+            if let Some(srv) = st.active_server_untracked() {
+                st.backend.send(BackendCmd::CreateCheckpoint {
+                    server_key: srv.key,
+                    vm_id: id.clone(),
+                    vm_name: name.clone(),
+                    name: None,
+                });
+            }
+        })?;
+    }
+    {
+        let st = state.clone();
+        let id = vid.clone();
+        let name = vname.clone();
+        add_ctx_item(scope, &menu, "Export...", move || {
+            if let Some(srv) = st.active_server_untracked() {
+                let _ = dialogs::open_export_vm_dialog(&st, srv.key, id.clone(), name.clone());
+            }
+        })?;
+    }
+    {
+        let st = state.clone();
+        let id = vid.clone();
+        let name = vname.clone();
+        add_ctx_item(scope, &menu, "Move...", move || {
+            if let Some(srv) = st.active_server_untracked() {
+                let _ = dialogs::open_move_vm_wizard(&st, srv.key, id.clone(), name.clone());
+            }
+        })?;
+    }
+    {
+        let st = state.clone();
+        let id = vid.clone();
+        let name = vname.clone();
+        add_ctx_item(scope, &menu, "Rename...", move || {
+            if let Some(srv) = st.active_server_untracked() {
+                let st_ok = st.clone();
+                let sk = srv.key;
+                let id_c = id.clone();
+                let _ = dialogs::open_prompt_dialog(
+                    &st,
+                    "Rename Virtual Machine",
+                    "New virtual machine name:",
+                    &name,
+                    "Rename",
+                    move |new_name| {
+                        st_ok.backend.send(BackendCmd::VmRename {
+                            server_key: sk.clone(),
+                            vm_id: id_c.clone(),
+                            new_name,
+                        });
+                    },
+                );
+            }
+        })?;
+    }
+    add_ctx_sep(&menu)?;
+    {
+        let st = state.clone();
+        let id = vid.clone();
+        let name = vname.clone();
+        add_ctx_item(scope, &menu, "Enable Replication...", move || {
+            if let Some(srv) = st.active_server_untracked() {
+                let _ = dialogs::open_enable_replication_wizard(&st, srv.key, id.clone(), name.clone());
+            }
+        })?;
+    }
+    {
+        let st = state.clone();
+        let id = vid.clone();
+        add_ctx_item(scope, &menu, "View Replication Health...", move || {
+            if let Some(srv) = st.active_server_untracked() {
+                dialogs::open_replication_health_dialog(&st, srv.key, id.clone());
+            }
+        })?;
+    }
+    {
+        let st = state.clone();
+        let id = vid.clone();
+        let name = vname.clone();
+        add_ctx_item(scope, &menu, "Upgrade Configuration Version...", move || {
+            if let Some(srv) = st.active_server_untracked() {
+                let st_ok = st.clone();
+                let sk = srv.key;
+                let id_c = id.clone();
+                let name_c = name.clone();
+                let _ = dialogs::open_confirm_dialog(
+                    &st,
+                    "Upgrade Configuration Version",
+                    &format!("Upgrade '{name}' to the latest host configuration version? This cannot be undone."),
+                    "Upgrade",
+                    false,
+                    move || {
+                        st_ok.backend.send(BackendCmd::VmUpgradeVersion {
+                            server_key: sk.clone(),
+                            vm_id: id_c.clone(),
+                            vm_name: name_c.clone(),
+                        });
+                    },
+                );
+            }
+        })?;
+    }
+    if vstate.can_delete() {
+        add_ctx_sep(&menu)?;
+        let st = state.clone();
+        add_ctx_item(scope, &menu, "Delete...", move || {
+            if let Some(srv) = st.active_server_untracked() {
+                dialogs::open_delete_vm_dialog(&st, srv.key, vid.clone(), vname.clone());
+            }
+        })?;
+    }
+    Ok(menu)
+}
+
+fn build_checkpoint_context_menu(state: &AppState, cp: &hvmanager_core::CheckpointNode) -> Result<ContextMenu> {
+    let scope = &state.scope;
+    let menu = ContextMenu::new()?;
+    let cid = cp.id.clone();
+    let cname = cp.name.clone();
+
+    {
+        let st = state.clone();
+        let id = cid.clone();
+        add_ctx_item(scope, &menu, "Settings...", move || {
+            if let (Some(srv), Some(vm)) = (st.active_server_untracked(), st.active_vm_untracked()) {
+                dialogs::open_checkpoint_settings_dialog(&st, srv.key, vm.id, id.clone());
+            }
+        })?;
+    }
+    {
+        let st = state.clone();
+        let id = cid.clone();
+        let name = cname.clone();
+        add_ctx_item(scope, &menu, "Apply...", move || {
+            if let (Some(srv), Some(vm)) = (st.active_server_untracked(), st.active_vm_untracked()) {
+                let st_ok = st.clone();
+                let sk = srv.key;
+                let vid = vm.id;
+                let id_c = id.clone();
+                let _ = dialogs::open_confirm_dialog(
+                    &st,
+                    "Apply Checkpoint",
+                    &format!("Apply checkpoint '{name}'? Current VM state will be replaced."),
+                    "Apply",
+                    true,
+                    move || {
+                        st_ok.backend.send(BackendCmd::ApplyCheckpoint {
+                            server_key: sk.clone(),
+                            vm_id: vid.clone(),
+                            checkpoint_id: id_c.clone(),
+                        });
+                    },
+                );
+            }
+        })?;
+    }
+    {
+        let st = state.clone();
+        let id = cid.clone();
+        let name = cname.clone();
+        add_ctx_item(scope, &menu, "Rename...", move || {
+            if let (Some(srv), Some(vm)) = (st.active_server_untracked(), st.active_vm_untracked()) {
+                let st_ok = st.clone();
+                let sk = srv.key;
+                let vid = vm.id;
+                let id_c = id.clone();
+                let _ = dialogs::open_prompt_dialog(
+                    &st,
+                    "Rename Checkpoint",
+                    "New checkpoint name:",
+                    &name,
+                    "Rename",
+                    move |new_name| {
+                        st_ok.backend.send(BackendCmd::RenameCheckpoint {
+                            server_key: sk.clone(),
+                            vm_id: vid.clone(),
+                            checkpoint_id: id_c.clone(),
+                            new_name,
+                        });
+                    },
+                );
+            }
+        })?;
+    }
+    {
+        let st = state.clone();
+        let id = cid.clone();
+        add_ctx_item(scope, &menu, "Export...", move || {
+            if let (Some(srv), Some(vm)) = (st.active_server_untracked(), st.active_vm_untracked()) {
+                let st_ok = st.clone();
+                let sk = srv.key;
+                let vid = vm.id;
+                let id_c = id.clone();
+                let _ = dialogs::open_prompt_dialog(
+                    &st,
+                    "Export Checkpoint",
+                    "Destination folder on Hyper-V host:",
+                    r"C:\HyperV-Exports",
+                    "Export",
+                    move |dest| {
+                        st_ok.backend.send(BackendCmd::ExportCheckpoint {
+                            server_key: sk.clone(),
+                            vm_id: vid.clone(),
+                            checkpoint_id: id_c.clone(),
+                            destination_directory: dest,
+                        });
+                    },
+                );
+            }
+        })?;
+    }
+    add_ctx_sep(&menu)?;
+    {
+        let st = state.clone();
+        let id = cid.clone();
+        let name = cname.clone();
+        add_ctx_item(scope, &menu, "Delete Checkpoint...", move || {
+            if let (Some(srv), Some(vm)) = (st.active_server_untracked(), st.active_vm_untracked()) {
+                let st_ok = st.clone();
+                let sk = srv.key;
+                let vid = vm.id;
+                let id_c = id.clone();
+                let _ = dialogs::open_confirm_dialog(
+                    &st,
+                    "Delete Checkpoint",
+                    &format!("Delete checkpoint '{name}'?"),
+                    "Delete",
+                    true,
+                    move || {
+                        st_ok.backend.send(BackendCmd::DeleteCheckpoint {
+                            server_key: sk.clone(),
+                            vm_id: vid.clone(),
+                            checkpoint_id: id_c.clone(),
+                            delete_subtree: false,
+                        });
+                    },
+                );
+            }
+        })?;
+    }
+    {
+        let st = state.clone();
+        add_ctx_item(scope, &menu, "Delete Checkpoint Subtree...", move || {
+            if let (Some(srv), Some(vm)) = (st.active_server_untracked(), st.active_vm_untracked()) {
+                let st_ok = st.clone();
+                let sk = srv.key;
+                let vid = vm.id;
+                let id_c = cid.clone();
+                let _ = dialogs::open_confirm_dialog(
+                    &st,
+                    "Delete Checkpoint Subtree",
+                    &format!("Delete checkpoint '{cname}' and all child checkpoints?"),
+                    "Delete Subtree",
+                    true,
+                    move || {
+                        st_ok.backend.send(BackendCmd::DeleteCheckpoint {
+                            server_key: sk.clone(),
+                            vm_id: vid.clone(),
+                            checkpoint_id: id_c.clone(),
+                            delete_subtree: true,
+                        });
+                    },
+                );
+            }
+        })?;
+    }
+    Ok(menu)
 }

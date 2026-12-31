@@ -308,7 +308,29 @@ internal sealed class SwitchManagerWindow : Window
         {
             foreach (var ext in _extensions)
             {
-                _rightPanel.Children.Add(UiKit.MakeMuted($"{ext.Name} ({ext.ExtensionType}) — {(ext.Enabled ? "Enabled" : "Disabled")} • {ext.Vendor} {ext.Version}"));
+                var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+                var toggle = new Button { Content = ext.Enabled ? "Disable" : "Enable" };
+                var ep = ext.Path;
+                var nextEnabled = !ext.Enabled;
+                toggle.Click += async (_, _) =>
+                {
+                    await _controller.RunOnClientAsync(
+                        _serverKey,
+                        nextEnabled ? "Enabling switch extension..." : "Disabling switch extension...",
+                        c => c.SetSwitchExtensionEnabledAsync(ep, nextEnabled),
+                        "Switch extension state updated.",
+                        false);
+                    _extensions = [.. await _controller.QueryClientAsync(_serverKey, "Reloading extensions...", c => c.ListSwitchExtensionsAsync(sw.Id)) ?? []];
+                    RenderRight();
+                };
+                row.Children.Add(toggle);
+                row.Children.Add(new TextBlock
+                {
+                    Text = $"{ext.Name} ({ext.ExtensionType}) — {(ext.Enabled ? "Enabled" : "Disabled")} • {ext.Vendor} {ext.Version}",
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextWrapping = TextWrapping.Wrap,
+                });
+                _rightPanel.Children.Add(row);
             }
         }
     }

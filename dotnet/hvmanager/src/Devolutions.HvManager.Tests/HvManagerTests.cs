@@ -91,4 +91,31 @@ public sealed class HvManagerTests
         Assert.Equal((true, (byte)0x48), KeyMap.KeyNameToScancode("Up"));
         Assert.Null(KeyMap.KeyNameToScancode("UnknownKey"));
     }
+
+    [Fact]
+    public void VhdFormatSupportsVhdVhdxAndVhds()
+    {
+        Assert.Equal(VhdFormat.Vhd, VhdEnumExtensions.FormatFromCim(2));
+        Assert.Equal(VhdFormat.Vhdx, VhdEnumExtensions.FormatFromCim(3));
+        Assert.Equal(VhdFormat.Vhds, VhdEnumExtensions.FormatFromCim(4));
+        Assert.Equal("vhds", VhdFormat.Vhds.Extension());
+        Assert.Equal("VHD Set (VHDS)", VhdFormat.Vhds.Label());
+    }
+
+    [Fact]
+    public void ParityModelsConstructWithDefaults()
+    {
+        var qc = new QuickCreateSpec { Name = "QuickTest" };
+        Assert.Equal((byte)2, qc.Generation);
+        Assert.Equal(4096UL, qc.StartupMemoryMb);
+        Assert.Equal(2U, qc.VirtualProcessors);
+        Assert.True(qc.EnableSecureBoot);
+
+        var job = new HyperVJobInfo { Name = "Creating Snapshot", PercentComplete = 50, Cancellable = true };
+        Assert.Equal(50, job.PercentComplete);
+        Assert.True(job.Cancellable);
+
+        var ev = new HostEventLogEntry { EventCode = 18500, EventType = "Information", SourceName = "Hyper-V-VMMS" };
+        Assert.Equal(18500U, ev.EventCode);
+    }
 }

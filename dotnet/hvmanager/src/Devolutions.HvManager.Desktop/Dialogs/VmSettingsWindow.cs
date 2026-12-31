@@ -622,7 +622,19 @@ internal sealed class VmSettingsWindow : Window
                 }
 
                 var btnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-                if (drv.Kind == DriveKind.DvdDrive)
+                if (drv.Kind == DriveKind.HardDrive)
+                {
+                    var newVhd = new Button { Content = "New..." };
+                    newVhd.Click += (_, _) => StorageWizards.OpenNewVhd(this, _controller, _serverKey);
+                    var editVhd = new Button { Content = "Edit..." };
+                    editVhd.Click += (_, _) => StorageWizards.OpenEditVhd(this, _controller, _serverKey, pathBox.Text);
+                    var inspectVhd = new Button { Content = "Inspect..." };
+                    inspectVhd.Click += (_, _) => StorageWizards.OpenInspectVhd(this, _controller, _serverKey, pathBox.Text);
+                    btnRow.Children.Add(newVhd);
+                    btnRow.Children.Add(editVhd);
+                    btnRow.Children.Add(inspectVhd);
+                }
+                else if (drv.Kind == DriveKind.DvdDrive)
                 {
                     var applyIso = new Button { Content = "Mount / Eject ISO" };
                     applyIso.Classes.Add("primary");
@@ -691,6 +703,11 @@ internal sealed class VmSettingsWindow : Window
             var vmq = new CheckBox { Content = "Enable VMQ", IsChecked = nic.VmqEnabled };
             var ipsec = new CheckBox { Content = "Enable IPsec task offloading", IsChecked = nic.IpsecOffloadEnabled };
             var sriov = new CheckBox { Content = "Enable SR-IOV", IsChecked = nic.SriovEnabled };
+            var pmCombo = new ComboBox();
+            pmCombo.Items.Add("None");
+            pmCombo.Items.Add("Destination");
+            pmCombo.Items.Add("Source");
+            pmCombo.SelectedIndex = Math.Clamp((int)nic.PortMirroringMode, 0, 2);
             var minBw = new TextBox { Text = nic.MinBandwidthMbps.ToString(CultureInfo.InvariantCulture), Width = 90 };
             var maxBw = new TextBox { Text = nic.MaxBandwidthMbps.ToString(CultureInfo.InvariantCulture), Width = 90 };
 
@@ -716,6 +733,7 @@ internal sealed class VmSettingsWindow : Window
                     DhcpGuard = dhcp.IsChecked == true,
                     RouterGuard = router.IsChecked == true,
                     ProtectedNetwork = prot.IsChecked == true,
+                    PortMirroringMode = (ushort)Math.Clamp(pmCombo.SelectedIndex, 0, 2),
                     NicTeamingAllowed = team.IsChecked == true,
                     VmqEnabled = vmq.IsChecked == true,
                     IpsecOffloadEnabled = ipsec.IsChecked == true,
@@ -750,6 +768,7 @@ internal sealed class VmSettingsWindow : Window
                         new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Children = { staticMac, macBox, new TextBlock { Text = "VLAN ID:", VerticalAlignment = VerticalAlignment.Center }, vlanBox } },
                         new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Children = { spoof, dhcp, router } },
                         new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Children = { prot, team } },
+                        new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { new TextBlock { Text = "Port mirroring:", VerticalAlignment = VerticalAlignment.Center }, pmCombo } },
                         new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Children = { vmq, ipsec, sriov } },
                         new StackPanel
                         {

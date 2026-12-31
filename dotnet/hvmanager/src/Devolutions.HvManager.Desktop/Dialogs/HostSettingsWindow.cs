@@ -251,6 +251,75 @@ internal sealed class HostSettingsWindow : Window
                 smbCb.IsCheckedChanged += (_, _) => _settings = _settings with { LiveMigrationSmb = smbCb.IsChecked == true };
                 _pagePanel.Children.Add(compCb);
                 _pagePanel.Children.Add(smbCb);
+
+                _pagePanel.Children.Add(UiKit.MakeSectionHeading("Allowed Live Migration Networks"));
+                if (_settings.MigrationNetworks.Count == 0)
+                {
+                    _pagePanel.Children.Add(UiKit.MakeMuted("All available networks are used for live migration (no subnet restriction)."));
+                }
+                else
+                {
+                    foreach (var net in _settings.MigrationNetworks)
+                    {
+                        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+                        row.Children.Add(new TextBlock
+                        {
+                            Text = $"• {net.SubnetNumber}/{net.PrefixLength}  (Metric {net.Metric})",
+                            VerticalAlignment = VerticalAlignment.Center,
+                        });
+                        if (net.Path.Length > 0)
+                        {
+                            var rmBtn = new Button { Content = "Remove" };
+                            rmBtn.Classes.Add("danger");
+                            var np = net.Path;
+                            rmBtn.Click += async (_, _) =>
+                            {
+                                await _controller.RunOnClientAsync(
+                                    _serverKey, "Removing live migration network...", c => c.RemoveMigrationNetworkAsync(np), "Live migration network removed.", false);
+                                var updated = await _controller.QueryClientAsync(_serverKey, "Reloading host settings...", c => c.GetHostSettingsAsync());
+                                if (updated is not null)
+                                {
+                                    _settings = updated;
+                                    RenderPage();
+                                }
+                            };
+                            row.Children.Add(rmBtn);
+                        }
+
+                        _pagePanel.Children.Add(row);
+                    }
+                }
+
+                var subBox = new TextBox { Width = 160, Watermark = "Subnet (e.g. 10.0.10.0)" };
+                var pfxBox = new TextBox { Width = 60, Text = "24" };
+                var metBox = new TextBox { Width = 70, Text = "100" };
+                var addNetBtn = new Button { Content = "Add Subnet" };
+                addNetBtn.Classes.Add("primary");
+                addNetBtn.Click += async (_, _) =>
+                {
+                    var subnet = (subBox.Text ?? "").Trim();
+                    if (subnet.Length == 0)
+                    {
+                        return;
+                    }
+
+                    _ = byte.TryParse((pfxBox.Text ?? "24").Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var pfx);
+                    _ = uint.TryParse((metBox.Text ?? "100").Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var met);
+                    await _controller.RunOnClientAsync(
+                        _serverKey, "Adding live migration network...", c => c.AddMigrationNetworkAsync(subnet, pfx, met), "Live migration network added.", false);
+                    var updated = await _controller.QueryClientAsync(_serverKey, "Reloading host settings...", c => c.GetHostSettingsAsync());
+                    if (updated is not null)
+                    {
+                        _settings = updated;
+                        RenderPage();
+                    }
+                };
+                _pagePanel.Children.Add(new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 6,
+                    Children = { subBox, pfxBox, metBox, addNetBtn },
+                });
                 break;
 
             case Section.StorageMigrations:

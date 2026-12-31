@@ -11,6 +11,15 @@ use crate::state::AppState;
 
 /// Open the Edit Virtual Hard Disk Wizard for `server_key`.
 pub fn open_edit_vhd_wizard(state: &AppState, server_key: String) -> Result<()> {
+    open_edit_vhd_wizard_with_path(state, server_key, None)
+}
+
+/// Open the Edit Virtual Hard Disk Wizard optionally pre-populated with a virtual disk path.
+pub fn open_edit_vhd_wizard_with_path(
+    state: &AppState,
+    server_key: String,
+    initial_path: Option<String>,
+) -> Result<()> {
     let scope = state.scope.clone();
     let window = Window::new()?;
     crate::theme::apply_app_icon(&window);
@@ -30,10 +39,13 @@ pub fn open_edit_vhd_wizard(state: &AppState, server_key: String) -> Result<()> 
     form.children()?.add(title)?;
 
     let src_lbl = TextBlock::new()?;
-    src_lbl.set_text("Source virtual hard disk path (.vhd / .vhdx) on Hyper-V host:")?;
+    src_lbl.set_text("Source virtual hard disk path (.vhd / .vhdx / .vhds) on Hyper-V host:")?;
     form.children()?.add(src_lbl)?;
     let src_box = TextBox::new()?;
     src_box.set_placeholder_text(r"C:\ProgramData\Microsoft\Windows\Virtual Hard Disks\disk.vhdx")?;
+    if let Some(p) = initial_path.as_deref().filter(|s| !s.trim().is_empty()) {
+        src_box.set_text(p)?;
+    }
     form.children()?.add(src_box.clone())?;
 
     let op_lbl = TextBlock::new()?;
@@ -71,7 +83,7 @@ pub fn open_edit_vhd_wizard(state: &AppState, server_key: String) -> Result<()> 
     fmt_lbl.set_text("Target format (Convert / Compact):")?;
     form.children()?.add(fmt_lbl)?;
     let fmt_combo = ComboBox::new()?;
-    for label in ["VHDX", "VHD"] {
+    for label in ["VHDX", "VHD", "VHD Set (VHDS)"] {
         let item = ComboBoxItem::new()?;
         item.set_content(label)?;
         fmt_combo.items()?.add(item)?;
@@ -109,10 +121,10 @@ pub fn open_edit_vhd_wizard(state: &AppState, server_key: String) -> Result<()> 
             if src.is_empty() {
                 return;
             }
-            let format = if fmt_combo.selected_index().unwrap_or(0) == 1 {
-                VhdFormat::Vhd
-            } else {
-                VhdFormat::Vhdx
+            let format = match fmt_combo.selected_index().unwrap_or(0) {
+                1 => VhdFormat::Vhd,
+                2 => VhdFormat::Vhds,
+                _ => VhdFormat::Vhdx,
             };
             let disk_type = if type_combo.selected_index().unwrap_or(0) == 1 {
                 VhdType::Fixed

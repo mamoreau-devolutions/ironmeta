@@ -190,6 +190,7 @@ public sealed partial class HyperVClient
         return
         [
             .. rows.Select(r => new VirtualSwitchExtensionInfo(
+                r.Path ?? "",
                 NonEmpty(Text(r, "ElementName"), Text(r, "Name")),
                 Text(r, "Vendor"),
                 Text(r, "Version"),
@@ -203,6 +204,21 @@ public sealed partial class HyperVClient
                 },
                 Uint16(r, "EnabledState") == 2)),
         ];
+    }
+
+    public async Task SetSwitchExtensionEnabledAsync(
+        string extensionPath, bool enabled, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(extensionPath))
+        {
+            throw new ArgumentException("Extension path is missing.", nameof(extensionPath));
+        }
+
+        await _jobs.RunAsync(
+            extensionPath,
+            "RequestStateChange",
+            [("RequestedState", enabled ? (ushort)2 : (ushort)3)],
+            cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
     public async Task ModifySwitchAsync(
@@ -549,6 +565,101 @@ public sealed partial class HyperVClient
         {
             await AttachDvdIsoAsync(vmId, vssdPath, spec.Generation, spec.InstallIsoPath.Trim(), cancellationToken)
                 .ConfigureAwait(false);
+        }
+
+        return vmId;
+    }
+
+    public async Task<string> QuickCreateVmAsync(QuickCreateSpec spec, CancellationToken cancellationToken = default)
+    {
+        var vmName = spec.Name.Trim();
+        if (vmName.Length == 0)
+        {
+            throw new ArgumentException("Virtual machine name cannot be empty.", nameof(spec));
+        }
+
+        var src = spec.InstallSourcePath.Trim();
+        var isDiskImage = src.EndsWith(".vhdx", StringComparison.OrdinalIgnoreCase)
+            || src.EndsWith(".vhd", StringComparison.OrdinalIgnoreCase)
+            || src.EndsWith(".vhds", StringComparison.OrdinalIgnoreCase);
+
+        NewVmDiskOption diskOpt;
+        string? isoPath;
+        if (isDiskImage)
+        {
+            diskOpt = new NewVmDiskOption.UseExisting(src);
+            isoPath = null;
+        }
+        else
+        {
+            var defaultVhdDir = @"C:\ProgramData\Microsoft\Windows\Hyper-V\Virtual Hard Disks";
+            try
+            {
+                var hs = await GetHostSettingsAsync(cancellationToken).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(hs.DefaultVhdPath))
+                {
+                    defaultVhdDir = hs.DefaultVhdPath;
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+            }
+
+            var safeName = string.Concat(vmName.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
+            var vhdPath = $"{defaultVhdDir.TrimEnd('\\', '/')}\\{safeName}.vhdx";
+            diskOpt = new NewVmDiskOption.CreateNew(vhdPath, Math.Max(16UL, spec.NewDiskSizeGb));
+            isoPath = src.Length > 0 ? src : null;
+        }
+
+        var vmId = await CreateVmAsync(
+            new NewVmSpec
+            {
+                Name = vmName,
+                Generation = spec.Generation == 1 ? (byte)1 : (byte)2,
+                StartupMemoryMb = Math.Max(512UL, spec.StartupMemoryMb),
+                DynamicMemory = true,
+                SwitchId = spec.SwitchId,
+                DiskOption = diskOpt,
+                InstallIsoPath = isoPath,
+            },
+            cancellationToken).ConfigureAwait(false);
+
+        var service = await SingletonServiceAsync(VmManagementService, cancellationToken).ConfigureAwait(false);
+        var idUpper = vmId.ToUpperInvariant();
+
+        if (spec.VirtualProcessors > 1)
+        {
+            var procRow = await QueryFirstSafeAsync(
+                $"SELECT * FROM Msvm_ProcessorSettingData WHERE InstanceID LIKE 'Microsoft:{idUpper}%'",
+                cancellationToken).ConfigureAwait(false);
+            if (procRow is not null)
+            {
+                var procXml = await _wmi.ToCimXmlAsync(
+                    procRow, [("VirtualQuantity", (ulong)spec.VirtualProcessors)], cancellationToken).ConfigureAwait(false);
+                await ModifyResourceSettingsAsync(service, [procXml], cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        if (spec.Generation != 1)
+        {
+            var vssd = await RealizedVssdAsync(idUpper, cancellationToken).ConfigureAwait(false);
+            var changes = new List<(string Name, object? Value)>
+            {
+                ("SecureBootEnabled", spec.EnableSecureBoot),
+            };
+            if (!string.IsNullOrWhiteSpace(spec.SecureBootTemplateId))
+            {
+                changes.Add(("SecureBootTemplateId", spec.SecureBootTemplateId.Trim()));
+            }
+
+            var xml = await _wmi.ToCimXmlAsync(vssd, changes, cancellationToken).ConfigureAwait(false);
+            await _jobs.RunAsync(service, "ModifySystemSettings", [("SystemSettings", xml)], cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        if (spec.StartAfterCreate)
+        {
+            await VmPowerActionAsync(vmId, VirtualMachineAction.Start, cancellationToken).ConfigureAwait(false);
         }
 
         return vmId;

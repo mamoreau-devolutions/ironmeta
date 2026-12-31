@@ -701,6 +701,208 @@ public sealed partial class HyperVClient : IAsyncDisposable
             cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<CheckpointDetails> GetCheckpointDetailsAsync(
+        string vmId, string checkpointId, CancellationToken cancellationToken = default)
+    {
+        var cp = await FindCheckpointAsync(vmId, checkpointId, cancellationToken).ConfigureAwait(false);
+        var snapGuid = (ExtractGuid(cp.Id) ?? cp.Id).ToUpperInvariant();
+
+        ulong memoryMb = 0;
+        var dynamicMemory = false;
+        var memRow = await QueryFirstSafeAsync(
+            $"SELECT * FROM Msvm_MemorySettingData WHERE InstanceID LIKE 'Microsoft:{snapGuid}%'",
+            cancellationToken).ConfigureAwait(false);
+        if (memRow is not null)
+        {
+            memoryMb = Uint64(memRow, "VirtualQuantity");
+            dynamicMemory = Bool(memRow, "DynamicMemoryEnabled");
+        }
+
+        uint virtualProcessors = 0;
+        var procRow = await QueryFirstSafeAsync(
+            $"SELECT * FROM Msvm_ProcessorSettingData WHERE InstanceID LIKE 'Microsoft:{snapGuid}%'",
+            cancellationToken).ConfigureAwait(false);
+        if (procRow is not null)
+        {
+            virtualProcessors = Uint32(procRow, "VirtualQuantity");
+        }
+
+        var disks = new List<string>();
+        var storageRows = await QuerySafeAsync(
+            $"SELECT HostResource, ResourceSubType FROM Msvm_StorageAllocationSettingData WHERE InstanceID LIKE 'Microsoft:{snapGuid}%'",
+            cancellationToken).ConfigureAwait(false);
+        foreach (var r in storageRows)
+        {
+            var p = FirstStringInArray(r, "HostResource");
+            if (!string.IsNullOrEmpty(p))
+            {
+                var kind = Text(r, "ResourceSubType").Contains("DVD", StringComparison.OrdinalIgnoreCase) ? "DVD" : "Disk";
+                disks.Add($"[{kind}] {p}");
+            }
+        }
+
+        var nics = new List<string>();
+        foreach (var cls in new[] { "Msvm_SyntheticEthernetPortSettingData", "Msvm_EmulatedEthernetPortSettingData" })
+        {
+            var nicRows = await QuerySafeAsync(
+                $"SELECT ElementName, Address FROM {cls} WHERE InstanceID LIKE 'Microsoft:{snapGuid}%'",
+                cancellationToken).ConfigureAwait(false);
+            foreach (var r in nicRows)
+            {
+                var name = NonEmpty(Text(r, "ElementName"), "Network Adapter");
+                var mac = Formatting.FormatMacAddress(Text(r, "Address"));
+                nics.Add(mac.Length == 0 ? name : $"{name} ({mac})");
+            }
+        }
+
+        return new CheckpointDetails
+        {
+            VmId = vmId,
+            CheckpointId = cp.Id,
+            Path = cp.Path,
+            Name = cp.Name,
+            Notes = Text(cp.Row, "Notes"),
+            CreationTime = Formatting.FormatDmtfDateTime(Text(cp.Row, "CreationTime")),
+            Kind = cp.Kind,
+            IsCurrent = cp.IsCurrent,
+            IsAutomatic = cp.IsAutomatic,
+            Generation = ParseGeneration(Text(cp.Row, "VirtualSystemSubType")),
+            ConfigurationVersion = Text(cp.Row, "Version"),
+            MemoryMb = memoryMb,
+            DynamicMemory = dynamicMemory,
+            VirtualProcessors = virtualProcessors,
+            Disks = disks,
+            NetworkAdapters = nics,
+        };
+    }
+
+    public async Task UpdateCheckpointSettingsAsync(
+        string vmId, string checkpointId, string name, string notes, CancellationToken cancellationToken = default)
+    {
+        var trimmed = name.Trim();
+        if (trimmed.Length == 0)
+        {
+            throw new ArgumentException("Checkpoint name cannot be empty.", nameof(name));
+        }
+
+        var cp = await FindCheckpointAsync(vmId, checkpointId, cancellationToken).ConfigureAwait(false);
+        var row = await _hvRows.GetRowAsync(cp.Path, cancellationToken).ConfigureAwait(false);
+        var xml = await _wmi.ToCimXmlAsync(
+            row, [("ElementName", trimmed), ("Notes", notes)], cancellationToken).ConfigureAwait(false);
+        var service = await SingletonServiceAsync(VmManagementService, cancellationToken).ConfigureAwait(false);
+        await _jobs.RunAsync(service, "ModifySystemSettings", [("SystemSettings", xml)], cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<VmDriveAttachment>> ListVmDvdDrivesAsync(
+        string vmId, CancellationToken cancellationToken = default)
+    {
+        var controllers = await LoadStorageControllersAsync(vmId.ToUpperInvariant(), cancellationToken).ConfigureAwait(false);
+        return [.. controllers.SelectMany(c => c.Drives).Where(d => d.Kind == DriveKind.DvdDrive)];
+    }
+
+    public async Task<IReadOnlyList<string>> ListVmHardDiskPathsAsync(
+        string vmId, CancellationToken cancellationToken = default)
+    {
+        var controllers = await LoadStorageControllersAsync(vmId.ToUpperInvariant(), cancellationToken).ConfigureAwait(false);
+        return
+        [
+            .. controllers
+                .SelectMany(c => c.Drives)
+                .Where(d => d.Kind == DriveKind.HardDrive && !string.IsNullOrWhiteSpace(d.HostResourcePath))
+                .Select(d => d.HostResourcePath),
+        ];
+    }
+
+    public async Task<IReadOnlyList<HyperVJobInfo>> ListJobsAsync(CancellationToken cancellationToken = default)
+    {
+        var rows = await QuerySafeAsync("SELECT * FROM Msvm_ConcreteJob", cancellationToken).ConfigureAwait(false);
+        var jobs = new List<HyperVJobInfo>(rows.Count);
+        foreach (var r in rows)
+        {
+            var state = Uint16(r, "JobState");
+            jobs.Add(new HyperVJobInfo
+            {
+                InstanceId = Text(r, "InstanceID"),
+                Path = r.Path ?? "",
+                Name = NonEmpty(Text(r, "Caption"), Text(r, "ElementName")),
+                Description = Text(r, "Description"),
+                JobState = state,
+                StateLabel = JobStateLabel(state),
+                Status = Text(r, "JobStatus"),
+                PercentComplete = Uint16(r, "PercentComplete"),
+                StartTime = Formatting.FormatDmtfDateTime(Text(r, "StartTime")),
+                ElapsedTime = Formatting.FormatDmtfDateTime(Text(r, "ElapsedTime")),
+                ErrorCode = Uint32(r, "ErrorCode"),
+                ErrorDescription = NonEmpty(Text(r, "ErrorDescription"), Text(r, "ErrorSummaryDescription")),
+                Cancellable = Bool(r, "Cancellable"),
+            });
+        }
+
+        jobs.Sort((a, b) =>
+        {
+            var aActive = a.JobState is >= 2 and <= 6;
+            var bActive = b.JobState is >= 2 and <= 6;
+            var cmp = bActive.CompareTo(aActive);
+            return cmp != 0 ? cmp : string.Compare(b.StartTime, a.StartTime, StringComparison.Ordinal);
+        });
+        return jobs;
+    }
+
+    public async Task CancelJobAsync(string jobPath, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(jobPath))
+        {
+            throw new ArgumentException("Job path is missing.", nameof(jobPath));
+        }
+
+        var output = await _hvRows.InvokeRowAsync(
+            jobPath, "RequestStateChange", [("RequestedState", (ushort)4)], cancellationToken).ConfigureAwait(false);
+        var ret = output.GetValue<long>("ReturnValue") ?? 0;
+        if (ret != 0)
+        {
+            throw new InvalidOperationException($"Cancel job returned error code {ret}.");
+        }
+    }
+
+    public async Task<IReadOnlyList<HostEventLogEntry>> ListHyperVEventsAsync(
+        int maxCount = 150, CancellationToken cancellationToken = default)
+    {
+        List<WmiRow> rows;
+        try
+        {
+            var since = DateTime.UtcNow.AddDays(-7).ToString("yyyyMMddHHmmss'.000000+000'", CultureInfo.InvariantCulture);
+            rows = await QueryInAsync(
+                CimV2Ns,
+                $"SELECT RecordNumber, Logfile, SourceName, EventCode, Type, TimeGenerated, Message FROM Win32_NTLogEvent WHERE Logfile='System' AND TimeGenerated >= '{since}' AND (SourceName LIKE '%Hyper-V%' OR SourceName LIKE '%vmms%' OR SourceName LIKE '%vmsmp%' OR SourceName LIKE '%vhdmp%' OR SourceName LIKE '%vmbus%')",
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return [];
+        }
+
+        var items = new List<(string RawTime, HostEventLogEntry Entry)>(rows.Count);
+        foreach (var r in rows)
+        {
+            var rawTime = Text(r, "TimeGenerated");
+            items.Add((rawTime, new HostEventLogEntry
+            {
+                RecordNumber = Uint64(r, "RecordNumber"),
+                LogFile = Text(r, "Logfile"),
+                SourceName = Text(r, "SourceName"),
+                EventCode = Uint32(r, "EventCode"),
+                EventType = NonEmpty(Text(r, "Type"), "Information"),
+                TimeGenerated = Formatting.FormatDmtfDateTime(rawTime),
+                Message = Text(r, "Message").Trim(),
+            }));
+        }
+
+        items.Sort((a, b) => string.Compare(b.RawTime, a.RawTime, StringComparison.Ordinal));
+        var limit = Math.Max(1, maxCount);
+        return [.. items.Take(limit).Select(i => i.Entry)];
+    }
+
     // -------------------------------------------------------------------------
     // Shared Internal Helpers
     // -------------------------------------------------------------------------
@@ -1027,6 +1229,21 @@ public sealed partial class HyperVClient : IAsyncDisposable
         1 => "Normal",
         2 => "Warning",
         3 => "Critical",
+        _ => "Unknown",
+    };
+
+    private static string JobStateLabel(ushort code) => code switch
+    {
+        2 => "New",
+        3 => "Starting",
+        4 => "Running",
+        5 => "Suspended",
+        6 => "Shutting Down",
+        7 => "Completed",
+        8 => "Terminated",
+        9 => "Killed",
+        10 => "Exception",
+        11 => "Service",
         _ => "Unknown",
     };
 }

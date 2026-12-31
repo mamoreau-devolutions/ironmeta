@@ -1,28 +1,34 @@
 //! Management dialogs and wizards for Hyper-V Manager.
 
+pub mod checkpoint_settings;
 pub mod columns;
 pub mod edit_vhd_wizard;
 pub mod export_import;
 pub mod host_settings;
 pub mod inspect_vhd;
+pub mod jobs_and_events;
 pub mod move_wizard;
 pub mod new_floppy;
 pub mod new_vhd_wizard;
 pub mod new_vm_wizard;
+pub mod quick_create;
 pub mod replication;
 pub mod san_manager;
 pub mod switch_manager;
 pub mod vm_settings;
 
+pub use checkpoint_settings::open_checkpoint_settings_dialog;
 pub use columns::open_columns_dialog;
-pub use edit_vhd_wizard::open_edit_vhd_wizard;
+pub use edit_vhd_wizard::{open_edit_vhd_wizard, open_edit_vhd_wizard_with_path};
 pub use export_import::{open_export_vm_dialog, open_import_vm_wizard};
 pub use host_settings::open_host_settings_dialog;
-pub use inspect_vhd::open_inspect_vhd_dialog;
+pub use inspect_vhd::{open_inspect_vhd_dialog, open_inspect_vhd_dialog_with_path};
+pub use jobs_and_events::{open_events_dialog, open_jobs_dialog};
 pub use move_wizard::open_move_vm_wizard;
 pub use new_floppy::open_new_floppy_dialog;
 pub use new_vhd_wizard::open_new_vhd_wizard;
 pub use new_vm_wizard::open_new_vm_wizard;
+pub use quick_create::open_quick_create_dialog;
 pub use replication::{open_enable_replication_wizard, open_replication_health_dialog};
 pub use san_manager::open_san_manager_dialog;
 pub use switch_manager::open_switch_manager_dialog;
@@ -389,4 +395,35 @@ pub fn open_about_dialog(state: &AppState) -> Result<()> {
     window.set_content(&body)?;
     scope.mount(window)?;
     Ok(())
+}
+
+/// Enhanced Delete Virtual Machine confirmation dialog showing attached virtual hard disk paths.
+pub fn open_delete_vm_dialog(state: &AppState, server_key: String, vm_id: String, vm_name: String) {
+    let st = state.clone();
+    state.dialog_handlers.borrow_mut().on_delete_vm_disks = Some(Box::new(move |sk, vid, vname, disk_paths| {
+        let mut msg = format!(
+            "Are you sure you want to permanently delete virtual machine '{vname}'?\n\n\
+             The virtual machine configuration will be deleted. Attached virtual hard disks remain on disk:"
+        );
+        if disk_paths.is_empty() {
+            msg.push_str("\n  • (No attached virtual hard disks)");
+        } else {
+            for p in &disk_paths {
+                msg.push_str(&format!("\n  • {p}"));
+            }
+        }
+        let st_ok = st.clone();
+        let _ = open_confirm_dialog(&st, "Delete Virtual Machine", &msg, "Delete", true, move || {
+            st_ok.backend.send(crate::backend::BackendCmd::VmDelete {
+                server_key: sk.clone(),
+                vm_id: vid.clone(),
+                vm_name: vname.clone(),
+            });
+        });
+    }));
+    state.backend.send(crate::backend::BackendCmd::LoadVmHardDisksForDelete {
+        server_key,
+        vm_id,
+        vm_name,
+    });
 }

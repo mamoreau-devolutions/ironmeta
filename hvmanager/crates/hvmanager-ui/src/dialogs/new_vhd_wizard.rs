@@ -33,7 +33,11 @@ pub fn open_new_vhd_wizard(state: &AppState, server_key: String) -> Result<()> {
     fmt_lbl.set_text("Disk Format:")?;
     form.children()?.add(fmt_lbl)?;
     let fmt_combo = ComboBox::new()?;
-    for label in ["VHDX (recommended, up to 64 TB)", "VHD (legacy, up to 2040 GB)"] {
+    for label in [
+        "VHDX (recommended, up to 64 TB)",
+        "VHD (legacy, up to 2040 GB)",
+        "VHD Set (.vhds, shared virtual disks for clusters)",
+    ] {
         let item = ComboBoxItem::new()?;
         item.set_content(label)?;
         fmt_combo.items()?.add(item)?;
@@ -88,10 +92,10 @@ pub fn open_new_vhd_wizard(state: &AppState, server_key: String) -> Result<()> {
         let sk = server_key;
         let win = window.clone();
         create_btn.on_click(&scope, move |_| {
-            let format = if fmt_combo.selected_index().unwrap_or(0) == 1 {
-                VhdFormat::Vhd
-            } else {
-                VhdFormat::Vhdx
+            let format = match fmt_combo.selected_index().unwrap_or(0) {
+                1 => VhdFormat::Vhd,
+                2 => VhdFormat::Vhds,
+                _ => VhdFormat::Vhdx,
             };
             let disk_type = match type_combo.selected_index().unwrap_or(0) {
                 1 => VhdType::Fixed,

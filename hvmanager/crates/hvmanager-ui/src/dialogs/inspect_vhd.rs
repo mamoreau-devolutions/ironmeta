@@ -12,6 +12,15 @@ use crate::state::AppState;
 
 /// Open the Inspect Virtual Hard Disk dialog for `server_key`.
 pub fn open_inspect_vhd_dialog(state: &AppState, server_key: String) -> Result<()> {
+    open_inspect_vhd_dialog_with_path(state, server_key, None)
+}
+
+/// Open the Inspect Virtual Hard Disk dialog optionally pre-populated with a disk path (auto-inspects if set).
+pub fn open_inspect_vhd_dialog_with_path(
+    state: &AppState,
+    server_key: String,
+    initial_path: Option<String>,
+) -> Result<()> {
     let scope = state.scope.clone();
     let info_sig = scope.signal::<Option<VirtualHardDiskInfo>>(None);
 
@@ -41,7 +50,7 @@ pub fn open_inspect_vhd_dialog(state: &AppState, server_key: String) -> Result<(
     body.children()?.add(title)?;
 
     let lbl = TextBlock::new()?;
-    lbl.set_text("Full path to .vhd or .vhdx file on the Hyper-V host:")?;
+    lbl.set_text("Full path to .vhd, .vhdx, or .vhds file on the Hyper-V host:")?;
     body.children()?.add(lbl)?;
 
     let input_row = StackPanel::new()?;
@@ -50,13 +59,16 @@ pub fn open_inspect_vhd_dialog(state: &AppState, server_key: String) -> Result<(
     let path_box = TextBox::new()?;
     path_box.set_width(420.0)?;
     path_box.set_placeholder_text(r"C:\ProgramData\Microsoft\Windows\Virtual Hard Disks\disk.vhdx")?;
+    if let Some(p) = initial_path.as_deref().filter(|s| !s.trim().is_empty()) {
+        path_box.set_text(p)?;
+    }
 
     let inspect_btn = Button::new()?;
     inspect_btn.classes()?.add("primary")?;
     inspect_btn.set_content("Inspect")?;
     {
         let st = state.clone();
-        let sk = server_key;
+        let sk = server_key.clone();
         let pb = path_box.clone();
         inspect_btn.on_click(&scope, move |_| {
             let path = pb.text().ok().flatten().unwrap_or_default().trim().to_owned();
@@ -71,6 +83,10 @@ pub fn open_inspect_vhd_dialog(state: &AppState, server_key: String) -> Result<(
     input_row.children()?.add(path_box)?;
     input_row.children()?.add(inspect_btn)?;
     body.children()?.add(input_row)?;
+
+    if let Some(p) = initial_path.filter(|s| !s.trim().is_empty()) {
+        state.backend.send(BackendCmd::InspectVhd { server_key, path: p });
+    }
 
     let results = StackPanel::new()?;
     results.set_orientation(Orientation::Vertical)?;
