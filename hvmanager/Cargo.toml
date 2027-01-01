@@ -31,7 +31,6 @@ ironrdp-connector = { path = "../ironrdp/crates/ironrdp-connector" }
 ironrdp-input = { path = "../ironrdp/crates/ironrdp-input" }
 ironrdp-pdu = { path = "../ironrdp/crates/ironrdp-pdu" }
 ironrdp-rdpdr-native = { path = "../ironrdp/crates/ironrdp-rdpdr-native" }
-ironrdp-rdpepnp = { path = "../ironrdp/crates/ironrdp-rdpepnp" }
 ironrdp-rdpeusb-native = { path = "../ironrdp/crates/ironrdp-rdpeusb-native" }
 ironrdp-session = { path = "../ironrdp/crates/ironrdp-session" }
 
