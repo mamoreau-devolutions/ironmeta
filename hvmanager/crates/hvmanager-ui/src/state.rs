@@ -5,9 +5,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use hvmanager_core::{
-    AppPreferences, CheckpointNode, HostEventLogEntry, HostHbaPort, HostInfo, HyperVClient, HyperVJobInfo,
-    MachineAction, PhysicalNetworkAdapter, ServerConnectionConfig, ThemePreference, VirtualSanInfo,
-    VirtualSwitchExtensionInfo, VirtualSwitchInfo, VmDriveAttachment, VmMemoryDetails, VmNetworkAdapterInfo,
+    AppPreferences, CheckpointNode, HostEventLogEntry, HostInfo, HyperVClient, HyperVJobInfo, MachineAction,
+    ServerConnectionConfig, ThemePreference, VmDriveAttachment, VmMemoryDetails, VmNetworkAdapterInfo,
     VmReplicationInfo, VmSummary, VmThumbnail,
 };
 use rustolonia::{AppScope, Signal, ThemeVariant};
@@ -32,7 +31,6 @@ pub struct ServerEntry {
     pub status: ServerStatus,
     pub host_info: Option<HostInfo>,
     pub vms: Vec<VmSummary>,
-    pub switches: Vec<VirtualSwitchInfo>,
 }
 
 impl ServerEntry {
@@ -44,7 +42,6 @@ impl ServerEntry {
             status: ServerStatus::Disconnected,
             host_info: None,
             vms: Vec::new(),
-            switches: Vec::new(),
         }
     }
 }
@@ -65,9 +62,6 @@ pub enum SortColumn {
     IpAddresses,
 }
 
-pub type SwitchesHandler = Box<dyn FnMut(String, Vec<VirtualSwitchInfo>, Vec<PhysicalNetworkAdapter>, String, String)>;
-pub type SwitchExtensionsHandler = Box<dyn FnMut(String, Vec<VirtualSwitchExtensionInfo>)>;
-pub type SansHandler = Box<dyn FnMut(String, Vec<VirtualSanInfo>, Vec<HostHbaPort>, String, String, String)>;
 pub type JobsHandler = Box<dyn FnMut(String, Vec<HyperVJobInfo>)>;
 pub type EventsHandler = Box<dyn FnMut(String, Vec<HostEventLogEntry>)>;
 pub type VmDvdDrivesHandler = Box<dyn FnMut(String, String, Vec<VmDriveAttachment>)>;
@@ -76,9 +70,6 @@ pub type DeleteVmDisksHandler = Box<dyn FnMut(String, String, String, Vec<String
 /// Callbacks for modal/secondary dialog events delivered asynchronously from WMI.
 #[derive(Default)]
 pub struct PendingDialogHandlers {
-    pub on_switches: Option<SwitchesHandler>,
-    pub on_switch_extensions: Option<SwitchExtensionsHandler>,
-    pub on_sans: Option<SansHandler>,
     pub on_jobs: Option<JobsHandler>,
     pub on_events: Option<EventsHandler>,
     pub on_vm_dvd_drives: Option<VmDvdDrivesHandler>,
@@ -527,7 +518,6 @@ impl AppState {
                 server_key,
                 host_info,
                 vms,
-                switches,
             } => {
                 let count = vms.len();
                 let transport = host_info.transport_label.clone();
@@ -539,7 +529,6 @@ impl AppState {
                         };
                         entry.host_info = Some(host_info);
                         entry.vms = vms;
-                        entry.switches = switches;
                     }
                 });
                 self.error_banner.set(None);
@@ -574,7 +563,6 @@ impl AppState {
                 server_key,
                 host_info,
                 vms,
-                switches,
             } => {
                 let count = vms.len();
                 let host_name = host_info.host_name.clone();
@@ -582,7 +570,6 @@ impl AppState {
                     if let Some(entry) = list.iter_mut().find(|s| s.key == server_key) {
                         entry.host_info = Some(host_info);
                         entry.vms = vms;
-                        entry.switches = switches;
                     }
                 });
                 self.status_text
@@ -621,49 +608,6 @@ impl AppState {
                         self.thumbnail_cache.borrow_mut().insert(vm_id, t);
                     }
                     self.vm_thumbnail.set(thumbnail);
-                }
-            }
-            UiEvent::SwitchesLoaded {
-                server_key,
-                switches,
-                physical_adapters,
-                min_mac,
-                max_mac,
-            } => {
-                let cb = self.dialog_handlers.borrow_mut().on_switches.take();
-                if let Some(mut cb) = cb {
-                    cb(server_key, switches, physical_adapters, min_mac, max_mac);
-                    let mut guard = self.dialog_handlers.borrow_mut();
-                    if guard.on_switches.is_none() {
-                        guard.on_switches = Some(cb);
-                    }
-                }
-            }
-            UiEvent::SwitchExtensionsLoaded { switch_id, extensions } => {
-                let cb = self.dialog_handlers.borrow_mut().on_switch_extensions.take();
-                if let Some(mut cb) = cb {
-                    cb(switch_id, extensions);
-                    let mut guard = self.dialog_handlers.borrow_mut();
-                    if guard.on_switch_extensions.is_none() {
-                        guard.on_switch_extensions = Some(cb);
-                    }
-                }
-            }
-            UiEvent::VirtualSansLoaded {
-                server_key,
-                sans,
-                hba_ports,
-                wwnn,
-                min_wwpn,
-                max_wwpn,
-            } => {
-                let cb = self.dialog_handlers.borrow_mut().on_sans.take();
-                if let Some(mut cb) = cb {
-                    cb(server_key, sans, hba_ports, wwnn, min_wwpn, max_wwpn);
-                    let mut guard = self.dialog_handlers.borrow_mut();
-                    if guard.on_sans.is_none() {
-                        guard.on_sans = Some(cb);
-                    }
                 }
             }
             UiEvent::JobsLoaded { server_key, jobs } => {

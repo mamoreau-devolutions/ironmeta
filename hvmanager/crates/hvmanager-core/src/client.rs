@@ -14,19 +14,20 @@ use crate::connection::{ServerConnectionConfig, TransportKind};
 use crate::error::{HvError, Result};
 use crate::format::{format_dmtf_datetime, format_mac_address, format_uptime, parse_wmi_interval_seconds};
 use crate::model::{
-    CheckpointNode, ControllerKind, DriveKind, ExportVmSpec, HostEventLogEntry, HostHbaPort, HostInfo,
-    HostMigrationNetwork, HostReplicationSettings, HostSettings, HostTime, HyperVJobInfo, ImportVmSpec, ImportVmType,
-    IntegrationServiceSetting, MoveVmSpec, NewSwitchSpec, PhysicalGpuInfo, PhysicalNetworkAdapter, VirtualSanInfo,
-    VirtualSwitchExtensionInfo, VirtualSwitchInfo, VirtualSwitchType, VmDriveAttachment, VmMemoryDetails,
-    VmNetworkAdapterInfo, VmState, VmStorageController, VmSummary, VmThumbnail,
+    CheckpointNode, ControllerKind, DriveKind, ExportVmSpec, HostEventLogEntry, HostInfo, HostMigrationNetwork,
+    HostReplicationSettings, HostSettings, HostTime, HyperVJobInfo, ImportVmSpec, ImportVmType,
+    IntegrationServiceSetting, MoveVmSpec, PhysicalGpuInfo, VmDriveAttachment, VmMemoryDetails, VmNetworkAdapterInfo,
+    VmState, VmStorageController, VmSummary, VmThumbnail,
 };
 
 mod create;
 mod files;
 mod keys;
 mod replication;
+mod san;
 mod settings;
 mod storage;
+mod switch;
 
 const HYPERV_NS: &str = "root\\virtualization\\v2";
 const CIMV2_NS: &str = "root\\cimv2";
@@ -37,6 +38,8 @@ const MIGRATION_SERVICE: &str = "Msvm_VirtualSystemMigrationService";
 const REPLICATION_SERVICE: &str = "Msvm_ReplicationService";
 const RESOURCE_POOL_SERVICE: &str = "Msvm_ResourcePoolConfigurationService";
 const SECURITY_SERVICE: &str = "Msvm_SecurityService";
+const ENABLED: u16 = 2;
+const DISABLED: u16 = 3;
 const REALIZED_SYSTEM: &str = "Microsoft:Hyper-V:System:Realized";
 
 /// Tag of the networks for live migration that an administrator chose.
@@ -243,11 +246,6 @@ impl HyperVClient {
             default_vm_path: row.text("DefaultExternalDataRoot").to_owned(),
             numa_spanning_enabled: row_bool(row, "NumaSpanningEnabled"),
             enhanced_session_mode_enabled: row_bool(row, "EnhancedSessionModeEnabled"),
-            min_mac_address: format_mac_address(row.text("MinimumMacAddress")),
-            max_mac_address: format_mac_address(row.text("MaximumMacAddress")),
-            min_wwpn_address: row.text("MinimumWWPNAddress").to_owned(),
-            max_wwpn_address: row.text("MaximumWWPNAddress").to_owned(),
-            current_wwnn_address: row.text("CurrentWWNNAddress").to_owned(),
             live_migration_enabled: false,
             max_live_migrations: 2,
             max_storage_migrations: 2,
@@ -347,8 +345,6 @@ impl HyperVClient {
     /// Save updated Hyper-V Host Settings via `ModifyServiceSettings`.
     pub async fn save_host_settings(&mut self, settings: &HostSettings) -> Result<()> {
         let current = self.wmi.get(&settings.service_setting_path).await?;
-        let min_mac = strip_mac_separators(&settings.min_mac_address);
-        let max_mac = strip_mac_separators(&settings.max_mac_address);
         let changes = [
             (
                 "DefaultVirtualHardDiskPath",
@@ -363,8 +359,6 @@ impl HyperVClient {
                 "EnhancedSessionModeEnabled",
                 CimValue::Boolean(settings.enhanced_session_mode_enabled),
             ),
-            ("MinimumMacAddress", CimValue::String(min_mac)),
-            ("MaximumMacAddress", CimValue::String(max_mac)),
         ];
         let xml = self.wmi.row_cim_xml(&current, &changes).await?;
         let service = self.singleton_service(VM_MANAGEMENT_SERVICE).await?;
@@ -577,67 +571,6 @@ impl HyperVClient {
         entries.sort_by(|a, b| b.0.cmp(&a.0));
         entries.truncate(max_count.max(1));
         Ok(entries.into_iter().map(|(_, e)| e).collect())
-    }
-
-    /// Save global MAC address range (`MinimumMacAddress` / `MaximumMacAddress`) from Virtual Switch Manager.
-    pub async fn save_mac_address_range(&mut self, min_mac: &str, max_mac: &str) -> Result<()> {
-        let rows = self
-            .wmi
-            .query("SELECT * FROM Msvm_VirtualSystemManagementServiceSettingData")
-            .await?;
-        let row = rows.first().ok_or_else(|| HvError::NotFound {
-            kind: "HostSettings",
-            id: "Msvm_VirtualSystemManagementServiceSettingData".to_owned(),
-        })?;
-        let xml = self
-            .wmi
-            .row_cim_xml(
-                row,
-                &[
-                    ("MinimumMacAddress", CimValue::String(strip_mac_separators(min_mac))),
-                    ("MaximumMacAddress", CimValue::String(strip_mac_separators(max_mac))),
-                ],
-            )
-            .await?;
-        let service = self.singleton_service(VM_MANAGEMENT_SERVICE).await?;
-        self.run_job(
-            &service,
-            "ModifyServiceSettings",
-            &[("SettingData", CimValue::String(xml))],
-        )
-        .await?;
-        Ok(())
-    }
-
-    /// Save global Fibre Channel World Wide Name range (`CurrentWWNNAddress`, `MinimumWWPNAddress`, `MaximumWWPNAddress`).
-    pub async fn save_fc_wwn_range(&mut self, wwnn: &str, min_wwpn: &str, max_wwpn: &str) -> Result<()> {
-        let rows = self
-            .wmi
-            .query("SELECT * FROM Msvm_VirtualSystemManagementServiceSettingData")
-            .await?;
-        let row = rows.first().ok_or_else(|| HvError::NotFound {
-            kind: "HostSettings",
-            id: "Msvm_VirtualSystemManagementServiceSettingData".to_owned(),
-        })?;
-        let xml = self
-            .wmi
-            .row_cim_xml(
-                row,
-                &[
-                    ("CurrentWWNNAddress", CimValue::String(strip_mac_separators(wwnn))),
-                    ("MinimumWWPNAddress", CimValue::String(strip_mac_separators(min_wwpn))),
-                    ("MaximumWWPNAddress", CimValue::String(strip_mac_separators(max_wwpn))),
-                ],
-            )
-            .await?;
-        let service = self.singleton_service(VM_MANAGEMENT_SERVICE).await?;
-        self.run_job(
-            &service,
-            "ModifyServiceSettings",
-            &[("SettingData", CimValue::String(xml))],
-        )
-        .await?;
-        Ok(())
     }
 
     // -------------------------------------------------------------------------
@@ -1365,397 +1298,6 @@ impl HyperVClient {
     }
 
     // -------------------------------------------------------------------------
-    // Virtual Switch Manager
-    // -------------------------------------------------------------------------
-
-    /// List all Hyper-V Virtual Switches on this host.
-    pub async fn list_switches(&mut self) -> Result<Vec<VirtualSwitchInfo>> {
-        let switches = self.wmi.query("SELECT * FROM Msvm_VirtualEthernetSwitch").await?;
-        let switch_settings = self
-            .wmi
-            .query("SELECT * FROM Msvm_VirtualEthernetSwitchSettingData")
-            .await
-            .unwrap_or_default();
-        let ext_ports = self
-            .wmi
-            .query("SELECT * FROM Msvm_ExternalEthernetPort")
-            .await
-            .unwrap_or_default();
-        let int_ports = self
-            .wmi
-            .query("SELECT * FROM Msvm_InternalEthernetPort")
-            .await
-            .unwrap_or_default();
-        let port_allocs = self
-            .wmi
-            .query("SELECT * FROM Msvm_EthernetPortAllocationSettingData")
-            .await
-            .unwrap_or_default();
-
-        let mut result = Vec::with_capacity(switches.len());
-        for sw in switches {
-            let id = sw.text("Name").to_owned();
-            let path = row_path(&sw)?;
-            let name = sw.text("ElementName").to_owned();
-            let sw_sd = switch_settings
-                .iter()
-                .find(|sd| sd.text("VirtualSystemIdentifier").eq_ignore_ascii_case(&id));
-            let notes = sw_sd.map(notes).unwrap_or_default();
-            let iov_preferred = sw_sd.is_some_and(|sd| row_bool(sd, "IOVPreferred"));
-
-            // Determine External / Internal / Private by inspecting switch port allocations.
-            let mut external_adapter_name = None;
-            let mut has_internal = false;
-            for alloc in &port_allocs {
-                if !alloc
-                    .text("InstanceID")
-                    .to_ascii_lowercase()
-                    .contains(&id.to_ascii_lowercase())
-                {
-                    continue;
-                }
-                if let Some(host_res) = first_string_in_array(alloc, "HostResource") {
-                    if host_res.contains("Msvm_ExternalEthernetPort") {
-                        external_adapter_name = ext_ports
-                            .iter()
-                            .find(|p| host_res.contains(p.text("DeviceID")))
-                            .map(|p| p.text("ElementName").to_owned())
-                            .or(Some(host_res));
-                    } else if host_res.contains("Msvm_ComputerSystem") {
-                        has_internal = true;
-                    }
-                }
-            }
-
-            if !has_internal {
-                has_internal = int_ports
-                    .iter()
-                    .any(|p| p.text("ElementName").eq_ignore_ascii_case(&name));
-            }
-
-            let switch_type = if external_adapter_name.is_some() {
-                VirtualSwitchType::External
-            } else if has_internal {
-                VirtualSwitchType::Internal
-            } else {
-                VirtualSwitchType::Private
-            };
-
-            result.push(VirtualSwitchInfo {
-                id,
-                path,
-                name,
-                notes,
-                switch_type,
-                external_adapter_name,
-                allow_management_os: has_internal,
-                management_vlan_id: None,
-                iov_preferred,
-            });
-        }
-
-        result.sort_by_key(|a| a.name.to_ascii_lowercase());
-        Ok(result)
-    }
-
-    /// List physical network adapters eligible for External Virtual Switches.
-    pub async fn list_physical_adapters(&mut self) -> Result<Vec<PhysicalNetworkAdapter>> {
-        let rows = self.wmi.query("SELECT * FROM Msvm_ExternalEthernetPort").await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            out.push(PhysicalNetworkAdapter {
-                device_id: row.text("DeviceID").to_owned(),
-                path: row_path(&row)?,
-                name: non_empty(row.text("ElementName"), row.text("Name")),
-                is_bound: row_bool(&row, "IsBound"),
-            });
-        }
-        Ok(out)
-    }
-
-    /// Create a new External, Internal, or Private Virtual Switch.
-    pub async fn create_switch(&mut self, spec: &NewSwitchSpec) -> Result<()> {
-        if spec.name.trim().is_empty() {
-            return Err(HvError::InvalidInput("Virtual switch name cannot be empty.".to_owned()));
-        }
-        let service = self.singleton_service(SWITCH_MANAGEMENT_SERVICE).await?;
-        let sw_xml = self
-            .wmi
-            .cim_xml(
-                "Msvm_VirtualEthernetSwitchSettingData",
-                &[
-                    ("ElementName", CimValue::String(spec.name.trim().to_owned())),
-                    ("Notes", notes_value(&spec.notes)),
-                    ("IOVPreferred", CimValue::Boolean(spec.iov_preferred)),
-                ],
-            )
-            .await?;
-
-        let mut resource_settings = Vec::new();
-        let port_tmpl = self
-            .default_resource_template("Microsoft:Hyper-V:Ethernet Connection")
-            .await?;
-
-        match spec.switch_type {
-            VirtualSwitchType::Private => {}
-            VirtualSwitchType::Internal => {
-                let host_cs = self.host_computer_system_path().await?;
-                let int_xml = self
-                    .wmi
-                    .row_cim_xml(
-                        &port_tmpl,
-                        &[
-                            ("ElementName", CimValue::String(spec.name.trim().to_owned())),
-                            ("HostResource", CimValue::Array(vec![CimValue::String(host_cs)])),
-                        ],
-                    )
-                    .await?;
-                resource_settings.push(CimValue::String(int_xml));
-            }
-            VirtualSwitchType::External => {
-                let ext_path = spec.external_adapter_path.as_deref().ok_or_else(|| {
-                    HvError::InvalidInput("External switch requires a physical network adapter.".to_owned())
-                })?;
-                let ext_xml = self
-                    .wmi
-                    .row_cim_xml(
-                        &port_tmpl,
-                        &[
-                            (
-                                "ElementName",
-                                CimValue::String(format!("{} External", spec.name.trim())),
-                            ),
-                            (
-                                "HostResource",
-                                CimValue::Array(vec![CimValue::String(ext_path.to_owned())]),
-                            ),
-                        ],
-                    )
-                    .await?;
-                resource_settings.push(CimValue::String(ext_xml));
-
-                if spec.allow_management_os {
-                    let host_cs = self.host_computer_system_path().await?;
-                    let int_xml = self
-                        .wmi
-                        .row_cim_xml(
-                            &port_tmpl,
-                            &[
-                                ("ElementName", CimValue::String(spec.name.trim().to_owned())),
-                                ("HostResource", CimValue::Array(vec![CimValue::String(host_cs)])),
-                            ],
-                        )
-                        .await?;
-                    resource_settings.push(CimValue::String(int_xml));
-                }
-            }
-        }
-
-        let mut args = vec![("SystemSettings", CimValue::String(sw_xml))];
-        if !resource_settings.is_empty() {
-            args.push(("ResourceSettings", CimValue::Array(resource_settings)));
-        }
-        self.run_job(&service, "DefineSystem", &args).await?;
-        Ok(())
-    }
-
-    /// List installed & bound switch extensions for a Virtual Switch.
-    pub async fn list_switch_extensions(&mut self, switch_id: &str) -> Result<Vec<VirtualSwitchExtensionInfo>> {
-        let id = switch_id.to_ascii_uppercase();
-        let rows = self
-            .wmi
-            .query(&format!(
-                "SELECT * FROM Msvm_EthernetSwitchExtension WHERE SystemName='{id}'"
-            ))
-            .await
-            .unwrap_or_default();
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let ext_type = match r.number::<u16>("ExtensionType") {
-                1 => "Capture",
-                2 => "Filter",
-                3 => "Forwarding",
-                4 => "Monitoring",
-                _ => "Extension",
-            };
-            out.push(VirtualSwitchExtensionInfo {
-                path: r.path().unwrap_or_default().to_owned(),
-                name: non_empty(r.text("ElementName"), r.text("Name")),
-                vendor: r.text("Vendor").to_owned(),
-                version: r.text("Version").to_owned(),
-                extension_type: ext_type.to_owned(),
-                enabled: r.number::<u16>("EnabledState") == 2,
-            });
-        }
-        Ok(out)
-    }
-
-    /// Enable or disable a Virtual Switch extension (`Msvm_EthernetSwitchExtension::RequestStateChange`).
-    pub async fn set_switch_extension_enabled(&mut self, extension_path: &str, enabled: bool) -> Result<()> {
-        if extension_path.trim().is_empty() {
-            return Err(HvError::InvalidInput("Extension path is missing.".to_owned()));
-        }
-        let requested_state: u16 = if enabled { 2 } else { 3 };
-        self.run_job(
-            extension_path,
-            "RequestStateChange",
-            &[("RequestedState", CimValue::Uint16(requested_state))],
-        )
-        .await?;
-        Ok(())
-    }
-
-    /// Rename or update notes on an existing Virtual Switch.
-    pub async fn modify_switch(&mut self, switch_id: &str, name: &str, notes: &str) -> Result<()> {
-        if name.trim().is_empty() {
-            return Err(HvError::InvalidInput("Virtual switch name cannot be empty.".to_owned()));
-        }
-        let id = switch_id.to_ascii_uppercase();
-        let rows = self
-            .wmi
-            .query(&format!(
-                "SELECT * FROM Msvm_VirtualEthernetSwitchSettingData WHERE VirtualSystemIdentifier='{id}'"
-            ))
-            .await?;
-        let sd = rows.first().ok_or(HvError::NotFound {
-            kind: "VirtualSwitchSettingData",
-            id,
-        })?;
-        let xml = self
-            .wmi
-            .row_cim_xml(
-                sd,
-                &[
-                    ("ElementName", CimValue::String(name.trim().to_owned())),
-                    ("Notes", notes_value(notes)),
-                ],
-            )
-            .await?;
-        let service = self.singleton_service(SWITCH_MANAGEMENT_SERVICE).await?;
-        self.run_job(
-            &service,
-            "ModifySystemSettings",
-            &[("SystemSettings", CimValue::String(xml))],
-        )
-        .await?;
-        Ok(())
-    }
-
-    /// Delete a Virtual Switch by its WMI object path.
-    pub async fn delete_switch(&mut self, switch_path: &str) -> Result<()> {
-        let service = self.singleton_service(SWITCH_MANAGEMENT_SERVICE).await?;
-        self.run_job(
-            &service,
-            "DestroySystem",
-            &[("AffectedSystem", CimValue::Reference(switch_path.to_owned()))],
-        )
-        .await?;
-        Ok(())
-    }
-
-    // -------------------------------------------------------------------------
-    // Virtual SAN Manager
-    // -------------------------------------------------------------------------
-
-    /// List Virtual Fibre Channel SANs configured on the host.
-    pub async fn list_virtual_sans(&mut self) -> Result<Vec<VirtualSanInfo>> {
-        let rows = self
-            .wmi
-            .query("SELECT * FROM Msvm_ResourcePool WHERE ResourceSubType='Microsoft:Hyper-V:FibreChannel Connection' AND Primordial=FALSE")
-            .await
-            .unwrap_or_default();
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            out.push(VirtualSanInfo {
-                id: row.text("PoolID").to_owned(),
-                path: row.path().unwrap_or_default().to_owned(),
-                name: non_empty(row.text("ElementName"), row.text("PoolID")),
-                notes: row.text("Description").to_owned(),
-                hba_ports: Vec::new(),
-            });
-        }
-        Ok(out)
-    }
-
-    /// List physical Fibre Channel HBA ports on the Hyper-V host (`Msvm_ExternalFcPort`).
-    pub async fn list_host_hba_ports(&mut self) -> Result<Vec<HostHbaPort>> {
-        let rows = self
-            .wmi
-            .query("SELECT * FROM Msvm_ExternalFcPort")
-            .await
-            .unwrap_or_default();
-        Ok(rows
-            .into_iter()
-            .map(|r| HostHbaPort {
-                path: r.path().unwrap_or_default().to_owned(),
-                name: non_empty(r.text("ElementName"), r.text("DeviceID")),
-                wwnn: r.text("WWNN").to_owned(),
-                wwpn: r.text("WWPN").to_owned(),
-            })
-            .collect())
-    }
-
-    /// Create a Virtual Fibre Channel SAN resource pool on the host.
-    pub async fn create_virtual_san(&mut self, name: &str, notes: &str, hba_paths: &[String]) -> Result<()> {
-        if name.trim().is_empty() {
-            return Err(HvError::InvalidInput("Virtual SAN name cannot be empty.".to_owned()));
-        }
-        let service = self.singleton_service(RESOURCE_POOL_SERVICE).await?;
-        let pool_xml = self
-            .wmi
-            .cim_xml(
-                "Msvm_ResourcePoolSettingData",
-                &[
-                    ("ElementName", CimValue::String(name.trim().to_owned())),
-                    ("PoolID", CimValue::String(name.trim().to_owned())),
-                    ("Notes", CimValue::String(notes.to_owned())),
-                    ("ResourceType", CimValue::Uint16(7)),
-                    (
-                        "ResourceSubType",
-                        CimValue::String("Microsoft:Hyper-V:Synthetic FibreChannel Port".to_owned()),
-                    ),
-                ],
-            )
-            .await?;
-        let mut alloc_xmls = Vec::new();
-        for hba in hba_paths {
-            if let Ok(xml) = self
-                .wmi
-                .cim_xml(
-                    "Msvm_FcPoolAllocationSettingData",
-                    &[("HostResource", CimValue::Array(vec![CimValue::String(hba.clone())]))],
-                )
-                .await
-            {
-                alloc_xmls.push(CimValue::String(xml));
-            }
-        }
-        self.run_job(
-            &service,
-            "CreatePool",
-            &[
-                ("PoolSettings", CimValue::String(pool_xml)),
-                ("ParentPools", CimValue::Array(Vec::new())),
-                ("AllocationSettings", CimValue::Array(alloc_xmls)),
-            ],
-        )
-        .await?;
-        Ok(())
-    }
-
-    /// Delete a Virtual Fibre Channel SAN resource pool on the host.
-    pub async fn delete_virtual_san(&mut self, san_path: &str) -> Result<()> {
-        let service = self.singleton_service(RESOURCE_POOL_SERVICE).await?;
-        self.run_job(
-            &service,
-            "DeletePool",
-            &[("Pool", CimValue::Reference(san_path.to_owned()))],
-        )
-        .await?;
-        Ok(())
-    }
-
-    // -------------------------------------------------------------------------
     // New Virtual Machine Wizard, Export & Import
     // -------------------------------------------------------------------------
 
@@ -2396,13 +1938,6 @@ fn first_reference_in_array(row: &Row, prop: &str) -> Option<String> {
         Some(CimValue::Reference(r) | CimValue::String(r)) if !r.is_empty() => Some(r.clone()),
         _ => None,
     }
-}
-
-fn strip_mac_separators(mac: &str) -> String {
-    mac.chars()
-        .filter(char::is_ascii_hexdigit)
-        .map(|c| c.to_ascii_uppercase())
-        .collect()
 }
 
 fn parse_generation(subtype: &str) -> u8 {

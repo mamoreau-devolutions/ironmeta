@@ -4,7 +4,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use super::{
     AutoStartAction, AutoStopAction, CheckpointPolicy, ControllerKind, IntegrationServiceSetting, ReplicationLink,
-    VirtualSanInfo, VirtualSwitchInfo, VmReplicationDetails, VmState,
+    VirtualSan, VirtualSwitchInfo, VmReplicationDetails, VmState,
 };
 
 /// Most devices of each kind that a virtual machine can have.
@@ -506,7 +506,7 @@ pub struct FibreChannelAdapter {
     pub path: String,
     pub connection_path: String,
     pub name: String,
-    /// [`VirtualSanInfo::id`]; empty when the adapter is not connected.
+    /// [`VirtualSan::id`]; empty when the adapter is not connected.
     pub san: String,
     /// World wide node name and port name of the set A.
     pub primary: [String; 2],
@@ -629,7 +629,7 @@ pub struct VmSettingsHost {
     /// Topology of the host.
     pub numa: NumaSettings,
     pub switches: Vec<VirtualSwitchInfo>,
-    pub sans: Vec<VirtualSanInfo>,
+    pub sans: Vec<VirtualSan>,
     pub disks: Vec<HostDevice>,
     pub dvd_drives: Vec<HostDevice>,
     pub secure_boot_templates: Vec<SecureBootChoice>,

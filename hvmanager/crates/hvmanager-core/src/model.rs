@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 mod clock;
 mod create;
 mod files;
+mod network;
 mod replication;
 mod settings;
 mod storage;
@@ -15,6 +16,7 @@ mod storage;
 pub use clock::*;
 pub use create::*;
 pub use files::*;
+pub use network::*;
 pub use replication::*;
 pub use settings::*;
 pub use storage::*;
@@ -511,11 +513,6 @@ pub struct HostSettings {
     pub default_vm_path: String,
     pub numa_spanning_enabled: bool,
     pub enhanced_session_mode_enabled: bool,
-    pub min_mac_address: String,
-    pub max_mac_address: String,
-    pub min_wwpn_address: String,
-    pub max_wwpn_address: String,
-    pub current_wwnn_address: String,
     pub live_migration_enabled: bool,
     pub max_live_migrations: u32,
     pub max_storage_migrations: u32,
@@ -531,26 +528,6 @@ pub struct HostSettings {
     pub replication_auth_entries: Vec<ReplicationAuthEntry>,
 }
 
-/// Installed or attached Virtual Switch extension (`Msvm_EthernetSwitchExtension`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VirtualSwitchExtensionInfo {
-    pub path: String,
-    pub name: String,
-    pub vendor: String,
-    pub version: String,
-    pub extension_type: String,
-    pub enabled: bool,
-}
-
-/// Physical Fibre Channel HBA port on the host (`Msvm_ExternalFcPort`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostHbaPort {
-    pub path: String,
-    pub name: String,
-    pub wwnn: String,
-    pub wwpn: String,
-}
-
 /// Summary information about a connected Hyper-V host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostInfo {
@@ -561,85 +538,6 @@ pub struct HostInfo {
     pub total_memory_mb: u64,
     pub vmms_running: bool,
     pub transport_label: String,
-}
-
-/// Type of Hyper-V Virtual Switch.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum VirtualSwitchType {
-    External,
-    #[default]
-    Internal,
-    Private,
-}
-
-impl VirtualSwitchType {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::External => "External",
-            Self::Internal => "Internal",
-            Self::Private => "Private",
-        }
-    }
-
-    pub const ALL: [Self; 3] = [Self::External, Self::Internal, Self::Private];
-}
-
-/// Virtual Switch displayed in Virtual Switch Manager.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct VirtualSwitchInfo {
-    /// Switch GUID (`Msvm_VirtualEthernetSwitch.Name`).
-    pub id: String,
-    /// WMI path of `Msvm_VirtualEthernetSwitch`.
-    pub path: String,
-    /// Friendly switch name (`ElementName`).
-    pub name: String,
-    /// Notes / description.
-    pub notes: String,
-    /// Switch connectivity type.
-    pub switch_type: VirtualSwitchType,
-    /// Physical adapter name (if External).
-    pub external_adapter_name: Option<String>,
-    /// Whether the host management OS shares this adapter (if External).
-    pub allow_management_os: bool,
-    /// Optional management OS VLAN ID.
-    pub management_vlan_id: Option<u16>,
-    /// Whether SR-IOV is enabled on the switch.
-    pub iov_preferred: bool,
-}
-
-/// Physical network interface on the Hyper-V host (`Msvm_ExternalEthernetPort`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PhysicalNetworkAdapter {
-    pub device_id: String,
-    pub path: String,
-    pub name: String,
-    pub is_bound: bool,
-}
-
-/// Virtual Fibre Channel SAN entry for Virtual SAN Manager.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VirtualSanInfo {
-    pub id: String,
-    pub path: String,
-    pub name: String,
-    pub notes: String,
-    pub hba_ports: Vec<String>,
-}
-
-/// Specification submitted by the New Virtual Switch action.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewSwitchSpec {
-    pub name: String,
-    pub notes: String,
-    pub switch_type: VirtualSwitchType,
-    /// Physical adapter WMI path (required when `switch_type == VirtualSwitchType::External`).
-    pub external_adapter_path: Option<String>,
-    /// Allow management OS to share the external adapter.
-    pub allow_management_os: bool,
-    /// Optional management OS VLAN ID.
-    pub management_vlan_id: Option<u16>,
-    /// Enable SR-IOV.
-    pub iov_preferred: bool,
 }
 
 /// Specification for Export Virtual Machine.

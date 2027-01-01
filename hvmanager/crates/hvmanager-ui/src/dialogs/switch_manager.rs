@@ -1,566 +1,582 @@
-//! Virtual Switch Manager dialog (`Msvm_VirtualEthernetSwitchManagementService` + Extensions + MAC Address Range).
+//! Virtual Switch Manager: the virtual switches of a host, their extensions, and the range of MAC addresses.
 
 use hvmanager_core::{
-    NewSwitchSpec, PhysicalNetworkAdapter, VirtualSwitchExtensionInfo, VirtualSwitchInfo, VirtualSwitchType,
+    NetworkDisruption, PhysicalNetworkAdapter, SwitchHost, SwitchProblem, SwitchSettings, VirtualSwitch,
+    VirtualSwitchType,
 };
-use rustolonia::{
-    Border, Button, CheckBox, ComboBox, ComboBoxItem, Dock, DockPanel, FontWeight, Grid, HorizontalAlignment,
-    Orientation, Result, ScrollViewer, StackPanel, TextBlock, TextBox, Thickness, Window,
-};
+use rustolonia::{Result, Signal};
 
-use crate::backend::BackendCmd;
+use super::form::{Command, Form};
+use super::open_confirm_dialog;
+use super::sections::{Section, SectionDialog, open_sections};
+use crate::backend::Lane;
 use crate::icons;
 use crate::state::AppState;
-use crate::theme;
+
+const NEW_NAME: &str = "New Virtual Switch";
+/// Virtual LAN that is suggested first.
+const FIRST_VLAN: u16 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum SwitchNavItem {
+enum Key {
     NewSwitch,
-    Existing(String),
-    MacRange,
+    Switch(String),
+    Extensions(String),
+    MacAddresses,
 }
 
-/// Load virtual switches, physical NICs, and global MAC range from WMI, then open Virtual Switch Manager.
-pub fn open_switch_manager_dialog(state: &AppState, server_key: String) {
-    let st = state.clone();
-    state.dialog_handlers.borrow_mut().on_switches = Some(Box::new(move |sk, switches, physical, min_mac, max_mac| {
-        let _ = show_switch_manager_window(&st, sk, switches, physical, min_mac, max_mac);
-    }));
-    state.backend.send(BackendCmd::LoadSwitches { server_key });
+struct SwitchDraft {
+    /// As read from the host, to know what changed.
+    saved: SwitchSettings,
+    wanted: SwitchSettings,
+    host: SwitchHost,
+    /// Type of the switch to create.
+    new_type: VirtualSwitchType,
+    created: u32,
+    selected: Option<Signal<Key>>,
 }
 
-fn show_switch_manager_window(
-    state: &AppState,
-    server_key: String,
-    initial_switches: Vec<VirtualSwitchInfo>,
-    physical_adapters: Vec<PhysicalNetworkAdapter>,
-    initial_min_mac: String,
-    initial_max_mac: String,
-) -> Result<()> {
-    let scope = state.scope.clone();
-    let switches_sig = scope.signal(initial_switches);
-    let selected_nav = scope.signal(SwitchNavItem::NewSwitch);
-    let extensions_sig = scope.signal::<Vec<VirtualSwitchExtensionInfo>>(Vec::new());
-    let mac_range_sig = scope.signal((initial_min_mac, initial_max_mac));
+type SwitchForm = Form<SwitchDraft>;
 
-    // Keep dialog list & extensions synchronized on async replies
-    {
-        let sw_sig = switches_sig;
-        let mr_sig = mac_range_sig;
-        state.dialog_handlers.borrow_mut().on_switches = Some(Box::new(move |_, switches, _, min_mac, max_mac| {
-            sw_sig.set(switches);
-            mr_sig.set((min_mac, max_mac));
-        }));
-    }
-    {
-        let ext_sig = extensions_sig;
-        state.dialog_handlers.borrow_mut().on_switch_extensions = Some(Box::new(move |_, exts| {
-            ext_sig.set(exts);
-        }));
+impl SwitchDraft {
+    /// The network adapters that a switch can be given, and the one that it has.
+    fn adapters(&self, switch: &str) -> Vec<PhysicalNetworkAdapter> {
+        let current = self.wanted.switch(switch).map(|switch| switch.adapter.as_str());
+        let adapters = self.host.adapters.iter();
+        adapters
+            .filter(|adapter| adapter.is_enabled || Some(adapter.id.as_str()) == current)
+            .cloned()
+            .collect()
     }
 
-    let window = Window::new()?;
-    theme::apply_app_icon(&window);
-    window.set_title(format!("Virtual Switch Manager for {server_key}"))?;
-    window.set_width(820.0)?;
-    window.set_height(560.0)?;
+    /// The first adapter that no other switch has, or else the first one.
+    fn free_adapter(&self, switch: &str) -> Option<String> {
+        let adapters = self.adapters(switch);
+        let is_free = |adapter: &&PhysicalNetworkAdapter| {
+            let mut others = self.wanted.switches.iter().filter(|other| other.id != switch);
+            !others.any(|other| other.adapter == adapter.id)
+        };
+        let free = adapters.iter().find(is_free).or_else(|| adapters.first());
+        free.map(|adapter| adapter.id.clone())
+    }
 
-    let root = DockPanel::new()?;
-
-    let footer = StackPanel::new()?;
-    footer.set_orientation(Orientation::Horizontal)?;
-    footer.set_horizontal_alignment(HorizontalAlignment::Right)?;
-    footer.set_margin(Thickness::uniform(10.0))?;
-    let close_btn = Button::new()?;
-    close_btn.classes()?.add("primary")?;
-    close_btn.set_content("Close")?;
-    let win_close = window.clone();
-    close_btn.on_click(&scope, move |_| {
-        let _ = win_close.close();
-    })?;
-    footer.children()?.add(close_btn)?;
-    let footer_border = Border::new()?;
-    footer_border.classes()?.add("status-bar")?;
-    footer_border.set_child(&footer)?;
-    DockPanel::set_dock(&footer_border, Dock::Bottom)?;
-
-    let grid = Grid::new()?;
-    grid.set_column_definitions("255,*")?;
-
-    // Left list: New Virtual Switch + existing switches + Global Network Settings -> MAC Address Range
-    let left_panel = StackPanel::new()?;
-    left_panel.set_orientation(Orientation::Vertical)?;
-    left_panel.set_margin(Thickness::uniform(8.0))?;
-    left_panel.set_spacing(3.0)?;
-
-    {
-        let lp = left_panel.clone();
-        let sc = scope.clone();
-        let st_ext = state.clone();
-        let sk_ext = server_key.clone();
-        let _ = scope.effect(move || {
-            let switches = switches_sig.get();
-            let sel = selected_nav.get();
-            let Ok(children) = lp.children() else {
-                return Ok(());
-            };
-            let _ = children.clear();
-
-            // "New virtual network switch"
-            if let Ok(btn) = Button::new() {
-                let is_new = sel == SwitchNavItem::NewSwitch;
-                let _ = btn
-                    .classes()
-                    .and_then(|c| c.add(if is_new { "nav-item-selected" } else { "nav-item" }));
-                let _ = btn.set_horizontal_alignment(HorizontalAlignment::Stretch);
-                let _ = btn.set_horizontal_content_alignment(HorizontalAlignment::Left);
-                if let Ok(row) = StackPanel::new() {
-                    let _ = row.set_orientation(Orientation::Horizontal);
-                    let _ = row.set_spacing(6.0);
-                    if let Ok(ic) = icons::icon_el(icons::PLUS, 13.0, Some(theme::ACCENT)).build(&sc) {
-                        let _ = row.children().and_then(|c| c.add(ic));
-                    }
-                    if let Ok(tb) = TextBlock::new() {
-                        let _ = tb.set_text("New virtual network switch");
-                        let _ = tb.set_font_weight(FontWeight::DemiBold);
-                        let _ = row.children().and_then(|c| c.add(tb));
-                    }
-                    let _ = btn.set_content(&row);
-                }
-                let _ = btn.on_click(&sc, move |_| selected_nav.set(SwitchNavItem::NewSwitch));
-                let _ = children.add(btn);
-            }
-
-            if let Ok(hdr) = TextBlock::new() {
-                let _ = hdr.classes().and_then(|c| c.add("section-heading"));
-                let _ = hdr.set_margin(Thickness::new(4.0, 10.0, 4.0, 2.0));
-                let _ = hdr.set_text("Virtual Switches");
-                let _ = children.add(hdr);
-            }
-
-            for sw in switches {
-                let is_sel = sel == SwitchNavItem::Existing(sw.id.clone());
-                let Ok(btn) = Button::new() else {
-                    continue;
-                };
-                let _ = btn
-                    .classes()
-                    .and_then(|c| c.add(if is_sel { "nav-item-selected" } else { "nav-item" }));
-                let _ = btn.set_horizontal_alignment(HorizontalAlignment::Stretch);
-                let _ = btn.set_horizontal_content_alignment(HorizontalAlignment::Left);
-                if let Ok(row) = StackPanel::new() {
-                    let _ = row.set_orientation(Orientation::Horizontal);
-                    let _ = row.set_spacing(6.0);
-                    if let Ok(ic) = icons::icon_el(icons::SWITCH, 13.0, None).build(&sc) {
-                        let _ = row.children().and_then(|c| c.add(ic));
-                    }
-                    if let Ok(tb) = TextBlock::new() {
-                        let _ = tb.set_text(format!("{} ({})", sw.name, sw.switch_type.label()));
-                        let _ = row.children().and_then(|c| c.add(tb));
-                    }
-                    let _ = btn.set_content(&row);
-                }
-                let id = sw.id;
-                let st_click = st_ext.clone();
-                let sk_click = sk_ext.clone();
-                let _ = btn.on_click(&sc, move |_| {
-                    selected_nav.set(SwitchNavItem::Existing(id.clone()));
-                    st_click.backend.send(BackendCmd::LoadSwitchExtensions {
-                        server_key: sk_click.clone(),
-                        switch_id: id.clone(),
-                    });
-                });
-                let _ = children.add(btn);
-            }
-
-            if let Ok(hdr) = TextBlock::new() {
-                let _ = hdr.classes().and_then(|c| c.add("section-heading"));
-                let _ = hdr.set_margin(Thickness::new(4.0, 12.0, 4.0, 2.0));
-                let _ = hdr.set_text("Global Network Settings");
-                let _ = children.add(hdr);
-            }
-            if let Ok(btn) = Button::new() {
-                let is_mac = sel == SwitchNavItem::MacRange;
-                let _ = btn
-                    .classes()
-                    .and_then(|c| c.add(if is_mac { "nav-item-selected" } else { "nav-item" }));
-                let _ = btn.set_horizontal_alignment(HorizontalAlignment::Stretch);
-                let _ = btn.set_horizontal_content_alignment(HorizontalAlignment::Left);
-                if let Ok(row) = StackPanel::new() {
-                    let _ = row.set_orientation(Orientation::Horizontal);
-                    let _ = row.set_spacing(6.0);
-                    if let Ok(ic) = icons::icon_el(icons::SETTINGS, 13.0, None).build(&sc) {
-                        let _ = row.children().and_then(|c| c.add(ic));
-                    }
-                    if let Ok(tb) = TextBlock::new() {
-                        let _ = tb.set_text("MAC Address Range");
-                        let _ = row.children().and_then(|c| c.add(tb));
-                    }
-                    let _ = btn.set_content(&row);
-                }
-                let _ = btn.on_click(&sc, move |_| selected_nav.set(SwitchNavItem::MacRange));
-                let _ = children.add(btn);
-            }
-            Ok(())
+    /// Add a switch to create; it is made when the settings are saved.
+    fn add_switch(&mut self) -> String {
+        self.created += 1;
+        let id = format!("new-{}", self.created);
+        self.wanted.switches.push(VirtualSwitch {
+            id: id.clone(),
+            name: NEW_NAME.to_owned(),
+            ..Default::default()
         });
+        self.set_type(&id, self.new_type);
+        id
     }
 
-    let left_scroll = ScrollViewer::new()?;
-    left_scroll.set_content(&left_panel)?;
-    let left_border = Border::new()?;
-    left_border.classes()?.add("pane")?;
-    left_border.set_child(&left_scroll)?;
-    Grid::set_column(&left_border, 0)?;
-
-    // Right pane
-    let right_panel = StackPanel::new()?;
-    right_panel.set_orientation(Orientation::Vertical)?;
-    right_panel.set_margin(Thickness::uniform(18.0))?;
-    right_panel.set_spacing(10.0)?;
-
-    {
-        let rp = right_panel.clone();
-        let st = state.clone();
-        let sk = server_key;
-        let phys = physical_adapters;
-        let _ = scope.effect(move || {
-            let switches = switches_sig.get();
-            let sel = selected_nav.get();
-            let exts = extensions_sig.get();
-            let (min_mac, max_mac) = mac_range_sig.get();
-            let Ok(children) = rp.children() else {
-                return Ok(());
-            };
-            let _ = children.clear();
-
-            match sel {
-                SwitchNavItem::NewSwitch => {
-                    let _ = render_new_switch_form(&st, &sk, &phys, &children);
-                }
-                SwitchNavItem::Existing(sw_id) => {
-                    if let Some(sw) = switches.iter().find(|s| s.id == sw_id) {
-                        let _ = render_existing_switch(&st, &sk, sw, &exts, selected_nav, &children);
-                    }
-                }
-                SwitchNavItem::MacRange => {
-                    let _ = render_mac_range_form(&st, &sk, &min_mac, &max_mac, &children);
-                }
-            }
-            Ok(())
-        });
-    }
-
-    let right_scroll = ScrollViewer::new()?;
-    right_scroll.set_content(&right_panel)?;
-    Grid::set_column(&right_scroll, 1)?;
-
-    grid.children()?.add(left_border)?;
-    grid.children()?.add(right_scroll)?;
-
-    root.children()?.add(footer_border)?;
-    root.children()?.add(grid)?;
-    window.set_content(&root)?;
-    scope.mount(window)?;
-    Ok(())
-}
-
-fn render_new_switch_form(
-    state: &AppState,
-    server_key: &str,
-    physical: &[PhysicalNetworkAdapter],
-    children: &rustolonia::ControlList,
-) -> Result<()> {
-    let scope = &state.scope;
-
-    let title = TextBlock::new()?;
-    title.classes()?.add("dialog-title")?;
-    title.set_text("Create Virtual Switch")?;
-    children.add(title)?;
-
-    let name_lbl = TextBlock::new()?;
-    name_lbl.set_text("Name:")?;
-    children.add(name_lbl)?;
-    let name_box = TextBox::new()?;
-    name_box.set_placeholder_text("New Virtual Switch")?;
-    children.add(name_box.clone())?;
-
-    let notes_lbl = TextBlock::new()?;
-    notes_lbl.set_text("Notes:")?;
-    children.add(notes_lbl)?;
-    let notes_box = TextBox::new()?;
-    children.add(notes_box.clone())?;
-
-    let type_lbl = TextBlock::new()?;
-    type_lbl.set_text("Connection type:")?;
-    children.add(type_lbl)?;
-    let type_combo = ComboBox::new()?;
-    for t in VirtualSwitchType::ALL {
-        let item = ComboBoxItem::new()?;
-        item.set_content(t.label())?;
-        type_combo.items()?.add(item)?;
-    }
-    type_combo.set_selected_index(1)?;
-    children.add(type_combo.clone())?;
-
-    let nic_lbl = TextBlock::new()?;
-    nic_lbl.set_text("External network adapter (for External switches):")?;
-    children.add(nic_lbl)?;
-    let nic_combo = ComboBox::new()?;
-    for nic in physical {
-        let item = ComboBoxItem::new()?;
-        item.set_content(&nic.name)?;
-        nic_combo.items()?.add(item)?;
-    }
-    if !physical.is_empty() {
-        nic_combo.set_selected_index(0)?;
-    }
-    children.add(nic_combo.clone())?;
-
-    let mgmt_cb = CheckBox::new()?;
-    mgmt_cb.set_content("Allow management operating system to share this network adapter")?;
-    mgmt_cb.set_checked(Some(true))?;
-    children.add(mgmt_cb.clone())?;
-
-    let iov_cb = CheckBox::new()?;
-    iov_cb.set_content("Enable single-root I/O virtualization (SR-IOV)")?;
-    iov_cb.set_checked(Some(false))?;
-    children.add(iov_cb.clone())?;
-
-    let create_btn = Button::new()?;
-    create_btn.classes()?.add("primary")?;
-    create_btn.set_horizontal_alignment(HorizontalAlignment::Left)?;
-    create_btn.set_content("Create Virtual Switch")?;
-
-    let st = state.clone();
-    let sk = server_key.to_owned();
-    let phys_paths: Vec<String> = physical.iter().map(|p| p.path.clone()).collect();
-    create_btn.on_click(scope, move |_| {
-        let name = name_box.text().ok().flatten().unwrap_or_default().trim().to_owned();
-        if name.is_empty() {
+    fn set_type(&mut self, id: &str, switch_type: VirtualSwitchType) {
+        let adapter = self.free_adapter(id).unwrap_or_default();
+        // Going back to the type that the switch has now gives it its connection again.
+        let saved = self
+            .saved
+            .switch(id)
+            .filter(|old| old.switch_type == switch_type)
+            .cloned();
+        let Some(switch) = self.wanted.switch_mut(id) else {
+            return;
+        };
+        switch.switch_type = switch_type;
+        if let Some(saved) = saved {
+            switch.adapter = saved.adapter;
+            switch.is_shared = saved.is_shared;
+            switch.vlan_id = saved.vlan_id;
             return;
         }
-        let notes = notes_box.text().ok().flatten().unwrap_or_default();
-        let t_idx = usize::try_from(type_combo.selected_index().unwrap_or(1)).unwrap_or(1);
-        let switch_type = *VirtualSwitchType::ALL
-            .get(t_idx)
-            .unwrap_or(&VirtualSwitchType::Internal);
-        let nic_idx = usize::try_from(nic_combo.selected_index().unwrap_or(0)).unwrap_or(0);
-        let external_adapter_path = (switch_type == VirtualSwitchType::External)
-            .then(|| phys_paths.get(nic_idx).cloned())
-            .flatten();
-        let allow_management_os = mgmt_cb.is_checked().ok().flatten() == Some(true);
-        let iov_preferred = iov_cb.is_checked().ok().flatten() == Some(true);
+        let is_external = switch_type == VirtualSwitchType::External;
+        switch.adapter = if is_external { adapter } else { String::new() };
+        switch.is_shared = is_external;
+        switch.has_sriov &= is_external;
+        if !switch.reaches_host() {
+            switch.vlan_id = None;
+        }
+    }
+}
 
-        st.backend.send(BackendCmd::CreateSwitch {
-            server_key: sk.clone(),
-            spec: NewSwitchSpec {
-                name,
-                notes,
-                switch_type,
-                external_adapter_path,
-                allow_management_os,
-                management_vlan_id: None,
-                iov_preferred,
-            },
-        });
-    })?;
-    children.add(create_btn)?;
+/// Read the virtual switches of a host and open their dialog.
+pub fn open_switch_manager_dialog(state: &AppState, server_key: String) {
+    let key = server_key.clone();
+    state.run(
+        &server_key,
+        Lane::Shared,
+        "Reading the virtual switches…",
+        |client| Box::pin(async move { client.switch_settings().await }),
+        move |state, result| {
+            let shown = result
+                .map_err(|err| err.to_string())
+                .and_then(|(settings, host)| show(state, &key, settings, host).map_err(|err| err.to_string()));
+            if let Err(err) = shown {
+                state.report_error(err);
+            }
+        },
+    );
+}
+
+fn show(state: &AppState, server_key: &str, settings: SwitchSettings, host: SwitchHost) -> Result<()> {
+    let initial = match settings.switches.first() {
+        Some(switch) => Key::Switch(switch.id.clone()),
+        None => Key::NewSwitch,
+    };
+    let draft = SwitchDraft {
+        saved: settings.clone(),
+        wanted: settings,
+        host,
+        new_type: VirtualSwitchType::External,
+        created: 0,
+        selected: None,
+    };
+    let dialog = SectionDialog {
+        title: format!("Virtual Switch Manager for {}", draft.host.name),
+        size: (880.0, 640.0),
+        sections,
+        render,
+        problem,
+        save,
+        toolbar: None,
+    };
+    let (form, selected) = open_sections(state, server_key, dialog, draft, initial)?;
+    form.draft_mut().selected = Some(selected);
     Ok(())
 }
 
-fn render_existing_switch(
-    state: &AppState,
-    server_key: &str,
-    sw: &VirtualSwitchInfo,
-    extensions: &[VirtualSwitchExtensionInfo],
-    selected_nav: rustolonia::Signal<SwitchNavItem>,
-    children: &rustolonia::ControlList,
-) -> Result<()> {
-    let scope = &state.scope;
-
-    let title = TextBlock::new()?;
-    title.classes()?.add("dialog-title")?;
-    title.set_text(&sw.name)?;
-    children.add(title)?;
-
-    let name_lbl = TextBlock::new()?;
-    name_lbl.set_text("Name:")?;
-    children.add(name_lbl)?;
-    let name_box = TextBox::new()?;
-    name_box.set_text(&sw.name)?;
-    children.add(name_box.clone())?;
-
-    let notes_lbl = TextBlock::new()?;
-    notes_lbl.set_text("Notes:")?;
-    children.add(notes_lbl)?;
-    let notes_box = TextBox::new()?;
-    notes_box.set_text(&sw.notes)?;
-    children.add(notes_box.clone())?;
-
-    let details = [
-        ("Switch ID:", sw.id.as_str()),
-        ("Connection Type:", sw.switch_type.label()),
-        (
-            "External Adapter:",
-            sw.external_adapter_name.as_deref().unwrap_or("None"),
-        ),
-        (
-            "Management OS Shared:",
-            if sw.allow_management_os { "Yes" } else { "No" },
-        ),
-        ("SR-IOV Preferred:", if sw.iov_preferred { "Yes" } else { "No" }),
+fn sections(draft: &SwitchDraft) -> Vec<Section<Key>> {
+    let mut lines = vec![
+        Section::group("Virtual switches"),
+        Section::new(Key::NewSwitch, icons::PLUS, "New virtual switch"),
     ];
-    for (k, v) in details {
-        let tb = TextBlock::new()?;
-        tb.classes()?.add("muted")?;
-        tb.set_text(format!("{k}  {v}"))?;
-        tb.set_text_wrapping(rustolonia::TextWrapping::Wrap)?;
-        children.add(tb)?;
+    for switch in &draft.wanted.switches {
+        let adapter = draft.host.adapters.iter().find(|adapter| adapter.id == switch.adapter);
+        let summary = match (switch.switch_type, adapter) {
+            (VirtualSwitchType::External, Some(adapter)) => adapter.name.as_str(),
+            _ if switch.is_default_switch() => "Address translation",
+            (switch_type, _) => switch_type.label(),
+        };
+        lines.push(Section::new(Key::Switch(switch.id.clone()), icons::SWITCH, &switch.name).summary(summary));
+        if !switch.is_new() && !switch.is_default_switch() {
+            lines.push(Section::new(Key::Extensions(switch.id.clone()), icons::SETTINGS, "Extensions").nested(1));
+        }
     }
+    let range = format!("{} to {}", draft.wanted.min_mac_address, draft.wanted.max_mac_address);
+    lines.push(Section::group("All virtual switches"));
+    lines.push(Section::new(Key::MacAddresses, icons::SETTINGS, "MAC address range").summary(range));
+    lines
+}
 
-    // Switch Extensions section
-    let ext_hdr = TextBlock::new()?;
-    ext_hdr.classes()?.add("section-heading")?;
-    ext_hdr.set_margin(Thickness::new(0.0, 10.0, 0.0, 2.0))?;
-    ext_hdr.set_text("Switch Extensions")?;
-    children.add(ext_hdr)?;
+fn render(form: &SwitchForm, key: &Key) -> Result<()> {
+    form.set_editable(true);
+    match key {
+        Key::NewSwitch => new_switch(form),
+        Key::Switch(id) => switch_page(form, id),
+        Key::Extensions(id) => extensions(form, id),
+        Key::MacAddresses => mac_addresses(form),
+    }
+}
 
-    if extensions.is_empty() {
-        let empty = TextBlock::new()?;
-        empty.classes()?.add("muted")?;
-        empty.set_text("No switch extensions loaded or installed on this virtual switch.")?;
-        children.add(empty)?;
-    } else {
-        for ext in extensions {
-            let row = StackPanel::new()?;
-            row.set_orientation(Orientation::Horizontal)?;
-            row.set_spacing(8.0)?;
-            let toggle = Button::new()?;
-            toggle.set_content(if ext.enabled { "Disable" } else { "Enable" })?;
-            {
-                let st_e = state.clone();
-                let sk_e = server_key.to_owned();
-                let sw_id = sw.id.clone();
-                let ep = ext.path.clone();
-                let next_enabled = !ext.enabled;
-                toggle.on_click(scope, move |_| {
-                    st_e.backend.send(BackendCmd::SetSwitchExtensionEnabled {
-                        server_key: sk_e.clone(),
-                        switch_id: sw_id.clone(),
-                        extension_path: ep.clone(),
-                        enabled: next_enabled,
-                    });
-                })?;
+fn problem(draft: &SwitchDraft) -> Option<(Key, String)> {
+    draft.wanted.problem().map(|problem| match problem {
+        SwitchProblem::Switch(id, text) => (Key::Switch(id), text),
+        SwitchProblem::MacAddresses(text) => (Key::MacAddresses, text),
+    })
+}
+
+const fn explanation(switch_type: VirtualSwitchType) -> &'static str {
+    match switch_type {
+        VirtualSwitchType::External => {
+            "An external switch uses a network adapter of the host: its virtual machines are on the physical network."
+        }
+        VirtualSwitchType::Internal => {
+            "An internal switch connects the virtual machines of this host with each other and with the host."
+        }
+        VirtualSwitchType::Private => {
+            "A private switch connects the virtual machines of this host with each other only."
+        }
+    }
+}
+
+fn new_switch(form: &SwitchForm) -> Result<()> {
+    let (new_type, has_adapters) = {
+        let draft = form.draft();
+        (
+            draft.new_type,
+            draft.host.adapters.iter().any(|adapter| adapter.is_enabled),
+        )
+    };
+    form.title("New virtual switch")?;
+    form.heading("Type")?;
+    let types = VirtualSwitchType::ALL.map(|switch_type| (switch_type, switch_type.label()));
+    form.choices(&types, &new_type, |draft, value| draft.new_type = value)?;
+    form.paragraph(explanation(new_type))?;
+    if new_type == VirtualSwitchType::External && !has_adapters {
+        return form.warning("The host has no network adapter that is turned on: it cannot have an external switch.");
+    }
+    form.buttons(vec![(
+        "Create Virtual Switch",
+        Box::new(|form| {
+            let (id, selected) = {
+                let mut draft = form.draft_mut();
+                (draft.add_switch(), draft.selected)
+            };
+            if let Some(selected) = selected {
+                selected.set(Key::Switch(id));
             }
-            let lbl = TextBlock::new()?;
-            lbl.set_text(format!(
-                "{} [{}] — {} ({})  v{}",
-                ext.name,
-                if ext.enabled { "Enabled" } else { "Disabled" },
-                ext.extension_type,
-                ext.vendor,
-                ext.version
+        }),
+    )])
+}
+
+fn on_switch<T>(id: &str, change: impl Fn(&mut VirtualSwitch, T) + 'static) -> impl Fn(&mut SwitchDraft, T) + 'static {
+    let id = id.to_owned();
+    move |draft, value| {
+        if let Some(switch) = draft.wanted.switch_mut(&id) {
+            change(switch, value);
+        }
+    }
+}
+
+fn switch_page(form: &SwitchForm, id: &str) -> Result<()> {
+    let Some(switch) = form.draft().wanted.switch(id).cloned() else {
+        return Ok(());
+    };
+    form.title(&switch.name)?;
+    form.set_editable(!switch.is_default_switch());
+    form.text("Name:", &switch.name, on_switch(id, |switch, name| switch.name = name))?;
+    form.multiline(
+        "Notes:",
+        &switch.notes,
+        on_switch(id, |switch, notes| switch.notes = notes),
+    )?;
+
+    form.heading("Connection type")?;
+    let locked = switch.locked_connection();
+    if let Some(reason) = locked {
+        form.note(reason)?;
+    }
+    let keeps_sriov = switch.has_sriov && !switch.is_new();
+    form.set_editable(locked.is_none() && !keeps_sriov);
+    let types = VirtualSwitchType::ALL.map(|switch_type| (switch_type, switch_type.label()));
+    {
+        let id = id.to_owned();
+        form.choices(&types, &switch.switch_type, move |draft, value| {
+            draft.set_type(&id, value);
+        })?;
+    }
+    form.set_editable(locked.is_none());
+    form.paragraph(explanation(switch.switch_type))?;
+    if switch.switch_type == VirtualSwitchType::External {
+        external_connection(form, &switch)?;
+    }
+    if switch.reaches_host() {
+        form.heading("Virtual LAN of the host")?;
+        form.toggle(
+            "Use a virtual LAN identifier for the host",
+            switch.vlan_id.is_some(),
+            on_switch(id, |switch, value: bool| {
+                switch.vlan_id = value.then_some(FIRST_VLAN);
+            }),
+        )?;
+        if let Some(vlan) = switch.vlan_id {
+            form.number(
+                "Virtual LAN of the host:",
+                u64::from(vlan),
+                1..=4094,
+                on_switch(id, |switch, value| switch.vlan_id = u16::try_from(value).ok()),
+            )?;
+            form.note("All the traffic of the host through this switch has this identifier. The virtual machines have their own.")?;
+        }
+    }
+    form.set_editable(!switch.is_default_switch());
+    let id = id.to_owned();
+    form.buttons(vec![(
+        "Remove",
+        Box::new(move |form| {
+            form.change(|draft| draft.wanted.switches.retain(|switch| switch.id != id));
+        }),
+    )])
+}
+
+fn external_connection(form: &SwitchForm, switch: &VirtualSwitch) -> Result<()> {
+    let (adapters, supports_sriov) = {
+        let draft = form.draft();
+        (draft.adapters(&switch.id), draft.host.supports_sriov)
+    };
+    let names: Vec<String> = adapters.iter().map(|adapter| adapter.name.clone()).collect();
+    let current = adapters.iter().position(|adapter| adapter.id == switch.adapter);
+    {
+        let id = switch.id.clone();
+        form.select("Network adapter:", &names, current, move |form, index| {
+            if let Some(switch) = form.draft_mut().wanted.switch_mut(&id) {
+                switch.adapter.clone_from(&adapters[index].id);
+            }
+        })?;
+    }
+    form.toggle(
+        "Let the host use this network adapter too",
+        switch.is_shared,
+        on_switch(&switch.id, |switch, value| {
+            switch.is_shared = value;
+            if !value {
+                switch.vlan_id = None;
+            }
+        }),
+    )?;
+    if supports_sriov || switch.has_sriov {
+        form.set_editable(switch.is_new());
+        form.check(
+            "Use single-root I/O virtualization (SR-IOV)",
+            switch.has_sriov,
+            on_switch(&switch.id, |switch, value| switch.has_sriov = value),
+        )?;
+        form.note("This can only be chosen when the switch is created. Such a switch stays external.")?;
+        form.set_editable(switch.locked_connection().is_none());
+    }
+    Ok(())
+}
+
+fn extensions(form: &SwitchForm, id: &str) -> Result<()> {
+    let Some(switch) = form.draft().wanted.switch(id).cloned() else {
+        return Ok(());
+    };
+    form.title(&format!("Extensions of {}", switch.name))?;
+    form.paragraph(
+        "The traffic of the switch goes through its extensions in this order. Capturing and filtering extensions can be \
+         moved among those of their type.",
+    )?;
+    if switch.extensions.is_empty() {
+        return form.note("The switch has no extension.");
+    }
+    for extension in &switch.extensions {
+        let is_part = !extension.parent.is_empty();
+        let blocking = switch.blocking_extension(&extension.id);
+        let title = format!("{} ({})", extension.name, extension.kind.label());
+        if is_part {
+            form.note(&format!("{title}, turned on and off with the extension above"))?;
+        } else {
+            form.set_editable(blocking.is_none());
+            let extension_id = extension.id.clone();
+            form.toggle(
+                &title,
+                extension.is_enabled,
+                on_switch(id, move |switch, value| {
+                    let mut extensions = switch.extensions.iter_mut();
+                    if let Some(extension) = extensions.find(|extension| extension.id == extension_id) {
+                        extension.is_enabled = value;
+                    }
+                }),
+            )?;
+            form.set_editable(true);
+        }
+        if let Some(blocking) = blocking {
+            form.note(&format!(
+                "A switch has one forwarding extension at most, and {} is turned on.",
+                blocking.name
             ))?;
-            lbl.set_text_wrapping(rustolonia::TextWrapping::Wrap)?;
-            row.children()?.add(toggle)?;
-            row.children()?.add(lbl)?;
-            children.add(row)?;
+        }
+        form.note(&format!(
+            "{}\n{}, version {}",
+            extension.description, extension.vendor, extension.version
+        ))?;
+        if extension.is_enabled && !extension.is_running {
+            form.warning("The extension is turned on but does not run.")?;
+        }
+        let moves = [("Move Up", true), ("Move Down", false)];
+        let moves: Vec<Command<'_, SwitchDraft>> = moves
+            .into_iter()
+            .filter(|(_, is_earlier)| switch.can_move_extension(&extension.id, *is_earlier))
+            .map(|(label, is_earlier)| -> Command<'_, SwitchDraft> {
+                let (id, extension) = (id.to_owned(), extension.id.clone());
+                let clicked = move |form: &SwitchForm| {
+                    form.change(|draft| {
+                        if let Some(switch) = draft.wanted.switch_mut(&id) {
+                            switch.move_extension(&extension, is_earlier);
+                        }
+                    });
+                };
+                (label, Box::new(clicked))
+            })
+            .collect();
+        if !moves.is_empty() {
+            form.buttons(moves)?;
+        }
+    }
+    Ok(())
+}
+
+fn mac_addresses(form: &SwitchForm) -> Result<()> {
+    let (first, last) = {
+        let wanted = &form.draft().wanted;
+        (wanted.min_mac_address.clone(), wanted.max_mac_address.clone())
+    };
+    form.title("MAC address range")?;
+    form.paragraph("The host gives the network adapters with a dynamic MAC address one from this range.")?;
+    form.text("First address:", &first, |draft, value| {
+        draft.wanted.min_mac_address = value;
+    })?;
+    form.text("Last address:", &last, |draft, value| {
+        draft.wanted.max_mac_address = value;
+    })?;
+    form.note("The adapters that have an address already keep it. Hosts on the same network need separate ranges.")
+}
+
+fn save(form: &SwitchForm, closes: bool) {
+    let disruption = {
+        let draft = form.draft();
+        draft.saved.disruption(&draft.wanted)
+    };
+    let warning = match disruption {
+        None => return submit(form, closes),
+        Some(NetworkDisruption::Interrupts) => {
+            "These changes can interrupt the network connections of the host and of its virtual machines. Some settings of \
+             the network adapter may have to be entered again. Continue?"
+        }
+        Some(NetworkDisruption::Disconnects) => {
+            "The host will not use the network adapter of an external switch any more. If you manage it through that \
+             adapter, you lose the connection. Continue?"
+        }
+    };
+    let confirmed = form.clone();
+    let shown = open_confirm_dialog(
+        &form.state,
+        "Change Virtual Switches",
+        warning,
+        "Continue",
+        true,
+        move || submit(&confirmed, closes),
+    );
+    if let Err(err) = shown {
+        form.show_error(err.to_string());
+    }
+}
+
+fn submit(form: &SwitchForm, closes: bool) {
+    const DONE: &str = "The virtual switches are saved.";
+
+    let (saved, mut wanted) = {
+        let draft = form.draft();
+        (draft.saved.clone(), draft.wanted.clone())
+    };
+    if saved == wanted {
+        if closes {
+            form.close();
+        } else {
+            form.show_message(DONE);
+        }
+        return;
+    }
+    let state = form.state.clone();
+    form.submit_then(
+        Lane::Shared,
+        "Saving the virtual switches…",
+        DONE,
+        move |client| {
+            Box::pin(async move {
+                // What was saved before an error is kept, with the new identifiers.
+                let error = client.save_switch_settings(&saved, &mut wanted).await.err();
+                let current = match &error {
+                    None => Some(client.switch_settings().await?),
+                    Some(_) => None,
+                };
+                Ok((wanted, current, error.map(|error| error.to_string())))
+            })
+        },
+        move |form, (wanted, current, error)| {
+            if let Some(error) = error {
+                keep_selection(form, &wanted);
+                form.change(|draft| draft.wanted = wanted);
+                form.show_error(error);
+            } else if closes {
+                form.close();
+                state.status_text.set(DONE.to_owned());
+            } else if let Some((settings, host)) = current {
+                keep_selection(form, &wanted);
+                form.change(|draft| {
+                    draft.saved = settings.clone();
+                    draft.wanted = settings;
+                    draft.host = host;
+                });
+            }
+        },
+    );
+}
+
+/// Select the same switch when it got its identifier.
+fn keep_selection(form: &SwitchForm, saved: &SwitchSettings) {
+    let (selected, position) = {
+        let draft = form.draft();
+        let Some(selected) = draft.selected else { return };
+        let Key::Switch(id) = selected.get_untracked() else {
+            return;
+        };
+        let mut switches = draft.wanted.switches.iter();
+        (selected, switches.position(|switch| switch.id == id))
+    };
+    if let Some(switch) = position.and_then(|position| saved.switches.get(position)) {
+        // The list is drawn with the new switches after this.
+        form.draft_mut().wanted = saved.clone();
+        selected.set(Key::Switch(switch.id.clone()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draft() -> SwitchDraft {
+        let adapter = |id: &str, is_enabled| PhysicalNetworkAdapter {
+            id: id.to_owned(),
+            is_enabled,
+            ..Default::default()
+        };
+        let settings = SwitchSettings {
+            switches: vec![VirtualSwitch {
+                id: "lan".to_owned(),
+                path: "path".to_owned(),
+                name: "LAN".to_owned(),
+                switch_type: VirtualSwitchType::External,
+                adapter: "one".to_owned(),
+                is_shared: true,
+                vlan_id: Some(9),
+                ..Default::default()
+            }],
+            min_mac_address: "00-15-5D-00-00-00".to_owned(),
+            max_mac_address: "00-15-5D-00-00-FF".to_owned(),
+        };
+        SwitchDraft {
+            saved: settings.clone(),
+            wanted: settings,
+            host: SwitchHost {
+                adapters: vec![adapter("off", false), adapter("one", true), adapter("two", true)],
+                ..Default::default()
+            },
+            new_type: VirtualSwitchType::External,
+            created: 0,
+            selected: None,
         }
     }
 
-    let btn_row = StackPanel::new()?;
-    btn_row.set_orientation(Orientation::Horizontal)?;
-    btn_row.set_spacing(8.0)?;
-    btn_row.set_margin(Thickness::new(0.0, 12.0, 0.0, 0.0))?;
-
-    let save_btn = Button::new()?;
-    save_btn.classes()?.add("primary")?;
-    save_btn.set_content("Save Changes")?;
-    {
-        let st = state.clone();
-        let sk = server_key.to_owned();
-        let sid = sw.id.clone();
-        save_btn.on_click(scope, move |_| {
-            let new_name = name_box.text().ok().flatten().unwrap_or_default();
-            let new_notes = notes_box.text().ok().flatten().unwrap_or_default();
-            st.backend.send(BackendCmd::ModifySwitch {
-                server_key: sk.clone(),
-                switch_id: sid.clone(),
-                name: new_name,
-                notes: new_notes,
-            });
-        })?;
+    #[test]
+    fn new_external_switches_get_a_free_adapter() {
+        let mut draft = draft();
+        let id = draft.add_switch();
+        let switch = draft.wanted.switch(&id).expect("switch");
+        assert_eq!(switch.adapter, "two");
+        assert!(switch.is_shared);
+        assert_eq!(draft.wanted.problem(), None);
     }
 
-    let del_btn = Button::new()?;
-    del_btn.classes()?.add("danger")?;
-    del_btn.set_content("Remove Virtual Switch")?;
-    {
-        let st = state.clone();
-        let sk = server_key.to_owned();
-        let path = sw.path.clone();
-        del_btn.on_click(scope, move |_| {
-            selected_nav.set(SwitchNavItem::NewSwitch);
-            st.backend.send(BackendCmd::DeleteSwitch {
-                server_key: sk.clone(),
-                switch_path: path.clone(),
-            });
-        })?;
+    #[test]
+    fn going_back_to_the_type_of_a_switch_restores_its_connection() {
+        let mut draft = draft();
+        draft.set_type("lan", VirtualSwitchType::Private);
+        let switch = draft.wanted.switch("lan").expect("switch");
+        assert_eq!((switch.adapter.as_str(), switch.vlan_id), ("", None));
+        draft.set_type("lan", VirtualSwitchType::External);
+        assert_eq!(draft.wanted, draft.saved);
     }
-
-    btn_row.children()?.add(save_btn)?;
-    btn_row.children()?.add(del_btn)?;
-    children.add(btn_row)?;
-    Ok(())
-}
-
-fn render_mac_range_form(
-    state: &AppState,
-    server_key: &str,
-    min_mac: &str,
-    max_mac: &str,
-    children: &rustolonia::ControlList,
-) -> Result<()> {
-    let scope = &state.scope;
-
-    let title = TextBlock::new()?;
-    title.classes()?.add("dialog-title")?;
-    title.set_text("MAC Address Range")?;
-    children.add(title)?;
-
-    let sub = TextBlock::new()?;
-    sub.classes()?.add("muted")?;
-    sub.set_text("Define the pool of dynamic MAC addresses assigned to virtual network adapters on this host.")?;
-    sub.set_text_wrapping(rustolonia::TextWrapping::Wrap)?;
-    children.add(sub)?;
-
-    let min_lbl = TextBlock::new()?;
-    min_lbl.set_text("Minimum MAC address:")?;
-    children.add(min_lbl)?;
-    let min_box = TextBox::new()?;
-    min_box.set_text(min_mac)?;
-    children.add(min_box.clone())?;
-
-    let max_lbl = TextBlock::new()?;
-    max_lbl.set_text("Maximum MAC address:")?;
-    children.add(max_lbl)?;
-    let max_box = TextBox::new()?;
-    max_box.set_text(max_mac)?;
-    children.add(max_box.clone())?;
-
-    let save_btn = Button::new()?;
-    save_btn.classes()?.add("primary")?;
-    save_btn.set_horizontal_alignment(HorizontalAlignment::Left)?;
-    save_btn.set_content("Save MAC Address Range")?;
-    let st = state.clone();
-    let sk = server_key.to_owned();
-    save_btn.on_click(scope, move |_| {
-        st.backend.send(BackendCmd::SaveMacRange {
-            server_key: sk.clone(),
-            min_mac: min_box.text().ok().flatten().unwrap_or_default(),
-            max_mac: max_box.text().ok().flatten().unwrap_or_default(),
-        });
-    })?;
-    children.add(save_btn)?;
-    Ok(())
 }

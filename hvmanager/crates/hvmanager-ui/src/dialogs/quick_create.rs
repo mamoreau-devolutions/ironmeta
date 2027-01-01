@@ -1,6 +1,6 @@
 //! Quick Create: a virtual machine from an installation image or a virtual hard disk, on one page.
 
-use hvmanager_core::{QuickCreateSpec, SecureBootSetup, VirtualSwitchType, VmSettingsHost};
+use hvmanager_core::{DEFAULT_SWITCH, QuickCreateSpec, SecureBootSetup, VirtualSwitchType, VmSettingsHost};
 use rustolonia::Result;
 
 use super::browse::PathKind;
@@ -11,8 +11,6 @@ use crate::state::AppState;
 use crate::vm_console::open_vm_console_by_id;
 
 const SOURCES: PathKind = PathKind::Open(&["iso", "vhdx", "vhd"]);
-/// The switch that Windows makes for itself, which gives access to the network of the host.
-const DEFAULT_SWITCH: &str = "C08CB7B8-9B3C-408E-8E30-5E16A3AEB444";
 /// The template for systems whose loader Microsoft signed for others, such as Linux distributions.
 const OTHER_SYSTEMS_TEMPLATE: &str = "272E7447-90A4-4563-A4B9-8E4AB00526CE";
 const MAX_NAME_LENGTH: usize = 100;

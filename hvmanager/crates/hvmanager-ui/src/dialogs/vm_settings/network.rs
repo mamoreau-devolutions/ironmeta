@@ -404,7 +404,7 @@ pub(super) fn fibre_channel(form: &VmForm, id: &str) -> Result<()> {
     if san.is_none() && !adapter.san.is_empty() {
         form.warning("The virtual SAN of this adapter does not exist any more.")?;
     }
-    if san.is_some_and(|index| host.sans[index].hba_ports.is_empty()) {
+    if san.is_some_and(|index| host.sans[index].ports.is_empty()) {
         form.warning("This virtual SAN has no host bus adapter: the virtual machine will not start with it.")?;
     }
     form.heading("Port addresses")?;

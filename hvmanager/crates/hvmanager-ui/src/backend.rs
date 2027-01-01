@@ -5,10 +5,9 @@ use std::future::Future;
 use std::pin::Pin;
 
 use hvmanager_core::{
-    CheckpointNode, ExportVmSpec, HostEventLogEntry, HostHbaPort, HostInfo, HvError, HyperVClient, HyperVJobInfo,
-    ImportVmSpec, MachineAction, MoveVmSpec, NewSwitchSpec, PhysicalNetworkAdapter, ServerConnectionConfig,
-    VirtualSanInfo, VirtualSwitchExtensionInfo, VirtualSwitchInfo, VmDriveAttachment, VmMemoryDetails,
-    VmNetworkAdapterInfo, VmReplicationInfo, VmSummary, VmThumbnail,
+    CheckpointNode, ExportVmSpec, HostEventLogEntry, HostInfo, HvError, HyperVClient, HyperVJobInfo, ImportVmSpec,
+    MachineAction, MoveVmSpec, ServerConnectionConfig, VmDriveAttachment, VmMemoryDetails, VmNetworkAdapterInfo,
+    VmReplicationInfo, VmSummary, VmThumbnail,
 };
 use rustolonia::UiSender;
 use tokio::sync::mpsc;
@@ -140,51 +139,6 @@ pub enum BackendCmd {
         vm_id: String,
         vfd_path: Option<String>,
     },
-    LoadSwitches {
-        server_key: String,
-    },
-    LoadSwitchExtensions {
-        server_key: String,
-        switch_id: String,
-    },
-    CreateSwitch {
-        server_key: String,
-        spec: NewSwitchSpec,
-    },
-    ModifySwitch {
-        server_key: String,
-        switch_id: String,
-        name: String,
-        notes: String,
-    },
-    DeleteSwitch {
-        server_key: String,
-        switch_path: String,
-    },
-    SaveMacRange {
-        server_key: String,
-        min_mac: String,
-        max_mac: String,
-    },
-    LoadVirtualSans {
-        server_key: String,
-    },
-    CreateVirtualSan {
-        server_key: String,
-        name: String,
-        notes: String,
-        hba_paths: Vec<String>,
-    },
-    DeleteVirtualSan {
-        server_key: String,
-        san_path: String,
-    },
-    SaveFcWwnRange {
-        server_key: String,
-        wwnn: String,
-        min_wwpn: String,
-        max_wwpn: String,
-    },
     ExportVm {
         server_key: String,
         spec: ExportVmSpec,
@@ -208,12 +162,6 @@ pub enum BackendCmd {
         server_key: String,
         max_count: usize,
     },
-    SetSwitchExtensionEnabled {
-        server_key: String,
-        switch_id: String,
-        extension_path: String,
-        enabled: bool,
-    },
     LoadVmDvdDrives {
         server_key: String,
         vm_id: String,
@@ -235,7 +183,6 @@ pub enum UiEvent {
         server_key: String,
         host_info: HostInfo,
         vms: Vec<VmSummary>,
-        switches: Vec<VirtualSwitchInfo>,
     },
     ServerConnectionFailed {
         server_key: String,
@@ -248,7 +195,6 @@ pub enum UiEvent {
         server_key: String,
         host_info: HostInfo,
         vms: Vec<VmSummary>,
-        switches: Vec<VirtualSwitchInfo>,
     },
     VmDetailsLoaded {
         server_key: String,
@@ -258,25 +204,6 @@ pub enum UiEvent {
         adapters: Vec<VmNetworkAdapterInfo>,
         replication: Box<VmReplicationInfo>,
         thumbnail: Option<VmThumbnail>,
-    },
-    SwitchesLoaded {
-        server_key: String,
-        switches: Vec<VirtualSwitchInfo>,
-        physical_adapters: Vec<PhysicalNetworkAdapter>,
-        min_mac: String,
-        max_mac: String,
-    },
-    SwitchExtensionsLoaded {
-        switch_id: String,
-        extensions: Vec<VirtualSwitchExtensionInfo>,
-    },
-    VirtualSansLoaded {
-        server_key: String,
-        sans: Vec<VirtualSanInfo>,
-        hba_ports: Vec<HostHbaPort>,
-        wwnn: String,
-        min_wwpn: String,
-        max_wwpn: String,
     },
     JobsLoaded {
         server_key: String,
@@ -379,14 +306,12 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
                             }
                         };
                         let vms = client.list_vms().await.unwrap_or_default();
-                        let switches = client.list_switches().await.unwrap_or_default();
                         info!(server = %server_key, vm_count = vms.len(), "Hyper-V host connected");
                         clients.insert(server_key.clone(), client);
                         let _ = ui.send(UiEvent::ServerConnected {
                             server_key,
                             host_info,
                             vms,
-                            switches,
                         });
                     }
                     Err(err) => {
@@ -779,164 +704,6 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
                 }
             }
 
-            BackendCmd::LoadSwitches { server_key } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Loading virtual switches...".to_owned())));
-                    emit_switches(client, &server_key, &ui).await;
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::LoadSwitchExtensions { server_key, switch_id } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let extensions = client.list_switch_extensions(&switch_id).await.unwrap_or_default();
-                    let _ = ui.send(UiEvent::SwitchExtensionsLoaded { switch_id, extensions });
-                }
-            }
-
-            BackendCmd::CreateSwitch { server_key, spec } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some(format!(
-                        "Creating virtual switch '{}'...",
-                        spec.name
-                    ))));
-                    match client.create_switch(&spec).await {
-                        Ok(()) => {
-                            emit_switches(client, &server_key, &ui).await;
-                            let _ = ui.send(UiEvent::Status(format!("Virtual switch '{}' created.", spec.name)));
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Failed to create virtual switch: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::ModifySwitch {
-                server_key,
-                switch_id,
-                name,
-                notes,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Updating virtual switch...".to_owned())));
-                    match client.modify_switch(&switch_id, &name, &notes).await {
-                        Ok(()) => {
-                            emit_switches(client, &server_key, &ui).await;
-                            let _ = ui.send(UiEvent::Status(format!("Virtual switch '{name}' updated.")));
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Failed to update virtual switch: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::DeleteSwitch {
-                server_key,
-                switch_path,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Removing virtual switch...".to_owned())));
-                    match client.delete_switch(&switch_path).await {
-                        Ok(()) => {
-                            emit_switches(client, &server_key, &ui).await;
-                            let _ = ui.send(UiEvent::Status("Virtual switch removed.".to_owned()));
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Failed to remove virtual switch: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::SaveMacRange {
-                server_key,
-                min_mac,
-                max_mac,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Saving MAC address range...".to_owned())));
-                    match client.save_mac_address_range(&min_mac, &max_mac).await {
-                        Ok(()) => {
-                            let _ = ui.send(UiEvent::Status("Global MAC address range saved.".to_owned()));
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Failed to save MAC range: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::LoadVirtualSans { server_key } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Loading Virtual SANs...".to_owned())));
-                    emit_sans(client, &server_key, &ui).await;
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::CreateVirtualSan {
-                server_key,
-                name,
-                notes,
-                hba_paths,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some(format!("Creating Virtual SAN '{name}'..."))));
-                    match client.create_virtual_san(&name, &notes, &hba_paths).await {
-                        Ok(()) => {
-                            emit_sans(client, &server_key, &ui).await;
-                            let _ = ui.send(UiEvent::Status(format!("Virtual SAN '{name}' created.")));
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Failed to create Virtual SAN: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::DeleteVirtualSan { server_key, san_path } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Removing Virtual SAN...".to_owned())));
-                    match client.delete_virtual_san(&san_path).await {
-                        Ok(()) => {
-                            emit_sans(client, &server_key, &ui).await;
-                            let _ = ui.send(UiEvent::Status("Virtual SAN removed.".to_owned()));
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Failed to remove Virtual SAN: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::SaveFcWwnRange {
-                server_key,
-                wwnn,
-                min_wwpn,
-                max_wwpn,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Saving Fibre Channel WWN range...".to_owned())));
-                    match client.save_fc_wwn_range(&wwnn, &min_wwpn, &max_wwpn).await {
-                        Ok(()) => {
-                            let _ = ui.send(UiEvent::Status("Global Fibre Channel WWN settings saved.".to_owned()));
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Failed to save WWN range: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
             BackendCmd::ExportVm { server_key, spec } => {
                 if let Some(client) = clients.get_mut(&server_key) {
                     let _ = ui.send(UiEvent::Busy(Some("Exporting virtual machine...".to_owned())));
@@ -1041,29 +808,6 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
                 }
             }
 
-            BackendCmd::SetSwitchExtensionEnabled {
-                server_key,
-                switch_id,
-                extension_path,
-                enabled,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let verb = if enabled { "Enabling" } else { "Disabling" };
-                    let _ = ui.send(UiEvent::Busy(Some(format!("{verb} switch extension..."))));
-                    match client.set_switch_extension_enabled(&extension_path, enabled).await {
-                        Ok(()) => {
-                            let extensions = client.list_switch_extensions(&switch_id).await.unwrap_or_default();
-                            let _ = ui.send(UiEvent::SwitchExtensionsLoaded { switch_id, extensions });
-                            let _ = ui.send(UiEvent::Status("Switch extension state updated.".to_owned()));
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Failed to update switch extension: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
             BackendCmd::LoadVmDvdDrives { server_key, vm_id } => {
                 if let Some(client) = clients.get_mut(&server_key) {
                     let drives = client.list_vm_dvd_drives(&vm_id).await.unwrap_or_default();
@@ -1094,41 +838,6 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
     }
 }
 
-async fn emit_switches(client: &mut HyperVClient, server_key: &str, ui: &UiSender<UiEvent>) {
-    let switches = client.list_switches().await.unwrap_or_default();
-    let physical_adapters = client.list_physical_adapters().await.unwrap_or_default();
-    let (min_mac, max_mac) = client
-        .host_settings()
-        .await
-        .map(|s| (s.min_mac_address, s.max_mac_address))
-        .unwrap_or_default();
-    let _ = ui.send(UiEvent::SwitchesLoaded {
-        server_key: server_key.to_owned(),
-        switches,
-        physical_adapters,
-        min_mac,
-        max_mac,
-    });
-}
-
-async fn emit_sans(client: &mut HyperVClient, server_key: &str, ui: &UiSender<UiEvent>) {
-    let sans = client.list_virtual_sans().await.unwrap_or_default();
-    let hba_ports = client.list_host_hba_ports().await.unwrap_or_default();
-    let (wwnn, min_wwpn, max_wwpn) = client
-        .host_settings()
-        .await
-        .map(|s| (s.current_wwnn_address, s.min_wwpn_address, s.max_wwpn_address))
-        .unwrap_or_default();
-    let _ = ui.send(UiEvent::VirtualSansLoaded {
-        server_key: server_key.to_owned(),
-        sans,
-        hba_ports,
-        wwnn,
-        min_wwpn,
-        max_wwpn,
-    });
-}
-
 async fn refresh_and_emit(client: &mut HyperVClient, server_key: &str, ui: &UiSender<UiEvent>) {
     let host_info = match client.host_info().await {
         Ok(info) => info,
@@ -1144,11 +853,9 @@ async fn refresh_and_emit(client: &mut HyperVClient, server_key: &str, ui: &UiSe
             return;
         }
     };
-    let switches = client.list_switches().await.unwrap_or_default();
     let _ = ui.send(UiEvent::ServerRefreshed {
         server_key: server_key.to_owned(),
         host_info,
         vms,
-        switches,
     });
 }

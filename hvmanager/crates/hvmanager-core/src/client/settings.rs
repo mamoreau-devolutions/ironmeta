@@ -7,9 +7,9 @@ use ironwmi::wmio::{CimValue, PathParts};
 use tracing::warn;
 
 use super::{
-    CIMV2_NS, HyperVClient, REPLICATION_SERVICE, SECURITY_SERVICE, VM_MANAGEMENT_SERVICE, array_strings, extract_guid,
-    first_reference_in_array, first_string_in_array, full_object_path, is_guid, non_empty, notes, notes_value,
-    parse_generation, relative_object_path, row_bool, row_path, state_of,
+    CIMV2_NS, DISABLED, ENABLED, HyperVClient, REPLICATION_SERVICE, SECURITY_SERVICE, VM_MANAGEMENT_SERVICE,
+    array_strings, extract_guid, first_reference_in_array, first_string_in_array, full_object_path, is_guid, non_empty,
+    notes, notes_value, parse_generation, relative_object_path, row_bool, row_path, state_of,
 };
 use crate::error::{HvError, Result};
 use crate::format::{
@@ -23,34 +23,32 @@ use crate::model::{
 };
 
 /// Device types of Hyper-V (`ResourceSubType`).
-mod subtype {
-    pub(super) const IDE: &str = "Microsoft:Hyper-V:Emulated IDE Controller";
-    pub(super) const SCSI: &str = "Microsoft:Hyper-V:Synthetic SCSI Controller";
-    pub(super) const DISK_DRIVE: &str = "Microsoft:Hyper-V:Synthetic Disk Drive";
-    pub(super) const PHYSICAL_DISK: &str = "Microsoft:Hyper-V:Physical Disk Drive";
-    pub(super) const DVD_DRIVE: &str = "Microsoft:Hyper-V:Synthetic DVD Drive";
-    pub(super) const KEY_STORAGE: &str = "Microsoft:Hyper-V:Storage Logical Unit";
-    pub(super) const FLOPPY_DRIVE: &str = "Microsoft:Hyper-V:Synthetic Diskette Drive";
-    pub(super) const HARD_DISK: &str = "Microsoft:Hyper-V:Virtual Hard Disk";
-    pub(super) const DVD: &str = "Microsoft:Hyper-V:Virtual CD/DVD Disk";
-    pub(super) const ETHERNET: &str = "Microsoft:Hyper-V:Synthetic Ethernet Port";
-    pub(super) const LEGACY_ETHERNET: &str = "Microsoft:Hyper-V:Emulated Ethernet Port";
-    pub(super) const ETHERNET_CONNECTION: &str = "Microsoft:Hyper-V:Ethernet Connection";
-    pub(super) const FIBRE_CHANNEL: &str = "Microsoft:Hyper-V:Synthetic FibreChannel Port";
-    pub(super) const FIBRE_CHANNEL_CONNECTION: &str = "Microsoft:Hyper-V:FibreChannel Connection";
+pub(super) mod subtype {
+    pub(in crate::client) const IDE: &str = "Microsoft:Hyper-V:Emulated IDE Controller";
+    pub(in crate::client) const SCSI: &str = "Microsoft:Hyper-V:Synthetic SCSI Controller";
+    pub(in crate::client) const DISK_DRIVE: &str = "Microsoft:Hyper-V:Synthetic Disk Drive";
+    pub(in crate::client) const PHYSICAL_DISK: &str = "Microsoft:Hyper-V:Physical Disk Drive";
+    pub(in crate::client) const DVD_DRIVE: &str = "Microsoft:Hyper-V:Synthetic DVD Drive";
+    pub(in crate::client) const KEY_STORAGE: &str = "Microsoft:Hyper-V:Storage Logical Unit";
+    pub(in crate::client) const FLOPPY_DRIVE: &str = "Microsoft:Hyper-V:Synthetic Diskette Drive";
+    pub(in crate::client) const HARD_DISK: &str = "Microsoft:Hyper-V:Virtual Hard Disk";
+    pub(in crate::client) const DVD: &str = "Microsoft:Hyper-V:Virtual CD/DVD Disk";
+    pub(in crate::client) const ETHERNET: &str = "Microsoft:Hyper-V:Synthetic Ethernet Port";
+    pub(in crate::client) const LEGACY_ETHERNET: &str = "Microsoft:Hyper-V:Emulated Ethernet Port";
+    pub(in crate::client) const ETHERNET_CONNECTION: &str = "Microsoft:Hyper-V:Ethernet Connection";
+    pub(in crate::client) const FIBRE_CHANNEL: &str = "Microsoft:Hyper-V:Synthetic FibreChannel Port";
+    pub(in crate::client) const FIBRE_CHANNEL_CONNECTION: &str = "Microsoft:Hyper-V:FibreChannel Connection";
 }
 
 /// Settings of a port of a virtual switch, one class for each feature.
-mod feature {
-    pub(super) const VLAN: &str = "Msvm_EthernetSwitchPortVlanSettingData";
-    pub(super) const SECURITY: &str = "Msvm_EthernetSwitchPortSecuritySettingData";
-    pub(super) const OFFLOAD: &str = "Msvm_EthernetSwitchPortOffloadSettingData";
-    pub(super) const BANDWIDTH: &str = "Msvm_EthernetSwitchPortBandwidthSettingData";
+pub(super) mod feature {
+    pub(in crate::client) const VLAN: &str = "Msvm_EthernetSwitchPortVlanSettingData";
+    pub(in crate::client) const SECURITY: &str = "Msvm_EthernetSwitchPortSecuritySettingData";
+    pub(in crate::client) const OFFLOAD: &str = "Msvm_EthernetSwitchPortOffloadSettingData";
+    pub(in crate::client) const BANDWIDTH: &str = "Msvm_EthernetSwitchPortBandwidthSettingData";
 }
 
-const VLAN_ACCESS_MODE: u32 = 1;
-const ENABLED: u16 = 2;
-const DISABLED: u16 = 3;
+pub(super) const VLAN_ACCESS_MODE: u32 = 1;
 const BITS_PER_MEGABIT: u64 = 1_000_000;
 /// A percentage of 100 in `Msvm_ProcessorSettingData`.
 const PERCENT_UNIT: u64 = 1000;
@@ -60,7 +58,7 @@ const OFFLOAD_WEIGHT: u32 = 100;
 const KEY_STORAGE_CONNECTION: &str = "size=42";
 const NO_POLICY: &str = "00000000-0000-0000-0000-000000000000";
 
-type Changes = Vec<(&'static str, CimValue)>;
+pub(super) type Changes = Vec<(&'static str, CimValue)>;
 
 impl HyperVClient {
     // ---------------------------------------------------------------------
@@ -1109,7 +1107,7 @@ impl HyperVClient {
     }
 
     /// Add, change, or without `changes` remove, a feature of the port of a connection.
-    async fn save_port_feature(
+    pub(super) async fn save_port_feature(
         &mut self,
         service: &str,
         connection: &str,
@@ -1117,9 +1115,7 @@ impl HyperVClient {
         changes: Option<Changes>,
     ) -> Result<()> {
         let connection_id = instance_id(connection);
-        let owner = connection_id.trim_start_matches("Microsoft:");
-        let owner = owner.split('\\').next().unwrap_or_default();
-        let rows = self.device_rows(class, owner).await?;
+        let rows = self.device_rows(class, owner_id(&connection_id)).await?;
         let (method, mut arguments, feature) = match (part_of(&rows, &connection_id), changes) {
             (Some(row), None) => ("RemoveFeatureSettings", Vec::new(), CimValue::Reference(row_path(row)?)),
             (None, None) => return Ok(()),
@@ -1317,12 +1313,18 @@ pub(super) fn instance_id(path: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The identifier of the virtual machine or of the switch that a device with this `InstanceID` belongs to.
+pub(super) fn owner_id(instance: &str) -> &str {
+    let id = instance.trim_start_matches("Microsoft:");
+    id.split('\\').next().unwrap_or_default()
+}
+
 pub(super) fn parent_instance_id(row: &Row) -> String {
     instance_id(row.text("Parent"))
 }
 
 /// The row whose `InstanceID` continues that of a device.
-fn part_of<'a>(rows: &'a [Row], device: &str) -> Option<&'a Row> {
+pub(super) fn part_of<'a>(rows: &'a [Row], device: &str) -> Option<&'a Row> {
     rows.iter().find(|row| {
         let id = row.text("InstanceID");
         id.get(..device.len())
