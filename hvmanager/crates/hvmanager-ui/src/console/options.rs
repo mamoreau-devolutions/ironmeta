@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use hvmanager_core::{SessionOptions, SoundPlace};
-use hvmanager_rdp::UsbDevice;
+use hvmanager_rdp::{PnpDevice, UsbDevice};
 use rustolonia::Result;
 
 use super::platform::{self, LocalDrive, Screen};
@@ -29,6 +29,7 @@ struct Draft {
     drives: Vec<LocalDrive>,
     /// Read after the dialog opened: it can take a while.
     usb_devices: Option<Vec<UsbDevice>>,
+    pnp_devices: Option<Vec<PnpDevice>>,
     /// Called once, also when the dialog is closed.
     answer: Rc<RefCell<Option<Answer>>>,
 }
@@ -48,11 +49,13 @@ pub fn open(state: &AppState, request: Request, answer: impl FnOnce(Option<Sessi
         request,
         drives: platform::local_drives(),
         usb_devices: None,
+        pnp_devices: None,
         answer: Rc::new(RefCell::new(Some(Box::new(answer)))),
     };
     let form = open_dialog(state, "", dialog, draft)?;
     form.when_closed(|form| give_answer(form, None))?;
-    read_usb_devices(form);
+    read_usb_devices(form.clone());
+    read_pnp_devices(form);
     Ok(())
 }
 
@@ -62,6 +65,15 @@ fn read_usb_devices(form: Form<Draft>) {
     let _ = state.scope.spawn_local(async move {
         let devices = reading.await.ok().and_then(std::result::Result::ok);
         form.change(|draft| draft.usb_devices = Some(devices.unwrap_or_default()));
+    });
+}
+
+fn read_pnp_devices(form: Form<Draft>) {
+    let state = form.state.clone();
+    let reading = state.backend.runtime().spawn_blocking(hvmanager_rdp::pnp_devices);
+    let _ = state.scope.spawn_local(async move {
+        let devices = reading.await.ok().and_then(std::result::Result::ok);
+        form.change(|draft| draft.pnp_devices = Some(devices.unwrap_or_default()));
     });
 }
 
@@ -165,6 +177,7 @@ fn render(form: &Form<Draft>) -> Result<()> {
     passkeys.set_enabled(cfg!(windows))?;
     render_drives(form, &options)?;
     render_usb_devices(form, &options)?;
+    render_pnp_devices(form, &options)?;
 
     form.heading("Next time")?;
     form.check(
@@ -254,6 +267,27 @@ fn render_usb_devices(form: &Form<Draft>, options: &SessionOptions) -> Result<()
         options.later_usb_devices,
         |draft, value| draft.request.options.later_usb_devices = value,
     )?;
+    Ok(())
+}
+
+fn render_pnp_devices(form: &Form<Draft>, options: &SessionOptions) -> Result<()> {
+    if !cfg!(windows) {
+        return Ok(());
+    }
+    form.heading("Media players, phones and cameras")?;
+    let devices = form.draft().pnp_devices.clone();
+    match devices {
+        None => form.note("Looking for devices…")?,
+        Some(devices) if devices.is_empty() => form.note("This computer has none plugged in.")?,
+        Some(devices) => {
+            for device in devices {
+                let is_used = options.pnp_devices.contains(&device.id);
+                form.check(&device.name, is_used, move |draft, value| {
+                    set_member(&mut draft.request.options.pnp_devices, &device.id, value);
+                })?;
+            }
+        }
+    }
     Ok(())
 }
 

@@ -1429,11 +1429,13 @@ dependencies = [
  "ironrdp-input",
  "ironrdp-pdu",
  "ironrdp-rdpdr-native",
+ "ironrdp-rdpepnp",
  "ironrdp-rdpeusb-native",
  "ironrdp-session",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows",
 ]
 
 [[package]]
@@ -1797,6 +1799,7 @@ dependencies = [
  "ironrdp-rdpeai",
  "ironrdp-rdpei",
  "ironrdp-rdpemsc",
+ "ironrdp-rdpepnp",
  "ironrdp-rdpeusb",
  "ironrdp-rdpeusb-native",
  "ironrdp-rdpev-native",
@@ -2119,6 +2122,18 @@ dependencies = [
  "ironrdp-core",
  "ironrdp-dvc",
  "ironrdp-pdu",
+ "tracing",
+]
+
+[[package]]
+name = "ironrdp-rdpepnp"
+version = "0.2.0"
+dependencies = [
+ "ironrdp-core",
+ "ironrdp-dvc",
+ "ironrdp-pdu",
+ "ironrdp-svc",
+ "spin",
  "tracing",
 ]
 

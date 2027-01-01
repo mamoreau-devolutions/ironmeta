@@ -48,7 +48,8 @@ pub(crate) fn configure(builder: ConfigBuilder, options: Option<&SessionOptions>
             .with_printers(false)
             .with_smartcard(false)
             .with_webauthn(false)
-            .with_usb_redirection(None);
+            .with_usb_redirection(None)
+            .with_pnp_redirection(None);
     };
     let has_drives = !options.drives.is_empty() || options.later_drives;
     let has_usb = !options.usb_devices.is_empty() || options.later_usb_devices;
@@ -80,6 +81,7 @@ pub(crate) fn configure(builder: ConfigBuilder, options: Option<&SessionOptions>
         .with_smartcard(options.smart_cards)
         .with_webauthn(options.web_authn)
         .with_usb_redirection(has_usb.then_some(usb))
+        .with_pnp_redirection(crate::pnp::config(&options.pnp_devices))
 }
 
 #[cfg(any(windows, target_os = "macos"))]

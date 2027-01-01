@@ -127,6 +127,8 @@ pub struct SessionOptions {
     pub usb_devices: Vec<String>,
     /// Also the USB devices that are plugged in during the session.
     pub later_usb_devices: bool,
+    /// The instance IDs of Plug and Play devices: media players, phones and cameras.
+    pub pnp_devices: Vec<String>,
     pub sound: SoundPlace,
     pub microphone: bool,
 }
@@ -146,6 +148,7 @@ impl Default for SessionOptions {
             later_drives: false,
             usb_devices: Vec::new(),
             later_usb_devices: false,
+            pnp_devices: Vec::new(),
             sound: SoundPlace::default(),
             microphone: false,
         }
