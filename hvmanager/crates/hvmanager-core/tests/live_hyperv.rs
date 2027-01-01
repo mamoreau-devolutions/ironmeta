@@ -20,6 +20,8 @@ async fn live_local_hyperv_read_only_smoke() {
 
     let settings = client.host_settings().await.expect("host_settings");
     assert!(!settings.default_vhd_path.is_empty());
+    // This host is in no failover cluster.
+    assert_eq!(settings.replica_broker, None);
 
     let switches = client.list_switches().await.expect("list_switches");
     assert!(!switches.is_empty());

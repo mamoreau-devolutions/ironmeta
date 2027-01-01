@@ -33,7 +33,42 @@ const FAILOVER_JOB: u16 = 97;
 /// How long to wait for the other server of a relationship, when what it says is only a precaution.
 const PEER_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// The namespace of failover clusters, on their nodes only.
+const CLUSTER_NS: &str = "root\\MSCluster";
+/// The type of the cluster resource of a Hyper-V Replica Broker.
+const BROKER_RESOURCE_TYPE: &str = "Virtual Machine Replication Broker";
+
 impl HyperVClient {
+    /// The Hyper-V Replica Broker of the failover cluster of this host: the name of its role, which is also the name that
+    /// other servers replicate to. `None` for a host that is not in a cluster, or whose cluster has none.
+    pub async fn replica_broker(&mut self) -> Option<String> {
+        let query = format!("SELECT Name, OwnerGroup FROM MSCluster_Resource WHERE Type = '{BROKER_RESOURCE_TYPE}'");
+        let rows = match self.wmi.query_in(CLUSTER_NS, &query).await {
+            Ok(rows) => rows,
+            Err(err) => {
+                debug!(%err, "No failover cluster");
+                return None;
+            }
+        };
+        let broker = rows.first()?;
+        let role = broker.text("OwnerGroup").trim().to_owned();
+        if role.is_empty() {
+            return Some(broker.text("Name").to_owned());
+        }
+        // The network name of the role is what the other servers reach.
+        let query = format!(
+            "SELECT PrivateProperties FROM MSCluster_Resource WHERE Type = 'Network Name' AND OwnerGroup = '{}'",
+            role.replace('\'', "\\'")
+        );
+        let names = self.wmi.query_in(CLUSTER_NS, &query).await.unwrap_or_default();
+        let dns_name = names
+            .iter()
+            .filter_map(|row| row.object("PrivateProperties"))
+            .map(|properties| properties.text("DnsName").trim().to_owned())
+            .find(|name| !name.is_empty());
+        Some(dns_name.unwrap_or(role))
+    }
+
     // ---------------------------------------------------------------------
     // Reading
     // ---------------------------------------------------------------------

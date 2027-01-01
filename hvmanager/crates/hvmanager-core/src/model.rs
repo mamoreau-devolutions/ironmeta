@@ -487,6 +487,8 @@ pub struct HostSettings {
     pub physical_gpus: Vec<PhysicalGpuInfo>,
     pub replication: HostReplicationSettings,
     pub replication_auth_entries: Vec<ReplicationAuthEntry>,
+    /// The Hyper-V Replica Broker of the failover cluster of this host, which sets replication for all its nodes.
+    pub replica_broker: Option<String>,
 }
 
 /// Summary information about a connected Hyper-V host.

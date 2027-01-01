@@ -263,6 +263,7 @@ impl HyperVClient {
             physical_gpus: Vec::new(),
             replication: HostReplicationSettings::default(),
             replication_auth_entries: Vec::new(),
+            replica_broker: None,
         };
 
         if let Ok(mig_rows) = self
@@ -297,6 +298,7 @@ impl HyperVClient {
         settings.migration_networks.sort_by_key(|network| network.metric);
 
         settings.physical_gpus = self.list_physical_gpus().await.unwrap_or_default();
+        settings.replica_broker = self.replica_broker().await;
 
         match self.replica_server_settings().await {
             Ok((replication, entries)) => {
