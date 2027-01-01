@@ -17,7 +17,7 @@ use crate::model::DriveKind;
 /// `EnhancedSessionModeState` of a virtual machine that allows enhanced sessions, but whose guest is not ready for one.
 const NOT_READY: u16 = 6;
 /// `EnhancedSessionTransportType` of a virtual machine whose sessions go through a Hyper-V socket.
-const HYPERV_SOCKET: u16 = 1;
+pub(super) const HYPERV_SOCKET: u16 = 1;
 /// `ReturnValue` of the keyboard of a guest without the integration services when it does not have a character.
 const UNKNOWN_CHARACTER: u32 = 32770;
 /// `ReturnValue` of the keyboard when the guest has not read yet what was typed before.

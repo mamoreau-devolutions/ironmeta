@@ -3,12 +3,13 @@
 use ironwmi::wmio::CimValue;
 use tracing::warn;
 
-use super::{HyperVClient, VM_MANAGEMENT_SERVICE, extract_guid};
+use super::console::HYPERV_SOCKET;
+use super::{HyperVClient, VM_MANAGEMENT_SERVICE, extract_guid, row_path};
 use crate::error::{HvError, Result};
 use crate::model::{
-    BiosBootDevice, BootEntry, BootEntryKind, ControllerKind, DiskDriveKind, DriveMedia, InstallSource, NewVhdContent,
-    NewVhdSpec, NewVmDisk, NewVmSpec, QuickCreateSpec, SecureBootSetup, VhdFormat, VhdType, VmSettings, VmSettingsHost,
-    file_name_of, host_join,
+    BiosBootDevice, BootEntry, BootEntryKind, BootSource, ControllerKind, DiskDriveKind, DriveMedia, InstallSource,
+    NewVhdContent, NewVhdSpec, NewVmDisk, NewVmSpec, QuickCreateSpec, SecureBootSetup, VhdFormat, VhdType, VmSettings,
+    VmSettingsHost, file_name_of, host_join,
 };
 
 const GB: u64 = 1024 * 1024 * 1024;
@@ -74,6 +75,8 @@ impl HyperVClient {
                 InstallSource::Image(source.to_owned())
             },
             secure_boot: spec.secure_boot.clone(),
+            uses_hyperv_socket: spec.uses_hyperv_socket,
+            boot_source: spec.boot_source.clone(),
         })
         .await
     }
@@ -96,6 +99,9 @@ impl HyperVClient {
             ("ElementName", CimValue::String(spec.name.trim().to_owned())),
             ("VirtualSystemSubType", CimValue::String(subtype)),
         ];
+        if spec.uses_hyperv_socket {
+            properties.push(("EnhancedSessionTransportType", CimValue::Uint16(HYPERV_SOCKET)));
+        }
         if let Some(store) = spec.store_path.as_deref().filter(|path| !path.trim().is_empty()) {
             let folder = host_join(store.trim(), &file_name_of(&spec.name));
             for root in ["ConfigurationDataRoot", "SnapshotDataRoot", "SwapFileDataRoot"] {
@@ -151,6 +157,35 @@ impl HyperVClient {
             start_from(spec, &mut wanted);
             self.save_vm_settings(&mut saved, &mut wanted).await?;
         }
+        match &spec.boot_source {
+            Some(source) if spec.generation == 2 => self.add_boot_source(id, source).await,
+            _ => Ok(()),
+        }
+    }
+
+    /// Add an entry to the boot order.
+    async fn add_boot_source(&mut self, id: &str, source: &BootSource) -> Result<()> {
+        // The management service of Hyper-V crashes when there is none.
+        if source.device_path.trim().is_empty() {
+            return Err(HvError::InvalidInput(
+                "What the virtual machine starts from has no firmware path.".to_owned(),
+            ));
+        }
+        let text = |text: &str| CimValue::String(text.to_owned());
+        let properties = [
+            ("BootSourceType", CimValue::Uint32(source.kind)),
+            ("OtherLocation", text(&source.location)),
+            ("FirmwareDevicePath", text(&source.device_path)),
+            ("BootSourceDescription", text(&source.description)),
+        ];
+        let xml = self.wmi.cim_xml("Msvm_BootSourceSettingData", &properties).await?;
+        let system = row_path(&self.realized_vssd(id).await?)?;
+        let service = self.singleton_service(VM_MANAGEMENT_SERVICE).await?;
+        let arguments = [
+            ("AffectedConfiguration", CimValue::Reference(system)),
+            ("BootSourceSettings", CimValue::Array(vec![CimValue::String(xml)])),
+        ];
+        self.run_job(&service, "AddBootSourceSettings", &arguments).await?;
         Ok(())
     }
 }

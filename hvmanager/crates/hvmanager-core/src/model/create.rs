@@ -1,5 +1,7 @@
 //! What the New Virtual Machine Wizard and Quick Create make.
 
+use super::BootSource;
+
 /// What Quick Create asks for. The rest is as the host has it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QuickCreateSpec {
@@ -13,6 +15,10 @@ pub struct QuickCreateSpec {
     /// Size of the disk when `source` is not one.
     pub disk_size_gb: u64,
     pub secure_boot: SecureBootSetup,
+    /// Whether enhanced sessions go through a Hyper-V socket, as Linux has them.
+    pub uses_hyperv_socket: bool,
+    /// Another thing to start from than the source.
+    pub boot_source: Option<BootSource>,
 }
 
 /// A new virtual machine.
@@ -30,6 +36,10 @@ pub struct NewVmSpec {
     pub disk: NewVmDisk,
     pub installation: InstallSource,
     pub secure_boot: SecureBootSetup,
+    /// Whether enhanced sessions go through a Hyper-V socket, as Linux has them.
+    pub uses_hyperv_socket: bool,
+    /// Another thing to start from than `installation`, for the second generation.
+    pub boot_source: Option<BootSource>,
 }
 
 /// The first hard disk of a new virtual machine.

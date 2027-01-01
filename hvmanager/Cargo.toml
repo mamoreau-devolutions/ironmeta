@@ -41,6 +41,8 @@ anyhow = "1"
 base64 = "0.23"
 # X.509 certificates; the version that sspi uses.
 picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
+# As IronRDP has it: for the gallery of Quick Create.
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 rustls-native-certs = "0.8"
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 png = "0.18"

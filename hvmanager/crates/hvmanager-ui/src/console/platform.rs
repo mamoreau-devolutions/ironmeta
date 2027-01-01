@@ -74,9 +74,9 @@ mod windows_platform {
         GetKeyState, GetKeyboardLayout, VIRTUAL_KEY, VK_CANCEL, VK_CAPITAL, VK_NUMLOCK, VK_PAUSE, VK_SCROLL,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, ClipCursor, GetCursorPos, GetWindowRect, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP,
-        MONITORINFOF_PRIMARY, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetCursorPos, SetWindowPos, SetWindowsHookExW,
-        UnhookWindowsHookEx, WH_KEYBOARD_LL,
+        CallNextHookEx, ClipCursor, GetCursorPos, GetWindowRect, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
+        LLKHF_UP, MONITORINFOF_PRIMARY, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetCursorPos,
+        SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
     };
     use windows::core::{BOOL, PCWSTR};
 
@@ -134,7 +134,9 @@ mod windows_platform {
         if unsafe { GetWindowRect(handle(window), &raw mut area) }.is_err() {
             return;
         }
-        let Ok(size) = u32::try_from(size_of::<MONITORINFO>()) else { return };
+        let Ok(size) = u32::try_from(size_of::<MONITORINFO>()) else {
+            return;
+        };
         let mut info = MONITORINFO {
             cbSize: size,
             ..MONITORINFO::default()

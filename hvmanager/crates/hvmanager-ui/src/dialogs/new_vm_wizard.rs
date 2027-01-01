@@ -146,6 +146,7 @@ impl NewVmDraft {
                 InstallChoice::Network => InstallSource::Network,
             },
             secure_boot: SecureBootSetup::Default,
+            ..NewVmSpec::default()
         }
     }
 

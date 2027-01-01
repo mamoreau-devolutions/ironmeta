@@ -16,6 +16,7 @@ ironwmi-connector.workspace = true
 ironwmi-pdu.workspace = true
 ironwmi-wmio.workspace = true
 picky.workspace = true
+reqwest.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
 serde.workspace = true

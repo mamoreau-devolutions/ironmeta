@@ -1401,6 +1401,7 @@ dependencies = [
  "ironwmi-pdu",
  "ironwmi-wmio",
  "picky",
+ "reqwest",
  "rustls",
  "rustls-native-certs",
  "serde",

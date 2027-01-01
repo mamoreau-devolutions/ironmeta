@@ -19,6 +19,7 @@ mod console;
 mod create;
 mod details;
 mod files;
+mod gallery;
 mod import;
 mod jobs;
 mod keys;

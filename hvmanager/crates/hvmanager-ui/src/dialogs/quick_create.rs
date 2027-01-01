@@ -1,7 +1,13 @@
-//! Quick Create: a virtual machine from an installation image or a virtual hard disk, on one page.
+//! Quick Create: a virtual machine from the gallery, an installation image or a virtual hard disk, on one page.
 
-use hvmanager_core::{DEFAULT_SWITCH, QuickCreateSpec, SecureBootSetup, VirtualSwitchType, VmSettingsHost};
-use rustolonia::Result;
+use hvmanager_core::format::format_bytes;
+use hvmanager_core::{
+    DEFAULT_SWITCH, Follower, Gallery, GalleryImage, HyperVClient, QuickCreateSpec, SecureBootSetup, VirtualSwitchType,
+    VmSettingsHost,
+};
+use rustolonia::{
+    AutomationProperties, Dock, DockPanel, Image, Orientation, RadioButton, Result, StackPanel, TextBlock, TextWrapping,
+};
 
 use super::browse::PathKind;
 use super::form::{Dialog, Form, Page, open_dialog};
@@ -23,9 +29,29 @@ enum Guest {
     Unsigned,
 }
 
+/// What a virtual machine is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Gallery,
+    File,
+}
+
+/// How far the gallery is read.
+enum GalleryState {
+    /// The server is another computer.
+    Missing,
+    Loading,
+    Ready(Gallery),
+    Failed(String),
+}
+
 struct QuickDraft {
     host: VmSettingsHost,
     name: String,
+    origin: Origin,
+    gallery: GalleryState,
+    /// Position of an image in the gallery.
+    image: usize,
     source: String,
     guest: Guest,
     switch: Option<String>,
@@ -37,7 +63,7 @@ struct QuickDraft {
 }
 
 impl QuickDraft {
-    fn new(host: VmSettingsHost) -> Self {
+    fn new(host: VmSettingsHost, has_gallery: bool) -> Self {
         let switches = &host.switches;
         let switch = switches
             .iter()
@@ -51,6 +77,13 @@ impl QuickDraft {
         let (smallest, largest) = host.memory_range_mb;
         Self {
             name: "New Virtual Machine".to_owned(),
+            origin: if has_gallery { Origin::Gallery } else { Origin::File },
+            gallery: if has_gallery {
+                GalleryState::Loading
+            } else {
+                GalleryState::Missing
+            },
+            image: 0,
             source: String::new(),
             guest: Guest::Windows,
             switch,
@@ -77,6 +110,15 @@ impl QuickDraft {
                 Guest::Linux => SecureBootSetup::Template(OTHER_SYSTEMS_TEMPLATE.to_owned()),
                 Guest::Unsigned => SecureBootSetup::Off,
             },
+            ..QuickCreateSpec::default()
+        }
+    }
+
+    /// The image that is chosen, when it is one of the gallery.
+    fn gallery_image(&self) -> Option<&GalleryImage> {
+        match &self.gallery {
+            GalleryState::Ready(gallery) if self.origin == Origin::Gallery => gallery.images.get(self.image),
+            _ => None,
         }
     }
 }
@@ -102,17 +144,44 @@ pub fn open_quick_create_dialog(state: &AppState, server_key: &str) -> Result<()
 }
 
 fn show(state: &AppState, server_key: &str, host: VmSettingsHost) -> Result<()> {
+    let has_gallery = state.server(server_key).is_some_and(|server| server.config.is_local());
     let dialog = Dialog {
         title: format!("Quick Create — {}", host.name),
-        size: (680.0, 640.0),
+        size: (680.0, 720.0),
         accept: "Create Virtual Machine",
         is_danger: false,
         finishes_early: false,
         pages: vec![Page::new("Quick Create", render).checked(problem)],
         submit: create,
     };
-    open_dialog(state, server_key, dialog, QuickDraft::new(host))?;
+    let form = open_dialog(state, server_key, dialog, QuickDraft::new(host, has_gallery))?;
+    if has_gallery {
+        read_gallery(&form);
+    }
     Ok(())
+}
+
+fn read_gallery(form: &Form<QuickDraft>) {
+    let dialog = form.clone();
+    form.state.run(
+        &form.server_key,
+        Lane::Dedicated,
+        "Reading the gallery…",
+        |client| Box::pin(async move { client.gallery().await }),
+        move |_, result| {
+            let mut draft = dialog.draft_mut();
+            draft.gallery = match result {
+                Ok(gallery) => GalleryState::Ready(gallery),
+                Err(err) => GalleryState::Failed(err.to_string()),
+            };
+            let is_shown = draft.origin == Origin::Gallery;
+            drop(draft);
+            // Drawing the page again would take the keyboard from a field.
+            if is_shown {
+                dialog.redraw();
+            }
+        },
+    );
 }
 
 fn problem(draft: &QuickDraft) -> Option<String> {
@@ -121,7 +190,12 @@ fn problem(draft: &QuickDraft) -> Option<String> {
         "Enter the name of the virtual machine."
     } else if draft.name.trim().chars().count() > MAX_NAME_LENGTH {
         "The name is too long."
-    } else if !source.is_empty() && ![".iso", ".vhdx", ".vhd"].iter().any(|end| source.ends_with(end)) {
+    } else if draft.origin == Origin::Gallery && draft.gallery_image().is_none() {
+        "Choose an image of the gallery, or a file of the server."
+    } else if draft.origin == Origin::File
+        && !source.is_empty()
+        && ![".iso", ".vhdx", ".vhd"].iter().any(|end| source.ends_with(end))
+    {
         "The installation source is an image (.iso) or a virtual hard disk (.vhdx, .vhd)."
     } else {
         return None;
@@ -130,18 +204,151 @@ fn problem(draft: &QuickDraft) -> Option<String> {
 }
 
 fn render(form: &Form<QuickDraft>) -> Result<()> {
-    let (name, source, guest, generation, shows_more) = {
+    let (name, origin, has_gallery, shows_more) = {
         let draft = form.draft();
-        (
-            draft.name.clone(),
-            draft.source.clone(),
-            draft.guest,
-            draft.generation,
-            draft.shows_more,
-        )
+        let has_gallery = !matches!(draft.gallery, GalleryState::Missing);
+        (draft.name.clone(), draft.origin, has_gallery, draft.shows_more)
     };
     form.title("Quick Create")?;
     form.text("Name:", &name, |draft, value| draft.name = value)?;
+    if has_gallery {
+        form.choices(
+            &[
+                (Origin::Gallery, "From the gallery"),
+                (Origin::File, "From a file of this computer"),
+            ],
+            &origin,
+            |draft, value| draft.origin = value,
+        )?;
+    }
+    match origin {
+        Origin::Gallery => gallery(form)?,
+        Origin::File => file(form)?,
+    }
+    network(form)?;
+    form.toggle("More options", shows_more, |draft, value| draft.shows_more = value)?;
+    if shows_more {
+        more_options(form)?;
+    }
+    Ok(())
+}
+
+fn gallery(form: &Form<QuickDraft>) -> Result<()> {
+    form.heading("Gallery")?;
+    let (images, chosen, free_bytes, problems) = {
+        let draft = form.draft();
+        match &draft.gallery {
+            GalleryState::Ready(gallery) => (
+                gallery.images.clone(),
+                draft.image,
+                gallery.free_bytes,
+                gallery.problems.clone(),
+            ),
+            GalleryState::Failed(problem) => (Vec::new(), 0, None, vec![problem.clone()]),
+            GalleryState::Loading | GalleryState::Missing => return form.note("Reading the gallery…"),
+        }
+    };
+    for (index, image) in images.iter().enumerate() {
+        form.add(image_row(form, index, image, index == chosen)?)?;
+    }
+    if images.is_empty() {
+        form.note("The gallery has no image for this computer.")?;
+    }
+    for problem in problems {
+        form.warning(&problem)?;
+    }
+    if images.is_empty() {
+        return form.buttons(vec![(
+            "Read Again",
+            Box::new(|form| {
+                form.change(|draft| draft.gallery = GalleryState::Loading);
+                read_gallery(form);
+            }),
+        )]);
+    }
+    match images.get(chosen) {
+        Some(image) => image_facts(form, image, free_bytes),
+        None => Ok(()),
+    }
+}
+
+/// A choice with the picture of its publisher.
+fn image_row(form: &Form<QuickDraft>, index: usize, image: &GalleryImage, is_chosen: bool) -> Result<DockPanel> {
+    let row = DockPanel::new()?;
+    if let Some(picture) = &image.picture {
+        let view = Image::new()?;
+        view.set_source(picture.local_path().display().to_string())?;
+        view.set_width(32.0)?;
+        view.set_height(32.0)?;
+        DockPanel::set_dock(&view, Dock::Right)?;
+        row.children()?.add(view)?;
+    }
+    let texts = StackPanel::new()?;
+    texts.set_orientation(Orientation::Vertical)?;
+    for (text, class) in [(&image.name, None), (&image.publisher, Some("muted"))] {
+        let block = TextBlock::new()?;
+        block.set_text(text)?;
+        block.set_text_wrapping(TextWrapping::Wrap)?;
+        if let Some(class) = class {
+            block.classes()?.add(class)?;
+        }
+        texts.children()?.add(block)?;
+    }
+    let choice = RadioButton::new()?;
+    choice.set_enabled(form.is_editable())?;
+    choice.set_checked(Some(is_chosen))?;
+    choice.set_content(&texts)?;
+    AutomationProperties::set_name(&choice, &image.name)?;
+    let form = form.clone();
+    choice.on_click(&form.scope().clone(), move |()| {
+        form.change(|draft| draft.image = index)
+    })?;
+    row.children()?.add(choice)?;
+    Ok(row)
+}
+
+fn image_facts(form: &Form<QuickDraft>, image: &GalleryImage, free_bytes: Option<u64>) -> Result<()> {
+    form.heading(&image.name)?;
+    form.paragraph(image.description.trim())?;
+    // The date without the time.
+    let updated = image.updated.split('T').next().unwrap_or_default();
+    let size = format_bytes(image.disk.size_bytes);
+    let facts = [
+        ("Version", image.version.as_str()),
+        ("Language", &image.locale),
+        ("Updated", updated),
+    ];
+    let details = image
+        .details
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()));
+    for (name, value) in facts.into_iter().chain(details) {
+        if !value.is_empty() {
+            form.fact(name, value)?;
+        }
+    }
+    if image.disk.size_bytes > 0 {
+        form.fact("Download", &size)?;
+    }
+    if let Some(free) = free_bytes
+        && free < image.needed_bytes()
+    {
+        form.warning(&format!(
+            "It needs about {}, and the drive of the virtual hard disks has {} left.",
+            format_bytes(image.needed_bytes()),
+            format_bytes(free)
+        ))?;
+    }
+    form.note(
+        "The download stays in the folder for temporary files: the next virtual machine of this image needs no other.",
+    )
+}
+
+fn file(form: &Form<QuickDraft>) -> Result<()> {
+    let (source, guest, generation) = {
+        let draft = form.draft();
+        (draft.source.clone(), draft.guest, draft.generation)
+    };
     form.path("Installation source:", &source, SOURCES, |draft, value| {
         draft.source = value
     })?;
@@ -157,11 +364,6 @@ fn render(form: &Form<QuickDraft>) -> Result<()> {
             &guest,
             |draft, value| draft.guest = value,
         )?;
-    }
-    network(form)?;
-    form.toggle("More options", shows_more, |draft, value| draft.shows_more = value)?;
-    if shows_more {
-        more_options(form)?;
     }
     Ok(())
 }
@@ -187,7 +389,7 @@ fn network(form: &Form<QuickDraft>) -> Result<()> {
                         |client| Box::pin(async move { client.vm_settings_host().await }),
                         |form, host| {
                             form.change(|draft| {
-                                let switch = QuickDraft::new(host.clone()).switch;
+                                let switch = QuickDraft::new(host.clone(), false).switch;
                                 draft.host = host;
                                 draft.switch = switch;
                             });
@@ -211,9 +413,10 @@ fn network(form: &Form<QuickDraft>) -> Result<()> {
 }
 
 fn more_options(form: &Form<QuickDraft>) -> Result<()> {
-    let (generation, memory, range, processors, most_processors, disk) = {
+    let (is_file, generation, memory, range, processors, most_processors, disk) = {
         let draft = form.draft();
         (
+            draft.origin == Origin::File,
             draft.generation,
             draft.memory_mb,
             draft.host.memory_range_mb,
@@ -222,13 +425,15 @@ fn more_options(form: &Form<QuickDraft>) -> Result<()> {
             draft.disk_size_gb,
         )
     };
-    form.choices(
-        &[(2, "Generation 2"), (1, "Generation 1")],
-        &generation,
-        |draft, value| {
-            draft.generation = value;
-        },
-    )?;
+    if is_file {
+        form.choices(
+            &[(2, "Generation 2"), (1, "Generation 1")],
+            &generation,
+            |draft, value| {
+                draft.generation = value;
+            },
+        )?;
+    }
     form.number("Memory at startup (MB):", memory, range.0..=range.1, |draft, value| {
         draft.memory_mb = value;
     })?;
@@ -238,9 +443,11 @@ fn more_options(form: &Form<QuickDraft>) -> Result<()> {
         1..=u64::from(most_processors),
         |draft, value| draft.processors = u32::try_from(value).unwrap_or(1),
     )?;
-    form.number("Size of a new disk (GB):", disk, 1..=64 * 1024, |draft, value| {
-        draft.disk_size_gb = value;
-    })?;
+    if is_file {
+        form.number("Size of a new disk (GB):", disk, 1..=64 * 1024, |draft, value| {
+            draft.disk_size_gb = value;
+        })?;
+    }
     Ok(())
 }
 
@@ -268,7 +475,7 @@ fn created_page(form: &Form<Created>) -> Result<()> {
     let name = form.draft().name.clone();
     form.title("The virtual machine is created")?;
     form.paragraph(&format!(
-        "{name} is ready. Connect to it to start it and to install its operating system."
+        "{name} is ready. Connect to it to start it, and to set up its operating system."
     ))?;
     form.buttons(vec![
         (
@@ -291,17 +498,32 @@ fn created_page(form: &Form<Created>) -> Result<()> {
     ])
 }
 
+async fn make(
+    client: &mut HyperVClient,
+    image: Option<GalleryImage>,
+    spec: QuickCreateSpec,
+    follower: Follower,
+) -> hvmanager_core::Result<String> {
+    match image {
+        Some(image) => client.create_from_gallery(&image, &spec, &follower).await,
+        None => client.quick_create_vm(&spec).await,
+    }
+}
+
 fn create(form: &Form<QuickDraft>) {
-    let spec = form.draft().spec();
-    let name = spec.name.clone();
-    form.submit_then(
-        Lane::Dedicated,
-        format!("Creating {name}…"),
-        format!("Created {name}."),
-        move |client| Box::pin(async move { client.quick_create_vm(&spec).await }),
-        |form, id| {
+    let (spec, image) = {
+        let draft = form.draft();
+        (draft.spec(), draft.gallery_image().cloned())
+    };
+    form.submit_followed(
+        format!("Creating {}…", spec.name),
+        move |client, follower| Box::pin(make(client, image, spec, follower)),
+        |form, created| {
+            // The failure is shown already.
+            let Ok(id) = created else { return };
             form.state.select_vms(vec![id.clone()]);
             let name = form.draft().name.trim().to_owned();
+            form.state.status_text.set(format!("Created {name}."));
             if let Err(err) = show_created(form, Created { id, name }) {
                 form.state.report_error(err.to_string());
             }
@@ -330,11 +552,29 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert_eq!(QuickDraft::new(host.clone()).switch.as_deref(), Some("b"));
+        assert_eq!(QuickDraft::new(host.clone(), false).switch.as_deref(), Some("b"));
         host.switches.push(switch(
             &DEFAULT_SWITCH.to_ascii_lowercase(),
             VirtualSwitchType::Internal,
         ));
-        assert_eq!(QuickDraft::new(host).switch, Some(DEFAULT_SWITCH.to_ascii_lowercase()));
+        let draft = QuickDraft::new(host, false);
+        assert_eq!(draft.switch, Some(DEFAULT_SWITCH.to_ascii_lowercase()));
+    }
+
+    #[test]
+    fn the_gallery_needs_an_image() {
+        let host = VmSettingsHost {
+            memory_range_mb: (32, 65536),
+            ..Default::default()
+        };
+        let mut draft = QuickDraft::new(host, true);
+        assert!(problem(&draft).is_some());
+        draft.gallery = GalleryState::Ready(Gallery {
+            images: vec![GalleryImage::default()],
+            ..Gallery::default()
+        });
+        assert!(problem(&draft).is_none() && draft.gallery_image().is_some());
+        draft.origin = Origin::File;
+        assert!(problem(&draft).is_none() && draft.gallery_image().is_none());
     }
 }
