@@ -17,3 +17,8 @@ Run from `dotnet/`:
 dotnet build hvmanager/Devolutions.HvManager.slnx --artifacts-path ../target/dotnet/hvmanager
 dotnet test hvmanager/Devolutions.HvManager.slnx --artifacts-path ../target/dotnet/hvmanager
 ```
+
+## Status
+
+This port follows the first version of the Rust `hvmanager`. The Rust client, dialogs and console were rewritten since,
+with many corrections and the features of Hyper-V Manager that were missing: none of that is ported yet.

@@ -24,6 +24,25 @@ cargo test --workspace
 cargo run -p hvmanager-ui
 ```
 
+## Console of one virtual machine
+
+`hvmanager connect <server> <virtual machine>` opens only the console, and `hvmanager connect` asks for both.
+`hvmanager /?` lists the options.
+
+## Live tests
+
+They are skipped unless their variable is set, and need a local Hyper-V host:
+
+- `HVMANAGER_LIVE_LOCAL=1`: only reads.
+- `HVMANAGER_LIVE_CRUD=1`: also makes, changes and deletes virtual machines and disks named `hvmanager-*`.
+
+## Status
+
+Not checked against a real host: replication and live migration between two hosts, Fibre Channel, physical DVD
+drives, full-screen sessions on several monitors, and the resizing of an enhanced session after its logon.
+Missing: the cluster replica broker, and the redirection of Plug and Play devices. The event list has only the
+System log. The gallery of Quick Create is only for the local computer.
+
 ## License
 
 Dual-licensed under [Apache-2.0](../LICENSE-APACHE) or [MIT](../LICENSE-MIT).
