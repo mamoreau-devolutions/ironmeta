@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use ironwmi::Row;
 use ironwmi::wmio::CimValue;
+use tracing::debug;
 
 use super::{CIMV2_NS, HyperVClient, row_path};
 use crate::error::{HvError, Result};
@@ -97,12 +98,18 @@ impl HyperVClient {
         const INTERVAL: Duration = Duration::from_millis(500);
 
         follower.report(format!("{label}…"));
+        if follower.is_cancelled() {
+            return Err(HvError::Cancelled);
+        }
         let size = self.file_state(source).await?.0.max(1);
         let process = self.start_copy(source, destination).await?;
         while let Some((path, written)) = self.copy_progress(process).await? {
             if follower.is_cancelled() {
                 follower.report("Cancelling…");
-                self.wmi.invoke(&path, "Terminate", &[]).await?;
+                // The copy may have ended in between, and its process with it.
+                if let Err(err) = self.wmi.invoke(&path, "Terminate", &[]).await {
+                    debug!(%err, "The copy was not stopped");
+                }
                 while self.copy_progress(process).await?.is_some() {
                     tokio::time::sleep(INTERVAL).await;
                 }

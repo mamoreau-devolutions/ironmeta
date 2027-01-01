@@ -1,7 +1,7 @@
 //! Opt-in test of what the console asks of the host, on a disposable virtual machine (`HVMANAGER_LIVE_CRUD=1`).
 
 use hvmanager_core::{
-    EnhancedSession, Follower, HyperVClient, InstallSource, MachineAction, NewVmDisk, NewVmSpec, Result,
+    EnhancedSession, Follower, HvError, HyperVClient, InstallSource, MachineAction, NewVmDisk, NewVmSpec, Result,
     ServerConnectionConfig,
 };
 
@@ -50,6 +50,19 @@ async fn live_console_of_a_machine() {
     client.close().await.expect("close");
 }
 
+async fn type_while_resetting(client: &mut HyperVClient, id: &str, text: &str) -> Result<()> {
+    let mut attempt = 0;
+    loop {
+        match client.type_text(id, text).await {
+            Err(HvError::NotFound { .. }) if attempt < 20 => {
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 async fn check(client: &mut HyperVClient, id: &str) -> Result<()> {
     let facts = client.console_facts(id).await?;
     assert!(facts.port != 0 && !facts.is_clustered && !facts.uses_hyperv_socket);
@@ -69,9 +82,10 @@ async fn check(client: &mut HyperVClient, id: &str) -> Result<()> {
     assert!(!vm.is_shielded);
     assert!(!client.is_console_in_use(id).await?);
     client.type_ctrl_alt_delete(id).await?;
-    client.type_text(id, "Hello, 1!\r\n").await?;
+    // Ctrl+Alt+Delete resets the guest, whose keyboard is gone for a moment.
+    type_while_resetting(client, id, "Hello, 1!\r\n").await?;
 
-    client.type_text(id, &"long ".repeat(500)).await?;
+    type_while_resetting(client, id, &"long ".repeat(500)).await?;
 
     // While it runs.
     let folder = tempfile::tempdir()?;
