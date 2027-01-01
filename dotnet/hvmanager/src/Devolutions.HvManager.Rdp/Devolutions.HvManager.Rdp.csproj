@@ -6,11 +6,15 @@
     <EnableAotAnalyzer>true</EnableAotAnalyzer>
     <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
     <EnableSingleFileAnalyzer>true</EnableSingleFileAnalyzer>
-    <Description>Hyper-V VMConnect RDP console session engine backed by Devolutions.IronRdp C# FFI.</Description>
+    <Description>The console of Hyper-V virtual machines over RDP, with the client engine of IronRDP (Devolutions.IronRdp).</Description>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Devolutions.IronRdp" Version="2026.12.31-ironmeta.1" />
+    <InternalsVisibleTo Include="Devolutions.HvManager.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Devolutions.IronRdp" Version="2027.1.1-ironmeta.2" />
     <ProjectReference Include="..\Devolutions.HvManager.Core\Devolutions.HvManager.Core.csproj" />
   </ItemGroup>
 

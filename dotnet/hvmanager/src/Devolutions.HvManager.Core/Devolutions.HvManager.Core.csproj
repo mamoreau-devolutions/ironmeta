@@ -18,6 +18,7 @@
     <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Security\Devolutions.IronMeta.Security.csproj" />
     <ProjectReference Include="..\..\..\ironwmi\src\Devolutions.IronWmi\Devolutions.IronWmi.csproj" />
     <ProjectReference Include="..\..\..\ironwmi\src\Devolutions.IronWmi.WinRm\Devolutions.IronWmi.WinRm.csproj" />
+    <ProjectReference Include="..\..\..\ironmsrpc\src\Devolutions.IronMsrpc.Interfaces\Devolutions.IronMsrpc.Interfaces.csproj" />
   </ItemGroup>
 
 </Project>

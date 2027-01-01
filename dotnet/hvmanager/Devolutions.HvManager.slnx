@@ -5,6 +5,7 @@
   </Folder>
   <Folder Name="/hvmanager/">
     <Project Path="src/Devolutions.HvManager.Core/Devolutions.HvManager.Core.csproj" />
+    <Project Path="src/Devolutions.HvManager.Rdp/Devolutions.HvManager.Rdp.csproj" />
     <Project Path="src/Devolutions.HvManager.Tests/Devolutions.HvManager.Tests.csproj" />
   </Folder>
 </Solution>
