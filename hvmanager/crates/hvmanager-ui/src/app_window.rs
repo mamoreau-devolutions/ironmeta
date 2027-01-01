@@ -216,7 +216,8 @@ fn build_server_pane(state: &AppState) -> Result<Border> {
             let selected = state.selected_server_key.get();
             let servers = state.servers.get();
             let row = |server| ServerRow::new(server, selected.as_deref());
-            servers.iter().map(row).collect::<Vec<_>>()
+            let listed = servers.iter().filter(|server| server.is_listed);
+            listed.map(row).collect::<Vec<_>>()
         })
     };
     {
@@ -256,7 +257,7 @@ fn build_server_pane(state: &AppState) -> Result<Border> {
 // Messages
 // ---------------------------------------------------------------------------
 
-fn build_error_banner(state: &AppState) -> Result<Border> {
+pub fn build_error_banner(state: &AppState) -> Result<Border> {
     let scope = &state.scope;
     let banner = state.error_banner;
     let dismiss = Button::new()?;

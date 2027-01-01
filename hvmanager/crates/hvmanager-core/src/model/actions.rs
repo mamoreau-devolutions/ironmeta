@@ -1,6 +1,7 @@
 //! What can be done with virtual machines and checkpoints in the state they are in.
 
 use super::{CheckpointNode, CheckpointPolicy, ReplicationState, VmState, VmSummary};
+use crate::console::EnhancedSession;
 
 /// The second value of `OperationalStatus` while the disks of a virtual machine are copied to another place.
 const MOVES_STORAGE: u16 = 32778;
@@ -13,6 +14,8 @@ const LOST_STORAGE: u16 = 32795;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum VmAction {
     Connect,
+    /// Connects after the user has changed the options of the enhanced session.
+    EditSession,
     Settings,
     Upgrade,
     Start,
@@ -35,8 +38,9 @@ pub enum VmAction {
 }
 
 impl VmAction {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Connect,
+        Self::EditSession,
         Self::Settings,
         Self::Upgrade,
         Self::Start,
@@ -61,14 +65,14 @@ impl VmAction {
     pub const fn is_for_several(self) -> bool {
         !matches!(
             self,
-            Self::Upgrade | Self::Revert | Self::Move | Self::Rename | Self::CancelTask
+            Self::EditSession | Self::Upgrade | Self::Revert | Self::Move | Self::Rename | Self::CancelTask
         )
     }
 
     /// Actions with the same number belong together: a menu has a separator between two numbers.
     pub const fn group(self) -> u8 {
         match self {
-            Self::Connect => 0,
+            Self::Connect | Self::EditSession => 0,
             Self::Settings | Self::Upgrade => 1,
             Self::Start | Self::TurnOff | Self::ShutDown | Self::Restart | Self::Save => 2,
             Self::Pause | Self::Resume | Self::Reset => 3,
@@ -203,6 +207,7 @@ impl VmSummary {
             },
             condition @ (Condition::Normal | Condition::StorageMove) => match action {
                 A::Connect | A::Settings => true,
+                A::EditSession => is_running && self.enhanced_session == EnhancedSession::Ready,
                 A::Start => self.has_stopped(),
                 A::TurnOff | A::Save | A::Reset => is_on,
                 A::ShutDown | A::Restart | A::Pause => is_running,

@@ -48,6 +48,8 @@ pub struct ServerEntry {
     pub status: ServerStatus,
     pub host_info: Option<HostInfo>,
     pub vms: Vec<VmSummary>,
+    /// Whether the main window shows it: not when only a console uses it.
+    pub is_listed: bool,
 }
 
 impl ServerEntry {
@@ -59,6 +61,7 @@ impl ServerEntry {
             status: ServerStatus::Disconnected,
             host_info: None,
             vms: Vec::new(),
+            is_listed: true,
         }
     }
 
@@ -179,25 +182,47 @@ impl AppState {
 
     /// Connect the saved servers that need no password.
     pub fn connect_initial_servers(&self) {
-        for entry in self.servers.get_untracked() {
+        for mut entry in self.servers.get_untracked() {
+            crate::credentials::complete(&mut entry.config);
             if entry.config.use_current_user || !entry.config.password.is_empty() {
-                self.connect_server(&entry.key);
+                let key = self.put_server(entry.config, true);
+                self.connect_server(&key);
             }
         }
     }
 
     /// Add a server to the list, or change how it is connected to, and select it.
     pub fn add_and_connect_server(&self, config: ServerConnectionConfig) {
+        let key = self.put_server(config, true);
+        self.select_server(&key);
+        self.save_servers();
+        self.connect_server(&key);
+    }
+
+    /// Returns its key.
+    fn put_server(&self, config: ServerConnectionConfig, is_listed: bool) -> String {
         let entry = ServerEntry::new(config);
         let key = entry.key.clone();
         self.servers
             .update(|list| match list.iter_mut().find(|server| server.key == key) {
-                Some(existing) => existing.config = entry.config,
-                None => list.push(entry),
+                Some(existing) => {
+                    existing.config = entry.config;
+                    existing.is_listed |= is_listed;
+                }
+                None => list.push(ServerEntry { is_listed, ..entry }),
             });
-        self.select_server(&key);
-        self.save_servers();
-        self.connect_server(&key);
+        key
+    }
+
+    /// Connect to a server for a console only. Returns its key; `done` gets why it failed.
+    pub fn connect_for_console(
+        &self,
+        config: ServerConnectionConfig,
+        done: impl FnOnce(&Self, Result<(), String>) + 'static,
+    ) -> String {
+        let key = self.put_server(config, false);
+        self.connect_server_then(&key, done);
+        key
     }
 
     pub fn remove_server(&self, server_key: &str) {
@@ -220,6 +245,14 @@ impl AppState {
     }
 
     pub fn connect_server(&self, server_key: &str) {
+        self.connect_server_then(server_key, |state, result| {
+            if let Err(err) = result {
+                state.report_error(err);
+            }
+        });
+    }
+
+    fn connect_server_then(&self, server_key: &str, done: impl FnOnce(&Self, Result<(), String>) + 'static) {
         let Some(server) = self.server(server_key) else { return };
         if server.status == ServerStatus::Connecting {
             return;
@@ -239,15 +272,18 @@ impl AppState {
                         server.status = ServerStatus::Connected {
                             transport: content.info.transport_label.clone(),
                         };
+                        // At once, for who looks for a virtual machine on a connected server.
+                        server.vms.clone_from(&content.vms);
                     });
                     state.show_content(&key, content);
                     state
                         .status_text
                         .set(format!("Connected to {label}: {count} virtual machines."));
+                    done(&state, Ok(()));
                 }
                 Ok(Err(err)) => {
                     state.update_server(&key, |server| server.status = ServerStatus::Failed(err.to_string()));
-                    state.report_error(format!("Cannot connect to {label}: {err}"));
+                    done(&state, Err(format!("Cannot connect to {label}: {err}")));
                 }
                 // The application is closing.
                 Err(_) => {}
@@ -366,8 +402,9 @@ impl AppState {
     }
 
     fn save_servers(&self) {
-        let servers = self.servers.get_untracked().into_iter().map(|server| server.config);
-        let servers = servers.collect();
+        let servers = self.servers.get_untracked().into_iter();
+        let listed = servers.filter(|server| server.is_listed);
+        let servers = listed.map(|server| server.config).collect();
         self.change_preferences(|preferences| preferences.servers = servers);
     }
 
@@ -565,7 +602,7 @@ impl AppState {
     }
 
     /// As [`Self::run`] on the shared connection, for what the application does by itself.
-    fn run_quietly<T, W>(
+    pub fn run_quietly<T, W>(
         &self,
         server_key: &str,
         work: W,

@@ -31,6 +31,7 @@ pub(super) mod subtype {
     pub(in crate::client) const DVD_DRIVE: &str = "Microsoft:Hyper-V:Synthetic DVD Drive";
     pub(in crate::client) const KEY_STORAGE: &str = "Microsoft:Hyper-V:Storage Logical Unit";
     pub(in crate::client) const FLOPPY_DRIVE: &str = "Microsoft:Hyper-V:Synthetic Diskette Drive";
+    pub(in crate::client) const FLOPPY: &str = "Microsoft:Hyper-V:Virtual Floppy Disk";
     pub(in crate::client) const HARD_DISK: &str = "Microsoft:Hyper-V:Virtual Hard Disk";
     pub(in crate::client) const DVD: &str = "Microsoft:Hyper-V:Virtual CD/DVD Disk";
     pub(in crate::client) const ETHERNET: &str = "Microsoft:Hyper-V:Synthetic Ethernet Port";
@@ -136,12 +137,7 @@ impl HyperVClient {
                 host.disks.push(HostDevice { id, name });
             }
         }
-        for row in self.wmi.query_in(CIMV2_NS, "SELECT * FROM Win32_CDROMDrive").await? {
-            host.dvd_drives.push(HostDevice {
-                id: row.text("PNPDeviceID").to_owned(),
-                name: format!("{} {}", row.text("Drive"), row.text("Name")).trim().to_owned(),
-            });
-        }
+        host.dvd_drives = self.host_dvd_drives().await?;
         host.makes_keys = match self.makes_local_keys().await {
             Ok(makes_keys) => Some(makes_keys),
             Err(err) => {
@@ -150,6 +146,15 @@ impl HyperVClient {
             }
         };
         Ok(host)
+    }
+
+    pub(super) async fn host_dvd_drives(&mut self) -> Result<Vec<HostDevice>> {
+        let rows = self.wmi.query_in(CIMV2_NS, "SELECT * FROM Win32_CDROMDrive").await?;
+        let drives = rows.iter().map(|row| HostDevice {
+            id: row.text("PNPDeviceID").to_owned(),
+            name: format!("{} {}", row.text("Drive"), row.text("Name")).trim().to_owned(),
+        });
+        Ok(drives.collect())
     }
 
     /// The instances of a class for the settings `id`.

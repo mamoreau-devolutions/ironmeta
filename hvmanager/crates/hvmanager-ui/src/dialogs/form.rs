@@ -608,6 +608,11 @@ impl<D: 'static> Form<D> {
         })
     }
 
+    /// For those that said what to do [once closed](Self::when_closed).
+    pub fn is_closed(&self) -> bool {
+        self.closing.borrow().is_closed
+    }
+
     fn end_if_closed(&self) {
         if self.is_running.get_untracked() || !self.closing.borrow().is_closed {
             return;
@@ -639,6 +644,17 @@ impl<D: 'static> Form<D> {
         if let Some(navigate) = self.navigate.get() {
             navigate(Some(title));
         }
+    }
+
+    /// Show that something runs that the dialog does not start itself, until [`Self::end`].
+    pub fn begin(&self, label: impl Into<String>) {
+        self.is_running.set(true);
+        self.show_message(label);
+    }
+
+    pub fn end(&self) {
+        self.is_running.set(false);
+        self.message.set(None);
     }
 
     /// Load something for the dialog; a failure is shown in it.

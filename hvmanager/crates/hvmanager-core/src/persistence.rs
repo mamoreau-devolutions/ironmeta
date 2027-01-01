@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::connection::ServerConnectionConfig;
+use crate::console::{ConsolePreferences, SessionOptions};
 use crate::error::Result;
 
 /// UI color theme preference (`System` follows the OS Light/Dark setting by default).
@@ -83,6 +84,10 @@ pub enum Question {
     ProductionCheckpoint,
     /// The same, when a standard one was made instead.
     StandardCheckpoint,
+    /// The name of a new checkpoint, in a console.
+    NameCheckpoint,
+    /// Connecting to a console that somebody else looks at.
+    TakeConsoleOver,
 }
 
 /// Application-level user preferences persisted as JSON (without MMC registry dependency).
@@ -123,6 +128,14 @@ pub struct AppPreferences {
     /// Where virtual machines were exported last.
     #[serde(default)]
     pub export_folder: String,
+    /// The enhanced sessions whose settings the user keeps, by identifier of virtual machine.
+    #[serde(default)]
+    pub sessions: BTreeMap<String, SessionOptions>,
+    #[serde(default)]
+    pub console: ConsolePreferences,
+    /// The servers that consoles were opened on from the connection dialog, from the last one.
+    #[serde(default)]
+    pub recent_servers: Vec<String>,
     /// Saved Hyper-V server targets.
     #[serde(default)]
     pub servers: Vec<ServerConnectionConfig>,
@@ -167,6 +180,9 @@ impl Default for AppPreferences {
             sorts_descending: false,
             column_widths: BTreeMap::new(),
             export_folder: String::new(),
+            sessions: BTreeMap::new(),
+            console: ConsolePreferences::default(),
+            recent_servers: Vec::new(),
             servers,
         }
     }
@@ -207,6 +223,15 @@ pub fn default_config_path() -> PathBuf {
 }
 
 impl AppPreferences {
+    /// Put a server first among the recent ones.
+    pub fn remember_server(&mut self, host: &str) {
+        const MOST: usize = 10;
+
+        self.recent_servers.retain(|known| !known.eq_ignore_ascii_case(host));
+        self.recent_servers.insert(0, host.to_owned());
+        self.recent_servers.truncate(MOST);
+    }
+
     /// Load preferences from `path`, returning `Default::default()` if the file does not exist.
     pub fn load_from(path: &Path) -> Result<Self> {
         if !path.exists() {

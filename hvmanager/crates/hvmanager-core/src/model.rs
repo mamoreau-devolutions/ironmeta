@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::console::EnhancedSession;
+
 mod actions;
 mod clock;
 mod create;
@@ -176,6 +178,9 @@ pub struct VmSummary {
     pub has_automatic_checkpoints: bool,
     /// Whether it or one of its checkpoints holds the memory of a system that was running.
     pub has_saved_state: bool,
+    pub enhanced_session: EnhancedSession,
+    /// The host protects it from its own administrators: it has no basic console.
+    pub is_shielded: bool,
     /// What the host does with the virtual machine at the moment.
     pub task: Option<VmTask>,
 }
@@ -207,6 +212,8 @@ pub struct VmTask {
     pub name: String,
     pub percent: u16,
     pub is_cancellable: bool,
+    /// It moves the virtual machine to another host.
+    pub is_move: bool,
 }
 
 impl VmTask {

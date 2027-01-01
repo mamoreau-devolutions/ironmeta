@@ -7,8 +7,8 @@ use super::browse::PathKind;
 use super::form::{Dialog, Form, Page, open_dialog};
 use super::{open_switch_manager_dialog, open_vm_settings_dialog};
 use crate::backend::Lane;
+use crate::console;
 use crate::state::AppState;
-use crate::vm_console::open_vm_console_by_id;
 
 const SOURCES: PathKind = PathKind::Open(&["iso", "vhdx", "vhd"]);
 /// The template for systems whose loader Microsoft signed for others, such as Linux distributions.
@@ -275,7 +275,8 @@ fn created_page(form: &Form<Created>) -> Result<()> {
             "Connect…",
             Box::new(|form| {
                 let id = form.draft().id.clone();
-                open_vm_console_by_id(&form.state, &form.server_key, id);
+                let shown = console::open(&form.state, &form.server_key, &id, console::Opening::default());
+                form.state.report_failure(shown);
                 form.close();
             }),
         ),

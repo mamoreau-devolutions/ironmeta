@@ -22,31 +22,28 @@ ironwmi-wmio = { path = "../ironwmi/crates/ironwmi-wmio" }
 ironmsrpc-tokio = { path = "../ironmsrpc/crates/ironmsrpc-tokio" }
 
 # IronRDP (from ironmeta submodule)
-ironrdp-async = { path = "../ironrdp/crates/ironrdp-async" }
+ironrdp-cfg = { path = "../ironrdp/crates/ironrdp-cfg" }
+ironrdp-client = { path = "../ironrdp/crates/ironrdp-client", default-features = false, features = ["rustls", "sound", "clipboard", "rdpdr", "smartcard", "easy-print", "vmconnect", "webauthn", "usb"] }
+ironrdp-cliprdr = { path = "../ironrdp/crates/ironrdp-cliprdr" }
+ironrdp-cliprdr-native = { path = "../ironrdp/crates/ironrdp-cliprdr-native" }
 ironrdp-connector = { path = "../ironrdp/crates/ironrdp-connector" }
-ironrdp-core = { path = "../ironrdp/crates/ironrdp-core" }
-ironrdp-displaycontrol = { path = "../ironrdp/crates/ironrdp-displaycontrol" }
-ironrdp-dvc = { path = "../ironrdp/crates/ironrdp-dvc" }
-ironrdp-echo = { path = "../ironrdp/crates/ironrdp-echo" }
-ironrdp-egfx = { path = "../ironrdp/crates/ironrdp-egfx" }
-ironrdp-graphics = { path = "../ironrdp/crates/ironrdp-graphics" }
 ironrdp-input = { path = "../ironrdp/crates/ironrdp-input" }
 ironrdp-pdu = { path = "../ironrdp/crates/ironrdp-pdu" }
+ironrdp-rdpdr-native = { path = "../ironrdp/crates/ironrdp-rdpdr-native" }
+ironrdp-rdpeusb-native = { path = "../ironrdp/crates/ironrdp-rdpeusb-native" }
 ironrdp-session = { path = "../ironrdp/crates/ironrdp-session" }
-ironrdp-svc = { path = "../ironrdp/crates/ironrdp-svc" }
-ironrdp-tls = { path = "../ironrdp/crates/ironrdp-tls", default-features = false, features = ["rustls"] }
-ironrdp-tokio = { path = "../ironrdp/crates/ironrdp-tokio", features = ["reqwest"] }
-ironrdp-vmconnect = { path = "../ironrdp/crates/ironrdp-vmconnect" }
 
 # UI framework (Rustolonia)
 rustolonia = { git = "https://github.com/Devolutions/rustolonia", tag = "v12.2.5" }
 
 # Common utilities
+anyhow = "1"
 base64 = "0.23"
 # X.509 certificates; the version that sspi uses.
 picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
 rustls-native-certs = "0.8"
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -54,6 +51,8 @@ time = { version = "0.3", default-features = false, features = ["local-offset", 
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+windows = "0.62"
+zip = { version = "8", default-features = false, features = ["deflate"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

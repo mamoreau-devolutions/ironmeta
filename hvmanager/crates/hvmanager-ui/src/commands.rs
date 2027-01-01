@@ -8,12 +8,12 @@ use hvmanager_core::{
 use rustolonia::Color;
 
 use crate::backend::{ClientFuture, Lane};
+use crate::console;
 use crate::dialogs::new_vhd_wizard::NewDiskUse;
 use crate::dialogs::{self, Answer, open_prompt_dialog, open_question};
 use crate::icons;
 use crate::state::{AppState, ServerEntry};
 use crate::theme;
-use crate::vm_console;
 
 /// The reason that guests log for a shutdown or a restart.
 const SHUTDOWN_REASON: &str = "Requested in Hyper-V Manager";
@@ -157,6 +157,7 @@ const fn vm_command(action: VmAction) -> Command {
     use VmAction as A;
     let (label, icon, tint) = match action {
         A::Connect => ("Connect…", icons::CONNECT_CONSOLE, Some(theme::ACCENT)),
+        A::EditSession => ("Edit Session Settings…", icons::ENHANCED, None),
         A::Settings => ("Settings…", icons::SETTINGS, None),
         A::Upgrade => ("Upgrade Configuration Version…", icons::UPGRADE, None),
         A::Start => ("Start", icons::PLAY, Some(theme::SUCCESS)),
@@ -224,6 +225,11 @@ pub fn vm_section(state: &AppState) -> Option<Section> {
         several => format!("{} virtual machines", several.len()),
     };
     let mut actions = VmAction::for_selection(&vms);
+    // The settings that were not saved are asked for at each connection anyway.
+    let has_session = |vm: &VmSummary| state.preferences.borrow().sessions.contains_key(&vm.id);
+    if !vms.iter().all(has_session) {
+        actions.retain(|action| *action != VmAction::EditSession);
+    }
     if vms.iter().all(|vm| is_leaving.contains(&vm.id)) {
         actions.retain(|action| *action != VmAction::ShutDown);
     }
@@ -371,9 +377,15 @@ fn run_on_machines(state: &AppState, server: &ServerEntry, action: VmAction, mut
     match action {
         A::Connect => {
             for vm in vms {
-                let config = server.config.clone();
-                state.report_failure(vm_console::open_vm_console(state, key.clone(), config, vm));
+                state.report_failure(console::open(state, &key, &vm.id, console::Opening::default()));
             }
+        }
+        A::EditSession => {
+            let opening = console::Opening {
+                edits_options: true,
+                ..console::Opening::default()
+            };
+            state.report_failure(console::open(state, &key, &first.id, opening));
         }
         A::Settings => {
             for vm in vms {

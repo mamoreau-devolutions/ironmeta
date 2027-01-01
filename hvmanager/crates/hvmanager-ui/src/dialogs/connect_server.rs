@@ -4,6 +4,7 @@ use hvmanager_core::{AuthMethod, ServerConnectionConfig, TransportKind};
 use rustolonia::Result;
 
 use super::form::{Dialog, Form, Page, open_dialog};
+use crate::credentials;
 use crate::state::AppState;
 
 struct ConnectDraft {
@@ -11,6 +12,7 @@ struct ConnectDraft {
     /// Empty for the usual one.
     port: String,
     config: ServerConnectionConfig,
+    saves_password: bool,
 }
 
 impl ConnectDraft {
@@ -24,6 +26,7 @@ impl ConnectDraft {
             is_local: config.is_local() || (cfg!(windows) && config.host.is_empty()),
             port: config.port.map(|port| port.to_string()).unwrap_or_default(),
             config,
+            saves_password: false,
         }
     }
 
@@ -74,8 +77,17 @@ pub fn open_connect_server_dialog(state: &AppState, config: Option<&ServerConnec
         finishes_early: false,
         pages: vec![Page::new("Server", render).checked(ConnectDraft::problem)],
         submit: |form| {
-            let config = form.draft().to_config();
+            let (config, saves) = {
+                let draft = form.draft();
+                (draft.to_config(), draft.saves_password)
+            };
             form.close();
+            if saves && !config.use_current_user {
+                let name = credentials::name_of(&config.host);
+                if let Err(err) = credentials::save(&name, &config.username, &config.password) {
+                    form.state.report_error(format!("Cannot remember the password: {err}"));
+                }
+            }
             form.state.add_and_connect_server(config);
         },
     };
@@ -84,9 +96,10 @@ pub fn open_connect_server_dialog(state: &AppState, config: Option<&ServerConnec
 }
 
 fn render(form: &Form<ConnectDraft>) -> Result<()> {
-    let (is_local, port, config) = {
+    let (is_local, port, config, saves_password) = {
         let draft = form.draft();
-        (draft.is_local, draft.port.clone(), draft.config.clone())
+        let config = draft.config.clone();
+        (draft.is_local, draft.port.clone(), config, draft.saves_password)
     };
     form.heading("Computer")?;
     form.choices(
@@ -120,7 +133,13 @@ fn render(form: &Form<ConnectDraft>) -> Result<()> {
             draft.config.password = value
         })?;
         password.set_password_char('●' as u16)?;
-        form.note("The password is not saved.")?;
+        if credentials::CAN_SAVE {
+            form.check("Remember the password", saves_password, |draft, value| {
+                draft.saves_password = value;
+            })?;
+        } else {
+            form.note("The password is not saved.")?;
+        }
     }
 
     form.heading("Connection")?;

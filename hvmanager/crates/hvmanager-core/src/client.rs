@@ -15,6 +15,7 @@ use crate::model::{
     VmStorageController,
 };
 
+mod console;
 mod create;
 mod details;
 mod files;

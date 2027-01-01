@@ -303,11 +303,13 @@ impl PlannedProblem {
 pub enum ExportContent {
     /// The virtual machine with all its checkpoints.
     Everything,
+    /// The virtual machine as it is now, directly in the folder.
+    MachineOnly,
     /// A checkpoint alone, as a virtual machine.
     Checkpoint(String),
 }
 
-/// An export. It gets a folder with the name of the virtual machine.
+/// An export. It gets a folder with the name of the virtual machine, except for [`ExportContent::MachineOnly`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportSpec {
     pub vm_id: String,

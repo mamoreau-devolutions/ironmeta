@@ -25,6 +25,7 @@ use crate::model::{
 
 /// `CopySnapshotConfiguration` of an export.
 const ALL_CHECKPOINTS: u8 = 0;
+const NO_CHECKPOINT: u8 = 1;
 const ONE_CHECKPOINT: u8 = 2;
 
 impl HyperVClient {
@@ -35,14 +36,18 @@ impl HyperVClient {
             return Err(HvError::InvalidInput("Enter the folder of the export.".to_owned()));
         }
         let vm = self.require_vm(&spec.vm_id).await?;
+        let has_own_folder = spec.content != ExportContent::MachineOnly;
         let mut settings = vec![
             ("CopyVmRuntimeInformation", CimValue::Boolean(true)),
             ("CopyVmStorage", CimValue::Boolean(true)),
-            ("CreateVmExportSubdirectory", CimValue::Boolean(true)),
+            ("CreateVmExportSubdirectory", CimValue::Boolean(has_own_folder)),
         ];
         match &spec.content {
             ExportContent::Everything => {
                 settings.push(("CopySnapshotConfiguration", CimValue::Uint8(ALL_CHECKPOINTS)));
+            }
+            ExportContent::MachineOnly => {
+                settings.push(("CopySnapshotConfiguration", CimValue::Uint8(NO_CHECKPOINT)));
             }
             ExportContent::Checkpoint(id) => {
                 let checkpoint = self.find_checkpoint(&spec.vm_id, id).await?;

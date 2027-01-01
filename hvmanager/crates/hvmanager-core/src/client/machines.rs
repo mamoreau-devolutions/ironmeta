@@ -54,6 +54,10 @@ impl HyperVClient {
             warn!(%err, "Cannot read the replication states");
             BTreeMap::new()
         });
+        let mut sessions = self.session_facts().await.unwrap_or_else(|err| {
+            warn!(%err, "Cannot read which virtual machines take enhanced sessions");
+            BTreeMap::new()
+        });
         let mut tasks = self.vm_tasks().await.unwrap_or_else(|err| {
             warn!(%err, "Cannot read the operations that run");
             BTreeMap::new()
@@ -63,6 +67,7 @@ impl HyperVClient {
         for summary in summaries {
             let id = summary.id.to_ascii_uppercase();
             let facts = facts.remove(&id).unwrap_or_default();
+            let session = sessions.remove(&id).unwrap_or_default();
             let state = VmState::from_cim(summary.state);
             let mut vm = VmSummary {
                 name: summary.name,
@@ -86,6 +91,8 @@ impl HyperVClient {
                 can_make_production_checkpoint: state.is_off() || (state.is_running() && production.contains(&id)),
                 has_saved_state: state.is_saved() || facts.has_saved_checkpoint,
                 replication: replications.remove(&id).unwrap_or_default(),
+                enhanced_session: session.enhanced,
+                is_shielded: session.is_shielded,
                 task: tasks.remove(&id),
                 operational_status: summary.status,
                 status: String::new(),

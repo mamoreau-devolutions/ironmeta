@@ -6,28 +6,27 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
-description = "Embedded Hyper-V VMConnect RDP console engine powered by IronRDP"
+description = "The console of Hyper-V virtual machines over RDP, with the client engine of IronRDP"
 
 [dependencies]
 hvmanager-core.workspace = true
-ironrdp-async.workspace = true
+anyhow.workspace = true
+ironrdp-cfg.workspace = true
+ironrdp-client.workspace = true
 ironrdp-connector.workspace = true
-ironrdp-core.workspace = true
-ironrdp-displaycontrol.workspace = true
-ironrdp-dvc.workspace = true
-ironrdp-echo.workspace = true
-ironrdp-egfx.workspace = true
-ironrdp-graphics.workspace = true
 ironrdp-input.workspace = true
 ironrdp-pdu.workspace = true
+ironrdp-rdpeusb-native.workspace = true
 ironrdp-session.workspace = true
-ironrdp-svc.workspace = true
-ironrdp-tls.workspace = true
-ironrdp-tokio.workspace = true
-ironrdp-vmconnect.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+ironrdp-cliprdr.workspace = true
+ironrdp-cliprdr-native.workspace = true
+
+[target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
+ironrdp-rdpdr-native.workspace = true
 
 [dev-dependencies]
 tracing-subscriber.workspace = true

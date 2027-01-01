@@ -153,6 +153,7 @@ impl HyperVClient {
                     path: path.clone(),
                     name: non_empty(job.text("Caption"), job.text("ElementName")),
                     percent: job.number("PercentComplete"),
+                    is_move: super::console::MOVE_JOBS.contains(&job.number("JobType")),
                     is_cancellable: row_bool(&job, "Cancellable") && !REPLICATION_JOBS.contains(&job.number("JobType")),
                 };
                 tasks.insert(system.text("Name").to_ascii_uppercase(), task);

@@ -1,1131 +1,568 @@
-//! Async VMConnect RDP session driver using `ironrdp-vmconnect`, `ironrdp-tls`, `ironrdp-session`,
-//! `ironrdp-dvc`, `ironrdp-displaycontrol`, `ironrdp-egfx`, and `ironrdp-tokio`.
+//! A session with the console of a virtual machine.
 
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::time::{Duration, Instant};
+use std::num::NonZeroU16;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
-use hvmanager_core::ServerConnectionConfig;
-use ironrdp_async::NetworkClient;
-use ironrdp_connector::connection_activation::{ConnectionActivationSequence, ConnectionActivationState};
-use ironrdp_connector::sspi::generator::NetworkRequest;
-use ironrdp_connector::{
-    BitmapConfig, ClientConnector, Config as ConnectorConfig, ConnectionOutcome, ConnectorResult, Credentials,
-    DesktopSize, ServerName, State as _,
-};
-use ironrdp_displaycontrol::client::DisplayControlClient;
-use ironrdp_displaycontrol::pdu::MonitorLayoutEntry;
-use ironrdp_dvc::DrdynvcClient;
-use ironrdp_echo::client::EchoClient;
-use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
-use ironrdp_graphics::image_processing::PixelFormat;
-use ironrdp_input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
-use ironrdp_pdu::gcc;
-use ironrdp_pdu::geometry::InclusiveRectangle;
-use ironrdp_pdu::input::fast_path::FastPathInputEvent;
-use ironrdp_pdu::rdp::capability_sets::{
-    BitmapCodecs, MajorPlatformType, RailSupportLevel, client_codecs_capabilities,
-};
-use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
-use ironrdp_session::image::DecodedImage;
-use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
-use ironrdp_tokio::reqwest::ReqwestNetworkClient;
-use ironrdp_tokio::{FramedWrite as _, TokioFramed, single_sequence_step_read};
-pub use ironrdp_vmconnect::Mode as SessionMode;
-use thiserror::Error;
-use tokio::net::TcpStream;
+use hvmanager_core::{ServerConnectionConfig, SessionOptions};
+use ironrdp_client::config::{Config, ConfigBuilder, Destination, VmConnectMode};
+use ironrdp_client::output_channel::{OutputEventReceiver, output_channel};
+use ironrdp_client::rdp::{AutoReconnectDecision, DesktopUpdate, RdpClient, RdpInputSender, RdpOutputEvent};
+use ironrdp_connector::credssp::KerberosConfig;
+use ironrdp_pdu::gcc::{ClientMonitorData, Monitor, MonitorFlags};
+use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
+use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
+use ironrdp_pdu::rdp::server_notifications::InputMode;
+use ironrdp_session::GracefulDisconnectReason;
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
-use crate::keymap::scancodes;
+use crate::input::{self, Input};
+use crate::redirection::{self, Guard};
 
-/// Errors returned by the VMConnect RDP session engine.
-#[derive(Debug, Error)]
-pub enum RdpError {
-    #[error("network I/O error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("RDP connection error: {0}")]
-    Connector(#[from] ironrdp_connector::ConnectorError),
-    #[error("RDP session error: {0}")]
-    Session(#[from] ironrdp_session::SessionError),
-    #[error("VMConnect handshake timed out")]
-    Timeout,
-    #[error("{0}")]
+/// How many events wait for the user interface before the session waits for it.
+const EVENTS: usize = 64;
+/// The host, or the guest, may have to wake up.
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often a session with the guest comes back by itself after the network failed.
+const RECONNECTIONS: u32 = 5;
+
+/// A monitor of this computer, relative to the top left corner of the primary one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorArea {
+    pub left: i32,
+    pub top: i32,
+    pub width: u16,
+    pub height: u16,
+    pub is_primary: bool,
+}
+
+/// The desktop to ask the guest for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Desktop {
+    pub width: u16,
+    pub height: u16,
+    /// In percent.
+    pub scale: u32,
+    /// The monitors that the desktop covers, if it covers more than one.
+    pub monitors: Vec<MonitorArea>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mode {
+    /// The screen of the virtual machine, from its start on. Its size is that of the guest.
+    Basic,
+    /// A session of Remote Desktop in the guest.
+    Enhanced(SessionOptions, Desktop),
+}
+
+impl Mode {
+    pub const fn is_enhanced(&self) -> bool {
+        matches!(self, Self::Enhanced(..))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionRequest {
+    pub server: ServerConnectionConfig,
+    /// Of the console service of the host.
+    pub port: u16,
+    pub vm_id: String,
+    pub mode: Mode,
+    /// The native window, which the dialogs of Windows for passkeys belong to.
+    pub window: Option<isize>,
+    /// The keyboard layout of Windows.
+    pub keyboard_layout: Option<u32>,
+}
+
+/// Pixels that changed, in rows without a gap, as blue, green, red and alpha.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub desktop: (u16, u16),
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PointerShape {
+    Default,
+    Hidden,
+    /// As red, green, blue and alpha.
+    Bitmap {
+        width: u16,
+        height: u16,
+        hotspot: (u16, u16),
+        pixels: Vec<u8>,
+    },
+}
+
+/// Why the other side closed a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Close {
+    /// This side did.
+    Here,
+    /// Somebody else connected to the same virtual machine.
+    TakenOver,
+    /// The user of the guest disconnected.
+    Disconnected,
+    /// The user of the guest logged off.
+    LoggedOff,
+    /// The guest shuts down or restarts.
+    GuestStops,
     Other(String),
 }
 
-/// Parameters for opening a VMConnect console session to a Hyper-V virtual machine.
-#[derive(Debug, Clone)]
-pub struct VmConnectRequest {
-    /// Hyper-V host connection settings (host, auth, credentials).
-    pub server: ServerConnectionConfig,
-    /// VMConnect TCP port (defaults to [`ironrdp_vmconnect::PORT`] == 2179).
-    pub port: u16,
-    /// Target VM GUID (`Msvm_ComputerSystem.Name`).
-    pub vm_id: String,
-    /// Display name of the VM for window titles and logs.
-    pub vm_name: String,
-    /// Enhanced Session Mode or Basic Session Mode.
-    pub mode: SessionMode,
-    /// Requested initial desktop width in pixels.
-    pub width: u16,
-    /// Requested initial desktop height in pixels.
-    pub height: u16,
-    /// Requested DPI scale factor percentage (100..=500).
-    pub scale_factor: u32,
+/// How a session ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum End {
+    /// It never started.
+    NotConnected(String),
+    Closed(Close),
+    /// The network failed, or the host did.
+    Lost(String),
 }
 
-impl VmConnectRequest {
-    pub fn new(server: ServerConnectionConfig, vm_id: impl Into<String>, vm_name: impl Into<String>) -> Self {
-        Self {
-            server,
-            port: ironrdp_vmconnect::PORT,
-            vm_id: vm_id.into(),
-            vm_name: vm_name.into(),
-            mode: SessionMode::Enhanced,
-            width: 1280,
-            height: 800,
-            scale_factor: 100,
-        }
+#[derive(Debug)]
+pub enum SessionEvent {
+    /// What proved the identity of the server.
+    Authenticated {
+        certificate: bool,
+        kerberos: bool,
+    },
+    Connected,
+    /// The guest takes the movements of a mouse without position.
+    RelativeMouse(bool),
+    Resized(u16, u16),
+    LoggedOn,
+    Frame(Frame),
+    Pointer(PointerShape),
+    /// The guest moved the pointer.
+    PointerMoved(u16, u16),
+    /// The guest cannot change the size of its desktop during a session.
+    FixedSize,
+    /// The network failed, and the session tries to come back.
+    Reconnecting(u32),
+    Ended(End),
+}
+
+/// A session, until it is dropped.
+pub struct Session {
+    pub input: Input,
+    session: RdpInputSender,
+    /// Dropped with the session.
+    _guard: Guard,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.session.request_close();
     }
 }
 
-/// Input commands sent from the Rustolonia `PixelSurface` to the active VMConnect session.
-#[derive(Debug, Clone)]
-pub enum ConsoleInput {
-    MouseMove {
-        x: u16,
-        y: u16,
-    },
-    MouseButton {
-        button: MouseButton,
-        pressed: bool,
-    },
-    MouseWheel {
-        vertical: bool,
-        delta: i16,
-    },
-    Key {
-        scancode: Scancode,
-        pressed: bool,
-    },
-    UnicodeChar {
-        ch: char,
-        pressed: bool,
-    },
-    /// Dynamically resize the guest desktop via `Microsoft::Windows::RDS::DisplayControl` (MS-RDPEDISP).
-    Resize {
-        width: u32,
-        height: u32,
-        scale_factor: Option<u32>,
-    },
-    SendCtrlAltDel,
-    TypeText(String),
-    Disconnect,
-}
-
-/// Events emitted by the VMConnect session back to the UI thread.
-#[derive(Debug, Clone)]
-pub enum ConsoleEvent {
-    Connecting(String),
-    Connected {
-        width: u16,
-        height: u16,
-        mode: SessionMode,
-    },
-    /// The remote desktop dimensions changed (via Display Control EGFX reset or reactivation).
-    DesktopResized {
-        width: u16,
-        height: u16,
-    },
-    /// Indicates whether the server opened MS-RDPEDISP dynamic display control.
-    DisplayControlReady(bool),
-    /// Dirty BGRA8 rectangle update (`width * height * 4` tightly packed bytes).
-    FrameRegion {
-        desktop_width: u16,
-        desktop_height: u16,
-        x: u16,
-        y: u16,
-        width: u16,
-        height: u16,
-        bgra: Vec<u8>,
-    },
-    Disconnected(String),
-    Error(String),
-}
-
-struct EgfxHandler;
-impl GraphicsPipelineHandler for EgfxHandler {}
-
-struct NoopNetworkClient;
-
-impl NetworkClient for NoopNetworkClient {
-    async fn send(&mut self, _network_request: &NetworkRequest) -> ConnectorResult<Vec<u8>> {
-        Err(ironrdp_connector::general_err!(
-            "external HTTP network requests are unavailable for current-user Windows CredSSP"
-        ))
-    }
-}
-
-/// Spawn a VMConnect session on a dedicated OS thread with its own Tokio current-thread runtime.
-pub fn spawn_vmconnect_session(
-    request: VmConnectRequest,
-    input_rx: mpsc::UnboundedReceiver<ConsoleInput>,
-    event_tx: mpsc::UnboundedSender<ConsoleEvent>,
-) {
-    let _ = std::thread::Builder::new()
-        .name(format!("vmconnect-{}", request.vm_name))
-        .spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
-                let _ = event_tx.send(ConsoleEvent::Error("Failed to create VMConnect runtime".to_owned()));
-                return;
-            };
-            rt.block_on(run_vmconnect_session(request, input_rx, event_tx));
-        });
-}
-
-const DISPLAY_CONTROL_GRACE: Duration = Duration::from_millis(1200);
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
-
-enum SessionOutcome {
-    Closed(String),
-    ReconnectResize { width: u16, height: u16, scale_factor: u32 },
-}
-
-/// Spawn and run a complete IronRDP VMConnect session until disconnect or error.
-pub async fn run_vmconnect_session(
-    mut request: VmConnectRequest,
-    mut input_rx: mpsc::UnboundedReceiver<ConsoleInput>,
-    event_tx: mpsc::UnboundedSender<ConsoleEvent>,
-) {
-    let host = request.server.host.clone();
-    let _ = event_tx.send(ConsoleEvent::Connecting(format!(
-        "Connecting to {} on {}:{} ({})...",
-        request.vm_name,
-        host,
-        request.port,
-        match request.mode {
-            SessionMode::Enhanced => "Enhanced Session",
-            SessionMode::Basic => "Basic Session",
-            _ => "VMConnect",
-        }
-    )));
-
-    let mut tried_basic_fallback = false;
-    loop {
-        let mut connected_once = false;
-        match drive_session(&request, &mut input_rx, &event_tx, &mut connected_once).await {
-            Ok(SessionOutcome::Closed(reason)) => {
-                let _ = event_tx.send(ConsoleEvent::Disconnected(reason));
-                return;
-            }
-            Ok(SessionOutcome::ReconnectResize {
-                width,
-                height,
-                scale_factor,
-            }) => {
-                info!(
-                    vm = %request.vm_name,
-                    width,
-                    height,
-                    scale_factor,
-                    "Display Control unavailable; fast-reconnecting VMConnect at new resolution"
-                );
-                request.width = width;
-                request.height = height;
-                request.scale_factor = scale_factor;
-            }
-            Err(err) => {
-                if !connected_once && request.mode == SessionMode::Enhanced && !tried_basic_fallback {
-                    tried_basic_fallback = true;
-                    warn!(
-                        %err,
-                        vm = %request.vm_name,
-                        "Enhanced Session handshake failed; falling back to Basic Session"
-                    );
-                    request.mode = SessionMode::Basic;
-                    let _ = event_tx.send(ConsoleEvent::Connecting(format!(
-                        "Enhanced Session unavailable for {} — connecting in Basic Session...",
-                        request.vm_name
-                    )));
-                    continue;
-                }
-                warn!(%err, "VMConnect session ended with error");
-                let _ = event_tx.send(ConsoleEvent::Error(err.to_string()));
-                return;
-            }
-        }
-    }
-}
-
-async fn connect_tcp_fast(host: &str, port: u16) -> std::io::Result<TcpStream> {
-    if host.eq_ignore_ascii_case("localhost") || host == "." {
-        let v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
-        if let Ok(stream) = TcpStream::connect(v4).await {
-            let _ = stream.set_nodelay(true);
-            return Ok(stream);
-        }
-    }
-    let tcp = TcpStream::connect((host, port)).await?;
-    let _ = tcp.set_nodelay(true);
-    Ok(tcp)
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost") || host == "." || host == "127.0.0.1" || host == "::1"
-}
-
-async fn drive_session(
-    request: &VmConnectRequest,
-    input_rx: &mut mpsc::UnboundedReceiver<ConsoleInput>,
-    event_tx: &mpsc::UnboundedSender<ConsoleEvent>,
-    connected_once: &mut bool,
-) -> Result<SessionOutcome, RdpError> {
-    let t0 = Instant::now();
-    let host = request.server.host.trim();
-    let tcp = connect_tcp_fast(host, request.port).await?;
-    let t_tcp = t0.elapsed();
-    let peer_addr: SocketAddr = tcp.peer_addr()?;
-
-    // 1. Send Hyper-V Preconnection Blob (PCB V2) before TLS within MS-RDPEPS 10s deadline.
-    let mut pre_tls = TokioFramed::new(tcp);
-    let pcb_sent = tokio::time::timeout(
-        ironrdp_vmconnect::PCB_TRANSMIT_DEADLINE,
-        ironrdp_vmconnect::send_preconnection_blob(&mut pre_tls, &request.vm_id, request.mode),
-    )
-    .await
-    .map_err(|_| RdpError::Timeout)??;
-    let t_pcb = t0.elapsed();
-    let (tcp, _) = pre_tls.into_inner();
-
-    // 2. Upgrade to TLS and extract server certificate public key for CredSSP binding.
-    let (tls_stream, cert) = ironrdp_tls::upgrade(tcp, host).await?;
-    let t_tls = t0.elapsed();
-    let server_public_key = ironrdp_tls::extract_tls_server_public_key(&cert)
-        .ok_or_else(|| RdpError::Other("Hyper-V server TLS certificate has no public key".to_owned()))?
-        .to_vec();
-
-    // 3. Configure IronRDP ClientConnector + Dynamic Virtual Channels (Display Control, Echo, EGFX, local FBR).
-    #[cfg(windows)]
-    let fbr_instance_id = if is_loopback_host(host) && request.mode == SessionMode::Basic {
-        ironrdp_vmconnect::local_instance_id().ok()
-    } else {
-        None
-    };
-    #[cfg(not(windows))]
-    let fbr_instance_id: Option<String> = None;
-
-    let connector_config = build_connector_config(request, fbr_instance_id.as_deref());
-    let reactivation_config = connector_config.clone();
-
-    let mut drdynvc = DrdynvcClient::new()
-        .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())))
-        .with_dynamic_channel(EchoClient::new())
-        .with_dynamic_channel(GraphicsPipelineClient::new(Box::new(EgfxHandler), None));
-
-    #[cfg(windows)]
-    if fbr_instance_id.is_some() {
-        let fbr_tx = event_tx.clone();
-        drdynvc = drdynvc.with_dynamic_channel(ironrdp_vmconnect::FrameBufferClient::new(move |pixels_0rgb, w, h| {
-            let mut bgra = Vec::with_capacity(pixels_0rgb.len() * 4);
-            for px in pixels_0rgb {
-                bgra.extend_from_slice(&(px | 0xFF00_0000).to_le_bytes());
-            }
-            let _ = fbr_tx.send(ConsoleEvent::FrameRegion {
-                desktop_width: w,
-                desktop_height: h,
-                x: 0,
-                y: 0,
-                width: w,
-                height: h,
-                bgra,
+impl Session {
+    /// Connect, on the thread of the user interface. The rest runs on a thread of its own, and reports by events.
+    /// The last one is [`SessionEvent::Ended`].
+    pub fn open(request: &SessionRequest) -> Result<(Self, mpsc::Receiver<SessionEvent>), String> {
+        let config = configure(request).map_err(|err| format!("{err:#}"))?;
+        let (output_sender, output) = output_channel(EVENTS);
+        let last_error = Arc::new(Mutex::new(None));
+        let client = RdpClient::new(config, output_sender)
+            .with_desktop_updates()
+            .with_server_error_info_handler({
+                let last_error = Arc::clone(&last_error);
+                Box::new(move |info| *last_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(info))
             });
-        }));
-    }
-
-    let mut connector = ClientConnector::new(connector_config, peer_addr).with_static_channel(drdynvc);
-    let mut framed = TokioFramed::new(tls_stream);
-    let server_name = ServerName::new(host);
-    let t_setup = t0.elapsed();
-
-    // 4 & 5. Perform pre-X.224 CredSSP + post-CredSSP X.224 HYBRID negotiation + finalize connection.
-    let (outcome, t_credssp) = if request.server.use_current_user {
-        #[cfg(windows)]
-        {
-            let upgraded = tokio::time::timeout(
-                HANDSHAKE_TIMEOUT,
-                ironrdp_vmconnect::connect_front_with_current_user(
-                    pcb_sent,
-                    &mut framed,
-                    &mut connector,
-                    server_name.clone(),
-                    &server_public_key,
-                ),
-            )
-            .await
-            .map_err(|_| RdpError::Timeout)??;
-            let t_cred = t0.elapsed();
-            let mut noop_net = NoopNetworkClient;
-            let outcome = tokio::time::timeout(
-                HANDSHAKE_TIMEOUT,
-                ironrdp_async::connect_finalize(
-                    upgraded,
-                    connector,
-                    &mut framed,
-                    &mut noop_net,
-                    server_name,
-                    server_public_key,
-                    None,
-                ),
-            )
-            .await
-            .map_err(|_| RdpError::Timeout)??;
-            (outcome, t_cred)
-        }
-        #[cfg(not(windows))]
-        {
-            return Err(RdpError::Other(
-                "Current-user VMConnect authentication requires Windows; provide host credentials instead.".to_owned(),
-            ));
-        }
-    } else {
-        let mut network_client = ReqwestNetworkClient::new();
-        let upgraded = tokio::time::timeout(
-            HANDSHAKE_TIMEOUT,
-            ironrdp_vmconnect::connect_front(
-                pcb_sent,
-                &mut framed,
-                &mut connector,
-                &mut network_client,
-                server_name.clone(),
-                &server_public_key,
-                None,
-            ),
-        )
-        .await
-        .map_err(|_| RdpError::Timeout)??;
-        let t_cred = t0.elapsed();
-        let outcome = tokio::time::timeout(
-            HANDSHAKE_TIMEOUT,
-            ironrdp_tokio::connect_finalize(
-                upgraded,
-                connector,
-                &mut framed,
-                &mut network_client,
-                server_name,
-                server_public_key,
-                None,
-            ),
-        )
-        .await
-        .map_err(|_| RdpError::Timeout)??;
-        (outcome, t_cred)
-    };
-    let t_finalize = t0.elapsed();
-
-    let conn_result = match outcome {
-        ConnectionOutcome::Connected(res) => res,
-        ConnectionOutcome::Redirected(_) => {
-            return Err(RdpError::Other(
-                "Unexpected RDP server redirection during VMConnect session.".to_owned(),
-            ));
-        }
-    };
-
-    *connected_once = true;
-
-    let width = conn_result.desktop_size.width;
-    let height = conn_result.desktop_size.height;
-    info!(
-        vm = %request.vm_name,
-        width,
-        height,
-        fbr = fbr_instance_id.is_some(),
-        tcp_ms = t_tcp.as_millis(),
-        pcb_ms = (t_pcb - t_tcp).as_millis(),
-        tls_ms = (t_tls - t_pcb).as_millis(),
-        setup_ms = (t_setup - t_tls).as_millis(),
-        credssp_ms = (t_credssp - t_setup).as_millis(),
-        finalize_ms = (t_finalize - t_credssp).as_millis(),
-        total_ms = t_finalize.as_millis(),
-        "VMConnect RDP session established"
-    );
-
-    let _ = event_tx.send(ConsoleEvent::Connected {
-        width,
-        height,
-        mode: request.mode,
-    });
-
-    let mut image = DecodedImage::new(PixelFormat::BgrA32, width, height);
-    let mut active_stage = ActiveStageBuilder {
-        static_channels: conn_result.static_channels,
-        user_channel_id: conn_result.user_channel_id,
-        io_channel_id: conn_result.io_channel_id,
-        message_channel_id: conn_result.message_channel_id,
-        share_id: conn_result.share_id,
-        compression_type: conn_result.compression_type,
-        enable_server_pointer: conn_result.enable_server_pointer,
-        pointer_software_rendering: conn_result.pointer_software_rendering,
-    }
-    .build();
-
-    let mut input_db = Database::new();
-    let mut needs_full_frame = true;
-    let mut dc_ready_notified = false;
-    let mut pending_resize: Option<(u32, u32, Option<u32>)> = None;
-    let dc_grace_deadline = tokio::time::Instant::now() + DISPLAY_CONTROL_GRACE;
-
-    // 6. Active session loop: multiplex RDP PDUs and coalesced local keyboard/mouse/resize input.
-    loop {
-        let fallback_sleep = async {
-            if request.mode == SessionMode::Enhanced
-                && pending_resize.is_some()
-                && active_stage.display_control_ready() != Some(true)
-            {
-                tokio::time::sleep_until(dc_grace_deadline).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
+        let (client, guard) = match &request.mode {
+            Mode::Basic => (client, Guard::default()),
+            Mode::Enhanced(options, _) => redirection::attach(client.with_auto_reconnect(RECONNECTIONS), options),
         };
+        let session = client.input_sender();
+        let (input, input_events) = Input::new();
+        let (events_sender, events) = mpsc::channel(EVENTS);
 
-        tokio::select! {
-            _ = fallback_sleep => {
-                if let Some((rw, rh, scale)) = pending_resize.take() {
-                    let target_w = u16::try_from(rw).unwrap_or(image.width());
-                    let target_h = u16::try_from(rh).unwrap_or(image.height());
-                    if target_w != image.width() || target_h != image.height() {
-                        if let Ok(outputs) = active_stage.graceful_shutdown() {
-                            let _ = write_outputs(outputs, &mut framed).await;
-                        }
-                        return Ok(SessionOutcome::ReconnectResize {
-                            width: target_w,
-                            height: target_h,
-                            scale_factor: scale.unwrap_or(request.scale_factor),
-                        });
-                    }
-                }
-            }
-            pdu_res = framed.read_pdu() => {
-                let (action, payload) = pdu_res?;
-                let outputs = active_stage.process(&mut image, action, &payload, None)?;
-                let mut dirty_bounds: Option<InclusiveRectangle> = None;
-
-                if let Some((new_w, new_h)) = active_stage.take_graphics_output_reset() {
-                    debug!(width = new_w, height = new_h, "EGFX graphics output reset completed");
-                    needs_full_frame = true;
-                    let _ = event_tx.send(ConsoleEvent::DesktopResized {
-                        width: new_w,
-                        height: new_h,
-                    });
-                }
-
-                for out in outputs {
-                    match out {
-                        ActiveStageOutput::ResponseFrame(frame) => {
-                            framed.write_all(&frame).await?;
-                        }
-                        ActiveStageOutput::GraphicsUpdate(rect) => {
-                            dirty_bounds = Some(match dirty_bounds {
-                                Some(acc) => union_rect(acc, rect),
-                                None => rect,
-                            });
-                        }
-                        ActiveStageOutput::Terminate(reason) => {
-                            return Ok(SessionOutcome::Closed(format!("Session closed: {reason:?}")));
-                        }
-                        ActiveStageOutput::DeactivateAll => {
-                            debug!("Received DeactivateAll — running deactivation-reactivation sequence");
-                            let mut reactivation = ConnectionActivationSequence::new(
-                                reactivation_config.clone(),
-                                conn_result.io_channel_id,
-                                conn_result.user_channel_id,
-                            );
-                            let mut buf = ironrdp_core::WriteBuf::new();
-                            while !reactivation.connection_activation_state().is_terminal() {
-                                buf.clear();
-                                single_sequence_step_read(&mut framed, &mut reactivation, &mut buf).await?;
-                                if !buf.filled().is_empty() {
-                                    framed.write_all(buf.filled()).await?;
-                                }
-                            }
-                            if let ConnectionActivationState::Finalized {
-                                desktop_size,
-                                share_id,
-                                enable_server_pointer,
-                                pointer_software_rendering,
-                                static_channel_chunk_size,
-                                ..
-                            } = reactivation.connection_activation_state()
-                            {
-                                if !active_stage.reactivate(
-                                    reactivation.io_channel_id(),
-                                    reactivation.user_channel_id(),
-                                    share_id,
-                                    enable_server_pointer,
-                                    pointer_software_rendering,
-                                    static_channel_chunk_size,
-                                ) {
-                                    return Err(RdpError::Other(
-                                        "Invalid static channel chunk size during reactivation".to_owned(),
-                                    ));
-                                }
-                                image = DecodedImage::new(
-                                    PixelFormat::BgrA32,
-                                    desktop_size.width,
-                                    desktop_size.height,
-                                );
-                                needs_full_frame = true;
-                                dirty_bounds = None;
-                                info!(
-                                    width = desktop_size.width,
-                                    height = desktop_size.height,
-                                    "VMConnect reactivation completed"
-                                );
-                                let _ = event_tx.send(ConsoleEvent::DesktopResized {
-                                    width: desktop_size.width,
-                                    height: desktop_size.height,
-                                });
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-
-                // Notify UI once Display Control channel receives server capabilities, and flush any queued resize.
-                let dc_ready = active_stage.display_control_ready() == Some(true);
-                if dc_ready != dc_ready_notified {
-                    dc_ready_notified = dc_ready;
-                    debug!(ready = dc_ready, "Display Control readiness changed");
-                    let _ = event_tx.send(ConsoleEvent::DisplayControlReady(dc_ready));
-                }
-                if dc_ready
-                    && let Some((rw, rh, scale)) = pending_resize.take()
-                {
-                    send_display_resize(&mut active_stage, &mut framed, &image, rw, rh, scale).await?;
-                }
-
-                if let Some(rect) = dirty_bounds {
-                    let emit_rect = if needs_full_frame {
-                        needs_full_frame = false;
-                        InclusiveRectangle {
-                            left: 0,
-                            top: 0,
-                            right: image.width().saturating_sub(1),
-                            bottom: image.height().saturating_sub(1),
-                        }
-                    } else {
-                        rect
-                    };
-                    if let Some((x, y, w, h, bgra)) = extract_dirty_region(&image, emit_rect) {
-                        let _ = event_tx.send(ConsoleEvent::FrameRegion {
-                            desktop_width: image.width(),
-                            desktop_height: image.height(),
-                            x,
-                            y,
-                            width: w,
-                            height: h,
-                            bgra,
-                        });
-                    }
-                }
-            }
-            maybe_input = input_rx.recv() => {
-                let Some(first_input) = maybe_input else {
-                    if let Ok(outputs) = active_stage.graceful_shutdown() {
-                        let _ = write_outputs(outputs, &mut framed).await;
-                    }
-                    return Ok(SessionOutcome::Closed("Disconnected".to_owned()));
-                };
-
-                // Drain and coalesce queued inputs (collapse consecutive MouseMove & Resize bursts).
-                let mut burst = vec![first_input];
-                while let Ok(next) = input_rx.try_recv() {
-                    burst.push(next);
-                }
-
-                let mut fastpath_batch: Vec<FastPathInputEvent> = Vec::new();
-                let mut latest_resize: Option<(u32, u32, Option<u32>)> = None;
-                let mut pending_move: Option<(u16, u16)> = None;
-
-                let flush_move = |pending_move: &mut Option<(u16, u16)>,
-                                  input_db: &mut Database,
-                                  fastpath_batch: &mut Vec<FastPathInputEvent>| {
-                    if let Some((x, y)) = pending_move.take() {
-                        fastpath_batch.extend(input_db.apply([Operation::MouseMove(MousePosition { x, y })]));
-                    }
-                };
-
-                for input in burst {
-                    match input {
-                        ConsoleInput::Disconnect => {
-                            if let Ok(outputs) = active_stage.graceful_shutdown() {
-                                let _ = write_outputs(outputs, &mut framed).await;
-                            }
-                            return Ok(SessionOutcome::Closed("Disconnected by user".to_owned()));
-                        }
-                        ConsoleInput::MouseMove { x, y } => {
-                            pending_move = Some((x, y));
-                        }
-                        ConsoleInput::Resize {
-                            width,
-                            height,
-                            scale_factor,
-                        } => {
-                            latest_resize = Some((width, height, scale_factor));
-                        }
-                        ConsoleInput::SendCtrlAltDel => {
-                            flush_move(&mut pending_move, &mut input_db, &mut fastpath_batch);
-                            let ops = [
-                                Operation::KeyPressed(scancodes::LEFT_CTRL),
-                                Operation::KeyPressed(scancodes::LEFT_ALT),
-                                Operation::KeyPressed(scancodes::DELETE),
-                                Operation::KeyReleased(scancodes::DELETE),
-                                Operation::KeyReleased(scancodes::LEFT_ALT),
-                                Operation::KeyReleased(scancodes::LEFT_CTRL),
-                            ];
-                            fastpath_batch.extend(input_db.apply(ops));
-                        }
-                        ConsoleInput::TypeText(text) => {
-                            flush_move(&mut pending_move, &mut input_db, &mut fastpath_batch);
-                            let mut ops = Vec::with_capacity(text.len() * 2);
-                            for ch in text.chars() {
-                                if ch == '\n' {
-                                    ops.push(Operation::KeyPressed(scancodes::ENTER));
-                                    ops.push(Operation::KeyReleased(scancodes::ENTER));
-                                } else if ch != '\r' {
-                                    ops.push(Operation::UnicodeKeyPressed(ch));
-                                    ops.push(Operation::UnicodeKeyReleased(ch));
-                                }
-                            }
-                            fastpath_batch.extend(input_db.apply(ops));
-                        }
-                        ConsoleInput::MouseButton { button, pressed } => {
-                            flush_move(&mut pending_move, &mut input_db, &mut fastpath_batch);
-                            let op = if pressed {
-                                Operation::MouseButtonPressed(button)
-                            } else {
-                                Operation::MouseButtonReleased(button)
-                            };
-                            fastpath_batch.extend(input_db.apply([op]));
-                        }
-                        ConsoleInput::MouseWheel { vertical, delta } => {
-                            flush_move(&mut pending_move, &mut input_db, &mut fastpath_batch);
-                            fastpath_batch.extend(input_db.apply([Operation::WheelRotations(WheelRotations {
-                                is_vertical: vertical,
-                                rotation_units: delta,
-                            })]));
-                        }
-                        ConsoleInput::Key { scancode, pressed } => {
-                            flush_move(&mut pending_move, &mut input_db, &mut fastpath_batch);
-                            let op = if pressed {
-                                Operation::KeyPressed(scancode)
-                            } else {
-                                Operation::KeyReleased(scancode)
-                            };
-                            fastpath_batch.extend(input_db.apply([op]));
-                        }
-                        ConsoleInput::UnicodeChar { ch, pressed } => {
-                            flush_move(&mut pending_move, &mut input_db, &mut fastpath_batch);
-                            let op = if pressed {
-                                Operation::UnicodeKeyPressed(ch)
-                            } else {
-                                Operation::UnicodeKeyReleased(ch)
-                            };
-                            fastpath_batch.extend(input_db.apply([op]));
-                        }
-                    }
-                }
-                flush_move(&mut pending_move, &mut input_db, &mut fastpath_batch);
-
-                if !fastpath_batch.is_empty() {
-                    send_input_events(&mut active_stage, &mut image, &mut framed, fastpath_batch).await?;
-                }
-
-                if let Some((rw, rh, scale)) = latest_resize {
-                    let (adj_w, adj_h) = MonitorLayoutEntry::adjust_display_size(rw, rh);
-                    let clamped_scale = scale.filter(|&s| (100..=500).contains(&s));
-                    if active_stage.display_control_ready() == Some(true) {
-                        send_display_resize(&mut active_stage, &mut framed, &image, adj_w, adj_h, clamped_scale)
-                            .await?;
-                    } else if request.mode == SessionMode::Enhanced {
-                        if tokio::time::Instant::now() >= dc_grace_deadline {
-                            let target_w = u16::try_from(adj_w).unwrap_or(image.width());
-                            let target_h = u16::try_from(adj_h).unwrap_or(image.height());
-                            if target_w != image.width() || target_h != image.height() {
-                                if let Ok(outputs) = active_stage.graceful_shutdown() {
-                                    let _ = write_outputs(outputs, &mut framed).await;
-                                }
-                                return Ok(SessionOutcome::ReconnectResize {
-                                    width: target_w,
-                                    height: target_h,
-                                    scale_factor: clamped_scale.unwrap_or(request.scale_factor),
-                                });
-                            }
-                        } else {
-                            pending_resize = Some((adj_w, adj_h, clamped_scale));
-                        }
-                    }
-                }
-            }
-        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| format!("Cannot start the session: {err}"))?;
+        let input_session = session.clone();
+        std::thread::Builder::new()
+            .name("console".to_owned())
+            .spawn(move || {
+                runtime.block_on(async move {
+                    let forward_input = tokio::spawn(input::forward(input_events, input_session));
+                    tokio::join!(client.run(), forward_events(output, events_sender, &last_error));
+                    forward_input.abort();
+                });
+                debug!("The session is over");
+            })
+            .map_err(|err| format!("Cannot start the session: {err}"))?;
+        let session = Self {
+            input,
+            session,
+            _guard: guard,
+        };
+        Ok((session, events))
     }
 }
 
-async fn send_display_resize<S>(
-    active_stage: &mut ActiveStage,
-    framed: &mut TokioFramed<S>,
-    image: &DecodedImage,
-    width: u32,
-    height: u32,
-    scale_factor: Option<u32>,
-) -> Result<(), RdpError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin,
-{
-    let (adj_w, adj_h) = MonitorLayoutEntry::adjust_display_size(width, height);
-    if u32::from(image.width()) == adj_w && u32::from(image.height()) == adj_h && scale_factor.is_none() {
-        return Ok(());
-    }
-    if let Some(res) = active_stage.encode_resize(adj_w, adj_h, scale_factor, None) {
-        let frame = res?;
-        debug!(
-            width = adj_w,
-            height = adj_h,
-            ?scale_factor,
-            "Sent Display Control resize PDU"
-        );
-        framed.write_all(&frame).await?;
-    }
-    Ok(())
-}
-
-fn union_rect(a: InclusiveRectangle, b: InclusiveRectangle) -> InclusiveRectangle {
-    InclusiveRectangle {
-        left: a.left.min(b.left),
-        top: a.top.min(b.top),
-        right: a.right.max(b.right),
-        bottom: a.bottom.max(b.bottom),
+/// The user of `DOMAIN\user`, and its domain.
+fn split_user(name: &str) -> (Option<&str>, &str) {
+    match name.split_once('\\') {
+        Some((domain, user)) => (Some(domain), user),
+        None => (None, name),
     }
 }
 
-fn extract_dirty_region(image: &DecodedImage, rect: InclusiveRectangle) -> Option<(u16, u16, u16, u16, Vec<u8>)> {
-    let img_w = image.width();
-    let img_h = image.height();
-    if img_w == 0 || img_h == 0 {
-        return None;
-    }
-    let left = rect.left.min(img_w - 1);
-    let top = rect.top.min(img_h - 1);
-    let right = rect.right.min(img_w - 1);
-    let bottom = rect.bottom.min(img_h - 1);
-    if left > right || top > bottom {
-        return None;
-    }
-    let w = right - left + 1;
-    let h = bottom - top + 1;
-    let data = image.data();
-
-    if left == 0 && top == 0 && w == img_w && h == img_h {
-        return Some((0, 0, img_w, img_h, data.to_vec()));
-    }
-
-    let bpp = 4usize;
-    let src_stride = usize::from(img_w) * bpp;
-    let row_bytes = usize::from(w) * bpp;
-    let mut out = Vec::with_capacity(row_bytes * usize::from(h));
-    let x_off = usize::from(left) * bpp;
-    for row in usize::from(top)..=usize::from(bottom) {
-        let start = row * src_stride + x_off;
-        let end = start + row_bytes;
-        if let Some(slice) = data.get(start..end) {
-            out.extend_from_slice(slice);
-        }
-    }
-    Some((left, top, w, h, out))
-}
-
-async fn send_input_events<S>(
-    active_stage: &mut ActiveStage,
-    image: &mut DecodedImage,
-    framed: &mut TokioFramed<S>,
-    events: impl IntoIterator<Item = FastPathInputEvent>,
-) -> Result<(), RdpError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin,
-{
-    let batch: Vec<FastPathInputEvent> = events.into_iter().collect();
-    if batch.is_empty() {
-        return Ok(());
-    }
-    let outputs = active_stage.process_fastpath_input(image, &batch)?;
-    write_outputs(outputs, framed).await
-}
-
-async fn write_outputs<S>(outputs: Vec<ActiveStageOutput>, framed: &mut TokioFramed<S>) -> Result<(), RdpError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin,
-{
-    for out in outputs {
-        if let ActiveStageOutput::ResponseFrame(frame) = out {
-            framed.write_all(&frame).await?;
-        }
-    }
-    Ok(())
-}
-
-fn build_connector_config(request: &VmConnectRequest, fbr_instance_id: Option<&str>) -> ConnectorConfig {
-    let (domain, username) = split_domain_user(&request.server.username);
-    let client_name = std::env::var("COMPUTERNAME")
+fn configure(request: &SessionRequest) -> anyhow::Result<Config> {
+    let server = &request.server;
+    let host = server.host.trim();
+    let host = if host == "." { "localhost" } else { host };
+    let (mode, options) = match &request.mode {
+        Mode::Basic => (VmConnectMode::Basic, None),
+        Mode::Enhanced(options, _) => (VmConnectMode::Enhanced, Some(options)),
+    };
+    let name = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "hvmanager".to_owned());
-
-    let (adj_w, adj_h) = MonitorLayoutEntry::adjust_display_size(u32::from(request.width), u32::from(request.height));
-    let desktop_width = u16::try_from(adj_w).unwrap_or(1280);
-    let desktop_height = u16::try_from(adj_h).unwrap_or(800);
-    let scale = request.scale_factor.clamp(100, 500);
-    let codecs = client_codecs_capabilities(&["remotefx", "nscodec"]).unwrap_or_else(|_| BitmapCodecs(Vec::new()));
-
-    #[expect(
-        deprecated,
-        reason = "struct literal initializes all public fields of ironrdp_connector::Config"
-    )]
-    ConnectorConfig {
-        desktop_size: DesktopSize {
-            width: desktop_width,
-            height: desktop_height,
-        },
-        monitor_layout: None,
-        desktop_scale_factor: scale,
-        desktop_physical_size: None,
-        desktop_orientation: None,
-        device_scale_factor: Some(scale),
-        monitor_extended_layout: None,
-        relative_mouse_input: false,
-        enable_tls: true,
-        enable_credssp: true,
-        enable_standard_rdp_security: false,
-        credentials: Credentials::UsernamePassword {
-            username,
-            password: request.server.password.clone(),
-        },
-        domain,
-        client_build: 0,
-        client_name,
-        keyboard_type: gcc::KeyboardType::IBM_ENHANCED,
-        keyboard_subtype: 0,
-        keyboard_functional_keys_count: 12,
-        keyboard_layout: 0x0409,
-        connection_type: gcc::ConnectionType::Lan,
-        ime_file_name: String::new(),
-        bitmap: Some(BitmapConfig {
-            lossy_compression: true,
-            color_depth: 32,
-            codecs,
-            drawing_orders: false,
-        }),
-        dig_product_id: fbr_instance_id.unwrap_or_default().to_owned(),
-        client_dir: "C:\\Windows\\System32\\mstscax.dll".to_owned(),
-        alternate_shell: String::new(),
-        work_dir: String::new(),
-        remote_application_mode: false,
-        rail_support_level: RailSupportLevel::empty(),
-        platform: current_platform(),
-        hardware_id: None,
-        request_data: None,
-        autologon: false,
-        enable_audio_playback: false,
-        enable_audio_capture: false,
-        redirect_multiple_audio_devices: false,
-        audio_playback_mode: None,
-        performance_flags: PerformanceFlags::ENABLE_FONT_SMOOTHING | PerformanceFlags::ENABLE_DESKTOP_COMPOSITION,
-        license_cache: None,
-        timezone_info: TimezoneInfo::default(),
-        dynamic_time_zone: None,
-        compression_type: Some(CompressionType::K64),
-        enable_server_pointer: true,
-        pointer_software_rendering: true,
-        multitransport_flags: None,
-        support_dyn_vc_gfx_protocol: true,
-        rdp_version: gcc::RdpVersion::V5_PLUS,
-    }
-}
-
-fn split_domain_user(raw: &str) -> (Option<String>, String) {
-    if let Some((domain, user)) = raw.split_once('\\') {
-        (Some(domain.to_owned()), user.to_owned())
-    } else {
-        (None, raw.to_owned())
-    }
-}
-
-const fn current_platform() -> MajorPlatformType {
-    #[cfg(target_os = "windows")]
-    {
+    let platform = if cfg!(windows) {
         MajorPlatformType::WINDOWS
-    }
-    #[cfg(target_os = "macos")]
-    {
+    } else if cfg!(target_os = "macos") {
         MajorPlatformType::MACINTOSH
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
+    } else {
         MajorPlatformType::UNIX
+    };
+    let mut builder = ConfigBuilder::new()
+        .with_destination(Destination::from_parts(host, request.port))
+        .with_vmconnect_mode(request.vm_id.clone(), mode)
+        .with_client_name(name.clone())
+        .with_client_build(0)
+        .with_client_dir("hvmanager")
+        .with_platform(platform)
+        .with_connection_timeout(CONNECTION_TIMEOUT)
+        .with_relative_mouse_input(true);
+
+    if server.use_current_user {
+        #[cfg(windows)]
+        {
+            builder = builder.with_vmconnect_current_user(true);
+        }
+        #[cfg(not(windows))]
+        anyhow::bail!("Only Windows can connect as the current user. Connect to the server with a user name.");
+    } else {
+        let (domain, user) = split_user(server.username.trim());
+        builder = builder.with_username(user).with_password(server.password.clone());
+        if let Some(domain) = domain {
+            builder = builder.with_domain(domain);
+        }
+        if let Some(kdc) = server.kdc_url.as_deref().filter(|url| !url.trim().is_empty()) {
+            builder =
+                builder.with_kerberos_config(KerberosConfig::new_with_kdc_url(Some(kdc.trim().to_owned()), name)?);
+        }
+    }
+    if let Some(layout) = request.keyboard_layout {
+        builder = builder.with_keyboard_layout(layout);
+    }
+    #[cfg(windows)]
+    if let Some(window) = request.window {
+        builder = builder.with_webauthn_parent_hwnd(window);
+    }
+    if let Mode::Enhanced(_, desktop) = &request.mode {
+        builder = with_desktop(builder, desktop);
+    }
+    redirection::configure(builder, options).build()
+}
+
+fn with_desktop(builder: ConfigBuilder, desktop: &Desktop) -> ConfigBuilder {
+    // An odd width is not allowed.
+    let builder = builder
+        .with_desktop_width(desktop.width & !1)
+        .with_desktop_height(desktop.height)
+        .with_desktop_scale_factor(desktop.scale.clamp(100, 500));
+    if desktop.monitors.len() < 2 {
+        return builder;
+    }
+    let monitors = desktop.monitors.iter().map(|monitor| Monitor {
+        left: monitor.left,
+        top: monitor.top,
+        right: monitor.left + i32::from(monitor.width) - 1,
+        bottom: monitor.top + i32::from(monitor.height) - 1,
+        flags: if monitor.is_primary {
+            MonitorFlags::PRIMARY
+        } else {
+            MonitorFlags::empty()
+        },
+    });
+    builder.with_monitor_layout(ClientMonitorData {
+        monitors: monitors.collect(),
+    })
+}
+
+type LastError = Arc<Mutex<Option<ErrorInfo>>>;
+
+async fn forward_events(mut output: OutputEventReceiver, events: mpsc::Sender<SessionEvent>, last_error: &LastError) {
+    while let Some(event) = output.recv().await {
+        let Some(event) = translate(event, last_error) else {
+            continue;
+        };
+        let is_last = matches!(event, SessionEvent::Ended(_));
+        // An error means that the window is gone. The session ends by itself then.
+        if events.send(event).await.is_err() || is_last {
+            return;
+        }
+    }
+    // The client stopped without a word.
+    let end = End::Lost("The session ended unexpectedly.".to_owned());
+    let _ = events.send(SessionEvent::Ended(end)).await;
+}
+
+fn translate(event: RdpOutputEvent, last_error: &LastError) -> Option<SessionEvent> {
+    let last_error = || last_error.lock().unwrap_or_else(PoisonError::into_inner).take();
+    Some(match event {
+        RdpOutputEvent::Authentication { certificate, kerberos } => {
+            SessionEvent::Authenticated { certificate, kerberos }
+        }
+        RdpOutputEvent::Connected | RdpOutputEvent::AutoReconnected => SessionEvent::Connected,
+        RdpOutputEvent::InputModeChange(mode) => SessionEvent::RelativeMouse(mode.contains(InputMode::RELATIVE_MOUSE)),
+        RdpOutputEvent::DesktopSize(size) => SessionEvent::Resized(size.width, size.height),
+        RdpOutputEvent::LoginComplete => SessionEvent::LoggedOn,
+        RdpOutputEvent::DesktopUpdate(update) => SessionEvent::Frame(frame_of_update(update)),
+        RdpOutputEvent::Image { buffer, width, height } => SessionEvent::Frame(whole_frame(&buffer, width, height)),
+        RdpOutputEvent::PointerDefault => SessionEvent::Pointer(PointerShape::Default),
+        RdpOutputEvent::PointerHidden => SessionEvent::Pointer(PointerShape::Hidden),
+        RdpOutputEvent::PointerPosition { x, y } => SessionEvent::PointerMoved(x, y),
+        RdpOutputEvent::PointerBitmap(pointer) => SessionEvent::Pointer(PointerShape::Bitmap {
+            width: pointer.width,
+            height: pointer.height,
+            hotspot: (pointer.hotspot_x, pointer.hotspot_y),
+            pixels: pointer.bitmap_data.clone(),
+        }),
+        RdpOutputEvent::DisplayResizeFallback(reason) => {
+            debug!(?reason, "The desktop keeps its size");
+            SessionEvent::FixedSize
+        }
+        RdpOutputEvent::AutoReconnecting { attempt, response, .. } => {
+            // An error means that the session does not wait for the answer anymore.
+            let _ = response.send(AutoReconnectDecision::Continue);
+            SessionEvent::Reconnecting(attempt)
+        }
+        RdpOutputEvent::LogonError(info) => {
+            warn!(?info, "The guest reports a problem of the logon");
+            return None;
+        }
+        RdpOutputEvent::ConnectionFailure(err) => {
+            let message = last_error().map_or_else(|| err.report().to_string(), ErrorInfo::description);
+            SessionEvent::Ended(End::NotConnected(message))
+        }
+        RdpOutputEvent::Terminated(Ok(reason)) => SessionEvent::Ended(End::Closed(close_of(&reason, last_error()))),
+        RdpOutputEvent::Terminated(Err(err)) => SessionEvent::Ended(match last_error() {
+            Some(info) => End::Closed(close_of_info(info)),
+            None => End::Lost(err.report().to_string()),
+        }),
+        _ => return None,
+    })
+}
+
+fn close_of(reason: &GracefulDisconnectReason, info: Option<ErrorInfo>) -> Close {
+    match (reason, info) {
+        (GracefulDisconnectReason::UserInitiated, _) => Close::Here,
+        (_, Some(info)) => close_of_info(info),
+        (reason, None) => Close::Other(reason.description()),
+    }
+}
+
+fn close_of_info(info: ErrorInfo) -> Close {
+    use ProtocolIndependentCode as Code;
+
+    let ErrorInfo::ProtocolIndependentCode(code) = info else {
+        return Close::Other(info.description());
+    };
+    match code {
+        Code::DisconnectedByOtherconnection => Close::TakenOver,
+        Code::RpcInitiatedDisconnect | Code::RpcInitiatedDisconnectByuser => Close::Disconnected,
+        Code::RpcInitiatedLogoff | Code::LogoffByUser => Close::LoggedOff,
+        Code::ServerShutdown | Code::ServerReboot => Close::GuestStops,
+        code => Close::Other(code.description().to_owned()),
+    }
+}
+
+/// The client has pixels as `0x00RRGGBB`.
+fn opaque(pixels: &[u32]) -> Vec<u8> {
+    pixels
+        .iter()
+        .flat_map(|pixel| (pixel | 0xFF00_0000).to_le_bytes())
+        .collect()
+}
+
+fn whole_frame(pixels: &[u32], width: NonZeroU16, height: NonZeroU16) -> Frame {
+    Frame {
+        desktop: (width.get(), height.get()),
+        x: 0,
+        y: 0,
+        width: width.get(),
+        height: height.get(),
+        pixels: opaque(pixels),
+    }
+}
+
+fn frame_of_update(update: DesktopUpdate) -> Frame {
+    let (pixels, width, height, region) = update.into_parts();
+    Frame {
+        desktop: (width.get(), height.get()),
+        x: region.left,
+        y: region.top,
+        width: region.right - region.left + 1,
+        height: region.bottom - region.top + 1,
+        pixels: opaque(&pixels),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use hvmanager_core::DEFAULT_CONSOLE_PORT;
+
     use super::*;
 
-    #[test]
-    fn splits_domain_and_username() {
-        assert_eq!(
-            split_domain_user("LAB\\administrator"),
-            (Some("LAB".to_owned()), "administrator".to_owned())
-        );
-        assert_eq!(split_domain_user("user@lab.local"), (None, "user@lab.local".to_owned()));
+    fn request(mode: Mode) -> SessionRequest {
+        SessionRequest {
+            server: ServerConnectionConfig::remote("host.example.com", "LAB\\admin", "secret"),
+            port: DEFAULT_CONSOLE_PORT,
+            vm_id: "8d4b1f4e-0000-4000-8000-000000000001".to_owned(),
+            mode,
+            window: None,
+            keyboard_layout: None,
+        }
+    }
+
+    fn desktop() -> Desktop {
+        Desktop {
+            width: 1367,
+            height: 768,
+            scale: 150,
+            monitors: Vec::new(),
+        }
     }
 
     #[test]
-    fn extracts_dirty_subrect_accurately() {
-        let mut img = DecodedImage::new(PixelFormat::BgrA32, 4, 4);
-        assert_eq!(img.data().len(), 64);
-        let full = extract_dirty_region(
-            &img,
-            InclusiveRectangle {
-                left: 0,
-                top: 0,
-                right: 3,
-                bottom: 3,
-            },
-        );
-        assert_eq!(
-            full.map(|(x, y, w, h, buf)| (x, y, w, h, buf.len())),
-            Some((0, 0, 4, 4, 64))
-        );
-
-        let sub = extract_dirty_region(
-            &img,
-            InclusiveRectangle {
-                left: 1,
-                top: 2,
-                right: 2,
-                bottom: 3,
-            },
-        );
-        assert_eq!(
-            sub.map(|(x, y, w, h, buf)| (x, y, w, h, buf.len())),
-            Some((1, 2, 2, 2, 16))
-        );
-        let _ = &mut img;
+    fn a_domain_is_apart_from_the_user() {
+        assert_eq!(split_user("LAB\\admin"), (Some("LAB"), "admin"));
+        assert_eq!(split_user("admin@lab.example.com"), (None, "admin@lab.example.com"));
     }
 
-    #[tokio::test]
-    #[ignore = "requires live local Hyper-V VM (set HVMANAGER_LIVE_VM_ID)"]
-    async fn live_vmconnect_timing_and_resize_probe() {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-            )
-            .try_init();
-        let vm_id = std::env::var("HVMANAGER_LIVE_VM_ID").expect("HVMANAGER_LIVE_VM_ID required");
-        let host = std::env::var("HVMANAGER_LIVE_HOST").unwrap_or_else(|_| "localhost".to_owned());
-        let mode = match std::env::var("HVMANAGER_LIVE_MODE").as_deref() {
-            Ok("basic") => SessionMode::Basic,
-            _ => SessionMode::Enhanced,
+    #[test]
+    fn both_modes_can_be_asked_for() {
+        let config = configure(&request(Mode::Basic)).expect("basic");
+        assert_eq!(config.vmconnect_mode(), Some(VmConnectMode::Basic));
+        let config = configure(&request(Mode::Enhanced(SessionOptions::default(), desktop()))).expect("enhanced");
+        assert_eq!(config.vmconnect_mode(), Some(VmConnectMode::Enhanced));
+        let size = config.connector().desktop_size;
+        assert_eq!((size.width, size.height), (1366, 768));
+    }
+
+    #[test]
+    fn a_desktop_can_cover_several_monitors() {
+        let monitor = |left, is_primary| MonitorArea {
+            left,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            is_primary,
         };
-        let mut server = ServerConnectionConfig::local();
-        server.host = host;
-        let mut req = VmConnectRequest::new(server, vm_id, "bench-vm");
-        req.mode = mode;
-        let (in_tx, in_rx) = mpsc::unbounded_channel();
-        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-        let t0 = Instant::now();
-        spawn_vmconnect_session(req, in_rx, ev_tx);
-        let mut first_frame = false;
-        let mut resize_sent = false;
-        let mut resized = false;
-        let deadline = tokio::time::sleep(Duration::from_secs(12));
-        tokio::pin!(deadline);
-        loop {
-            tokio::select! {
-                _ = &mut deadline => {
-                    eprintln!("[probe] TIMEOUT after {:?}", t0.elapsed());
-                    let _ = in_tx.send(ConsoleInput::Disconnect);
-                    break;
-                }
-                ev = ev_rx.recv() => {
-                    match ev {
-                        Some(ConsoleEvent::Connected { width, height, mode }) => {
-                            eprintln!("[probe] Connected {width}x{height} ({mode:?}) at {:?}", t0.elapsed());
-                            if width == 1440 && height == 900 {
-                                resized = true;
+        let desktop = Desktop {
+            width: 3840,
+            height: 1080,
+            scale: 100,
+            monitors: vec![monitor(0, true), monitor(1920, false)],
+        };
+        let config = configure(&request(Mode::Enhanced(SessionOptions::default(), desktop))).expect("config");
+        let layout = config.connector().monitor_layout.clone().expect("layout");
+        assert_eq!(layout.monitors.len(), 2);
+        assert_eq!(layout.monitors[1].right, 3839);
+    }
+
+    #[test]
+    fn the_reason_of_the_server_tells_who_closed_the_session() {
+        let code = |code| Some(ErrorInfo::ProtocolIndependentCode(code));
+        let server = GracefulDisconnectReason::ServerInitiated;
+        let taken = code(ProtocolIndependentCode::DisconnectedByOtherconnection);
+        assert_eq!(close_of(&server, taken), Close::TakenOver);
+        assert_eq!(close_of(&GracefulDisconnectReason::UserInitiated, taken), Close::Here);
+        let logoff = code(ProtocolIndependentCode::LogoffByUser);
+        assert_eq!(close_of(&server, logoff), Close::LoggedOff);
+        assert!(matches!(close_of(&server, None), Close::Other(_)));
+    }
+
+    #[test]
+    fn pixels_become_opaque() {
+        assert_eq!(opaque(&[0x0011_2233]), [0x33, 0x22, 0x11, 0xFF]);
+    }
+
+    /// Connects to a real virtual machine: `HVMANAGER_LIVE_VM_ID`, on `HVMANAGER_LIVE_HOST` as the user of
+    /// `RDP_USERNAME`, or on this computer as the current user. `HVMANAGER_LIVE_MODE=enhanced` chooses the mode.
+    #[test]
+    fn live_console() {
+        let Ok(vm_id) = std::env::var("HVMANAGER_LIVE_VM_ID") else {
+            return;
+        };
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .try_init();
+        let server = match std::env::var("HVMANAGER_LIVE_HOST") {
+            Ok(host) => ServerConnectionConfig::remote(
+                host,
+                std::env::var("RDP_USERNAME").expect("RDP_USERNAME"),
+                std::env::var("RDP_PASSWORD").expect("RDP_PASSWORD"),
+            ),
+            Err(_) => ServerConnectionConfig::local(),
+        };
+        let is_enhanced = std::env::var("HVMANAGER_LIVE_MODE").is_ok_and(|mode| mode == "enhanced");
+        let mode = if is_enhanced {
+            Mode::Enhanced(SessionOptions::default(), desktop())
+        } else {
+            Mode::Basic
+        };
+        let request = SessionRequest {
+            server,
+            port: DEFAULT_CONSOLE_PORT,
+            vm_id,
+            mode,
+            window: None,
+            keyboard_layout: None,
+        };
+        let (mut session, mut events) = Session::open(&request).expect("session");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (mut frames, mut was_connected, mut was_resized) = (0_u32, false, false);
+        runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+            while let Ok(Some(event)) = tokio::time::timeout_at(deadline, events.recv()).await {
+                match event {
+                    SessionEvent::Frame(frame) => {
+                        frames += 1;
+                        if frames == 1 {
+                            eprintln!("first frame: {:?} {}x{}", frame.desktop, frame.width, frame.height);
+                            session.input.move_to(10, 10);
+                            // A basic session has the size that the guest chose.
+                            if is_enhanced {
+                                session.input.resize(1440, 900, 100);
                             }
                         }
-                        Some(ConsoleEvent::DisplayControlReady(ready)) => {
-                            eprintln!("[probe] DisplayControlReady({ready}) at {:?}", t0.elapsed());
-                        }
-                        Some(ConsoleEvent::DesktopResized { width, height }) => {
-                            eprintln!("[probe] DesktopResized -> {width}x{height} at {:?}", t0.elapsed());
-                            if width == 1440 && height == 900 {
-                                resized = true;
-                            }
-                        }
-                        Some(ConsoleEvent::FrameRegion { desktop_width, desktop_height, x, y, width, height, bgra }) => {
-                            if !first_frame {
-                                first_frame = true;
-                                eprintln!(
-                                    "[probe] First FrameRegion desktop={desktop_width}x{desktop_height} rect=({x},{y},{width}x{height}) bytes={} at {:?}",
-                                    bgra.len(),
-                                    t0.elapsed()
-                                );
-                                if mode == SessionMode::Basic {
-                                    let _ = in_tx.send(ConsoleInput::Disconnect);
-                                    break;
-                                }
-                                if !resize_sent {
-                                    resize_sent = true;
-                                    eprintln!("[probe] Sending Resize -> 1440x900 at {:?}", t0.elapsed());
-                                    let _ = in_tx.send(ConsoleInput::Resize {
-                                        width: 1440,
-                                        height: 900,
-                                        scale_factor: Some(100),
-                                    });
-                                }
-                            }
-                            if resized && desktop_width == 1440 && desktop_height == 900 {
-                                eprintln!(
-                                    "[probe] Resized FrameRegion desktop={desktop_width}x{desktop_height} rect=({x},{y},{width}x{height}) bytes={} at {:?}",
-                                    bgra.len(),
-                                    t0.elapsed()
-                                );
-                                let _ = in_tx.send(ConsoleInput::Disconnect);
-                                break;
-                            }
-                        }
-                        Some(ConsoleEvent::Error(e)) => {
-                            eprintln!("[probe] ERROR at {:?}: {e}", t0.elapsed());
+                        was_resized |= frame.desktop == (1440, 900);
+                        if frames > 3 && (was_resized || !is_enhanced) {
                             break;
                         }
-                        Some(ConsoleEvent::Disconnected(r)) => {
-                            eprintln!("[probe] Disconnected at {:?}: {r}", t0.elapsed());
-                            break;
-                        }
-                        Some(ConsoleEvent::Connecting(m)) => {
-                            eprintln!("[probe] {m} at {:?}", t0.elapsed());
-                        }
-                        None => break,
                     }
+                    SessionEvent::Connected => was_connected = true,
+                    SessionEvent::Ended(end) => panic!("ended: {end:?}"),
+                    event => eprintln!("{event:?}"),
                 }
             }
-        }
-        assert!(first_frame, "should receive at least one rendered frame");
-        if mode == SessionMode::Enhanced {
-            assert!(
-                resized,
-                "should dynamically resize desktop to 1440x900 via Display Control"
-            );
-        }
+        });
+        assert!(was_connected && frames > 0);
+        assert_eq!(was_resized, is_enhanced);
     }
 }

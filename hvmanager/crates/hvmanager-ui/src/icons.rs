@@ -41,6 +41,19 @@ pub const NETWORK: &str =
     "M9 3h6v6h-2v3h7v3h2v6h-6v-6h2v-1H6v1h2v6H2v-6h2v-3h7V9H9V3zm2 2v2h2V5h-2zM4 17v2h2v-2H4zm14 0v2h2v-2h-2z";
 pub const COM_PORT: &str = "M2 7h20l-3 10H5L2 7zm2.7 2l1.8 6h11l1.8-6H4.7zM8 10h2v1.5H8V10zm3 0h2v1.5h-2V10zm3 0h2v1.5h-2V10zM9.5 12.5h2V14h-2v-1.5zm3 0h2V14h-2v-1.5z";
 
+pub const ENHANCED: &str =
+    "M3 4h18v12H3V4zm2 2v8h14V6H5zm-1 12h16v2H4v-2zM12 7l1 2.2 2.2.8-2.2.9L12 13l-1-2.1L8.8 10l2.2-.8L12 7z";
+pub const KEYBOARD: &str =
+    "M2 6h20v12H2V6zm2 2v8h16V8H4zm1 1h2v2H5V9zm3 0h2v2H8V9zm3 0h2v2h-2V9zm3 0h2v2h-2V9zm3 0h2v2h-2V9zM7 13h10v2H7v-2z";
+pub const MOUSE: &str = "M12 2a6 6 0 0 1 6 6v8a6 6 0 0 1-12 0V8a6 6 0 0 1 6-6zm-1 2.1A4 4 0 0 0 8 8v1h3V4.1zm2 0V9h3V8a4 4 0 0 0-3-3.9zM8 11v5a4 4 0 0 0 8 0v-5H8z";
+pub const LOCK: &str = "M8 10V7a4 4 0 0 1 8 0v3h2v11H6V10h2zm2 0h4V7a2 2 0 0 0-4 0v3zm1 4v3h2v-3h-2z";
+pub const SHARE: &str = "M4 9h4v2H6v8h12v-8h-2V9h4v12H4V9zm8-7l5 5-1.4 1.4L13 5.8V15h-2V5.8L8.4 8.4 7 7l5-5z";
+pub const MINIMIZE: &str = "M5 17h14v2H5v-2z";
+pub const RESTORE: &str = "M8 4h12v12h-4v4H4V8h4V4zm2 2v2h6v6h2V6h-8zm-4 4v8h8v-8H6z";
+pub const CLOSE: &str =
+    "M6.4 5L12 10.6 17.6 5 19 6.4 13.4 12l5.6 5.6-1.4 1.4L12 13.4 6.4 19 5 17.6l5.6-5.6L5 6.4 6.4 5z";
+pub const PIN: &str = "M8 3h8v2l-1 1v5l3 3v2h-5v5l-1 1-1-1v-5H6v-2l3-3V6L8 5V3z";
+
 /// Create a crisp vector `PathIcon` element sized to `size`x`size` logical pixels.
 pub fn icon_el(svg_data: &'static str, size: f64, tint: Option<Color>) -> El<PathIcon> {
     let mut el = PathIcon::el()

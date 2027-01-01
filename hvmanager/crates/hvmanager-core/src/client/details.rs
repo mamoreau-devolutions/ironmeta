@@ -99,10 +99,16 @@ impl HyperVClient {
         Ok(self.thumbnail_of(&path).await)
     }
 
+    /// As [`Self::vm_thumbnail`], in a size that is that of the screen of the guest.
+    pub async fn vm_picture(&mut self, vm_id: &str, size: (u16, u16)) -> Result<Option<VmThumbnail>> {
+        let path = super::row_path(&self.realized_vssd(vm_id).await?)?;
+        self.read_thumbnail(&path, size).await
+    }
+
     /// The picture of a virtual machine or of a checkpoint, from the path of its settings. The reasons not to have one are
     /// many, and none matters to the user.
     async fn thumbnail_of(&mut self, settings_path: &str) -> Option<VmThumbnail> {
-        match self.read_thumbnail(settings_path).await {
+        match self.read_thumbnail(settings_path, PICTURE_SIZE).await {
             Ok(thumbnail) => thumbnail,
             Err(err) => {
                 debug!(%err, "No picture");
@@ -111,8 +117,11 @@ impl HyperVClient {
         }
     }
 
-    async fn read_thumbnail(&mut self, settings_path: &str) -> Result<Option<VmThumbnail>> {
-        let (width, height) = PICTURE_SIZE;
+    async fn read_thumbnail(
+        &mut self,
+        settings_path: &str,
+        (width, height): (u16, u16),
+    ) -> Result<Option<VmThumbnail>> {
         let service = self.singleton_service(VM_MANAGEMENT_SERVICE).await?;
         let arguments = [
             ("TargetSystem", CimValue::Reference(settings_path.to_owned())),
@@ -135,7 +144,7 @@ impl HyperVClient {
     }
 
     /// Whether a failover cluster manages it, which the cluster writes in the items that the guest can read.
-    async fn is_clustered(&mut self, id: &str) -> bool {
+    pub(super) async fn is_clustered(&mut self, id: &str) -> bool {
         const ITEM: &str = "VirtualMachineIsClustered";
         let rows = self.device_rows("Msvm_KvpExchangeComponentSettingData", id).await;
         rows.unwrap_or_default().iter().any(|row| {

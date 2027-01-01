@@ -82,6 +82,7 @@ fn export_page(form: &Form<ExportDraft>) -> Result<()> {
         let note = match draft.exports.as_slice() {
             [Export { name, content, .. }] => {
                 let what = match content {
+                    ExportContent::MachineOnly => "the virtual machine with its disks, without checkpoints",
                     ExportContent::Everything => "the virtual machine with its disks and checkpoints",
                     ExportContent::Checkpoint(_) => "the checkpoint, as a virtual machine without checkpoints",
                 };
