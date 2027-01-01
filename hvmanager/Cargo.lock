@@ -1395,6 +1395,7 @@ name = "hvmanager-core"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "ironmsrpc-even6",
  "ironmsrpc-tokio",
  "ironwmi",
  "ironwmi-connector",
@@ -1699,6 +1700,16 @@ dependencies = [
  "ironmsrpc-core",
  "ironmsrpc-ndr",
  "ironmsrpc-pdu",
+]
+
+[[package]]
+name = "ironmsrpc-even6"
+version = "0.1.0"
+dependencies = [
+ "ironmsrpc-core",
+ "ironmsrpc-ndr",
+ "ironmsrpc-pdu",
+ "ironmsrpc-tokio",
 ]
 
 [[package]]

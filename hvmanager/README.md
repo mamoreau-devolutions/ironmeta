@@ -40,8 +40,11 @@ They are skipped unless their variable is set, and need a local Hyper-V host:
 
 Not checked against a real host: replication and live migration between two hosts, Fibre Channel, physical DVD
 drives, full-screen sessions on several monitors, and the resizing of an enhanced session after its logon.
-Missing: the cluster replica broker, and the redirection of Plug and Play devices. The event list has only the
-System log. The gallery of Quick Create is only for the local computer.
+Missing: the cluster replica broker, and the redirection of Plug and Play devices. The event list reads the channels of
+Hyper-V with the event log service ([MS-EVEN6]), and only the System log over WMI when the firewall of the host blocks
+that service. The gallery of Quick Create is only for the local computer.
+
+[MS-EVEN6]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-even6/
 
 ## License
 

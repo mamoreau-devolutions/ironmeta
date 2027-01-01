@@ -1,6 +1,6 @@
 //! What the host is doing, and what it logged.
 
-use hvmanager_core::{HostEventLogEntry, HyperVJobInfo};
+use hvmanager_core::{HostEventLogEntry, HostEvents, HyperVJobInfo};
 use rustolonia::{Result, TextBlock};
 
 use super::form::{Command, Dialog, Form, Page, open_dialog};
@@ -103,7 +103,7 @@ impl Level {
 
     fn of(event: &HostEventLogEntry) -> Self {
         match event.event_type.to_ascii_lowercase().as_str() {
-            "error" => Self::Errors,
+            "error" | "critical" => Self::Errors,
             "warning" => Self::Warnings,
             _ => Self::Information,
         }
@@ -112,7 +112,7 @@ impl Level {
 
 #[derive(Default)]
 struct EventsDraft {
-    events: Option<Vec<HostEventLogEntry>>,
+    events: Option<HostEvents>,
     level: Level,
     /// What the text of an event has.
     search: String,
@@ -121,11 +121,17 @@ struct EventsDraft {
 impl EventsDraft {
     fn shown(&self) -> impl Iterator<Item = &HostEventLogEntry> {
         let wanted = self.search.trim().to_lowercase();
-        self.events.iter().flatten().filter(move |event| {
-            let has_level = self.level == Level::All || Level::of(event) == self.level;
-            let text = format!("{} {} {}", event.event_code, event.source_name, event.message);
-            has_level && text.to_lowercase().contains(&wanted)
-        })
+        self.events
+            .iter()
+            .flat_map(|events| &events.events)
+            .filter(move |event| {
+                let has_level = self.level == Level::All || Level::of(event) == self.level;
+                let text = format!(
+                    "{} {} {} {}",
+                    event.event_code, event.source_name, event.log_file, event.message
+                );
+                has_level && text.to_lowercase().contains(&wanted)
+            })
     }
 }
 
@@ -152,14 +158,20 @@ fn load_events(form: &Form<EventsDraft>) {
 }
 
 fn render_events(form: &Form<EventsDraft>) -> Result<()> {
-    let (level, search) = {
+    let (level, search, classic_reason) = {
         let draft = form.draft();
-        if draft.events.is_none() {
+        let Some(events) = &draft.events else {
             return Ok(());
-        }
-        (draft.level, draft.search.clone())
+        };
+        (draft.level, draft.search.clone(), events.classic_reason.clone())
     };
-    form.note("The events of Hyper-V in the System log of the host, in the last seven days.")?;
+    match classic_reason {
+        None => form.note("The events that Hyper-V logged on the host in the last seven days, in all its logs.")?,
+        Some(reason) => form.warning(&format!(
+            "Only the System log was read: the event log service of the host could not be reached ({reason}). \
+             On the host, enable the firewall rules \"Remote Event Log Management\"."
+        ))?,
+    }
     form.select(
         "Level:",
         &Level::ALL.map(|level| level.label().to_owned()),
@@ -183,8 +195,8 @@ fn render_events(form: &Form<EventsDraft>) -> Result<()> {
         is_empty = false;
         let title = TextBlock::new()?;
         title.set_text(format!(
-            "{} — {} {}, {}",
-            event.time_generated, event.source_name, event.event_code, event.event_type
+            "{} — {} {}, {} ({})",
+            event.time_generated, event.source_name, event.event_code, event.event_type, event.log_file
         ))?;
         match Level::of(event) {
             Level::Errors => title.set_foreground(theme::DANGER)?,
@@ -216,7 +228,10 @@ mod tests {
             message: message.to_owned(),
         };
         let mut draft = EventsDraft {
-            events: Some(vec![event("Error", 7, "Disk gone"), event("Information", 8, "Started")]),
+            events: Some(HostEvents {
+                events: vec![event("Critical", 7, "Disk gone"), event("Information", 8, "Started")],
+                classic_reason: None,
+            }),
             ..EventsDraft::default()
         };
         assert_eq!(draft.shown().count(), 2);

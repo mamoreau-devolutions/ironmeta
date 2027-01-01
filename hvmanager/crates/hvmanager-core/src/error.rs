@@ -43,6 +43,10 @@ pub enum HvError {
     /// TLS configuration error when connecting over WinRM HTTPS.
     #[error("TLS configuration error: {0}")]
     Tls(String),
+
+    /// The event log service of the host could not be read.
+    #[error("event log: {0}")]
+    EventLog(String),
 }
 
 impl HvError {

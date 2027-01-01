@@ -10,6 +10,7 @@ description = "Cross-platform Hyper-V WMI management client and domain model bui
 
 [dependencies]
 base64.workspace = true
+ironmsrpc-even6.workspace = true
 ironmsrpc-tokio.workspace = true
 ironwmi.workspace = true
 ironwmi-connector.workspace = true

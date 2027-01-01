@@ -10,14 +10,14 @@ use crate::connection::{ServerConnectionConfig, TransportKind};
 use crate::error::{HvError, Result};
 use crate::format::format_dmtf_datetime;
 use crate::model::{
-    ControllerKind, DriveKind, HostEventLogEntry, HostInfo, HostMigrationNetwork, HostReplicationSettings,
-    HostSettings, HostTime, HyperVJobInfo, IntegrationServiceSetting, PhysicalGpuInfo, VmDriveAttachment, VmState,
-    VmStorageController,
+    ControllerKind, DriveKind, HostInfo, HostMigrationNetwork, HostReplicationSettings, HostSettings, HostTime,
+    HyperVJobInfo, IntegrationServiceSetting, PhysicalGpuInfo, VmDriveAttachment, VmState, VmStorageController,
 };
 
 mod console;
 mod create;
 mod details;
+mod events;
 mod files;
 mod gallery;
 mod import;
@@ -541,34 +541,6 @@ impl HyperVClient {
             .await?;
         check_return(&out, "RequestStateChange")?;
         Ok(())
-    }
-
-    /// Query recent Hyper-V and VMMS event log entries from `root\cimv2` (`Win32_NTLogEvent`, last 7 days).
-    pub async fn list_hyperv_events(&mut self, max_count: usize) -> Result<Vec<HostEventLogEntry>> {
-        let since = dmtf_utc_days_ago(7);
-        let query = format!(
-            "SELECT RecordNumber, Logfile, SourceName, EventCode, Type, TimeGenerated, Message FROM Win32_NTLogEvent WHERE Logfile='System' AND TimeGenerated >= '{since}' AND (SourceName LIKE '%Hyper-V%' OR SourceName LIKE '%vmms%' OR SourceName LIKE '%vmsmp%' OR SourceName LIKE '%vhdmp%' OR SourceName LIKE '%vmbus%')"
-        );
-        let rows = self.wmi.query_in(CIMV2_NS, &query).await?;
-        let mut entries = Vec::with_capacity(rows.len());
-        for r in rows {
-            let raw_time = r.text("TimeGenerated").to_owned();
-            entries.push((
-                raw_time.clone(),
-                HostEventLogEntry {
-                    record_number: r.number("RecordNumber"),
-                    log_file: r.text("Logfile").to_owned(),
-                    source_name: r.text("SourceName").to_owned(),
-                    event_code: r.number("EventCode"),
-                    event_type: non_empty(r.text("Type"), "Information"),
-                    time_generated: format_dmtf_datetime(&raw_time),
-                    message: r.text("Message").trim().to_owned(),
-                },
-            ));
-        }
-        entries.sort_by(|a, b| b.0.cmp(&a.0));
-        entries.truncate(max_count.max(1));
-        Ok(entries.into_iter().map(|(_, e)| e).collect())
     }
 
     // -------------------------------------------------------------------------

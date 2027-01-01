@@ -525,14 +525,23 @@ impl HyperVJobInfo {
     }
 }
 
-/// Hyper-V / VMMS event log entry retrieved over WMI (`Win32_NTLogEvent`).
+/// An event that Hyper-V logged: from its own channels, or from the classic System log (`Win32_NTLogEvent`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostEventLogEntry {
     pub record_number: u64,
+    /// The channel, such as `Microsoft-Windows-Hyper-V-VMMS/Admin`, or `System`.
     pub log_file: String,
     pub source_name: String,
     pub event_code: u32,
     pub event_type: String,
     pub time_generated: String,
     pub message: String,
+}
+
+/// The events of Hyper-V on a host, the newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HostEvents {
+    pub events: Vec<HostEventLogEntry>,
+    /// Why the channels of Hyper-V were not read, and only the System log was: `None` when they were.
+    pub classic_reason: Option<String>,
 }

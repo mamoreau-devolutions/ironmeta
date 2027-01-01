@@ -24,6 +24,21 @@ async fn live_local_hyperv_read_only_smoke() {
     let switches = client.list_switches().await.expect("list_switches");
     assert!(!switches.is_empty());
 
+    // The channels of Hyper-V are read with the event log service, not the System log over WMI.
+    let events = client.list_hyperv_events(50).await.expect("list_hyperv_events");
+    assert_eq!(events.classic_reason, None);
+    assert!(!events.events.is_empty(), "this host logs Hyper-V events every day");
+    assert!(
+        events
+            .events
+            .iter()
+            .all(|event| event.log_file.starts_with("Microsoft-Windows-Hyper-V"))
+    );
+    assert!(events.events.iter().any(|event| !event.message.is_empty()));
+    if std::env::var_os("HVMANAGER_LIVE_VERBOSE").is_some() {
+        println!("{:#?}", events.events.iter().take(5).collect::<Vec<_>>());
+    }
+
     let vms = client.list_vms().await.expect("list_vms");
     assert!(!vms.is_empty());
 

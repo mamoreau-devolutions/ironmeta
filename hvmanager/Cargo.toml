@@ -19,6 +19,7 @@ ironwmi = { path = "../ironwmi/crates/ironwmi", features = ["winrm", "winrm-tls"
 ironwmi-connector = { path = "../ironwmi/crates/ironwmi-connector" }
 ironwmi-pdu = { path = "../ironwmi/crates/ironwmi-pdu" }
 ironwmi-wmio = { path = "../ironwmi/crates/ironwmi-wmio" }
+ironmsrpc-even6 = { path = "../ironmsrpc/crates/ironmsrpc-even6" }
 ironmsrpc-tokio = { path = "../ironmsrpc/crates/ironmsrpc-tokio" }
 
 # IronRDP (from ironmeta submodule)
