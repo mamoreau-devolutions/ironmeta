@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hvmanager_core::{MachineAction, ServerConnectionConfig, VmDriveAttachment, VmSummary};
+use hvmanager_core::{ServerConnectionConfig, VmAction, VmDriveAttachment, VmSummary};
 use hvmanager_rdp::{
     ConsoleEvent, ConsoleInput, MouseButton as RdpMouseButton, SessionMode, VmConnectRequest, key_name_to_scancode,
     spawn_vmconnect_session,
@@ -25,8 +25,11 @@ use rustolonia::{
 };
 use tokio::sync::mpsc;
 
-use crate::backend::{BackendCmd, Lane};
+use crate::backend::Lane;
+use crate::commands::run_on_machine;
 use crate::dialogs;
+use crate::dialogs::browse::ISO_FILES;
+use crate::dialogs::form::{Dialog, Form, Page, open_dialog};
 use crate::icons;
 use crate::state::AppState;
 use crate::theme;
@@ -518,7 +521,7 @@ pub fn open_vm_console(
 
     // Helper to start VM & schedule auto-connect after a short boot delay
     let trigger_start_and_connect: Rc<dyn Fn()> = {
-        let backend = state.backend.clone();
+        let this = state.clone();
         let sk = server_key.clone();
         let vid = vm.id.clone();
         let vname = vm.name.clone();
@@ -530,14 +533,9 @@ pub fn open_vm_console(
         Rc::new(move || {
             overlay_text_sig.set(format!("Starting '{vname}' and connecting VMConnect console..."));
             status_sig.set(format!("Starting {vname}..."));
-            backend.send(BackendCmd::VmPower {
-                server_key: sk.clone(),
-                vm_id: vid.clone(),
-                vm_name: vname.clone(),
-                action: MachineAction::Start,
-            });
+            run_on_machine(&this, &sk, &vid, VmAction::Start);
             let tx = ui_delay.clone();
-            backend.runtime().spawn(async move {
+            this.backend.runtime().spawn(async move {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let _ = tx.send(());
             });
@@ -561,40 +559,33 @@ pub fn open_vm_console(
         let cad_holder = Arc::clone(&input_tx_holder);
         let start_fn = Rc::clone(&trigger_start_and_connect);
 
-        let b_off = state.backend.clone();
+        let b_off = state.clone();
         let sk_off = server_key.clone();
         let vid_off = vm.id.clone();
-        let vname_off = vm.name.clone();
 
-        let b_shut = state.backend.clone();
+        let b_shut = state.clone();
         let sk_shut = server_key.clone();
         let vid_shut = vm.id.clone();
-        let vname_shut = vm.name.clone();
 
-        let b_save = state.backend.clone();
+        let b_save = state.clone();
         let sk_save = server_key.clone();
         let vid_save = vm.id.clone();
-        let vname_save = vm.name.clone();
 
-        let b_pause = state.backend.clone();
+        let b_pause = state.clone();
         let sk_pause = server_key.clone();
         let vid_pause = vm.id.clone();
-        let vname_pause = vm.name.clone();
 
-        let b_reset = state.backend.clone();
+        let b_reset = state.clone();
         let sk_reset = server_key.clone();
         let vid_reset = vm.id.clone();
-        let vname_reset = vm.name.clone();
 
-        let b_cp = state.backend.clone();
+        let b_cp = state.clone();
         let sk_cp = server_key.clone();
         let vid_cp = vm.id.clone();
-        let vname_cp = vm.name.clone();
 
-        let b_rev = state.backend.clone();
+        let b_rev = state.clone();
         let sk_rev = server_key.clone();
         let vid_rev = vm.id.clone();
-        let vname_rev = vm.name.clone();
 
         let st_iso = state.clone();
         let sk_iso = server_key.clone();
@@ -605,7 +596,7 @@ pub fn open_vm_console(
         let sk_fd = server_key.clone();
         let vid_fd = vm.id.clone();
 
-        let b_fde = state.backend.clone();
+        let b_fde = state.clone();
         let sk_fde = server_key.clone();
         let vid_fde = vm.id.clone();
 
@@ -660,65 +651,32 @@ pub fn open_vm_console(
                 act.separator();
                 act.action("_Start / Resume", None, move || start_fn());
                 act.action("Turn _Off", None, move || {
-                    b_off.send(BackendCmd::VmPower {
-                        server_key: sk_off.clone(),
-                        vm_id: vid_off.clone(),
-                        vm_name: vname_off.clone(),
-                        action: MachineAction::TurnOff,
-                    });
+                    run_on_machine(&b_off, &sk_off, &vid_off, VmAction::TurnOff);
                 });
                 act.action("Shut _Down", None, move || {
-                    b_shut.send(BackendCmd::VmShutDown {
-                        server_key: sk_shut.clone(),
-                        vm_id: vid_shut.clone(),
-                        vm_name: vname_shut.clone(),
-                        force: false,
-                    });
+                    run_on_machine(&b_shut, &sk_shut, &vid_shut, VmAction::ShutDown);
                 });
                 act.action("Sa_ve", None, move || {
-                    b_save.send(BackendCmd::VmPower {
-                        server_key: sk_save.clone(),
-                        vm_id: vid_save.clone(),
-                        vm_name: vname_save.clone(),
-                        action: MachineAction::Save,
-                    });
+                    run_on_machine(&b_save, &sk_save, &vid_save, VmAction::Save);
                 });
                 act.action("_Pause", None, move || {
-                    b_pause.send(BackendCmd::VmPower {
-                        server_key: sk_pause.clone(),
-                        vm_id: vid_pause.clone(),
-                        vm_name: vname_pause.clone(),
-                        action: MachineAction::Pause,
-                    });
+                    run_on_machine(&b_pause, &sk_pause, &vid_pause, VmAction::Pause);
                 });
                 act.action("_Reset", None, move || {
-                    b_reset.send(BackendCmd::VmPower {
-                        server_key: sk_reset.clone(),
-                        vm_id: vid_reset.clone(),
-                        vm_name: vname_reset.clone(),
-                        action: MachineAction::Reset,
-                    });
+                    run_on_machine(&b_reset, &sk_reset, &vid_reset, VmAction::Reset);
                 });
                 act.separator();
                 act.action("_Checkpoint", None, move || {
-                    b_cp.send(BackendCmd::CreateCheckpoint {
-                        server_key: sk_cp.clone(),
-                        vm_id: vid_cp.clone(),
-                        vm_name: vname_cp.clone(),
-                        name: None,
-                    });
+                    run_on_machine(&b_cp, &sk_cp, &vid_cp, VmAction::Checkpoint);
                 });
                 act.action("R_evert", None, move || {
-                    b_rev.send(BackendCmd::RevertCurrentCheckpoint {
-                        server_key: sk_rev.clone(),
-                        vm_id: vid_rev.clone(),
-                        vm_name: vname_rev.clone(),
-                    });
+                    run_on_machine(&b_rev, &sk_rev, &vid_rev, VmAction::Revert);
                 });
             })
             .submenu("_Media", |media| {
                 media.action("DVD Drive — _Insert / Eject Disk (.iso)...", None, move || {
-                    open_dvd_media_dialog(&st_iso, sk_iso.clone(), vid_iso.clone(), vname_iso.clone());
+                    let shown = open_dvd_media_dialog(&st_iso, &sk_iso, &vid_iso, &vname_iso);
+                    st_iso.report_failure(shown);
                 });
                 media.separator();
                 media.action("Diskette Drive — Insert _Floppy (.vfd)...", None, move || {
@@ -732,20 +690,12 @@ pub fn open_vm_console(
                         "",
                         "Insert",
                         move |path| {
-                            st_ok.backend.send(BackendCmd::SetFloppyMedia {
-                                server_key: sk.clone(),
-                                vm_id: vid.clone(),
-                                vfd_path: Some(path),
-                            });
+                            set_floppy(&st_ok, &sk, &vid, Some(path));
                         },
                     );
                 });
                 media.action("Diskette Drive — _Eject Floppy", None, move || {
-                    b_fde.send(BackendCmd::SetFloppyMedia {
-                        server_key: sk_fde.clone(),
-                        vm_id: vid_fde.clone(),
-                        vfd_path: None,
-                    });
+                    set_floppy(&b_fde, &sk_fde, &vid_fde, None);
                 });
             })
             .submenu("_Clipboard", |clip| {
@@ -902,141 +852,100 @@ pub fn open_vm_console(
         )?;
     }
     {
-        let backend = state.backend.clone();
+        let backend = state.clone();
         let sk = server_key.clone();
         let vid = vm.id.clone();
-        let vname = vm.name.clone();
         add_tb_btn(
             &toolbar,
             icons::POWER,
             "Shut Down",
             None,
             Box::new(move || {
-                backend.send(BackendCmd::VmShutDown {
-                    server_key: sk.clone(),
-                    vm_id: vid.clone(),
-                    vm_name: vname.clone(),
-                    force: false,
-                });
+                run_on_machine(&backend, &sk, &vid, VmAction::ShutDown);
             }),
         )?;
     }
     {
-        let backend = state.backend.clone();
+        let backend = state.clone();
         let sk = server_key.clone();
         let vid = vm.id.clone();
-        let vname = vm.name.clone();
         add_tb_btn(
             &toolbar,
             icons::STOP,
             "Turn Off",
             Some(theme::DANGER),
             Box::new(move || {
-                backend.send(BackendCmd::VmPower {
-                    server_key: sk.clone(),
-                    vm_id: vid.clone(),
-                    vm_name: vname.clone(),
-                    action: MachineAction::TurnOff,
-                });
+                run_on_machine(&backend, &sk, &vid, VmAction::TurnOff);
             }),
         )?;
     }
     {
-        let backend = state.backend.clone();
+        let backend = state.clone();
         let sk = server_key.clone();
         let vid = vm.id.clone();
-        let vname = vm.name.clone();
         add_tb_btn(
             &toolbar,
             icons::SAVE,
             "Save",
             None,
             Box::new(move || {
-                backend.send(BackendCmd::VmPower {
-                    server_key: sk.clone(),
-                    vm_id: vid.clone(),
-                    vm_name: vname.clone(),
-                    action: MachineAction::Save,
-                });
+                run_on_machine(&backend, &sk, &vid, VmAction::Save);
             }),
         )?;
     }
     {
-        let backend = state.backend.clone();
+        let backend = state.clone();
         let sk = server_key.clone();
         let vid = vm.id.clone();
-        let vname = vm.name.clone();
         add_tb_btn(
             &toolbar,
             icons::PAUSE,
             "Pause",
             Some(theme::WARNING),
             Box::new(move || {
-                backend.send(BackendCmd::VmPower {
-                    server_key: sk.clone(),
-                    vm_id: vid.clone(),
-                    vm_name: vname.clone(),
-                    action: MachineAction::Pause,
-                });
+                run_on_machine(&backend, &sk, &vid, VmAction::Pause);
             }),
         )?;
     }
     {
-        let backend = state.backend.clone();
+        let backend = state.clone();
         let sk = server_key.clone();
         let vid = vm.id.clone();
-        let vname = vm.name.clone();
         add_tb_btn(
             &toolbar,
             icons::RESET,
             "Reset",
             None,
             Box::new(move || {
-                backend.send(BackendCmd::VmPower {
-                    server_key: sk.clone(),
-                    vm_id: vid.clone(),
-                    vm_name: vname.clone(),
-                    action: MachineAction::Reset,
-                });
+                run_on_machine(&backend, &sk, &vid, VmAction::Reset);
             }),
         )?;
     }
     {
-        let backend = state.backend.clone();
+        let backend = state.clone();
         let sk = server_key.clone();
         let vid = vm.id.clone();
-        let vname = vm.name.clone();
         add_tb_btn(
             &toolbar,
             icons::CHECKPOINT,
             "Checkpoint",
             None,
             Box::new(move || {
-                backend.send(BackendCmd::CreateCheckpoint {
-                    server_key: sk.clone(),
-                    vm_id: vid.clone(),
-                    vm_name: vname.clone(),
-                    name: None,
-                });
+                run_on_machine(&backend, &sk, &vid, VmAction::Checkpoint);
             }),
         )?;
     }
     {
-        let backend = state.backend.clone();
+        let backend = state.clone();
         let sk = server_key.clone();
         let vid = vm.id.clone();
-        let vname = vm.name.clone();
         add_tb_btn(
             &toolbar,
             icons::REVERT,
             "Revert",
             Some(theme::WARNING),
             Box::new(move || {
-                backend.send(BackendCmd::RevertCurrentCheckpoint {
-                    server_key: sk.clone(),
-                    vm_id: vid.clone(),
-                    vm_name: vname.clone(),
-                });
+                run_on_machine(&backend, &sk, &vid, VmAction::Revert);
             }),
         )?;
     }
@@ -1395,144 +1304,103 @@ const fn map_mouse_button(button: UiMouseButton) -> Option<RdpMouseButton> {
     }
 }
 
-/// Direct VMConnect DVD Drive Media manager (Insert `.iso` or Eject without opening full VM Settings).
-fn open_dvd_media_dialog(state: &AppState, server_key: String, vm_id: String, vm_name: String) {
-    let st = state.clone();
-    state.dialog_handlers.borrow_mut().on_vm_dvd_drives = Some(Box::new(move |sk, vid, drives| {
-        let _ = show_dvd_media_window(&st, sk, vid, &vm_name, drives);
-    }));
-    state.backend.send(BackendCmd::LoadVmDvdDrives { server_key, vm_id });
+struct DvdDraft {
+    vm_id: String,
+    drives: Vec<VmDriveAttachment>,
 }
 
-fn show_dvd_media_window(
-    state: &AppState,
-    server_key: String,
-    vm_id: String,
-    vm_name: &str,
-    drives: Vec<VmDriveAttachment>,
-) -> Result<()> {
-    let scope = state.scope.clone();
-    let window = Window::new()?;
-    theme::apply_app_icon(&window);
-    window.set_title(format!("DVD Drive Media — {vm_name}"))?;
-    window.set_width(560.0)?;
-    window.set_height(360.0)?;
-
-    let root = DockPanel::new()?;
-    let body = StackPanel::new()?;
-    body.set_orientation(Orientation::Vertical)?;
-    body.set_margin(Thickness::uniform(18.0))?;
-    body.set_spacing(10.0)?;
-
-    let title = TextBlock::new()?;
-    title.classes()?.add("dialog-title")?;
-    title.set_text("DVD Drive Media")?;
-    body.children()?.add(title)?;
-
-    if drives.is_empty() {
-        let empty = TextBlock::new()?;
-        empty.classes()?.add("muted")?;
-        empty.set_text("No DVD drives are attached to this virtual machine. Add a DVD drive in VM Settings first.")?;
-        empty.set_text_wrapping(rustolonia::TextWrapping::Wrap)?;
-        body.children()?.add(empty)?;
-    } else {
-        for drv in drives {
-            let card = Border::new()?;
-            card.classes()?.add("card")?;
-            let stack = StackPanel::new()?;
-            stack.set_orientation(Orientation::Vertical)?;
-            stack.set_spacing(6.0)?;
-
-            let hdr = TextBlock::new()?;
-            hdr.set_text(format!(
-                "{} {} Location {} (DVD Drive)",
-                drv.controller_kind.label(),
-                drv.controller_number,
-                drv.controller_location
-            ))?;
-            stack.children()?.add(hdr)?;
-
-            let iso_box = rustolonia::TextBox::new()?;
-            iso_box.set_text(&drv.host_resource_path)?;
-            iso_box.set_placeholder_text(r"C:\ISOs\image.iso on Hyper-V host")?;
-            stack.children()?.add(iso_box.clone())?;
-
-            let btn_row = StackPanel::new()?;
-            btn_row.set_orientation(Orientation::Horizontal)?;
-            btn_row.set_spacing(8.0)?;
-
-            let insert_btn = Button::new()?;
-            insert_btn.classes()?.add("primary")?;
-            insert_btn.set_content("Insert Disk (.iso)")?;
-            {
-                let st = state.clone();
-                let sk = server_key.clone();
-                let vid = vm_id.clone();
-                let dp = drv.drive_path.clone();
-                let ib = iso_box.clone();
-                insert_btn.on_click(&scope, move |_| {
-                    let path = ib.text().ok().flatten().unwrap_or_default().trim().to_owned();
-                    if !path.is_empty() {
-                        st.backend.send(BackendCmd::SetDvdMedia {
-                            server_key: sk.clone(),
-                            vm_id: vid.clone(),
-                            drive_path: dp.clone(),
-                            iso_path: Some(path),
-                        });
-                    }
-                })?;
-            }
-
-            let eject_btn = Button::new()?;
-            eject_btn.set_content("Eject")?;
-            {
-                let st = state.clone();
-                let sk = server_key.clone();
-                let vid = vm_id.clone();
-                let dp = drv.drive_path;
-                let ib = iso_box;
-                eject_btn.on_click(&scope, move |_| {
-                    let _ = ib.set_text("");
-                    st.backend.send(BackendCmd::SetDvdMedia {
-                        server_key: sk.clone(),
-                        vm_id: vid.clone(),
-                        drive_path: dp.clone(),
-                        iso_path: None,
-                    });
-                })?;
-            }
-
-            btn_row.children()?.add(insert_btn)?;
-            btn_row.children()?.add(eject_btn)?;
-            stack.children()?.add(btn_row)?;
-            card.set_child(&stack)?;
-            body.children()?.add(card)?;
-        }
-    }
-
-    let footer = StackPanel::new()?;
-    footer.set_orientation(Orientation::Horizontal)?;
-    footer.set_horizontal_alignment(HorizontalAlignment::Right)?;
-    footer.set_margin(Thickness::uniform(10.0))?;
-    let close_btn = Button::new()?;
-    close_btn.set_content("Close")?;
-    let win = window.clone();
-    close_btn.on_click(&scope, move |_| {
-        let _ = win.close();
-    })?;
-    footer.children()?.add(close_btn)?;
-    let footer_border = Border::new()?;
-    footer_border.classes()?.add("status-bar")?;
-    footer_border.set_child(&footer)?;
-    DockPanel::set_dock(&footer_border, Dock::Bottom)?;
-
-    let scroller = rustolonia::ScrollViewer::new()?;
-    scroller.set_content(&body)?;
-    root.children()?.add(footer_border)?;
-    root.children()?.add(scroller)?;
-    window.set_content(&root)?;
-    scope.mount(window)?;
+/// Insert and eject discs without the settings of the virtual machine.
+fn open_dvd_media_dialog(state: &AppState, server_key: &str, vm_id: &str, vm_name: &str) -> Result<()> {
+    let dialog = Dialog {
+        title: format!("DVD Drives of {vm_name}"),
+        size: (580.0, 360.0),
+        accept: "Close",
+        is_danger: false,
+        finishes_early: false,
+        pages: vec![Page::new("DVD Drives", render_dvd_drives)],
+        submit: Form::close,
+    };
+    let draft = DvdDraft {
+        vm_id: vm_id.to_owned(),
+        drives: Vec::new(),
+    };
+    load_dvd_drives(&open_dialog(state, server_key, dialog, draft)?);
     Ok(())
+}
+
+fn load_dvd_drives(form: &Form<DvdDraft>) {
+    let vm_id = form.draft().vm_id.clone();
+    form.load(
+        "Reading the DVD drives…",
+        move |client| Box::pin(async move { client.list_vm_dvd_drives(&vm_id).await }),
+        |form, drives| form.change(|draft| draft.drives = drives),
+    );
+}
+
+fn render_dvd_drives(form: &Form<DvdDraft>) -> Result<()> {
+    let drives = form.draft().drives.clone();
+    if drives.is_empty() {
+        return form.note("There is no DVD drive. Add one in the settings of the virtual machine.");
+    }
+    for (index, drive) in drives.into_iter().enumerate() {
+        form.heading(&format!(
+            "{} {}, location {}",
+            drive.controller_kind.label(),
+            drive.controller_number,
+            drive.controller_location
+        ))?;
+        form.path(
+            "Image file:",
+            &drive.host_resource_path,
+            ISO_FILES,
+            move |draft, value| {
+                draft.drives[index].host_resource_path = value;
+            },
+        )?;
+        form.buttons(vec![
+            ("Insert", Box::new(move |form| set_dvd(form, index, true))),
+            ("Eject", Box::new(move |form| set_dvd(form, index, false))),
+        ])?;
+    }
+    Ok(())
+}
+
+fn set_dvd(form: &Form<DvdDraft>, index: usize, inserts: bool) {
+    let (vm_id, drive) = {
+        let draft = form.draft();
+        (draft.vm_id.clone(), draft.drives[index].clone())
+    };
+    let image = drive.host_resource_path.trim().to_owned();
+    if inserts && image.is_empty() {
+        form.show_error("Enter the path of the image file.");
+        return;
+    }
+    form.load(
+        if inserts {
+            "Inserting the disc…"
+        } else {
+            "Ejecting the disc…"
+        },
+        move |client| {
+            Box::pin(async move {
+                let image = inserts.then_some(image.as_str());
+                client.set_dvd_media(&vm_id, &drive.drive_path, image).await
+            })
+        },
+        |form, ()| load_dvd_drives(form),
+    );
+}
+
+fn set_floppy(state: &AppState, server_key: &str, vm_id: &str, image: Option<String>) {
+    let (label, done) = if image.is_some() {
+        ("Inserting the floppy disk…", "The floppy disk is inserted.")
+    } else {
+        ("Ejecting the floppy disk…", "The floppy disk is ejected.")
+    };
+    let vm_id = vm_id.to_owned();
+    state.run_operation(server_key, Lane::Shared, label, done, move |client| {
+        Box::pin(async move { client.set_floppy_media(&vm_id, image.as_deref()).await })
+    });
 }
 
 /// Read plain text from the host OS clipboard (Windows native API, macOS `pbpaste`, Linux `wl-paste`/`xclip`).

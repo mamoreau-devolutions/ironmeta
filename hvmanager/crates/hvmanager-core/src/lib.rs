@@ -17,4 +17,6 @@ pub use error::{HvError, Result};
 pub use follow::Follower;
 pub use ironwmi::{MachineAction, WmiTransport};
 pub use model::*;
-pub use persistence::{AppPreferences, KeyboardMode, MOUSE_RELEASE_KEYS, ThemePreference, default_config_path};
+pub use persistence::{
+    AppPreferences, KeyboardMode, MOUSE_RELEASE_KEYS, Question, ThemePreference, default_config_path,
+};

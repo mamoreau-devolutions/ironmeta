@@ -2,7 +2,7 @@
 
 use hvmanager_core::{
     EnableReplicationSpec, HostCertificate, HostTime, InitialReplicationMethod, InitialReplicationSpec,
-    PlannedFailoverSpec, PlannedFailoverStep, RecoveryPoint, ReplicableDisk, ReplicationAction,
+    PlannedFailoverSpec, PlannedFailoverStep, Question, RecoveryPoint, ReplicableDisk, ReplicationAction,
     ReplicationAuthentication, ReplicationKind, ReplicationLink, ReplicationSettings, ReplicationState,
     ReplicationWizardKind, VmReplicationDetails, VmSummary,
 };
@@ -117,46 +117,6 @@ fn link_state(vm: &VmSummary, link: ReplicationLink) -> ReplicationState {
     }
 }
 
-/// The operations as a list of buttons, for the menu bar whose items are fixed.
-pub fn open_replication_menu(state: &AppState, server_key: &str, vm: &VmSummary) -> Result<()> {
-    open_dialog(
-        state,
-        server_key,
-        Dialog {
-            title: format!("Replication of {}", vm.name),
-            size: (420.0, 420.0),
-            accept: "Close",
-            is_danger: false,
-            finishes_early: false,
-            pages: vec![Page::new("Replication", |form: &Form<VmSummary>| {
-                let vm = form.draft().clone();
-                form.fact("Role:", vm.replication.mode.label())?;
-                form.fact("State:", vm.replication.relationship.state.label())?;
-                let actions = vm
-                    .replication
-                    .available_actions(vm.state == hvmanager_core::VmState::Paused);
-                if actions.is_empty() {
-                    form.note("Nothing can be done now.")?;
-                }
-                for action in actions {
-                    let vm = vm.clone();
-                    form.buttons(vec![(
-                        action.label(),
-                        Box::new(move |form| {
-                            let _ = open_replication_action(&form.state, &form.server_key, &vm, action);
-                            form.close();
-                        }),
-                    )])?;
-                }
-                Ok(())
-            })],
-            submit: Form::close,
-        },
-        vm.clone(),
-    )?;
-    Ok(())
-}
-
 fn confirm(
     state: &AppState,
     server_key: &str,
@@ -166,6 +126,12 @@ fn confirm(
 ) -> Result<()> {
     let (st, key, target) = (state.clone(), server_key.to_owned(), vm.clone());
     let title = action.label().trim_end_matches('…');
+    if action == ReplicationAction::Remove {
+        state.confirm(Question::RemoveReplication, title, question, move |state| {
+            run_action(state, &key, &target, action);
+        });
+        return Ok(());
+    }
     open_confirm_dialog(state, title, question, title, true, move || {
         run_action(&st, &key, &target, action);
     })

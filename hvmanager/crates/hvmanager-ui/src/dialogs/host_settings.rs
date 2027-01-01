@@ -103,7 +103,10 @@ fn save(form: &Form<HostDraft>, closes: bool) {
             .vmconnect_release_key
             .clone_from(&draft.preferences.vmconnect_release_key);
         preferences.prefer_enhanced_session = draft.preferences.prefer_enhanced_session;
-        preferences.confirm_destructive_actions = draft.preferences.confirm_destructive_actions;
+        // The dialog can only ask them again.
+        if draft.preferences.hidden_questions.is_empty() {
+            preferences.hidden_questions.clear();
+        }
         if let Err(err) = preferences.save() {
             form.show_error(format!("Cannot save the user settings: {err}"));
             return;
@@ -354,13 +357,13 @@ fn render(form: &Form<HostDraft>, key: &Key) -> Result<()> {
         Key::ResetChecks => {
             form.title("Reset Check Boxes")?;
             form.note("Asks again the questions that were hidden with \"Do not ask again\".")?;
-            let is_asking = form.draft().preferences.confirm_destructive_actions;
+            let is_asking = form.draft().preferences.hidden_questions.is_empty();
             if is_asking {
                 form.note("Every question is asked now.")
             } else {
                 form.buttons(vec![(
                     "Reset",
-                    Box::new(|form| form.change(|draft| draft.preferences.confirm_destructive_actions = true)),
+                    Box::new(|form| form.change(|draft| draft.preferences.hidden_questions.clear())),
                 )])
             }
         }

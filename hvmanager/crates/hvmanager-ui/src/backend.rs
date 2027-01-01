@@ -1,17 +1,14 @@
-//! Async background Tokio worker managing `HyperVClient` connections and WMI jobs off the UI thread.
+//! The connections to Hyper-V hosts, each in a task of its own off the UI thread.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::rc::Rc;
 
-use hvmanager_core::{
-    CheckpointNode, HostEventLogEntry, HostInfo, HvError, HyperVClient, HyperVJobInfo, MachineAction,
-    ServerConnectionConfig, VmDriveAttachment, VmMemoryDetails, VmNetworkAdapterInfo, VmReplicationInfo, VmSummary,
-    VmThumbnail,
-};
-use rustolonia::UiSender;
-use tokio::sync::mpsc;
-use tracing::{error, info};
+use hvmanager_core::{HostInfo, HvError, HyperVClient, ServerConnectionConfig, VmSummary};
+use tokio::sync::{mpsc, oneshot};
+use tracing::info;
 
 /// What an operation on a client returns: `Box::pin(async move { … })`.
 pub type ClientFuture<'a, T> = Pin<Box<dyn Future<Output = hvmanager_core::Result<T>> + Send + 'a>>;
@@ -25,738 +22,133 @@ pub type ClientJob = Box<
 /// The connection that an operation runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lane {
-    /// The one that serves the window: later operations wait for this one.
+    /// The one that serves the window: later operations on the host wait for this one.
     Shared,
     /// One of its own, for what can take minutes.
     Dedicated,
 }
 
-/// Commands sent from the Rustolonia UI thread to the background Tokio WMI actor.
-pub enum BackendCmd {
-    Run {
-        server_key: String,
-        lane: Lane,
-        job: ClientJob,
-    },
-    ConnectServer {
-        server_key: String,
-        config: ServerConnectionConfig,
-    },
-    DisconnectServer {
-        server_key: String,
-    },
-    RefreshServer {
-        server_key: String,
-    },
-    LoadVmDetails {
-        server_key: String,
-        vm_id: String,
-        assigned_memory_mb: u64,
-    },
-    VmPower {
-        server_key: String,
-        vm_id: String,
-        vm_name: String,
-        action: MachineAction,
-    },
-    VmShutDown {
-        server_key: String,
-        vm_id: String,
-        vm_name: String,
-        force: bool,
-    },
-    VmRestartGuest {
-        server_key: String,
-        vm_id: String,
-        vm_name: String,
-    },
-    VmDeleteSavedState {
-        server_key: String,
-        vm_id: String,
-        vm_name: String,
-    },
-    VmDelete {
-        server_key: String,
-        vm_id: String,
-        vm_name: String,
-    },
-    VmRename {
-        server_key: String,
-        vm_id: String,
-        new_name: String,
-    },
-    VmUpgradeVersion {
-        server_key: String,
-        vm_id: String,
-        vm_name: String,
-    },
-    CreateCheckpoint {
-        server_key: String,
-        vm_id: String,
-        vm_name: String,
-        name: Option<String>,
-    },
-    ApplyCheckpoint {
-        server_key: String,
-        vm_id: String,
-        checkpoint_id: String,
-    },
-    RevertCurrentCheckpoint {
-        server_key: String,
-        vm_id: String,
-        vm_name: String,
-    },
-    DeleteCheckpoint {
-        server_key: String,
-        vm_id: String,
-        checkpoint_id: String,
-        delete_subtree: bool,
-    },
-    RenameCheckpoint {
-        server_key: String,
-        vm_id: String,
-        checkpoint_id: String,
-        new_name: String,
-    },
-    SetVmmsRunning {
-        server_key: String,
-        start: bool,
-    },
-    SetDvdMedia {
-        server_key: String,
-        vm_id: String,
-        drive_path: String,
-        iso_path: Option<String>,
-    },
-    SetFloppyMedia {
-        server_key: String,
-        vm_id: String,
-        vfd_path: Option<String>,
-    },
-    LoadJobs {
-        server_key: String,
-    },
-    CancelJob {
-        server_key: String,
-        job_path: String,
-    },
-    LoadHyperVEvents {
-        server_key: String,
-        max_count: usize,
-    },
-    LoadVmDvdDrives {
-        server_key: String,
-        vm_id: String,
-    },
-    LoadVmHardDisksForDelete {
-        server_key: String,
-        vm_id: String,
-        vm_name: String,
-    },
+/// What the main window shows of a host.
+pub struct HostContent {
+    pub info: HostInfo,
+    /// Empty when the service that knows them does not run.
+    pub vms: Vec<VmSummary>,
 }
 
-/// Events pushed back to the Rustolonia UI thread.
-#[derive(Debug)]
-pub enum UiEvent {
-    Busy(Option<String>),
-    Status(String),
-    Error(String),
-    ServerConnected {
-        server_key: String,
-        host_info: HostInfo,
-        vms: Vec<VmSummary>,
-    },
-    ServerConnectionFailed {
-        server_key: String,
-        message: String,
-    },
-    ServerDisconnected {
-        server_key: String,
-    },
-    ServerRefreshed {
-        server_key: String,
-        host_info: HostInfo,
-        vms: Vec<VmSummary>,
-    },
-    VmDetailsLoaded {
-        server_key: String,
-        vm_id: String,
-        checkpoints: Vec<CheckpointNode>,
-        memory: VmMemoryDetails,
-        adapters: Vec<VmNetworkAdapterInfo>,
-        replication: Box<VmReplicationInfo>,
-        thumbnail: Option<VmThumbnail>,
-    },
-    JobsLoaded {
-        server_key: String,
-        jobs: Vec<HyperVJobInfo>,
-    },
-    EventsLoaded {
-        server_key: String,
-        events: Vec<HostEventLogEntry>,
-    },
-    VmDvdDrivesLoaded {
-        server_key: String,
-        vm_id: String,
-        drives: Vec<VmDriveAttachment>,
-    },
-    VmHardDisksForDeleteLoaded {
-        server_key: String,
-        vm_id: String,
-        vm_name: String,
-        disk_paths: Vec<String>,
-    },
+pub async fn read_host(client: &mut HyperVClient) -> hvmanager_core::Result<HostContent> {
+    let info = client.host_info().await?;
+    let vms = if info.vmms_running {
+        client.list_vms().await?
+    } else {
+        Vec::new()
+    };
+    Ok(HostContent { info, vms })
 }
 
-/// Handle used by the UI thread to send async commands to the Tokio WMI backend.
+struct Link {
+    config: ServerConnectionConfig,
+    jobs: mpsc::UnboundedSender<ClientJob>,
+}
+
+/// Runs operations on hosts for the UI thread.
 #[derive(Clone)]
 pub struct BackendHandle {
-    tx: mpsc::UnboundedSender<BackendCmd>,
     runtime: tokio::runtime::Handle,
+    links: Rc<RefCell<HashMap<String, Link>>>,
 }
 
 impl BackendHandle {
-    /// Start the background Tokio WMI worker loop and return a cloneable handle.
-    pub fn spawn(runtime: tokio::runtime::Handle, ui_tx: UiSender<UiEvent>) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
-        runtime.spawn(run_actor(rx, ui_tx));
-        Self { tx, runtime }
+    pub fn new(runtime: tokio::runtime::Handle) -> Self {
+        Self {
+            runtime,
+            links: Rc::default(),
+        }
     }
 
-    pub fn send(&self, cmd: BackendCmd) {
-        let _ = self.tx.send(cmd);
-    }
-
-    /// Expose the shared Tokio runtime handle for VMConnect console tasks.
     pub fn runtime(&self) -> &tokio::runtime::Handle {
         &self.runtime
     }
-}
 
-async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiEvent>) {
-    let mut clients: HashMap<String, HyperVClient> = HashMap::new();
+    /// Connect to a host, in place of the connection that `server_key` has.
+    pub fn connect(
+        &self,
+        server_key: &str,
+        config: ServerConnectionConfig,
+    ) -> oneshot::Receiver<hvmanager_core::Result<HostContent>> {
+        let (content_tx, content_rx) = oneshot::channel();
+        let (jobs_tx, jobs_rx) = mpsc::unbounded_channel();
+        let link = Link {
+            config: config.clone(),
+            jobs: jobs_tx,
+        };
+        self.links.borrow_mut().insert(server_key.to_owned(), link);
+        self.runtime.spawn(serve(config, content_tx, jobs_rx));
+        content_rx
+    }
 
-    while let Some(cmd) = rx.recv().await {
-        match cmd {
-            BackendCmd::Run { server_key, lane, job } => {
-                let Some(client) = clients.get_mut(&server_key) else {
-                    job(Err(HvError::NotFound {
-                        kind: "Connection to the server",
-                        id: server_key,
-                    }))
-                    .await;
-                    continue;
-                };
-                match lane {
-                    Lane::Shared => job(Ok(client)).await,
-                    Lane::Dedicated => {
-                        let config = client.config().clone();
-                        tokio::spawn(async move {
-                            match HyperVClient::connect(config).await {
-                                Ok(mut client) => {
-                                    job(Ok(&mut client)).await;
-                                    let _ = client.close().await;
-                                }
-                                Err(err) => job(Err(err)).await,
-                            }
-                        });
+    /// The connection ends after the operations that wait for it.
+    pub fn disconnect(&self, server_key: &str) {
+        self.links.borrow_mut().remove(server_key);
+    }
+
+    pub fn run(&self, server_key: &str, lane: Lane, job: ClientJob) {
+        let links = self.links.borrow();
+        let refused = match links.get(server_key) {
+            Some(link) if lane == Lane::Shared => link.jobs.send(job).err().map(|unsent| unsent.0),
+            Some(link) => {
+                let config = link.config.clone();
+                self.runtime.spawn(async move {
+                    match HyperVClient::connect(config).await {
+                        Ok(mut client) => {
+                            job(Ok(&mut client)).await;
+                            let _ = client.close().await;
+                        }
+                        Err(err) => job(Err(err)).await,
                     }
-                }
+                });
+                None
             }
-
-            BackendCmd::ConnectServer { server_key, config } => {
-                let label = config.label().to_owned();
-                let _ = ui.send(UiEvent::Busy(Some(format!("Connecting to {label}..."))));
-                match HyperVClient::connect(config).await {
-                    Ok(mut client) => {
-                        let host_info = match client.host_info().await {
-                            Ok(info) => info,
-                            Err(err) => {
-                                error!(%err, "host_info failed");
-                                HostInfo {
-                                    host_name: label.clone(),
-                                    os_caption: String::new(),
-                                    os_version: String::new(),
-                                    logical_processors: 0,
-                                    total_memory_mb: 0,
-                                    vmms_running: true,
-                                    transport_label: client.transport_label().to_owned(),
-                                }
-                            }
-                        };
-                        let vms = client.list_vms().await.unwrap_or_default();
-                        info!(server = %server_key, vm_count = vms.len(), "Hyper-V host connected");
-                        clients.insert(server_key.clone(), client);
-                        let _ = ui.send(UiEvent::ServerConnected {
-                            server_key,
-                            host_info,
-                            vms,
-                        });
-                    }
-                    Err(err) => {
-                        let _ = ui.send(UiEvent::ServerConnectionFailed {
-                            server_key,
-                            message: err.to_string(),
-                        });
-                    }
-                }
-                let _ = ui.send(UiEvent::Busy(None));
-            }
-
-            BackendCmd::DisconnectServer { server_key } => {
-                if let Some(client) = clients.remove(&server_key) {
-                    let _ = client.close().await;
-                }
-                let _ = ui.send(UiEvent::ServerDisconnected { server_key });
-            }
-
-            BackendCmd::RefreshServer { server_key } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    refresh_and_emit(client, &server_key, &ui).await;
-                }
-            }
-
-            BackendCmd::LoadVmDetails {
-                server_key,
-                vm_id,
-                assigned_memory_mb,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let checkpoints = client.list_checkpoints(&vm_id).await.unwrap_or_default();
-                    let memory = client
-                        .vm_memory_details(&vm_id, assigned_memory_mb)
-                        .await
-                        .unwrap_or_default();
-                    let adapters = client.vm_network_adapters(&vm_id).await.unwrap_or_default();
-                    let replication = client.vm_replication_info(&vm_id).await.unwrap_or_default();
-                    let thumbnail = client.vm_thumbnail(&vm_id).await.unwrap_or(None);
-                    let _ = ui.send(UiEvent::VmDetailsLoaded {
-                        server_key,
-                        vm_id,
-                        checkpoints,
-                        memory,
-                        adapters,
-                        replication: Box::new(replication),
-                        thumbnail,
-                    });
-                }
-            }
-
-            BackendCmd::VmPower {
-                server_key,
-                vm_id,
-                vm_name,
-                action,
-            } => {
-                let verb = match action {
-                    MachineAction::Start => "Starting",
-                    MachineAction::TurnOff => "Turning off",
-                    MachineAction::Save => "Saving",
-                    MachineAction::Pause => "Pausing",
-                    MachineAction::Reset => "Resetting",
-                };
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some(format!("{verb} {vm_name}..."))));
-                    match client.vm_power_action(&vm_id, action).await {
-                        Ok(()) => {
-                            let _ = ui.send(UiEvent::Status(format!("{verb} {vm_name} succeeded.")));
-                            refresh_and_emit(client, &server_key, &ui).await;
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("{verb} {vm_name} failed: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::VmShutDown {
-                server_key,
-                vm_id,
-                vm_name,
-                force,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some(format!("Shutting down {vm_name}..."))));
-                    match client.vm_shut_down(&vm_id, force, "Hyper-V Manager shutdown").await {
-                        Ok(()) => {
-                            let _ = ui.send(UiEvent::Status(format!("Shutdown requested for {vm_name}.")));
-                            refresh_and_emit(client, &server_key, &ui).await;
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Shut down {vm_name} failed: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::VmRestartGuest {
-                server_key,
-                vm_id,
-                vm_name,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some(format!("Restarting guest OS of {vm_name}..."))));
-                    match client.vm_restart_guest(&vm_id, false, "Hyper-V Manager restart").await {
-                        Ok(()) => {
-                            let _ = ui.send(UiEvent::Status(format!("Restart requested for {vm_name}.")));
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Restart {vm_name} failed: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::VmDeleteSavedState {
-                server_key,
-                vm_id,
-                vm_name,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some(format!("Deleting saved state of {vm_name}..."))));
-                    match client.vm_delete_saved_state(&vm_id).await {
-                        Ok(()) => {
-                            let _ = ui.send(UiEvent::Status(format!("Deleted saved state of {vm_name}.")));
-                            refresh_and_emit(client, &server_key, &ui).await;
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Delete saved state failed: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::VmDelete {
-                server_key,
-                vm_id,
-                vm_name,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some(format!("Deleting {vm_name}..."))));
-                    match client.vm_delete(&vm_id).await {
-                        Ok(()) => {
-                            let _ = ui.send(UiEvent::Status(format!("Deleted virtual machine {vm_name}.")));
-                            refresh_and_emit(client, &server_key, &ui).await;
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Delete {vm_name} failed: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::VmRename {
-                server_key,
-                vm_id,
-                new_name,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some(format!("Renaming VM to {new_name}..."))));
-                    match client.vm_rename(&vm_id, &new_name).await {
-                        Ok(()) => {
-                            let _ = ui.send(UiEvent::Status(format!("Renamed VM to {new_name}.")));
-                            refresh_and_emit(client, &server_key, &ui).await;
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Rename failed: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::VmUpgradeVersion {
-                server_key,
-                vm_id,
-                vm_name,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some(format!(
-                        "Upgrading configuration version of {vm_name}..."
-                    ))));
-                    match client.vm_upgrade_version(&vm_id).await {
-                        Ok(()) => {
-                            let _ = ui.send(UiEvent::Status(format!("Upgraded configuration version of {vm_name}.")));
-                            refresh_and_emit(client, &server_key, &ui).await;
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Upgrade version failed: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::CreateCheckpoint {
-                server_key,
-                vm_id,
-                vm_name,
-                name,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some(format!("Creating checkpoint for {vm_name}..."))));
-                    match client.create_checkpoint(&vm_id, name.as_deref()).await {
-                        Ok(cp) => {
-                            let _ = ui.send(UiEvent::Status(format!("Checkpoint '{}' created.", cp.name)));
-                            refresh_and_emit(client, &server_key, &ui).await;
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Create checkpoint failed: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::ApplyCheckpoint {
-                server_key,
-                vm_id,
-                checkpoint_id,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Applying checkpoint...".to_owned())));
-                    match client.apply_checkpoint(&vm_id, &checkpoint_id).await {
-                        Ok(()) => {
-                            let _ = ui.send(UiEvent::Status("Checkpoint applied.".to_owned()));
-                            refresh_and_emit(client, &server_key, &ui).await;
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Apply checkpoint failed: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::RevertCurrentCheckpoint {
-                server_key,
-                vm_id,
-                vm_name,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some(format!("Reverting {vm_name}..."))));
-                    match client.revert_to_current_checkpoint(&vm_id).await {
-                        Ok(()) => {
-                            let _ = ui.send(UiEvent::Status(format!("{vm_name} reverted to last checkpoint.")));
-                            refresh_and_emit(client, &server_key, &ui).await;
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Revert failed: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::DeleteCheckpoint {
-                server_key,
-                vm_id,
-                checkpoint_id,
-                delete_subtree,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let label = if delete_subtree {
-                        "Deleting checkpoint subtree..."
-                    } else {
-                        "Deleting checkpoint..."
-                    };
-                    let _ = ui.send(UiEvent::Busy(Some(label.to_owned())));
-                    match client.delete_checkpoint(&vm_id, &checkpoint_id, delete_subtree).await {
-                        Ok(()) => {
-                            let _ = ui.send(UiEvent::Status("Checkpoint deleted.".to_owned()));
-                            refresh_and_emit(client, &server_key, &ui).await;
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Delete checkpoint failed: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::RenameCheckpoint {
-                server_key,
-                vm_id,
-                checkpoint_id,
-                new_name,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Renaming checkpoint...".to_owned())));
-                    match client.rename_checkpoint(&vm_id, &checkpoint_id, &new_name).await {
-                        Ok(()) => {
-                            let _ = ui.send(UiEvent::Status(format!("Checkpoint renamed to '{new_name}'.")));
-                            refresh_and_emit(client, &server_key, &ui).await;
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Rename checkpoint failed: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::SetVmmsRunning { server_key, start } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let verb = if start { "Starting" } else { "Stopping" };
-                    let _ = ui.send(UiEvent::Busy(Some(format!(
-                        "{verb} Hyper-V Virtual Machine Management service..."
-                    ))));
-                    match client.set_vmms_service_running(start).await {
-                        Ok(()) => {
-                            let _ = ui.send(UiEvent::Status(format!("{verb} vmms succeeded.")));
-                            refresh_and_emit(client, &server_key, &ui).await;
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("{verb} vmms failed: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::SetFloppyMedia {
-                server_key,
-                vm_id,
-                vfd_path,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Updating floppy disk media...".to_owned())));
-                    match client.set_floppy_media(&vm_id, vfd_path.as_deref()).await {
-                        Ok(()) => {
-                            let _ = ui.send(UiEvent::Status("Floppy disk media updated.".to_owned()));
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Failed to update floppy media: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::SetDvdMedia {
-                server_key,
-                vm_id,
-                drive_path,
-                iso_path,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Updating DVD drive media...".to_owned())));
-                    match client.set_dvd_media(&vm_id, &drive_path, iso_path.as_deref()).await {
-                        Ok(()) => {
-                            let _ = ui.send(UiEvent::Status("DVD media updated.".to_owned()));
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Failed to update DVD media: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::LoadJobs { server_key } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Querying Hyper-V jobs...".to_owned())));
-                    match client.list_jobs().await {
-                        Ok(jobs) => {
-                            let _ = ui.send(UiEvent::JobsLoaded { server_key, jobs });
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Failed to query Hyper-V jobs: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::CancelJob { server_key, job_path } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Cancelling Hyper-V job...".to_owned())));
-                    match client.cancel_job(&job_path).await {
-                        Ok(()) => {
-                            let _ = ui.send(UiEvent::Status("Job cancellation requested.".to_owned()));
-                            if let Ok(jobs) = client.list_jobs().await {
-                                let _ = ui.send(UiEvent::JobsLoaded {
-                                    server_key: server_key.clone(),
-                                    jobs,
-                                });
-                            }
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Failed to cancel job: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::LoadHyperVEvents { server_key, max_count } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Querying Hyper-V event logs...".to_owned())));
-                    match client.list_hyperv_events(max_count).await {
-                        Ok(events) => {
-                            let _ = ui.send(UiEvent::EventsLoaded { server_key, events });
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Failed to query Hyper-V events: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::LoadVmDvdDrives { server_key, vm_id } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let drives = client.list_vm_dvd_drives(&vm_id).await.unwrap_or_default();
-                    let _ = ui.send(UiEvent::VmDvdDrivesLoaded {
-                        server_key,
-                        vm_id,
-                        drives,
-                    });
-                }
-            }
-
-            BackendCmd::LoadVmHardDisksForDelete {
-                server_key,
-                vm_id,
-                vm_name,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let disk_paths = client.list_vm_hard_disk_paths(&vm_id).await.unwrap_or_default();
-                    let _ = ui.send(UiEvent::VmHardDisksForDeleteLoaded {
-                        server_key,
-                        vm_id,
-                        vm_name,
-                        disk_paths,
-                    });
-                }
-            }
+            None => Some(job),
+        };
+        if let Some(job) = refused {
+            self.runtime.spawn(job(Err(not_connected())));
         }
     }
 }
 
-async fn refresh_and_emit(client: &mut HyperVClient, server_key: &str, ui: &UiSender<UiEvent>) {
-    let host_info = match client.host_info().await {
-        Ok(info) => info,
+fn not_connected() -> HvError {
+    HvError::InvalidInput("There is no connection to the server.".to_owned())
+}
+
+/// Run the operations of a host one after the other, until the [`Link`] is dropped.
+async fn serve(
+    config: ServerConnectionConfig,
+    content: oneshot::Sender<hvmanager_core::Result<HostContent>>,
+    mut jobs: mpsc::UnboundedReceiver<ClientJob>,
+) {
+    let label = config.label().to_owned();
+    let connected = async {
+        let mut client = HyperVClient::connect(config).await?;
+        let content = read_host(&mut client).await?;
+        Ok((client, content))
+    };
+    let mut client = match connected.await {
+        Ok((client, first)) => {
+            info!(host = %label, machines = first.vms.len(), "Connected");
+            let _ = content.send(Ok(first));
+            client
+        }
         Err(err) => {
-            let _ = ui.send(UiEvent::Error(format!("Refresh host info failed: {err}")));
+            let _ = content.send(Err(err));
+            jobs.close();
+            while let Some(job) = jobs.recv().await {
+                job(Err(not_connected())).await;
+            }
             return;
         }
     };
-    let vms = match client.list_vms().await {
-        Ok(list) => list,
-        Err(err) => {
-            let _ = ui.send(UiEvent::Error(format!("Refresh VMs failed: {err}")));
-            return;
-        }
-    };
-    let _ = ui.send(UiEvent::ServerRefreshed {
-        server_key: server_key.to_owned(),
-        host_info,
-        vms,
-    });
+    while let Some(job) = jobs.recv().await {
+        job(Ok(&mut client)).await;
+    }
+    let _ = client.close().await;
 }

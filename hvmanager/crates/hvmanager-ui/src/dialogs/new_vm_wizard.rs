@@ -447,7 +447,7 @@ fn create(form: &Form<NewVmDraft>) {
         format!("Created {name}."),
         move |client| Box::pin(async move { client.create_vm(&spec).await }),
         |form, id| {
-            form.state.select_vm(Some(id));
+            form.state.select_vms(vec![id]);
             form.close();
         },
     );

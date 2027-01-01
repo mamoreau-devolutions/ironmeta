@@ -27,7 +27,6 @@ pub const IMPORT: &str = "M12 3v10.17l3.59-3.58L17 11l-5 5-5-5 1.41-1.41L11 13.1
 pub const EXPORT: &str = "M12 16V5.83l-3.59 3.58L7 8l5-5 5 5-1.41 1.41L13 5.83V16h-1zM4 18h16v2H4v-2z";
 pub const DELETE: &str = "M6 7h12v13H6V7zm2 2v9h8V9H8zm1-5h6l1 1h3v2H5V5h3l1-1z";
 pub const RENAME: &str = "M4 17.25V20h2.75L17.81 8.94l-2.75-2.75L4 17.25zM20.71 6.04a1 1 0 0 0 0-1.41l-1.34-1.34a1 1 0 0 0-1.41 0l-1.13 1.13 2.75 2.75 1.13-1.13z";
-pub const THEME: &str = "M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9z";
 pub const INSPECT: &str =
     "M10 4a6 6 0 1 0 3.9 10.56l4.77 4.77 1.41-1.41-4.77-4.77A6 6 0 0 0 10 4zm0 2a4 4 0 1 1 0 8 4 4 0 0 1 0-8z";
 pub const UPGRADE: &str = "M12 3l7 7h-4v7H9v-7H5l7-7zM5 19h14v2H5v-2z";

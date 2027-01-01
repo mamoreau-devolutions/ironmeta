@@ -153,7 +153,7 @@ impl HyperVClient {
     }
 
     /// The instances of a class for the settings `id`.
-    async fn device_rows(&mut self, class: &str, id: &str) -> Result<Vec<Row>> {
+    pub(super) async fn device_rows(&mut self, class: &str, id: &str) -> Result<Vec<Row>> {
         let query = format!("SELECT * FROM {class} WHERE InstanceID LIKE 'Microsoft:{id}%'");
         Ok(self.wmi.query(&query).await?)
     }

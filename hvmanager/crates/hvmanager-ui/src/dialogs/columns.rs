@@ -1,146 +1,100 @@
-//! Add/Remove Columns dialog for customizing the Virtual Machines table.
+//! Chooses the columns of the list of virtual machines, and their order.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use rustolonia::Result;
 
-use rustolonia::{
-    Border, Button, CheckBox, Dock, DockPanel, HorizontalAlignment, Orientation, Result, ScrollViewer, StackPanel,
-    TextBlock, Thickness, Window,
-};
-
+use super::form::{Command, Dialog, Form, Page, open_dialog};
 use crate::state::AppState;
+use crate::vm_list::VmColumn;
 
-/// All supported columns in the Virtual Machines table `(key, label, weight)`.
-pub const ALL_VM_COLUMNS: [(&str, &str, &str); 11] = [
-    ("Name", "Name", "2.3*"),
-    ("State", "State", "1.1*"),
-    ("CpuUsage", "CPU Usage", "0.8*"),
-    ("AssignedMemory", "Assigned Memory", "1.1*"),
-    ("Uptime", "Uptime", "1.1*"),
-    ("Status", "Status", "1.4*"),
-    ("ConfigurationVersion", "Configuration Version", "0.8*"),
-    ("Generation", "Generation", "0.7*"),
-    ("ReplicationHealth", "Replication Health", "1.2*"),
-    ("GuestOs", "Guest OS", "1.7*"),
-    ("IpAddresses", "IP Addresses", "1.5*"),
-];
+type Columns = Vec<VmColumn>;
 
-/// Open the Add/Remove Columns dialog to configure visible VM list columns.
 pub fn open_columns_dialog(state: &AppState) -> Result<()> {
-    let scope = state.scope.clone();
-    let current = state.visible_columns.get_untracked();
-    let selected = Rc::new(RefCell::new(current));
-
-    let window = Window::new()?;
-    crate::theme::apply_app_icon(&window);
-    window.set_title("Add/Remove Columns")?;
-    window.set_width(420.0)?;
-    window.set_height(480.0)?;
-
-    let root = DockPanel::new()?;
-
-    let body = StackPanel::new()?;
-    body.set_orientation(Orientation::Vertical)?;
-    body.set_margin(Thickness::uniform(18.0))?;
-    body.set_spacing(8.0)?;
-
-    let title = TextBlock::new()?;
-    title.classes()?.add("dialog-title")?;
-    title.set_text("Displayed Columns")?;
-    body.children()?.add(title)?;
-
-    let sub = TextBlock::new()?;
-    sub.classes()?.add("muted")?;
-    sub.set_text("Select which columns appear in the Virtual Machines table. Name is always shown.")?;
-    sub.set_text_wrapping(rustolonia::TextWrapping::Wrap)?;
-    body.children()?.add(sub)?;
-
-    for (key, label, _) in ALL_VM_COLUMNS {
-        let cb = CheckBox::new()?;
-        cb.set_content(label)?;
-        let is_checked = key == "Name" || selected.borrow().iter().any(|k| k == key);
-        cb.set_checked(Some(is_checked))?;
-        if key == "Name" {
-            cb.set_enabled(false)?;
-        } else {
-            let sel_ref = Rc::clone(&selected);
-            let cb_ref = cb.clone();
-            let col_key = key.to_owned();
-            cb.on_is_checked_changed(&scope, move |_| {
-                let checked = cb_ref.is_checked().ok().flatten() == Some(true);
-                let mut list = sel_ref.borrow_mut();
-                if checked {
-                    if !list.iter().any(|k| k == &col_key) {
-                        list.push(col_key.clone());
-                    }
-                } else {
-                    list.retain(|k| k != &col_key);
-                }
-            })?;
-        }
-        body.children()?.add(cb)?;
-    }
-
-    let footer = StackPanel::new()?;
-    footer.set_orientation(Orientation::Horizontal)?;
-    footer.set_horizontal_alignment(HorizontalAlignment::Right)?;
-    footer.set_spacing(8.0)?;
-    footer.set_margin(Thickness::uniform(12.0))?;
-
-    let reset_btn = Button::new()?;
-    reset_btn.set_content("Restore Defaults")?;
-    {
-        let st = state.clone();
-        let win = window.clone();
-        reset_btn.on_click(&scope, move |_| {
-            st.set_visible_columns(hvmanager_core::AppPreferences::default().visible_columns);
-            let _ = win.close();
-        })?;
-    }
-
-    let ok_btn = Button::new()?;
-    ok_btn.classes()?.add("primary")?;
-    ok_btn.set_content("OK")?;
-    {
-        let st = state.clone();
-        let sel_ref = Rc::clone(&selected);
-        let win = window.clone();
-        ok_btn.on_click(&scope, move |_| {
-            // Preserve canonical display order
-            let chosen = sel_ref.borrow();
-            let ordered: Vec<String> = ALL_VM_COLUMNS
-                .iter()
-                .filter(|(k, _, _)| *k == "Name" || chosen.iter().any(|c| c == k))
-                .map(|(k, _, _)| (*k).to_owned())
-                .collect();
-            st.set_visible_columns(ordered);
-            let _ = win.close();
-        })?;
-    }
-
-    let cancel_btn = Button::new()?;
-    cancel_btn.set_content("Cancel")?;
-    {
-        let win = window.clone();
-        cancel_btn.on_click(&scope, move |_| {
-            let _ = win.close();
-        })?;
-    }
-
-    footer.children()?.add(reset_btn)?;
-    footer.children()?.add(ok_btn)?;
-    footer.children()?.add(cancel_btn)?;
-    let footer_border = Border::new()?;
-    footer_border.classes()?.add("status-bar")?;
-    footer_border.set_child(&footer)?;
-    DockPanel::set_dock(&footer_border, Dock::Bottom)?;
-
-    let scroller = ScrollViewer::new()?;
-    scroller.set_content(&body)?;
-
-    root.children()?.add(footer_border)?;
-    root.children()?.add(scroller)?;
-    window.set_content(&root)?;
-    scope.mount(window)?;
+    let dialog = Dialog {
+        title: "Add/Remove Columns".to_owned(),
+        size: (520.0, 620.0),
+        accept: "OK",
+        is_danger: false,
+        finishes_early: false,
+        pages: vec![Page::new("Columns", render)],
+        submit: |form| {
+            let columns = form.draft().clone();
+            form.state.set_columns(columns);
+            form.close();
+        },
+    };
+    open_dialog(state, "", dialog, state.columns.get_untracked())?;
     Ok(())
+}
+
+fn render(form: &Form<Columns>) -> Result<()> {
+    let shown = form.draft().clone();
+    form.heading("Shown, from left to right")?;
+    for (index, column) in shown.iter().copied().enumerate() {
+        let mut buttons: Vec<Command<'_, Columns>> = Vec::new();
+        if index > 0 {
+            buttons.push((
+                "Move Up",
+                Box::new(move |form| form.change(|columns| move_column(columns, column, -1))),
+            ));
+        }
+        if index + 1 < shown.len() {
+            buttons.push((
+                "Move Down",
+                Box::new(move |form| form.change(|columns| move_column(columns, column, 1))),
+            ));
+        }
+        // The list makes no sense without it.
+        if column != VmColumn::Name {
+            buttons.push((
+                "Remove",
+                Box::new(move |form| form.change(|columns| columns.retain(|other| *other != column))),
+            ));
+        }
+        form.item(column.label(), buttons)?;
+    }
+    form.heading("Available")?;
+    let available: Columns = VmColumn::ALL
+        .into_iter()
+        .filter(|column| !shown.contains(column))
+        .collect();
+    if available.is_empty() {
+        form.note("All columns are shown.")?;
+    }
+    for column in available {
+        form.item(
+            column.label(),
+            vec![(
+                "Add",
+                Box::new(move |form: &Form<Columns>| form.change(|columns| columns.push(column))),
+            )],
+        )?;
+    }
+    form.buttons(vec![(
+        "Restore Defaults",
+        Box::new(|form| form.change(|columns| *columns = VmColumn::DEFAULT.to_vec())),
+    )])
+}
+
+fn move_column(columns: &mut Columns, column: VmColumn, by: isize) {
+    let from = columns.iter().position(|other| *other == column);
+    if let Some((from, to)) = from.and_then(|from| Some((from, from.checked_add_signed(by)?)))
+        && to < columns.len()
+    {
+        columns.swap(from, to);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_stay_in_the_list_when_they_move() {
+        let mut columns = vec![VmColumn::Name, VmColumn::State];
+        move_column(&mut columns, VmColumn::State, -1);
+        assert_eq!(columns, [VmColumn::State, VmColumn::Name]);
+        move_column(&mut columns, VmColumn::State, -1);
+        move_column(&mut columns, VmColumn::Name, 1);
+        assert_eq!(columns, [VmColumn::State, VmColumn::Name]);
+    }
 }

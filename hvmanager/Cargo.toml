@@ -45,6 +45,7 @@ rustolonia = { git = "https://github.com/Devolutions/rustolonia", tag = "v12.2.5
 base64 = "0.23"
 # X.509 certificates; the version that sspi uses.
 picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
+rustls-native-certs = "0.8"
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -1,8 +1,8 @@
 //! The dialog to export virtual machines and checkpoints, and the wizard to import them.
 
 use hvmanager_core::{
-    DISKS_FOLDER, DiskPlan, ExportContent, ExportSpec, Fix, Follower, ImportKind, PlannedProblem, PlannedVm,
-    VmDefinition, VmFolders, VmSettingsHost, host_join,
+    CheckpointNode, DISKS_FOLDER, DiskPlan, ExportContent, ExportSpec, Fix, Follower, ImportKind, PlannedProblem,
+    PlannedVm, VmDefinition, VmFolders, VmSettingsHost, VmSummary, host_join,
 };
 use rustolonia::Result;
 
@@ -16,98 +16,110 @@ use crate::state::AppState;
 // Export
 // ---------------------------------------------------------------------------
 
-struct ExportDraft {
-    /// Name of what is exported.
+/// Something to export.
+#[derive(Clone)]
+struct Export {
     name: String,
-    vm_name: String,
-    spec: ExportSpec,
+    vm_id: String,
+    content: ExportContent,
 }
 
-/// Open the dialog to export a virtual machine.
-pub fn open_export_vm_dialog(state: &AppState, server_key: &str, vm_id: &str, vm_name: &str) -> Result<()> {
-    open_export_dialog(state, server_key, vm_id, vm_name, vm_name, ExportContent::Everything)
+struct ExportDraft {
+    exports: Vec<Export>,
+    folder: String,
+}
+
+/// Open the dialog to export virtual machines, all to the same folder.
+pub fn open_export_vms_dialog(state: &AppState, server_key: &str, vms: &[VmSummary]) -> Result<()> {
+    let export = |vm: &VmSummary| Export {
+        name: vm.name.clone(),
+        vm_id: vm.id.clone(),
+        content: ExportContent::Everything,
+    };
+    open_export_dialog(state, server_key, vms.iter().map(export).collect())
 }
 
 /// Open the dialog to export a checkpoint as a virtual machine.
 pub fn open_export_checkpoint_dialog(
     state: &AppState,
     server_key: &str,
-    vm_id: &str,
-    (checkpoint_id, checkpoint_name): (&str, &str),
+    vm: &VmSummary,
+    checkpoint: &CheckpointNode,
 ) -> Result<()> {
-    let content = ExportContent::Checkpoint(checkpoint_id.to_owned());
-    open_export_dialog(state, server_key, vm_id, checkpoint_name, checkpoint_name, content)
+    let export = Export {
+        name: checkpoint.name.clone(),
+        vm_id: vm.id.clone(),
+        content: ExportContent::Checkpoint(checkpoint.id.clone()),
+    };
+    open_export_dialog(state, server_key, vec![export])
 }
 
-fn open_export_dialog(
-    state: &AppState,
-    server_key: &str,
-    vm_id: &str,
-    vm_name: &str,
-    name: &str,
-    content: ExportContent,
-) -> Result<()> {
-    let draft = ExportDraft {
-        name: name.to_owned(),
-        vm_name: vm_name.to_owned(),
-        spec: ExportSpec {
-            vm_id: vm_id.to_owned(),
-            folder: state.preferences.borrow().export_folder.clone(),
-            content,
-        },
+fn open_export_dialog(state: &AppState, server_key: &str, exports: Vec<Export>) -> Result<()> {
+    let title = match exports.as_slice() {
+        [only] => format!("Export {}", only.name),
+        several => format!("Export {} Virtual Machines", several.len()),
     };
     let dialog = Dialog {
-        title: format!("Export {name}"),
+        title,
         size: (580.0, 270.0),
         accept: "Export",
         is_danger: false,
         finishes_early: false,
         pages: vec![Page::new("Export", export_page).checked(|draft: &ExportDraft| {
-            let is_missing = draft.spec.folder.trim().is_empty();
+            let is_missing = draft.folder.trim().is_empty();
             is_missing.then(|| "Enter the folder of the export.".to_owned())
         })],
         submit: export,
     };
-    open_dialog(state, server_key, dialog, draft)?;
+    let folder = state.preferences.borrow().export_folder.clone();
+    open_dialog(state, server_key, dialog, ExportDraft { exports, folder })?;
     Ok(())
 }
 
 fn export_page(form: &Form<ExportDraft>) -> Result<()> {
     let (folder, note) = {
         let draft = form.draft();
-        let what = match draft.spec.content {
-            ExportContent::Everything => "the virtual machine with its disks and checkpoints",
-            ExportContent::Checkpoint(_) => "the checkpoint, as a virtual machine without checkpoints",
+        let note = match draft.exports.as_slice() {
+            [Export { name, content, .. }] => {
+                let what = match content {
+                    ExportContent::Everything => "the virtual machine with its disks and checkpoints",
+                    ExportContent::Checkpoint(_) => "the checkpoint, as a virtual machine without checkpoints",
+                };
+                format!("Copies {what} to a folder named {name}, made in this one.")
+            }
+            _ => "Copies each virtual machine with its disks and checkpoints to a folder with its name, made in this one."
+                .to_owned(),
         };
-        let note = format!("Copies {what} to a folder named {}, made in this one.", draft.vm_name);
-        (draft.spec.folder.clone(), note)
+        (draft.folder.clone(), note)
     };
     form.path("Folder:", &folder, PathKind::Folder, |draft, value| {
-        draft.spec.folder = value;
+        draft.folder = value
     })?;
     form.note(&note)?;
     form.note("The export goes on after this dialog is closed. The list of virtual machines shows how far it is.")
 }
 
 fn export(form: &Form<ExportDraft>) {
-    let (name, spec) = {
+    let (exports, folder) = {
         let draft = form.draft();
-        (draft.name.clone(), draft.spec.clone())
+        (draft.exports.clone(), draft.folder.trim().to_owned())
     };
-    {
-        let mut preferences = form.state.preferences.borrow_mut();
-        spec.folder.trim().clone_into(&mut preferences.export_folder);
-        if let Err(err) = preferences.save() {
-            tracing::warn!(%err, "Cannot save the preferences");
-        }
+    form.state
+        .change_preferences(|preferences| preferences.export_folder.clone_from(&folder));
+    for Export { name, vm_id, content } in exports {
+        let spec = ExportSpec {
+            vm_id,
+            folder: folder.clone(),
+            content,
+        };
+        form.state.run_operation(
+            &form.server_key,
+            Lane::Dedicated,
+            format!("Exporting {name}…"),
+            format!("Exported {name}."),
+            move |client| Box::pin(async move { client.export_vm(&spec, &Follower::default()).await }),
+        );
     }
-    form.state.run_operation(
-        &form.server_key,
-        Lane::Dedicated,
-        format!("Exporting {name}…"),
-        format!("Exported {name}."),
-        move |client| Box::pin(async move { client.export_vm(&spec, &Follower::default()).await }),
-    );
     form.close();
 }
 

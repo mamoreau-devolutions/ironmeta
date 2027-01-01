@@ -1,5 +1,6 @@
 //! Cross-platform persistence for saved Hyper-V servers and user preferences.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,30 @@ impl KeyboardMode {
 /// Key combinations that can release a captured mouse. The first is the default.
 pub const MOUSE_RELEASE_KEYS: [&str; 4] = ["Ctrl+Alt+Left", "Ctrl+Alt+Right", "Ctrl+Alt+Space", "Ctrl+Alt+Shift"];
 
+/// A question that the user can choose not to be asked again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Question {
+    ApplyCheckpoint,
+    DeleteCheckpoint,
+    DeleteCheckpointSubtree,
+    DeleteMachine,
+    DeleteSavedState,
+    ForceShutDown,
+    RemoveReplication,
+    Reset,
+    ResetReplicationStatistics,
+    Revert,
+    ShutDown,
+    StopService,
+    TurnOff,
+    Upgrade,
+    /// Not a question: tells that a checkpoint is a production one.
+    ProductionCheckpoint,
+    /// The same, when a standard one was made instead.
+    StandardCheckpoint,
+}
+
 /// Application-level user preferences persisted as JSON (without MMC registry dependency).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppPreferences {
@@ -69,9 +94,12 @@ pub struct AppPreferences {
     /// Auto-refresh interval in seconds (0 disables periodic refresh).
     #[serde(default = "default_refresh_interval")]
     pub refresh_interval_secs: u32,
-    /// Ask for confirmation before destructive actions (Turn Off, Reset, Delete VM, Delete Checkpoint).
+    /// The questions that are not asked anymore.
+    #[serde(default)]
+    pub hidden_questions: BTreeSet<Question>,
+    /// Whether applying a checkpoint takes another one first, once [`Question::ApplyCheckpoint`] is hidden.
     #[serde(default = "default_true")]
-    pub confirm_destructive_actions: bool,
+    pub takes_checkpoint_before_apply: bool,
     /// Prefer Enhanced Session Mode when opening VMConnect consoles.
     #[serde(default = "default_true")]
     pub prefer_enhanced_session: bool,
@@ -81,9 +109,17 @@ pub struct AppPreferences {
     /// Mouse release key combination label (`Ctrl+Alt+Left`).
     #[serde(default = "default_release_key")]
     pub vmconnect_release_key: String,
-    /// Visible optional columns in the VM list.
+    /// The columns of the list of virtual machines, in their order.
     #[serde(default)]
     pub visible_columns: Vec<String>,
+    /// The column that the list is sorted by; the name when empty.
+    #[serde(default)]
+    pub sort_column: String,
+    #[serde(default)]
+    pub sorts_descending: bool,
+    /// The widths of columns that the user changed, in thousandths of the width of an average one.
+    #[serde(default)]
+    pub column_widths: BTreeMap<String, u32>,
     /// Where virtual machines were exported last.
     #[serde(default)]
     pub export_folder: String,
@@ -113,7 +149,8 @@ impl Default for AppPreferences {
         Self {
             theme: ThemePreference::System,
             refresh_interval_secs: default_refresh_interval(),
-            confirm_destructive_actions: true,
+            hidden_questions: BTreeSet::new(),
+            takes_checkpoint_before_apply: true,
             prefer_enhanced_session: true,
             keyboard_mode: KeyboardMode::default(),
             vmconnect_release_key: default_release_key(),
@@ -126,6 +163,9 @@ impl Default for AppPreferences {
                 "Status".to_owned(),
                 "ConfigurationVersion".to_owned(),
             ],
+            sort_column: String::new(),
+            sorts_descending: false,
+            column_widths: BTreeMap::new(),
             export_folder: String::new(),
             servers,
         }
@@ -209,6 +249,7 @@ mod tests {
 
         let mut prefs = AppPreferences {
             theme: ThemePreference::Dark,
+            hidden_questions: BTreeSet::from([Question::TurnOff]),
             ..Default::default()
         };
         prefs.servers.push(ServerConnectionConfig::remote(
@@ -223,6 +264,7 @@ mod tests {
 
         let loaded = AppPreferences::load_from(&path).expect("load");
         assert_eq!(loaded.theme, ThemePreference::Dark);
+        assert_eq!(loaded.hidden_questions, prefs.hidden_questions);
         assert!(
             loaded
                 .servers

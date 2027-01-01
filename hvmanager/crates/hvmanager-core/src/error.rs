@@ -44,3 +44,10 @@ pub enum HvError {
     #[error("TLS configuration error: {0}")]
     Tls(String),
 }
+
+impl HvError {
+    /// Whether a guest did not shut down or restart because someone is signed in and its screen is locked.
+    pub fn is_guest_locked(&self) -> bool {
+        matches!(self, Self::Wmi(ironwmi::Error::Machine(ironwmi::MachineError::Locked)))
+    }
+}

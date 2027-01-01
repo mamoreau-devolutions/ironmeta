@@ -1,29 +1,27 @@
 //! High-level Hyper-V WMI management client built on `ironwmi` (`root\virtualization\v2` and `root\cimv2`).
 
-use std::collections::BTreeMap;
-use std::net::IpAddr;
 use std::time::Duration;
 
 use ironwmi::wmio::CimValue;
-use ironwmi::{
-    Checkpoint, DcomClient, JobStatus, MachineAction, Row, Thumbnail, WinRmConnector, WmiQueryClient, WmiTransport,
-};
+use ironwmi::{Checkpoint, DcomClient, JobStatus, Row, WinRmConnector, WmiQueryClient, WmiTransport};
 use tracing::{debug, warn};
 
 use crate::connection::{ServerConnectionConfig, TransportKind};
 use crate::error::{HvError, Result};
-use crate::format::{format_dmtf_datetime, format_mac_address, format_uptime, parse_wmi_interval_seconds};
+use crate::format::format_dmtf_datetime;
 use crate::model::{
-    CheckpointNode, ControllerKind, DriveKind, HostEventLogEntry, HostInfo, HostMigrationNetwork,
-    HostReplicationSettings, HostSettings, HostTime, HyperVJobInfo, IntegrationServiceSetting, PhysicalGpuInfo,
-    VmDriveAttachment, VmMemoryDetails, VmNetworkAdapterInfo, VmState, VmStorageController, VmSummary, VmThumbnail,
+    ControllerKind, DriveKind, HostEventLogEntry, HostInfo, HostMigrationNetwork, HostReplicationSettings,
+    HostSettings, HostTime, HyperVJobInfo, IntegrationServiceSetting, PhysicalGpuInfo, VmDriveAttachment, VmState,
+    VmStorageController,
 };
 
 mod create;
+mod details;
 mod files;
 mod import;
 mod jobs;
 mod keys;
+mod machines;
 mod migration;
 mod planned;
 mod replication;
@@ -500,11 +498,7 @@ impl HyperVClient {
 
     /// List active and recent Hyper-V background jobs (`Msvm_ConcreteJob`).
     pub async fn list_jobs(&mut self) -> Result<Vec<HyperVJobInfo>> {
-        let rows = self
-            .wmi
-            .query("SELECT * FROM Msvm_ConcreteJob")
-            .await
-            .unwrap_or_default();
+        let rows = self.wmi.query("SELECT * FROM Msvm_ConcreteJob").await?;
         let mut jobs = Vec::with_capacity(rows.len());
         for r in rows {
             let job_state: u16 = r.number("JobState");
@@ -518,18 +512,14 @@ impl HyperVClient {
                 status: r.text("JobStatus").to_owned(),
                 percent_complete: r.number("PercentComplete"),
                 start_time: format_dmtf_datetime(r.text("StartTime")),
-                elapsed_time: format_uptime(Duration::from_secs(u64::from(parse_wmi_interval_seconds(
-                    r.text("ElapsedTime"),
-                )))),
                 error_code: r.number("ErrorCode"),
                 error_description: non_empty(r.text("ErrorDescription"), r.text("ErrorSummaryDescription")),
                 cancellable: row_bool(&r, "Cancellable"),
             });
         }
         jobs.sort_by(|a, b| {
-            let a_active = matches!(a.job_state, 2..=6);
-            let b_active = matches!(b.job_state, 2..=6);
-            b_active.cmp(&a_active).then_with(|| b.start_time.cmp(&a.start_time))
+            let by_state = b.is_running().cmp(&a.is_running());
+            by_state.then_with(|| b.start_time.cmp(&a.start_time))
         });
         Ok(jobs)
     }
@@ -557,7 +547,7 @@ impl HyperVClient {
         let query = format!(
             "SELECT RecordNumber, Logfile, SourceName, EventCode, Type, TimeGenerated, Message FROM Win32_NTLogEvent WHERE Logfile='System' AND TimeGenerated >= '{since}' AND (SourceName LIKE '%Hyper-V%' OR SourceName LIKE '%vmms%' OR SourceName LIKE '%vmsmp%' OR SourceName LIKE '%vhdmp%' OR SourceName LIKE '%vmbus%')"
         );
-        let rows = self.wmi.query_in(CIMV2_NS, &query).await.unwrap_or_default();
+        let rows = self.wmi.query_in(CIMV2_NS, &query).await?;
         let mut entries = Vec::with_capacity(rows.len());
         for r in rows {
             let raw_time = r.text("TimeGenerated").to_owned();
@@ -583,528 +573,13 @@ impl HyperVClient {
     // Virtual Machines Listing, Details & Thumbnails
     // -------------------------------------------------------------------------
 
-    /// Retrieve summary rows for all virtual machines on this host.
-    pub async fn list_vms(&mut self) -> Result<Vec<VmSummary>> {
-        let summaries = self.wmi.hyperv().summaries().await?;
-        let addresses = self.wmi.hyperv().addresses().await.unwrap_or_default();
-
-        // Load realized VSSD metadata (Version, Generation/SubType, Notes) in one batch query.
-        let mut vssd_by_id: BTreeMap<String, Row> = BTreeMap::new();
-        if let Ok(rows) = self
-            .wmi
-            .query(&format!(
-                "SELECT VirtualSystemIdentifier, Version, VirtualSystemSubType, Notes FROM Msvm_VirtualSystemSettingData WHERE VirtualSystemType='{REALIZED_SYSTEM}'"
-            ))
-            .await
-        {
-            for row in rows {
-                let id = row.text("VirtualSystemIdentifier").to_ascii_uppercase();
-                if !id.is_empty() {
-                    vssd_by_id.insert(id, row);
-                }
-            }
-        }
-
-        let mut replication_by_id = match self.replication_summaries().await {
-            Ok(summaries) => summaries,
-            Err(err) => {
-                warn!(%err, "Cannot read the replication states");
-                BTreeMap::new()
-            }
-        };
-
-        let mut tasks = match self.vm_tasks().await {
-            Ok(tasks) => tasks,
-            Err(err) => {
-                warn!(%err, "Cannot read the operations that run");
-                BTreeMap::new()
-            }
-        };
-
-        let mut list = Vec::with_capacity(summaries.len());
-        for s in summaries {
-            let id_upper = s.id.to_ascii_uppercase();
-            let vssd = vssd_by_id.get(&id_upper);
-            let generation = vssd
-                .map(|r| parse_generation(r.text("VirtualSystemSubType")))
-                .unwrap_or(1);
-            let configuration_version = vssd.map(|r| r.text("Version").to_owned()).unwrap_or_default();
-            let notes = vssd.map(notes).unwrap_or_default();
-
-            let status = s
-                .status_descriptions
-                .first()
-                .cloned()
-                .unwrap_or_else(|| operational_status_label(s.status.first().copied().unwrap_or(0)).to_owned());
-            let heartbeat = heartbeat_label(s.row.number("Heartbeat")).to_owned();
-            let creation_time = format_dmtf_datetime(s.row.text("CreationTime"));
-            let memory_demand_mb: u64 = s.row.number("MemoryUsage");
-            let ips = addresses.get(&id_upper).cloned().unwrap_or_default();
-            let replication = replication_by_id.remove(&id_upper).unwrap_or_default();
-
-            list.push(VmSummary {
-                id: s.id,
-                name: s.name,
-                state: VmState::from_cim(s.state),
-                processor_count: s.processors,
-                cpu_usage: s.processor_load,
-                assigned_memory_mb: s.memory,
-                memory_demand_mb,
-                available_memory_pct: s.available_memory,
-                uptime: s.uptime,
-                status,
-                configuration_version,
-                generation,
-                guest_os: s.system,
-                ip_addresses: ips,
-                creation_time,
-                notes,
-                heartbeat,
-                replication,
-                task: tasks.remove(&id_upper),
-            });
-        }
-
-        list.sort_by_key(|a| a.name.to_ascii_lowercase());
-        Ok(list)
-    }
-
-    /// Capture a live screen thumbnail for a running VM (automatically sized for WinRM envelopes).
-    pub async fn vm_thumbnail(&mut self, vm_id: &str) -> Result<Option<VmThumbnail>> {
-        let Some(vm) = self.wmi.hyperv().machine(vm_id).await? else {
-            return Ok(None);
-        };
-        if vm.state != ironwmi::RUNNING {
-            return Ok(None);
-        }
-        let (width, height) = match self.wmi.transport() {
-            WmiTransport::Dcom => (240, 180),
-            WmiTransport::WinRm => Thumbnail::size_for_envelope(500_000),
-        };
-        let thumb = match self.wmi.hyperv().thumbnail(&vm, width, height).await {
-            Ok(t) => t,
-            Err(err) => {
-                warn!(%vm_id, %err, "Failed to capture VM thumbnail");
-                None
-            }
-        };
-        Ok(thumb.map(|t| VmThumbnail {
-            width: t.width,
-            height: t.height,
-            rgba: t.to_rgba(),
-        }))
-    }
-
-    /// Fetch memory details for the bottom Memory tab.
-    pub async fn vm_memory_details(&mut self, vm_id: &str, assigned_mb: u64) -> Result<VmMemoryDetails> {
-        let id = vm_id.to_ascii_uppercase();
-        let rows = self
-            .wmi
-            .query(&format!(
-                "SELECT * FROM Msvm_MemorySettingData WHERE InstanceID LIKE 'Microsoft:{id}%'"
-            ))
-            .await?;
-        let Some(row) = rows.first() else {
-            return Ok(VmMemoryDetails::default());
-        };
-        let dynamic = row_bool(row, "DynamicMemoryEnabled");
-        let startup: u64 = row.number("VirtualQuantity");
-        let min_mb: u64 = row.number("Reservation");
-        let max_mb: u64 = row.number("Limit");
-        let buffer: u32 = row.number("TargetMemoryBuffer");
-        let weight: u32 = row.number("Weight");
-        let status = if assigned_mb == 0 {
-            "Off".to_owned()
-        } else if dynamic {
-            "OK (Dynamic)".to_owned()
-        } else {
-            "OK (Static)".to_owned()
-        };
-        Ok(VmMemoryDetails {
-            dynamic_memory_enabled: dynamic,
-            startup_mb: startup,
-            minimum_mb: min_mb,
-            maximum_mb: max_mb,
-            buffer_percent: buffer,
-            weight,
-            assigned_mb,
-            demand_mb: assigned_mb,
-            status,
-        })
-    }
-
-    /// Fetch network adapters for a VM (for Networking tab and VM Settings).
-    pub async fn vm_network_adapters(&mut self, vm_id: &str) -> Result<Vec<VmNetworkAdapterInfo>> {
-        let id = vm_id.to_ascii_uppercase();
-
-        // Build switch lookup map (path/GUID -> name).
-        let switches = self.list_switches().await.unwrap_or_default();
-        let switch_by_id: BTreeMap<String, String> = switches
-            .iter()
-            .map(|sw| (sw.id.to_ascii_uppercase(), sw.name.clone()))
-            .collect();
-
-        // Query EthernetPortAllocationSettingData (connections to switches).
-        let connections = self
-            .wmi
-            .query(&format!(
-                "SELECT * FROM Msvm_EthernetPortAllocationSettingData WHERE InstanceID LIKE 'Microsoft:{id}%'"
-            ))
-            .await
-            .unwrap_or_default();
-
-        // Query VLAN settings.
-        let vlans = self
-            .wmi
-            .query(&format!(
-                "SELECT * FROM Msvm_EthernetSwitchPortVlanSettingData WHERE InstanceID LIKE 'Microsoft:{id}%'"
-            ))
-            .await
-            .unwrap_or_default();
-
-        // Query port security settings.
-        let security_rows = self
-            .wmi
-            .query(&format!(
-                "SELECT * FROM Msvm_EthernetSwitchPortSecuritySettingData WHERE InstanceID LIKE 'Microsoft:{id}%'"
-            ))
-            .await
-            .unwrap_or_default();
-
-        // Query port offload settings (VMQ, IPsec, SR-IOV).
-        let offload_rows = self
-            .wmi
-            .query(&format!(
-                "SELECT * FROM Msvm_EthernetSwitchPortOffloadSettingData WHERE InstanceID LIKE 'Microsoft:{id}%'"
-            ))
-            .await
-            .unwrap_or_default();
-
-        // Query port bandwidth settings.
-        let bw_rows = self
-            .wmi
-            .query(&format!(
-                "SELECT * FROM Msvm_EthernetSwitchPortBandwidthSettingData WHERE InstanceID LIKE 'Microsoft:{id}%'"
-            ))
-            .await
-            .unwrap_or_default();
-
-        // Query guest IP addresses per adapter.
-        let guest_nics = self
-            .wmi
-            .query(&format!(
-                "SELECT InstanceID, IPAddresses FROM Msvm_GuestNetworkAdapterConfiguration WHERE InstanceID LIKE 'Microsoft:GuestNetwork\\\\{id}%'"
-            ))
-            .await
-            .unwrap_or_default();
-
-        let mut adapters = Vec::new();
-
-        for (class_name, is_legacy) in [
-            ("Msvm_SyntheticEthernetPortSettingData", false),
-            ("Msvm_EmulatedEthernetPortSettingData", true),
-        ] {
-            let rows = self
-                .wmi
-                .query(&format!(
-                    "SELECT * FROM {class_name} WHERE InstanceID LIKE 'Microsoft:{id}%'"
-                ))
-                .await
-                .unwrap_or_default();
-
-            for row in rows {
-                let instance_id = row.text("InstanceID").to_owned();
-                let setting_path = row.path().unwrap_or_default().to_owned();
-                let name = non_empty(
-                    row.text("ElementName"),
-                    if is_legacy {
-                        "Legacy Network Adapter"
-                    } else {
-                        "Network Adapter"
-                    },
-                );
-                let mac_address = format_mac_address(row.text("Address"));
-                let static_mac = row_bool(&row, "StaticMacAddress");
-
-                // Find matching Msvm_EthernetPortAllocationSettingData whose Parent references this port.
-                // Note: WMI object paths double-escape backslashes (`\\`), so normalize before matching.
-                let iid_lower = instance_id.to_ascii_lowercase();
-                let adapter_guid = instance_id.rsplit('\\').next().unwrap_or_default();
-                let conn = connections.iter().find(|c| {
-                    let parent_norm = c.text("Parent").replace("\\\\", "\\").to_ascii_lowercase();
-                    parent_norm.contains(&iid_lower)
-                });
-
-                let mut switch_id = None;
-                let mut switch_name = "Not connected".to_owned();
-                let mut connection_path = None;
-                let mut status = "Not connected".to_owned();
-
-                if let Some(conn_row) = conn {
-                    connection_path = conn_row.path().map(str::to_owned);
-                    if let Some(host_res) = first_string_in_array(conn_row, "HostResource")
-                        && let Some(guid) = extract_guid(&host_res)
-                    {
-                        let upper = guid.to_ascii_uppercase();
-                        if let Some(sw_name) = switch_by_id.get(&upper) {
-                            switch_name = sw_name.clone();
-                        } else {
-                            switch_name = upper.clone();
-                        }
-                        switch_id = Some(upper);
-                        status = "OK".to_owned();
-                    }
-                }
-
-                // Match VLAN setting by adapter GUID suffix in InstanceID.
-                let vlan_id = vlans.iter().find_map(|v| {
-                    if v.text("InstanceID").contains(adapter_guid) {
-                        let mode: u16 = v.number("OperationMode");
-                        if mode == 1 {
-                            Some(v.number("AccessVlanId"))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                });
-
-                let sec = security_rows
-                    .iter()
-                    .find(|s| s.text("InstanceID").contains(adapter_guid));
-                let mac_spoofing = sec.is_some_and(|s| row_bool(s, "AllowMacSpoofing"));
-                let dhcp_guard = sec.is_some_and(|s| row_bool(s, "EnableDhcpGuard"));
-                let router_guard = sec.is_some_and(|s| row_bool(s, "EnableRouterGuard"));
-                let port_mirroring_mode: u16 = sec.map_or(0, |s| s.number("MonitorMode"));
-                let nic_teaming_allowed = sec.is_some_and(|s| row_bool(s, "AllowTeaming"));
-
-                let off = offload_rows
-                    .iter()
-                    .find(|o| o.text("InstanceID").contains(adapter_guid));
-                let vmq_enabled = off.is_none_or(|o| o.number::<u32>("VMQOffloadWeight") > 0);
-                let ipsec_offload_enabled = off.is_none_or(|o| o.number::<u32>("IPSecOffloadLimit") > 0);
-                let sriov_enabled = off.is_some_and(|o| o.number::<u32>("IOVOffloadWeight") > 0);
-
-                let bw = bw_rows.iter().find(|b| b.text("InstanceID").contains(adapter_guid));
-                let min_bandwidth_mbps: u64 = bw.map_or(0, |b| b.number::<u64>("Reservation") / 1_000_000);
-                let max_bandwidth_mbps: u64 = bw.map_or(0, |b| b.number::<u64>("Limit") / 1_000_000);
-                let protected_network = row_bool(&row, "ClusterMonitored");
-
-                let mut ip_addresses = Vec::new();
-                for gnic in &guest_nics {
-                    if gnic
-                        .text("InstanceID")
-                        .to_ascii_lowercase()
-                        .contains(&adapter_guid.to_ascii_lowercase())
-                        && let Some(CimValue::Array(items)) = gnic.get("IPAddresses")
-                    {
-                        for item in items {
-                            if let Some(ip) = item.as_str().and_then(|s| s.parse::<IpAddr>().ok()) {
-                                ip_addresses.push(ip);
-                            }
-                        }
-                    }
-                }
-
-                adapters.push(VmNetworkAdapterInfo {
-                    instance_id,
-                    setting_path,
-                    connection_path,
-                    name,
-                    is_legacy,
-                    switch_name,
-                    switch_id,
-                    mac_address,
-                    static_mac_address: static_mac,
-                    vlan_id,
-                    status,
-                    ip_addresses,
-                    mac_spoofing_allowed: mac_spoofing,
-                    dhcp_guard,
-                    router_guard,
-                    protected_network,
-                    port_mirroring_mode,
-                    nic_teaming_allowed,
-                    vmq_enabled,
-                    ipsec_offload_enabled,
-                    sriov_enabled,
-                    min_bandwidth_mbps,
-                    max_bandwidth_mbps,
-                });
-            }
-        }
-
-        Ok(adapters)
-    }
-
     // -------------------------------------------------------------------------
     // VM Power & Lifecycle Actions
     // -------------------------------------------------------------------------
 
-    /// Perform a power state change (Start, TurnOff, Save, Pause, Reset) on a VM.
-    pub async fn vm_power_action(&mut self, vm_id: &str, action: MachineAction) -> Result<()> {
-        let vm = self.require_vm(vm_id).await?;
-        self.wmi.hyperv().request(&vm, action, |_| {}).await?;
-        Ok(())
-    }
-
-    /// Gracefully shut down the guest OS via Hyper-V Integration Services.
-    pub async fn vm_shut_down(&mut self, vm_id: &str, force: bool, reason: &str) -> Result<()> {
-        let vm = self.require_vm(vm_id).await?;
-        self.wmi.hyperv().shut_down(&vm, force, reason).await?;
-        Ok(())
-    }
-
-    /// Gracefully restart the guest OS via Hyper-V Integration Services.
-    pub async fn vm_restart_guest(&mut self, vm_id: &str, force: bool, reason: &str) -> Result<()> {
-        let vm = self.require_vm(vm_id).await?;
-        self.wmi.hyperv().restart(&vm, force, reason).await?;
-        Ok(())
-    }
-
-    /// Discard a VM's saved state (transitions Saved -> Off).
-    pub async fn vm_delete_saved_state(&mut self, vm_id: &str) -> Result<()> {
-        let vm = self.require_vm(vm_id).await?;
-        self.wmi.hyperv().request(&vm, MachineAction::TurnOff, |_| {}).await?;
-        Ok(())
-    }
-
-    /// Permanently delete a virtual machine definition (virtual hard disk files remain on disk).
-    pub async fn vm_delete(&mut self, vm_id: &str) -> Result<()> {
-        let vm = self.require_vm(vm_id).await?;
-        let service = self.singleton_service(VM_MANAGEMENT_SERVICE).await?;
-        self.run_job(
-            &service,
-            "DestroySystem",
-            &[("AffectedSystem", CimValue::Reference(vm.path))],
-        )
-        .await?;
-        Ok(())
-    }
-
-    /// Rename a virtual machine.
-    pub async fn vm_rename(&mut self, vm_id: &str, new_name: &str) -> Result<()> {
-        if new_name.trim().is_empty() {
-            return Err(HvError::InvalidInput(
-                "Virtual machine name cannot be empty.".to_owned(),
-            ));
-        }
-        let vssd = self.realized_vssd(vm_id).await?;
-        let xml = self
-            .wmi
-            .row_cim_xml(&vssd, &[("ElementName", CimValue::String(new_name.trim().to_owned()))])
-            .await?;
-        let service = self.singleton_service(VM_MANAGEMENT_SERVICE).await?;
-        self.run_job(
-            &service,
-            "ModifySystemSettings",
-            &[("SystemSettings", CimValue::String(xml))],
-        )
-        .await?;
-        Ok(())
-    }
-
-    /// Upgrade a VM's configuration version to the latest supported by the Hyper-V host.
-    pub async fn vm_upgrade_version(&mut self, vm_id: &str) -> Result<()> {
-        let vm = self.require_vm(vm_id).await?;
-        let service = self.singleton_service(VM_MANAGEMENT_SERVICE).await?;
-        self.run_job(
-            &service,
-            "UpgradeSystemVersion",
-            &[("ComputerSystem", CimValue::Reference(vm.path))],
-        )
-        .await?;
-        Ok(())
-    }
-
     // -------------------------------------------------------------------------
     // Checkpoints
     // -------------------------------------------------------------------------
-
-    /// List checkpoints for a VM in hierarchical tree order.
-    pub async fn list_checkpoints(&mut self, vm_id: &str) -> Result<Vec<CheckpointNode>> {
-        let Some(vm) = self.wmi.hyperv().machine(vm_id).await? else {
-            return Ok(Vec::new());
-        };
-        let checkpoints = self.wmi.hyperv().checkpoints(&vm).await?;
-        let tree = Checkpoint::tree(&checkpoints);
-        Ok(tree
-            .into_iter()
-            .map(|(depth, cp)| CheckpointNode {
-                id: cp.id.clone(),
-                path: cp.path.clone(),
-                name: cp.name.clone(),
-                parent_id: cp.parent.clone(),
-                depth,
-                is_current: cp.is_current,
-                is_automatic: cp.is_automatic,
-                kind: cp.kind.clone(),
-                creation_time: format_dmtf_datetime(cp.row.text("CreationTime")),
-                notes: notes(&cp.row),
-            })
-            .collect())
-    }
-
-    /// Create a new checkpoint for a VM.
-    pub async fn create_checkpoint(&mut self, vm_id: &str, name: Option<&str>) -> Result<CheckpointNode> {
-        let vm = self.require_vm(vm_id).await?;
-        let cp = self.wmi.hyperv().create_checkpoint(&vm, name, |_| {}).await?;
-        Ok(CheckpointNode {
-            id: cp.id,
-            path: cp.path,
-            name: cp.name,
-            parent_id: cp.parent,
-            depth: 0,
-            is_current: true,
-            is_automatic: cp.is_automatic,
-            kind: cp.kind,
-            creation_time: format_dmtf_datetime(cp.row.text("CreationTime")),
-            notes: notes(&cp.row),
-        })
-    }
-
-    /// Apply (restore) a specific checkpoint.
-    pub async fn apply_checkpoint(&mut self, vm_id: &str, checkpoint_id: &str) -> Result<()> {
-        let cp = self.find_checkpoint(vm_id, checkpoint_id).await?;
-        self.wmi.hyperv().apply_checkpoint(&cp, |_| {}).await?;
-        Ok(())
-    }
-
-    /// Revert the VM to its most recent (current) checkpoint.
-    pub async fn revert_to_current_checkpoint(&mut self, vm_id: &str) -> Result<()> {
-        let vm = self.require_vm(vm_id).await?;
-        let checkpoints = self.wmi.hyperv().checkpoints(&vm).await?;
-        let current = checkpoints
-            .into_iter()
-            .find(|c| c.is_current)
-            .ok_or_else(|| HvError::NotFound {
-                kind: "Current checkpoint",
-                id: vm_id.to_owned(),
-            })?;
-        self.wmi.hyperv().apply_checkpoint(&current, |_| {}).await?;
-        Ok(())
-    }
-
-    /// Delete a checkpoint, optionally deleting its entire child subtree.
-    pub async fn delete_checkpoint(&mut self, vm_id: &str, checkpoint_id: &str, delete_subtree: bool) -> Result<()> {
-        let cp = self.find_checkpoint(vm_id, checkpoint_id).await?;
-        self.wmi.hyperv().delete_checkpoint(&cp, delete_subtree, |_| {}).await?;
-        Ok(())
-    }
-
-    /// Rename a checkpoint.
-    pub async fn rename_checkpoint(&mut self, vm_id: &str, checkpoint_id: &str, new_name: &str) -> Result<()> {
-        if new_name.trim().is_empty() {
-            return Err(HvError::InvalidInput("Checkpoint name cannot be empty.".to_owned()));
-        }
-        let cp = self.find_checkpoint(vm_id, checkpoint_id).await?;
-        self.wmi
-            .hyperv()
-            .rename_checkpoint(&cp, new_name.trim(), |_| {})
-            .await?;
-        Ok(())
-    }
 
     /// List all DVD drives attached to a VM (used by VMConnect Media menu).
     pub async fn list_vm_dvd_drives(&mut self, vm_id: &str) -> Result<Vec<VmDriveAttachment>> {

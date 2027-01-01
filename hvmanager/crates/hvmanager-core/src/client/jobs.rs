@@ -50,6 +50,9 @@ impl FinishedJob {
     }
 }
 
+/// The `JobType`s of replication, whose actions of the menu stop them in the right way.
+const REPLICATION_JOBS: [u16; 10] = [94, 105, 106, 107, 108, 116, 117, 118, 121, 125];
+
 impl HyperVClient {
     /// Call a method and follow its job. `label` is what `follower` reads, with how far it is.
     pub(super) async fn follow_job(
@@ -150,7 +153,7 @@ impl HyperVClient {
                     path: path.clone(),
                     name: non_empty(job.text("Caption"), job.text("ElementName")),
                     percent: job.number("PercentComplete"),
-                    is_cancellable: row_bool(&job, "Cancellable"),
+                    is_cancellable: row_bool(&job, "Cancellable") && !REPLICATION_JOBS.contains(&job.number("JobType")),
                 };
                 tasks.insert(system.text("Name").to_ascii_uppercase(), task);
             }

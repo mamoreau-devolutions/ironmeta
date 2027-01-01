@@ -174,7 +174,7 @@ async fn machines_are_exported_and_imported() {
     };
     let id = lab.client.create_vm(&spec).await.expect("create_vm");
     let checkpoint = lab.client.create_checkpoint(&id, Some("before")).await;
-    let checkpoint = checkpoint.expect("create_checkpoint").id;
+    let checkpoint = checkpoint.expect("create_checkpoint").0.id;
 
     lab.move_files(&id).await;
 

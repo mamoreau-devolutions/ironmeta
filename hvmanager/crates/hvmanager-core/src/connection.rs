@@ -257,7 +257,17 @@ impl ServerConnectionConfig {
                 .with_no_client_auth();
             Ok(Arc::new(config))
         } else {
-            let roots = rustls::RootCertStore::empty();
+            // Those that this computer trusts: a host often has a certificate of its domain.
+            let native = rustls_native_certs::load_native_certs();
+            if native.certs.is_empty() {
+                let reasons: Vec<_> = native.errors.iter().map(ToString::to_string).collect();
+                let reasons = reasons.join("; ");
+                return Err(HvError::Tls(format!(
+                    "This computer has no trusted certification authority. {reasons}"
+                )));
+            }
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add_parsable_certificates(native.certs);
             let config = rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .map_err(|e| HvError::Tls(e.to_string()))?

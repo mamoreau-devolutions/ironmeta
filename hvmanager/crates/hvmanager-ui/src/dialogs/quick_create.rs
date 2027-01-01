@@ -299,7 +299,7 @@ fn create(form: &Form<QuickDraft>) {
         format!("Created {name}."),
         move |client| Box::pin(async move { client.quick_create_vm(&spec).await }),
         |form, id| {
-            form.state.select_vm(Some(id.clone()));
+            form.state.select_vms(vec![id.clone()]);
             let name = form.draft().name.trim().to_owned();
             if let Err(err) = show_created(form, Created { id, name }) {
                 form.state.report_error(err.to_string());

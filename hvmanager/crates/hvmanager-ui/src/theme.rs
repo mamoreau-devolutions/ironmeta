@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use rustolonia::{Color, FontWeight, Style, StyleSheet, Thickness, Window, color};
+use hvmanager_core::ThemePreference;
+use rustolonia::{Color, FontWeight, Style, StyleSheet, ThemeVariant, Thickness, Window, color};
 
 const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/hvmanager.ico");
 static APP_ICON_PATH: OnceLock<Option<String>> = OnceLock::new();
@@ -37,10 +38,18 @@ fn icon_cache_dir() -> PathBuf {
 
 pub const ACCENT: Color = color!("#0067c0");
 pub const ACCENT_HOVER: Color = color!("#005a9e");
-pub const SUCCESS: Color = color!("#107c10");
+pub const SUCCESS: Color = color!("#2ea043");
 pub const WARNING: Color = color!("#c19c00");
 pub const DANGER: Color = color!("#c42b1c");
 pub const MUTED: Color = color!("#6b7280");
+
+pub const fn variant_of(theme: ThemePreference) -> ThemeVariant {
+    match theme {
+        ThemePreference::System => ThemeVariant::Default,
+        ThemePreference::Light => ThemeVariant::Light,
+        ThemePreference::Dark => ThemeVariant::Dark,
+    }
+}
 
 /// Build the application `StyleSheet` shared across the main window, dialogs, wizards, and console window.
 ///
@@ -87,18 +96,16 @@ pub fn build_stylesheet() -> StyleSheet {
             .border_thickness(Thickness::uniform(0.0))
             .corner_radius(4.0)
             .padding(Thickness::symmetric(8.0, 6.0)),
-        // VM list row
-        Style::select("Button.vm-row")
+        // The names of the columns, which sort
+        Style::select("Button.col-header")
             .background(color!("#00000000"))
             .border_thickness(Thickness::uniform(0.0))
-            .corner_radius(2.0)
-            .padding(Thickness::symmetric(8.0, 5.0)),
-        Style::select("Button.vm-row:pointerover").background(color!("#80808016")),
-        Style::select("Button.vm-row-selected")
-            .background(color!("#0067c028"))
-            .border_thickness(Thickness::uniform(0.0))
-            .corner_radius(2.0)
-            .padding(Thickness::symmetric(8.0, 5.0)),
+            .corner_radius(0.0)
+            .padding(Thickness::new(0.0, 5.0, 8.0, 5.0)),
+        Style::select("Button.col-header:pointerover").background(color!("#80808018")),
+        Style::select("Border.list-header")
+            .border_brush(color!("#80808028"))
+            .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0)),
         // Compact Fluent TabItem headers (overrides Avalonia's 24pt default)
         Style::select("TabItem")
             .font_size(13.0)
@@ -136,23 +143,6 @@ pub fn build_stylesheet() -> StyleSheet {
             .border_thickness(Thickness::uniform(1.0))
             .corner_radius(4.0)
             .padding(Thickness::symmetric(10.0, 6.0)),
-        // State pill badges
-        Style::select("Border.pill-running")
-            .background(color!("#107c1022"))
-            .corner_radius(10.0)
-            .padding(Thickness::symmetric(8.0, 2.0)),
-        Style::select("Border.pill-off")
-            .background(color!("#80808020"))
-            .corner_radius(10.0)
-            .padding(Thickness::symmetric(8.0, 2.0)),
-        Style::select("Border.pill-saved")
-            .background(color!("#0067c022"))
-            .corner_radius(10.0)
-            .padding(Thickness::symmetric(8.0, 2.0)),
-        Style::select("Border.pill-paused")
-            .background(color!("#c19c0026"))
-            .corner_radius(10.0)
-            .padding(Thickness::symmetric(8.0, 2.0)),
         // Typography helpers
         Style::select("TextBlock.pane-title")
             .font_size(12.5)

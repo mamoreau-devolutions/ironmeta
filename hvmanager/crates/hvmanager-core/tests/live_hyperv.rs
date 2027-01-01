@@ -47,7 +47,15 @@ async fn live_local_hyperv_read_only_smoke() {
 {host:#?}"
             );
         }
-        for checkpoint in client.list_checkpoints(&vm.id).await.expect("list_checkpoints") {
+        let details = client.vm_details(&vm.id).await.expect("vm_details");
+        assert_eq!(details.devices.adapters.len(), settings.network_adapters.len());
+        assert_eq!(details.devices.memory.startup_mb, settings.memory.startup_mb);
+        // A virtual machine that runs has a screen.
+        assert_eq!(details.thumbnail.is_some(), vm.state.is_running(), "{}", vm.name);
+        if std::env::var_os("HVMANAGER_LIVE_VERBOSE").is_some() {
+            println!("{:#?}", details.devices);
+        }
+        for checkpoint in details.checkpoints {
             let (settings, _) = client
                 .vm_settings(&vm.id, Some(&checkpoint.id))
                 .await
@@ -55,15 +63,6 @@ async fn live_local_hyperv_read_only_smoke() {
             assert!(settings.is_checkpoint);
             assert_eq!(settings.name, checkpoint.name);
             assert!(!settings.drives.is_empty());
-        }
-    }
-
-    // Try capturing a live thumbnail for the first running VM, if any.
-    if let Some(running) = vms.iter().find(|vm| vm.state.is_running()) {
-        let thumb = client.vm_thumbnail(&running.id).await.expect("vm_thumbnail");
-        if let Some(t) = thumb {
-            assert!(t.width > 0 && t.height > 0);
-            assert_eq!(t.rgba.len(), usize::from(t.width) * usize::from(t.height) * 4);
         }
     }
 
@@ -156,7 +155,7 @@ async fn live_local_hyperv_temp_vm_crud_lifecycle() {
         .await
         .expect("vm_rename");
 
-    let cp = client
+    let (cp, _) = client
         .create_checkpoint(&vm_id, Some("e2e-cp"))
         .await
         .expect("create_checkpoint");

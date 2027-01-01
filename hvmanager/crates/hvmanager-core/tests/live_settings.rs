@@ -219,7 +219,7 @@ async fn second_generation(client: &mut HyperVClient, disk: &str) {
 
 /// A checkpoint has its own settings, of which only the name and the notes change.
 async fn checkpoint_settings(client: &mut HyperVClient, vm_id: &str) {
-    let checkpoint = client
+    let (checkpoint, _) = client
         .create_checkpoint(vm_id, Some("e2e"))
         .await
         .expect("create_checkpoint");

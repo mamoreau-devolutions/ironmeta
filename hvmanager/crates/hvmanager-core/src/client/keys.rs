@@ -1,6 +1,8 @@
-//! Key protectors: what lets a host start virtual machines with a TPM or with encrypted state.
+//! Key protectors, and octet strings in general.
 //!
-//! They are octet strings, for which WinRM and DCOM have different forms: base64 text there, and an array of octets that
+//! A key protector is what lets a host start virtual machines with a TPM or with encrypted state.
+//!
+//! Octet strings are those for which WinRM and DCOM have different forms: base64 text there, and an array of octets that
 //! starts with its length, which counts itself, here. `ironwmi` only reads the second, hence the calls of this module.
 
 use base64::Engine as _;
@@ -80,7 +82,7 @@ impl HyperVClient {
     }
 
     /// Call a method, and take the octet string at `result`, a property or one of an embedded object, without its length.
-    async fn call_for_octets(
+    pub(super) async fn call_for_octets(
         &mut self,
         path: &str,
         method: &str,

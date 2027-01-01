@@ -5,8 +5,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+mod actions;
 mod clock;
 mod create;
+mod details;
 mod files;
 mod import;
 mod migration;
@@ -15,8 +17,10 @@ mod replication;
 mod settings;
 mod storage;
 
+pub use actions::*;
 pub use clock::*;
 pub use create::*;
+pub use details::*;
 pub use files::*;
 pub use import::*;
 pub use migration::*;
@@ -42,18 +46,13 @@ pub enum VmState {
     Resuming,
     FastSaved,
     FastSaving,
-    RunningCritical,
-    OffCritical,
-    StoppingCritical,
-    SavedCritical,
-    PausedCritical,
-    StartingCritical,
-    ResetCritical,
-    SavingCritical,
-    PausingCritical,
-    ResumingCritical,
-    FastSavedCritical,
-    FastSavingCritical,
+    /// Shutting down because someone asked for it, even if programs do not agree.
+    ForcedShutdown,
+    /// Restarting for the same reason.
+    ForcedRestart,
+    Hibernated,
+    /// The host updates a component of it.
+    Servicing,
     Other(u16),
 }
 
@@ -74,18 +73,10 @@ impl VmState {
             32777 => Self::Resuming,
             32779 => Self::FastSaved,
             32780 => Self::FastSaving,
-            32782 => Self::RunningCritical,
-            32783 => Self::OffCritical,
-            32784 => Self::StoppingCritical,
-            32785 => Self::SavedCritical,
-            32786 => Self::PausedCritical,
-            32787 => Self::StartingCritical,
-            32788 => Self::ResetCritical,
-            32789 => Self::SavingCritical,
-            32790 => Self::PausingCritical,
-            32791 => Self::ResumingCritical,
-            32792 => Self::FastSavedCritical,
-            32793 => Self::FastSavingCritical,
+            32781 => Self::ForcedShutdown,
+            32782 => Self::ForcedRestart,
+            32783 => Self::Hibernated,
+            32784 => Self::Servicing,
             other => Self::Other(other),
         }
     }
@@ -106,80 +97,38 @@ impl VmState {
             Self::Resuming => "Resuming",
             Self::FastSaved => "Saved",
             Self::FastSaving => "Saving",
-            Self::RunningCritical => "Running (Critical)",
-            Self::OffCritical => "Off (Critical)",
-            Self::StoppingCritical => "Stopping (Critical)",
-            Self::SavedCritical => "Saved (Critical)",
-            Self::PausedCritical => "Paused (Critical)",
-            Self::StartingCritical => "Starting (Critical)",
-            Self::ResetCritical => "Resetting (Critical)",
-            Self::SavingCritical => "Saving (Critical)",
-            Self::PausingCritical => "Pausing (Critical)",
-            Self::ResumingCritical => "Resuming (Critical)",
-            Self::FastSavedCritical => "Saved (Critical)",
-            Self::FastSavingCritical => "Saving (Critical)",
+            Self::ForcedShutdown => "Shutting down",
+            Self::ForcedRestart => "Restarting",
+            Self::Hibernated => "Hibernated",
+            Self::Servicing => "Being serviced",
             Self::Other(_) => "Transitioning",
         }
     }
 
     pub const fn is_running(self) -> bool {
-        matches!(self, Self::Running | Self::RunningCritical)
+        matches!(self, Self::Running)
     }
 
     pub const fn is_off(self) -> bool {
-        matches!(self, Self::Off | Self::OffCritical)
+        matches!(self, Self::Off)
     }
 
     pub const fn is_saved(self) -> bool {
-        matches!(
-            self,
-            Self::Saved | Self::SavedCritical | Self::FastSaved | Self::FastSavedCritical
-        )
+        matches!(self, Self::Saved | Self::FastSaved)
     }
 
     pub const fn is_paused(self) -> bool {
-        matches!(self, Self::Paused | Self::PausedCritical)
+        matches!(self, Self::Paused)
     }
 
-    pub const fn can_start(self) -> bool {
-        self.is_off() || self.is_saved()
-    }
-
-    pub const fn can_turn_off(self) -> bool {
-        self.is_running() || self.is_paused()
-    }
-
-    pub const fn can_shut_down(self) -> bool {
-        self.is_running()
-    }
-
-    pub const fn can_save(self) -> bool {
-        self.is_running() || self.is_paused()
-    }
-
-    pub const fn can_pause(self) -> bool {
-        self.is_running()
-    }
-
-    pub const fn can_resume(self) -> bool {
-        self.is_paused()
-    }
-
-    pub const fn can_reset(self) -> bool {
-        self.is_running() || self.is_paused()
-    }
-
-    pub const fn can_delete_saved_state(self) -> bool {
-        self.is_saved()
-    }
-
-    pub const fn can_delete(self) -> bool {
-        self.is_off() || self.is_saved()
+    /// Whether it uses the processors and the memory of the host.
+    pub const fn uses_host(self) -> bool {
+        !self.is_off() && !self.is_saved() && !matches!(self, Self::Hibernated)
     }
 }
 
 /// Summary row for a virtual machine in the main VM list.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VmSummary {
     /// Immutable VM GUID (`Msvm_ComputerSystem.Name`).
     pub id: String,
@@ -193,13 +142,11 @@ pub struct VmSummary {
     pub cpu_usage: u16,
     /// Currently assigned memory in MB.
     pub assigned_memory_mb: u64,
-    /// Current memory demand in MB (when reported).
-    pub memory_demand_mb: u64,
-    /// Available memory buffer percentage (None if static memory).
-    pub available_memory_pct: Option<i32>,
     /// Running uptime.
     pub uptime: Duration,
-    /// Human-readable operational status string.
+    /// `OperationalStatus`, which limits what can be done: see [`VmSummary::allows`].
+    pub operational_status: Vec<u16>,
+    /// What is wrong, as the host says it; empty when nothing is.
     pub status: String,
     /// Configuration version (e.g. `12.0`).
     pub configuration_version: String,
@@ -216,8 +163,40 @@ pub struct VmSummary {
     /// Heartbeat status label.
     pub heartbeat: String,
     pub replication: VmReplicationInfo,
+    /// Whether the host has a newer version of configurations.
+    pub is_upgradable: bool,
+    /// Without those that the host makes for replication.
+    pub checkpoint_count: usize,
+    /// The checkpoint that the virtual machine continues from.
+    pub current_checkpoint: Option<CurrentCheckpoint>,
+    pub checkpoint_policy: CheckpointPolicy,
+    /// Whether its guest can prepare its disks for a production checkpoint now.
+    pub can_make_production_checkpoint: bool,
+    /// Whether Hyper-V takes a checkpoint at each start.
+    pub has_automatic_checkpoints: bool,
+    /// Whether it or one of its checkpoints holds the memory of a system that was running.
+    pub has_saved_state: bool,
     /// What the host does with the virtual machine at the moment.
     pub task: Option<VmTask>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CurrentCheckpoint {
+    pub id: String,
+    pub name: String,
+    /// Taken at a start.
+    pub is_automatic: bool,
+}
+
+/// What a new checkpoint is, when it is worth saying.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointTaken {
+    /// What the user expects.
+    Normal,
+    /// One without the memory of the guest, which prepared its disks as for a backup.
+    Production,
+    /// A standard one, because the guest could not prepare its disks.
+    StandardInstead,
 }
 
 /// An operation that runs on a virtual machine.
@@ -236,73 +215,8 @@ impl VmTask {
     }
 }
 
-/// Detailed memory metrics for the bottom Memory tab.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct VmMemoryDetails {
-    pub dynamic_memory_enabled: bool,
-    pub startup_mb: u64,
-    pub minimum_mb: u64,
-    pub maximum_mb: u64,
-    pub buffer_percent: u32,
-    pub weight: u32,
-    pub assigned_mb: u64,
-    pub demand_mb: u64,
-    pub status: String,
-}
-
-/// Network adapter entry for the bottom Networking tab and VM Settings.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VmNetworkAdapterInfo {
-    /// WMI InstanceID of the synthetic/emulated port setting.
-    pub instance_id: String,
-    /// WMI object path of the port setting data.
-    pub setting_path: String,
-    /// WMI object path of the `Msvm_EthernetPortAllocationSettingData` connection (if connected).
-    pub connection_path: Option<String>,
-    /// Display name (e.g., `Network Adapter`).
-    pub name: String,
-    /// Whether this is a Legacy (emulated) adapter (Gen 1).
-    pub is_legacy: bool,
-    /// Name of the connected Virtual Switch (empty if Not connected).
-    pub switch_name: String,
-    /// GUID of the connected Virtual Switch (if connected).
-    pub switch_id: Option<String>,
-    /// Formatted MAC address (`00-15-5D-02-DC-01`).
-    pub mac_address: String,
-    /// True if MAC address is static rather than dynamic.
-    pub static_mac_address: bool,
-    /// Optional VLAN ID (if VLAN tagging is enabled).
-    pub vlan_id: Option<u16>,
-    /// Connection status label.
-    pub status: String,
-    /// Guest-reported IP addresses on this adapter.
-    pub ip_addresses: Vec<IpAddr>,
-    /// Enable MAC address spoofing.
-    pub mac_spoofing_allowed: bool,
-    /// Enable DHCP guard.
-    pub dhcp_guard: bool,
-    /// Enable Router guard.
-    pub router_guard: bool,
-    /// Protected network (move VM if network disconnects in cluster).
-    pub protected_network: bool,
-    /// Port mirroring mode (`0` = None, `1` = Destination, `2` = Source).
-    pub port_mirroring_mode: u16,
-    /// Enable NIC teaming in the guest OS.
-    pub nic_teaming_allowed: bool,
-    /// Enable Virtual Machine Queue (VMQ) hardware acceleration (`IovOffloadWeight` / `VmqWeight > 0`).
-    pub vmq_enabled: bool,
-    /// Enable IPsec task offloading (`IPSecOffloadLimit > 0`).
-    pub ipsec_offload_enabled: bool,
-    /// Enable Single-Root I/O Virtualization (SR-IOV) (`IovOffloadWeight > 0`).
-    pub sriov_enabled: bool,
-    /// Minimum bandwidth in Mbps (0 = unset).
-    pub min_bandwidth_mbps: u64,
-    /// Maximum bandwidth in Mbps (0 = unlimited).
-    pub max_bandwidth_mbps: u64,
-}
-
 /// Checkpoint tree node displayed in the Checkpoints pane.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CheckpointNode {
     /// Snapshot setting `InstanceID`.
     pub id: String,
@@ -318,12 +232,30 @@ pub struct CheckpointNode {
     pub is_current: bool,
     /// True if created automatically by Hyper-V.
     pub is_automatic: bool,
-    /// Checkpoint kind (`Realized`, `Recovery`, `Replica`, etc.).
+    /// Checkpoint kind (`Realized`, `Recovery`, `Replica:Standard`, etc.).
     pub kind: String,
+    pub has_children: bool,
+    pub version: String,
     /// Formatted creation timestamp.
     pub creation_time: String,
     /// Optional notes attached to this checkpoint.
     pub notes: String,
+}
+
+impl CheckpointNode {
+    /// Whether the host made it for replication.
+    pub fn is_of_replica(&self) -> bool {
+        is_replica_kind(&self.kind)
+    }
+
+    /// Whether a backup that did not end left it.
+    pub fn is_of_recovery(&self) -> bool {
+        self.kind == "Recovery"
+    }
+}
+
+pub(crate) fn is_replica_kind(kind: &str) -> bool {
+    kind.starts_with("Replica")
 }
 
 /// Virtual machine screen thumbnail decoded to RGBA8.
@@ -549,7 +481,7 @@ pub struct HostSettings {
 }
 
 /// Summary information about a connected Hyper-V host.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostInfo {
     pub host_name: String,
     pub os_caption: String,
@@ -572,10 +504,16 @@ pub struct HyperVJobInfo {
     pub status: String,
     pub percent_complete: u16,
     pub start_time: String,
-    pub elapsed_time: String,
     pub error_code: u32,
     pub error_description: String,
     pub cancellable: bool,
+}
+
+impl HyperVJobInfo {
+    /// Whether it has not ended.
+    pub const fn is_running(&self) -> bool {
+        matches!(self.job_state, 2..=6)
+    }
 }
 
 /// Hyper-V / VMMS event log entry retrieved over WMI (`Win32_NTLogEvent`).

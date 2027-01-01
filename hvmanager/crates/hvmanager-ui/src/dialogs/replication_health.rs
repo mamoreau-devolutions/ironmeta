@@ -1,11 +1,11 @@
 //! The Replication Health window: state, statistics and problems of each link of a virtual machine.
 
 use hvmanager_core::format::format_bytes;
-use hvmanager_core::{ReplicationHealth, ReplicationHealthReport, ReplicationLink, VmSummary};
+use hvmanager_core::{Question, ReplicationHealth, ReplicationHealthReport, ReplicationLink, VmSummary};
 use rustolonia::{FileTypeFilter, Result, SaveFilePickerOptions};
 
 use super::form::{Dialog, Form, Page, open_dialog};
-use super::{open_confirm_dialog, open_events_dialog};
+use super::open_events_dialog;
 use crate::state::AppState;
 
 struct HealthDraft {
@@ -112,7 +112,8 @@ fn health_page(form: &Form<HealthDraft>) -> Result<()> {
         (
             "View Events…",
             Box::new(|form: &Form<HealthDraft>| {
-                open_events_dialog(&form.state, form.server_key.to_string());
+                form.state
+                    .report_failure(open_events_dialog(&form.state, &form.server_key));
             }),
         ),
     ])
@@ -127,13 +128,11 @@ fn format_latency(seconds: u32) -> String {
 
 fn reset(form: &Form<HealthDraft>) {
     let this = form.clone();
-    let _ = open_confirm_dialog(
-        &form.state,
+    form.state.confirm(
+        Question::ResetReplicationStatistics,
         "Reset Statistics",
         "Start counting again from now? The statistics so far are lost.",
-        "Reset",
-        false,
-        move || {
+        move |_| {
             let (vm_id, link) = {
                 let draft = this.draft();
                 (draft.vm_id.clone(), draft.link)
