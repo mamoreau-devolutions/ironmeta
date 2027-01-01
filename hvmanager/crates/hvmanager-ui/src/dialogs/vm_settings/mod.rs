@@ -12,6 +12,8 @@ use hvmanager_core::{
 };
 use rustolonia::{AutomationProperties, Button, ComboBox, ComboBoxItem, Result, Signal, StackPanel};
 
+pub(super) use storage::pool_list;
+
 use super::form::Form;
 use super::open_confirm_dialog;
 use super::sections::{Section, SectionDialog, open_sections};

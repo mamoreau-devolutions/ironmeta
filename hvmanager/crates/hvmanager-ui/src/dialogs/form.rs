@@ -3,10 +3,10 @@
 //! A [`Dialog`] with one page is a plain dialog; with several it is a wizard with a list of steps. The window stays
 //! open while its operation runs and shows why it failed, so that nothing has to be typed again.
 
-use std::cell::{Cell, Ref, RefCell, RefMut};
+use std::cell::{Cell, OnceCell, Ref, RefCell, RefMut};
 use std::rc::Rc;
 
-use hvmanager_core::HyperVClient;
+use hvmanager_core::{Follower, HyperVClient};
 use rustolonia::{
     AppScope, AsControl, AutomationProperties, Border, Button, CheckBox, CivilDate, CivilTime, ComboBox, ComboBoxItem,
     ControlList, DatePicker, Decimal, Dock, DockPanel, FontWeight, Grid, HorizontalAlignment, NumericUpDown,
@@ -14,7 +14,7 @@ use rustolonia::{
     TimePicker, VerticalAlignment, Window,
 };
 
-use super::browse::{PathKind, open_host_browser};
+use super::browse::{HostPlace, PathKind, open_host_browser};
 use crate::backend::{ClientFuture, Lane};
 use crate::state::AppState;
 use crate::theme;
@@ -29,6 +29,8 @@ pub struct Page<D: 'static> {
     /// Why the next page cannot be shown yet.
     pub problem: fn(&D) -> Option<String>,
     pub is_shown: fn(&D) -> bool,
+    /// Work to do before the next page, which ends with [`Form::go_on`].
+    pub work: Option<fn(&Form<D>)>,
 }
 
 impl<D: 'static> Clone for Page<D> {
@@ -46,6 +48,7 @@ impl<D: 'static> Page<D> {
             render,
             problem: |_| None,
             is_shown: |_| true,
+            work: None,
         }
     }
 
@@ -58,6 +61,13 @@ impl<D: 'static> Page<D> {
     #[must_use]
     pub const fn shown_if(mut self, is_shown: fn(&D) -> bool) -> Self {
         self.is_shown = is_shown;
+        self
+    }
+
+    /// Do some work before the next page, or before the end when it is the last one.
+    #[must_use]
+    pub const fn then(mut self, work: fn(&Form<D>)) -> Self {
+        self.work = Some(work);
         self
     }
 }
@@ -76,6 +86,9 @@ pub struct Dialog<D: 'static> {
     pub submit: fn(&Form<D>),
 }
 
+/// Goes to the page with this title, or after the current one when there is none.
+type Navigate = Box<dyn Fn(Option<&'static str>)>;
+
 /// The open dialog: its draft, and the page that controls are added to.
 pub struct Form<D: 'static> {
     pub state: AppState,
@@ -88,6 +101,18 @@ pub struct Form<D: 'static> {
     message: Signal<Option<Message>>,
     /// Whether the controls that are added now can be used.
     is_editable: Rc<Cell<bool>>,
+    /// The operation that runs, when it can be cancelled.
+    follower: Rc<RefCell<Option<Follower>>>,
+    navigate: Rc<OnceCell<Navigate>>,
+    closing: Rc<RefCell<Closing<D>>>,
+    /// The host that has the paths that are added now, when it is not the server.
+    other_host: Rc<RefCell<Option<String>>>,
+}
+
+/// What to do once the window is closed and nothing runs any more.
+struct Closing<D: 'static> {
+    is_closed: bool,
+    work: Option<fn(&Form<D>)>,
 }
 
 #[derive(Clone)]
@@ -108,6 +133,10 @@ impl<D: 'static> Clone for Form<D> {
             is_running: self.is_running,
             message: self.message,
             is_editable: Rc::clone(&self.is_editable),
+            follower: Rc::clone(&self.follower),
+            navigate: Rc::clone(&self.navigate),
+            closing: Rc::clone(&self.closing),
+            other_host: Rc::clone(&self.other_host),
         }
     }
 }
@@ -140,26 +169,34 @@ pub fn open_dialog<D: 'static>(state: &AppState, server_key: &str, dialog: Dialo
         .add(if dialog.is_danger { "danger" } else { "primary" })?;
     accept.set_content(dialog.accept)?;
     {
-        let (form, pages, submit) = (form.clone(), Rc::clone(&pages), dialog.submit);
+        let (form, pages) = (form.clone(), Rc::clone(&pages));
         accept.on_click(&scope, move |()| {
-            let index = step.get_untracked();
-            let (problem, next) = {
-                let draft = form.draft();
-                (
-                    pages.get(index).and_then(|page| (page.problem)(&draft)),
-                    shown_after(&pages, &draft, index),
-                )
-            };
+            let page = pages.get(step.get_untracked());
+            let problem = page.and_then(|page| (page.problem)(&form.draft()));
             if let Some(problem) = problem {
                 form.show_error(problem);
                 return;
             }
             form.message.set(None);
-            match next {
-                Some(index) => step.set(index),
-                None => submit(&form),
+            match page.and_then(|page| page.work) {
+                Some(work) => work(&form),
+                None => form.go_on(),
             }
         })?;
+    }
+    {
+        let (this, pages, submit) = (form.clone(), Rc::clone(&pages), dialog.submit);
+        let navigate: Navigate = Box::new(move |title| {
+            let next = match title {
+                Some(title) => pages.iter().position(|page| page.title == title),
+                None => shown_after(&pages, &this.draft(), step.get_untracked()),
+            };
+            match next {
+                Some(index) => step.set(index),
+                None => submit(&this),
+            }
+        });
+        let _ = form.navigate.set(navigate);
     }
 
     let finishes_early = is_wizard && dialog.finishes_early;
@@ -189,7 +226,11 @@ pub fn open_dialog<D: 'static>(state: &AppState, server_key: &str, dialog: Dialo
     cancel.set_visible(dialog.accept != "Close")?;
     {
         let form = form.clone();
-        cancel.on_click(&scope, move |()| form.close())?;
+        cancel.on_click(&scope, move |()| {
+            if !form.cancel_operation() {
+                form.close();
+            }
+        })?;
     }
     let footer = form.footer(&[&previous, &accept, &finish, &cancel])?;
 
@@ -212,7 +253,7 @@ pub fn open_dialog<D: 'static>(state: &AppState, server_key: &str, dialog: Dialo
     // The page, drawn again on another step or when a choice changes what it shows.
     {
         let (form, pages) = (form.clone(), Rc::clone(&pages));
-        let (previous, accept, accept_label) = (previous, accept.clone(), dialog.accept);
+        let (previous, accept, accept_label) = (previous.clone(), accept.clone(), dialog.accept);
         let finish = finish.clone();
         scope.effect(move || {
             let index = step.get();
@@ -238,6 +279,7 @@ pub fn open_dialog<D: 'static>(state: &AppState, server_key: &str, dialog: Dialo
     }
     form.disable_while_running(&accept)?;
     form.disable_while_running(&finish)?;
+    form.disable_while_running(&previous)?;
     form.show(&footer, &body)?;
     Ok(form)
 }
@@ -304,6 +346,13 @@ impl<D: 'static> Form<D> {
             is_running: scope.signal(false),
             message: scope.signal(None),
             is_editable: Rc::new(Cell::new(true)),
+            follower: Rc::default(),
+            navigate: Rc::default(),
+            closing: Rc::new(RefCell::new(Closing {
+                is_closed: false,
+                work: None,
+            })),
+            other_host: Rc::default(),
         };
         Ok((form, scroller))
     }
@@ -361,12 +410,18 @@ impl<D: 'static> Form<D> {
     pub(super) fn begin_page(&self) -> Result<()> {
         self.revision.get();
         self.is_editable.set(true);
+        self.browse_on(None);
         self.children.clear()
     }
 
     /// Whether the inputs and buttons that the page adds from now on can be used, for what cannot change at the moment.
     pub fn set_editable(&self, is_editable: bool) {
         self.is_editable.set(is_editable);
+    }
+
+    /// The host that has the paths that the page adds from now on, when it is not the server of the dialog.
+    pub fn browse_on(&self, other_host: Option<String>) {
+        *self.other_host.borrow_mut() = other_host;
     }
 
     pub fn is_editable(&self) -> bool {
@@ -459,6 +514,131 @@ impl<D: 'static> Form<D> {
                     }
                 }
             });
+    }
+
+    /// As [`Self::submit_then`], for an operation that tells how far it is and can be cancelled. `then` gets its failure
+    /// too, after it was shown.
+    pub fn submit_followed<T, W>(
+        &self,
+        label: impl Into<String>,
+        work: W,
+        then: impl FnOnce(&Self, hvmanager_core::Result<T>) + 'static,
+    ) where
+        T: Send + 'static,
+        W: for<'a> FnOnce(&'a mut HyperVClient, Follower) -> ClientFuture<'a, T> + Send + 'static,
+    {
+        let (steps_tx, mut steps_rx) = tokio::sync::mpsc::unbounded_channel();
+        let follower = Follower::new(move |text| {
+            let _ = steps_tx.send(text);
+        });
+        *self.follower.borrow_mut() = Some(follower.clone());
+        self.is_running.set(true);
+        let label = label.into();
+        self.show_message(label.clone());
+
+        let form = self.clone();
+        let following = self.scope().spawn_local(async move {
+            while let Some(text) = steps_rx.recv().await {
+                // The last steps can arrive after the end.
+                if form.follower.borrow().is_some() {
+                    form.show_message(text);
+                }
+            }
+        });
+        if let Err(err) = following {
+            self.state.report_error(format!("Cannot follow the operation: {err}"));
+        }
+
+        let form = self.clone();
+        self.state.run(
+            &self.server_key,
+            Lane::Dedicated,
+            label,
+            move |client| work(client, follower),
+            move |state, result| {
+                form.follower.borrow_mut().take();
+                form.is_running.set(false);
+                form.message.set(None);
+                if let Err(err) = &result
+                    && form.closing.borrow().is_closed
+                {
+                    state.status_text.set(err.to_string());
+                }
+                if let Err(err) = &result {
+                    form.show_error(err.to_string());
+                }
+                state.refresh_server(&form.server_key);
+                then(&form, result);
+                form.end_if_closed();
+            },
+        );
+    }
+
+    /// Prepare the next page of a wizard, with the buttons disabled meanwhile. A failure is shown in the dialog.
+    pub fn prepare<T, W>(&self, label: impl Into<String>, work: W, then: impl FnOnce(&Self, T) + 'static)
+    where
+        T: Send + 'static,
+        W: for<'a> FnOnce(&'a mut HyperVClient) -> ClientFuture<'a, T> + Send + 'static,
+    {
+        let label = label.into();
+        let form = self.clone();
+        self.is_running.set(true);
+        self.show_message(label.clone());
+        self.state
+            .run(&self.server_key, Lane::Shared, label, work, move |_, result| {
+                form.is_running.set(false);
+                form.message.set(None);
+                match result {
+                    Ok(value) => then(&form, value),
+                    Err(err) => form.show_error(err.to_string()),
+                }
+                form.end_if_closed();
+            });
+    }
+
+    /// Do some work once the window is closed, after what runs at that moment has ended: an operation that can be
+    /// cancelled is.
+    pub fn when_closed(&self, work: fn(&Self)) -> Result<()> {
+        self.closing.borrow_mut().work = Some(work);
+        let form = self.clone();
+        self.window.on_closed(self.scope(), move |()| {
+            form.closing.borrow_mut().is_closed = true;
+            form.cancel_operation();
+            form.end_if_closed();
+        })
+    }
+
+    fn end_if_closed(&self) {
+        if self.is_running.get_untracked() || !self.closing.borrow().is_closed {
+            return;
+        }
+        let work = self.closing.borrow_mut().work.take();
+        if let Some(work) = work {
+            work(self);
+        }
+    }
+
+    /// Cancel the operation that runs; `false` when none can be.
+    fn cancel_operation(&self) -> bool {
+        let follower = self.follower.borrow().clone();
+        let Some(follower) = follower else { return false };
+        follower.cancel();
+        self.show_message("Cancelling…");
+        true
+    }
+
+    /// Go to the next page, or finish.
+    pub fn go_on(&self) {
+        if let Some(navigate) = self.navigate.get() {
+            navigate(None);
+        }
+    }
+
+    /// Go to the page with this title.
+    pub fn go_to(&self, title: &'static str) {
+        if let Some(navigate) = self.navigate.get() {
+            navigate(Some(title));
+        }
     }
 
     /// Load something for the dialog; a failure is shown in it.
@@ -615,11 +795,15 @@ impl<D: 'static> Form<D> {
         AutomationProperties::set_name(&input, label)?;
         {
             let (form, input) = (self.clone(), input.clone());
+            let place = HostPlace {
+                server_key: self.server_key.to_string(),
+                other_host: self.other_host.borrow().clone(),
+            };
             browse.on_click(self.scope(), move |()| {
                 let current = input.text().ok().flatten().unwrap_or_default();
                 let target = input.clone();
                 // Setting the text changes the draft.
-                open_host_browser(&form.state, &form.server_key, kind, &current, move |path| {
+                open_host_browser(&form.state, place.clone(), kind, &current, move |path| {
                     let _ = target.set_text(path);
                 })
             })?;

@@ -24,8 +24,12 @@ pub enum HvError {
     #[error("{kind} not found: {id}")]
     NotFound { kind: &'static str, id: String },
 
+    /// Stopped by the user.
+    #[error("cancelled")]
+    Cancelled,
+
     /// Invalid user input or unsupported configuration combination.
-    #[error("invalid configuration: {0}")]
+    #[error("{0}")]
     InvalidInput(String),
 
     /// Local filesystem or configuration persistence error.

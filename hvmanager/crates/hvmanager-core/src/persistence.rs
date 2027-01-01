@@ -84,6 +84,9 @@ pub struct AppPreferences {
     /// Visible optional columns in the VM list.
     #[serde(default)]
     pub visible_columns: Vec<String>,
+    /// Where virtual machines were exported last.
+    #[serde(default)]
+    pub export_folder: String,
     /// Saved Hyper-V server targets.
     #[serde(default)]
     pub servers: Vec<ServerConnectionConfig>,
@@ -123,6 +126,7 @@ impl Default for AppPreferences {
                 "Status".to_owned(),
                 "ConfigurationVersion".to_owned(),
             ],
+            export_folder: String::new(),
             servers,
         }
     }

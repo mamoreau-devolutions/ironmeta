@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 mod clock;
 mod create;
 mod files;
+mod import;
+mod migration;
 mod network;
 mod replication;
 mod settings;
@@ -16,6 +18,8 @@ mod storage;
 pub use clock::*;
 pub use create::*;
 pub use files::*;
+pub use import::*;
+pub use migration::*;
 pub use network::*;
 pub use replication::*;
 pub use settings::*;
@@ -212,8 +216,24 @@ pub struct VmSummary {
     /// Heartbeat status label.
     pub heartbeat: String,
     pub replication: VmReplicationInfo,
-    /// Whether the VM is currently running an active job/task.
-    pub active_task: String,
+    /// What the host does with the virtual machine at the moment.
+    pub task: Option<VmTask>,
+}
+
+/// An operation that runs on a virtual machine.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VmTask {
+    /// WMI path of the job.
+    pub path: String,
+    pub name: String,
+    pub percent: u16,
+    pub is_cancellable: bool,
+}
+
+impl VmTask {
+    pub fn label(&self) -> String {
+        format!("{} ({}%)", self.name, self.percent)
+    }
 }
 
 /// Detailed memory metrics for the bottom Memory tab.
@@ -538,68 +558,6 @@ pub struct HostInfo {
     pub total_memory_mb: u64,
     pub vmms_running: bool,
     pub transport_label: String,
-}
-
-/// Specification for Export Virtual Machine.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExportVmSpec {
-    pub vm_id: String,
-    pub destination_directory: String,
-}
-
-/// Import registration type.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ImportVmType {
-    /// Register the VM in-place using its existing unique ID.
-    #[default]
-    RegisterInPlace,
-    /// Restore the VM from copied files, keeping its existing unique ID.
-    Restore,
-    /// Copy the VM and generate a new unique ID.
-    CopyNewId,
-}
-
-impl ImportVmType {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::RegisterInPlace => "Register the virtual machine in-place (use existing unique ID)",
-            Self::Restore => "Restore the virtual machine (use existing unique ID)",
-            Self::CopyNewId => "Copy the virtual machine (create a new unique ID)",
-        }
-    }
-
-    pub const ALL: [Self; 3] = [Self::RegisterInPlace, Self::Restore, Self::CopyNewId];
-}
-
-/// Specification for Import Virtual Machine.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImportVmSpec {
-    /// Path to the `.vmcx` or `.xml` virtual machine definition file on the host.
-    pub definition_path: String,
-    /// Optional snapshot folder path on the host.
-    pub snapshot_folder: String,
-    pub import_type: ImportVmType,
-}
-
-/// Specification for Move Virtual Machine Wizard (`Msvm_VirtualSystemMigrationService`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MoveVmSpec {
-    /// Live or quick migrate the virtual machine (and optionally its storage) to another Hyper-V host.
-    MoveToHost {
-        vm_id: String,
-        destination_host: String,
-        include_storage: bool,
-        destination_storage_path: String,
-    },
-    /// Move the virtual machine's storage files to a new folder on the same host.
-    MoveStorage {
-        vm_id: String,
-        destination_root: String,
-        move_all_to_single_location: bool,
-        vhd_destination: String,
-        snapshot_destination: String,
-        smart_paging_destination: String,
-    },
 }
 
 /// Active or recent Hyper-V background job (`Msvm_ConcreteJob`).

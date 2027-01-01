@@ -1,414 +1,611 @@
-//! Move Virtual Machine Wizard (`Msvm_VirtualSystemMigrationService`).
+//! Move Wizard: a virtual machine to another host, or its files to other folders.
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
-use hvmanager_core::MoveVmSpec;
-use rustolonia::{
-    Border, Button, CheckBox, ComboBox, ComboBoxItem, Dock, DockPanel, FontWeight, Grid, HorizontalAlignment,
-    Orientation, Result, ScrollViewer, StackPanel, TextBlock, TextBox, Thickness, Window,
+use hvmanager_core::format::format_bytes;
+use hvmanager_core::{
+    HostDrive, ItemMove, MoveDestination, MoveFiles, MoveItemKind, MoveOutcome, MoveSource, MoveSpec, PlannedProblem,
+    VmFolders, VmSettingsHost,
 };
+use rustolonia::Result;
 
-use crate::backend::BackendCmd;
+use super::browse::PathKind;
+use super::form::{Dialog, Form, Page, open_dialog};
+use super::planned::{answers_problem, show_folders, show_problems};
+use super::vm_settings::pool_list;
+use crate::backend::Lane;
 use crate::state::AppState;
-use crate::theme;
+
+const FOLDERS_PAGE: &str = "Folders";
+const PROBLEMS_PAGE: &str = "Problems";
+
+/// Where the files go.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Place {
+    /// Where the other host puts them.
+    Host,
+    #[default]
+    OneFolder,
+    /// A folder for each disk; the rest stays, or goes where the other host puts it.
+    Disks,
+    /// A folder for each part.
+    Parts,
+    /// They do not move.
+    Stay,
+}
+
+impl Place {
+    const TO_HOST: [(Self, &str, &str); 5] = [
+        (
+            Self::OneFolder,
+            "One folder",
+            "All the files go to a folder of the other server.",
+        ),
+        (
+            Self::Host,
+            "The folders of the other server",
+            "The other server puts the files in the folders of its Hyper-V settings.",
+        ),
+        (
+            Self::Disks,
+            "A folder for each virtual hard disk",
+            "The other files go to the folders of the other server.",
+        ),
+        (
+            Self::Parts,
+            "A folder for each part",
+            "Virtual hard disks, configuration, checkpoints and smart paging file each have their own folder.",
+        ),
+        (
+            Self::Stay,
+            "Leave the files where they are",
+            "Only the virtual machine moves. Its files are on shared storage that the other server reaches too.",
+        ),
+    ];
+    const ON_HOST: [(Self, &str, &str); 3] = [
+        (Self::OneFolder, "One folder", "All the files go to one folder."),
+        (
+            Self::Disks,
+            "A folder for each virtual hard disk",
+            "The other files stay where they are.",
+        ),
+        (
+            Self::Parts,
+            "A folder for each part",
+            "Virtual hard disks, configuration, checkpoints and smart paging file each have their own folder.",
+        ),
+    ];
+
+    const fn choices(to_host: bool) -> &'static [(Self, &'static str, &'static str)] {
+        if to_host { &Self::TO_HOST } else { &Self::ON_HOST }
+    }
+
+    const fn asks_parts(self) -> bool {
+        matches!(self, Self::Disks | Self::Parts)
+    }
+}
 
 struct MoveDraft {
-    /// 0 = Move the virtual machine to another host, 1 = Move the virtual machine's storage
-    move_kind: usize,
-    destination_host: String,
-    include_storage: bool,
-    destination_storage_path: String,
-    move_all_single_folder: bool,
-    destination_root: String,
-    vhd_destination: String,
-    snapshot_destination: String,
-    smart_paging_destination: String,
+    vm_id: String,
+    vm_name: String,
+    /// Once it is read.
+    source: Option<MoveSource>,
+    drives: Vec<HostDrive>,
+    to_host: bool,
+    host: String,
+    destination: Option<MoveDestination>,
+    place: Place,
+    folder: String,
+    /// Whether each part of the source moves, and where.
+    parts: Vec<(bool, ItemMove)>,
+    /// Folders that the other server could not make, and why.
+    folders: Option<(VmFolders, String)>,
+    problems: Vec<PlannedProblem>,
+    problems_host: VmSettingsHost,
+    /// The server that keeps a planned virtual machine until the problems are solved.
+    prepared: Option<MoveDestination>,
 }
 
-impl Default for MoveDraft {
-    fn default() -> Self {
-        Self {
-            move_kind: 1,
-            destination_host: String::new(),
-            include_storage: true,
-            destination_storage_path: r"C:\ProgramData\Microsoft\Windows\Hyper-V".to_owned(),
-            move_all_single_folder: true,
-            destination_root: r"C:\Users\Public\Documents\Hyper-V".to_owned(),
-            vhd_destination: String::new(),
-            snapshot_destination: String::new(),
-            smart_paging_destination: String::new(),
+impl MoveDraft {
+    fn spec(&self) -> MoveSpec {
+        let files = match self.place {
+            Place::Host => MoveFiles::HostFolders,
+            Place::OneFolder => MoveFiles::OneFolder(self.folder.trim().to_owned()),
+            Place::Stay => MoveFiles::Stay,
+            Place::Disks | Place::Parts => {
+                let parts = self.parts.iter().enumerate();
+                let chosen = parts.filter(|(index, (is_chosen, _))| *is_chosen && self.can_choose(*index));
+                MoveFiles::Items(chosen.map(|(_, (_, part))| part.clone()).collect())
+            }
+        };
+        MoveSpec {
+            source: self.source.clone().unwrap_or_default(),
+            destination: self.to_host.then(|| self.destination.clone()).flatten(),
+            files,
+            folders: self.folders.as_ref().map(|(folders, _)| folders.clone()),
         }
     }
+
+    fn can_choose(&self, index: usize) -> bool {
+        let Some((_, part)) = self.parts.get(index) else {
+            return false;
+        };
+        let kind = part.item.kind;
+        // A paging file that is used stays on its host.
+        let is_used = kind == MoveItemKind::SmartPaging
+            && !self.to_host
+            && self.source.as_ref().is_some_and(|source| source.is_paging);
+        !is_used && (self.place == Place::Parts || kind.is_disk())
+    }
+
+    /// The pools and drives of the server that gets the files.
+    fn target(&self) -> (&[String], &[HostDrive]) {
+        match &self.destination {
+            Some(destination) if self.to_host => (&destination.disk_pools, &destination.drives),
+            _ => {
+                let pools = self.source.as_ref().map_or(&[][..], |source| &source.disk_pools);
+                (pools, &self.drives)
+            }
+        }
+    }
+
+    /// The server to browse, when it is not the one that has the virtual machine.
+    fn other_host(&self) -> Option<String> {
+        let destination = self.destination.as_ref().filter(|_| self.to_host);
+        destination.map(|destination| destination.host.clone())
+    }
+
+    fn type_problem(&self) -> Option<String> {
+        let Some(source) = &self.source else {
+            return Some("The virtual machine is still being read.".to_owned());
+        };
+        if self.to_host && !source.can_migrate {
+            return Some("This edition of Windows cannot send virtual machines to other servers.".to_owned());
+        }
+        (self.to_host && !source.is_migration_enabled)
+            .then(|| "Live migrations are off. Turn them on in the Hyper-V settings of this server.".to_owned())
+    }
+
+    fn place_problem(&self) -> Option<String> {
+        let source = self.source.as_ref()?;
+        (self.place == Place::OneFolder && source.uses_pools()).then(|| {
+            "The virtual machine has disks in resource pools, which need a folder of their own. Choose folders for \
+             each part."
+                .to_owned()
+        })
+    }
 }
 
-/// Open the multi-step Move Virtual Machine Wizard for `vm_id` / `vm_name`.
-pub fn open_move_vm_wizard(state: &AppState, server_key: String, vm_id: String, vm_name: String) -> Result<()> {
-    let scope = state.scope.clone();
-    let step_sig = scope.signal(0usize);
-    let draft = Rc::new(RefCell::new(MoveDraft::default()));
-
-    let window = Window::new()?;
-    theme::apply_app_icon(&window);
-    window.set_title(format!("Move Virtual Machine Wizard — {vm_name}"))?;
-    window.set_width(700.0)?;
-    window.set_height(490.0)?;
-
-    let root = DockPanel::new()?;
-    let steps = ["Choose Move Type", "Specify Destination", "Summary"];
-
-    // Footer buttons
-    let footer = StackPanel::new()?;
-    footer.set_orientation(Orientation::Horizontal)?;
-    footer.set_horizontal_alignment(HorizontalAlignment::Right)?;
-    footer.set_spacing(8.0)?;
-    footer.set_margin(Thickness::uniform(12.0))?;
-
-    let prev_btn = Button::new()?;
-    prev_btn.set_content("< Previous")?;
-    prev_btn.on_click(&scope, move |_| {
-        step_sig.update(|s| *s = s.saturating_sub(1));
-    })?;
-
-    let next_btn = Button::new()?;
-    next_btn.classes()?.add("primary")?;
-    next_btn.set_content("Next >")?;
-    {
-        let st = state.clone();
-        let sk = server_key;
-        let vid = vm_id;
-        let d_ref = Rc::clone(&draft);
-        let win = window.clone();
-        next_btn.on_click(&scope, move |_| {
-            let cur = step_sig.get_untracked();
-            if cur + 1 < steps.len() {
-                step_sig.set(cur + 1);
-            } else {
-                let d = d_ref.borrow();
-                let spec = if d.move_kind == 0 {
-                    MoveVmSpec::MoveToHost {
-                        vm_id: vid.clone(),
-                        destination_host: d.destination_host.clone(),
-                        include_storage: d.include_storage,
-                        destination_storage_path: d.destination_storage_path.clone(),
+/// Open the wizard to move a virtual machine.
+pub fn open_move_vm_wizard(state: &AppState, server_key: &str, vm_id: &str, vm_name: &str) -> Result<()> {
+    let draft = MoveDraft {
+        vm_id: vm_id.to_owned(),
+        vm_name: vm_name.to_owned(),
+        source: None,
+        drives: Vec::new(),
+        to_host: false,
+        host: String::new(),
+        destination: None,
+        place: Place::default(),
+        folder: String::new(),
+        parts: Vec::new(),
+        folders: None,
+        problems: Vec::new(),
+        problems_host: VmSettingsHost::default(),
+        prepared: None,
+    };
+    let dialog = Dialog {
+        title: format!("Move {vm_name}"),
+        size: (820.0, 620.0),
+        accept: "Move",
+        is_danger: false,
+        finishes_early: false,
+        pages: vec![
+            Page::new("Move Type", type_page).checked(MoveDraft::type_problem),
+            Page::new("Server", server_page)
+                .shown_if(|draft| draft.to_host)
+                .checked(|draft| {
+                    let is_missing = draft.host.trim().is_empty();
+                    is_missing.then(|| "Enter the name of the other server.".to_owned())
+                })
+                .then(find_destination),
+            Page::new("Files", place_page)
+                .checked(MoveDraft::place_problem)
+                .then(|form| {
+                    // What another choice led to does not apply any more.
+                    {
+                        let mut draft = form.draft_mut();
+                        draft.folders = None;
+                        draft.problems.clear();
                     }
-                } else {
-                    MoveVmSpec::MoveStorage {
-                        vm_id: vid.clone(),
-                        destination_root: d.destination_root.clone(),
-                        move_all_to_single_location: d.move_all_single_folder,
-                        vhd_destination: d.vhd_destination.clone(),
-                        snapshot_destination: d.snapshot_destination.clone(),
-                        smart_paging_destination: d.smart_paging_destination.clone(),
-                    }
-                };
-                st.backend.send(BackendCmd::MoveVm {
-                    server_key: sk.clone(),
-                    spec,
+                    form.go_on();
+                }),
+            Page::new("Folder", folder_page)
+                .shown_if(|draft| draft.place == Place::OneFolder)
+                .checked(|draft| draft.spec().problem().map(str::to_owned)),
+            Page::new("Parts", parts_page)
+                .shown_if(|draft| draft.place.asks_parts())
+                .checked(|draft| {
+                    let MoveFiles::Items(items) = draft.spec().files else {
+                        return None;
+                    };
+                    items.is_empty().then(|| "Choose what to move.".to_owned())
+                }),
+            Page::new("Locations", locations_page)
+                .shown_if(|draft| draft.place.asks_parts())
+                .checked(|draft| draft.spec().problem().map(str::to_owned)),
+            Page::new(FOLDERS_PAGE, folders_page)
+                .shown_if(|draft| draft.folders.is_some())
+                .checked(|draft| draft.folders.as_ref().and_then(|(folders, _)| folders.problem())),
+            Page::new(PROBLEMS_PAGE, problems_page)
+                .shown_if(|draft| !draft.problems.is_empty())
+                .checked(|draft| answers_problem(&draft.problems, &draft.problems_host)),
+            Page::new("Summary", summary_page),
+        ],
+        submit: start,
+    };
+    let form = open_dialog(state, server_key, dialog, draft)?;
+    form.when_closed(discard)?;
+
+    let id = vm_id.to_owned();
+    form.load(
+        "Reading the virtual machine…",
+        move |client| Box::pin(async move { Ok((client.move_source(&id).await?, client.list_drives().await?)) }),
+        |form, (source, drives)| {
+            form.change(|draft| {
+                let parts = source.items.iter().map(|item| {
+                    let part = ItemMove {
+                        folder: item.folder().to_owned(),
+                        pool: item.pool.clone(),
+                        item: item.clone(),
+                    };
+                    (true, part)
                 });
-                let _ = win.close();
+                draft.parts = parts.collect();
+                if source.uses_pools() {
+                    draft.place = Place::Parts;
+                }
+                draft.source = Some(source);
+                draft.drives = drives;
+            });
+        },
+    );
+    Ok(())
+}
+
+/// Drop what the other server prepared for a move that does not take place.
+fn discard(form: &Form<MoveDraft>) {
+    let (prepared, vm_id) = {
+        let mut draft = form.draft_mut();
+        (draft.prepared.take(), draft.vm_id.clone())
+    };
+    let Some(destination) = prepared else { return };
+    form.state.run(
+        &form.server_key,
+        Lane::Dedicated,
+        "Cleaning up…",
+        move |client| Box::pin(async move { client.discard_move(&destination, &vm_id).await }),
+        |state, result| {
+            if let Err(err) = result {
+                state.report_error(format!("The move left a planned virtual machine: {err}"));
+            }
+        },
+    );
+}
+
+fn type_page(form: &Form<MoveDraft>) -> Result<()> {
+    let (to_host, source) = {
+        let draft = form.draft();
+        (draft.to_host, draft.source.clone())
+    };
+    let options = [
+        (false, "Move its files to other folders of this server"),
+        (true, "Move the virtual machine to another server"),
+    ];
+    form.choices(&options, &to_host, |draft, value| {
+        draft.to_host = value;
+        let is_offered = Place::choices(value).iter().any(|(place, ..)| *place == draft.place);
+        if !is_offered {
+            draft.place = Place::default();
+        }
+    })?;
+    let Some(source) = source else { return Ok(()) };
+    if !source.can_migrate {
+        form.note("This edition of Windows cannot send virtual machines to other servers.")?;
+    } else if !source.is_migration_enabled {
+        form.note("To use another server, turn on live migrations in the Hyper-V settings of this one.")?;
+    }
+    form.note("The virtual machine can go on running meanwhile.")?;
+    show_warnings(form, &source, to_host)
+}
+
+fn show_warnings(form: &Form<MoveDraft>, source: &MoveSource, to_host: bool) -> Result<()> {
+    if source.has_shared_disks {
+        form.warning("The virtual machine shares disks with others. These disks do not move.")?;
+    }
+    if source.has_profile_disks {
+        form.warning("The virtual machine has user profile disks of Remote Desktop Services. They do not move.")?;
+    }
+    if source.is_paging && !to_host {
+        form.warning("The smart paging file is used at the moment and stays where it is.")?;
+    }
+    Ok(())
+}
+
+fn server_page(form: &Form<MoveDraft>) -> Result<()> {
+    form.note("Both servers are in the same domain or in domains that trust each other, and accept live migrations.")?;
+    let host = form.draft().host.clone();
+    form.text("Name of the other server:", &host, |draft, value| draft.host = value)?;
+    Ok(())
+}
+
+fn find_destination(form: &Form<MoveDraft>) {
+    // What another server prepared is of no use any more.
+    discard(form);
+    let host = form.draft().host.trim().to_owned();
+    form.prepare(
+        format!("Connecting to {host}…"),
+        move |client| Box::pin(async move { client.move_destination(&host).await }),
+        |form, destination| {
+            form.draft_mut().destination = Some(destination);
+            form.go_on();
+        },
+    );
+}
+
+fn place_page(form: &Form<MoveDraft>) -> Result<()> {
+    let (to_host, place) = {
+        let draft = form.draft();
+        (draft.to_host, draft.place)
+    };
+    for (option, label, note) in Place::choices(to_host) {
+        form.choices(&[(*option, *label)], &place, |draft, value| draft.place = value)?;
+        form.note(note)?;
+    }
+    Ok(())
+}
+
+/// How much room there is, and how much is needed.
+fn show_space(form: &Form<MoveDraft>, needed: u64) -> Result<()> {
+    let drives: Vec<String> = {
+        let draft = form.draft();
+        let (_, drives) = draft.target();
+        let drives = drives.iter().filter(|drive| drive.size_bytes > 0);
+        drives
+            .map(|drive| format!("{} {}", drive.name, format_bytes(drive.free_bytes)))
+            .collect()
+    };
+    form.fact("Size of the files", &format_bytes(needed))?;
+    form.fact("Free space", &drives.join(", "))
+}
+
+fn folder_page(form: &Form<MoveDraft>) -> Result<()> {
+    let (folder, other, needed) = {
+        let draft = form.draft();
+        let needed = draft.source.as_ref().map_or(0, MoveSource::size_bytes);
+        (draft.folder.clone(), draft.other_host(), needed)
+    };
+    form.browse_on(other);
+    form.path("New folder:", &folder, PathKind::Folder, |draft, value| {
+        draft.folder = value;
+    })?;
+    show_space(form, needed)
+}
+
+fn parts_page(form: &Form<MoveDraft>) -> Result<()> {
+    let parts: Vec<(usize, bool, ItemMove)> = {
+        let draft = form.draft();
+        let parts = draft.parts.iter().enumerate();
+        parts
+            .filter(|(index, _)| draft.can_choose(*index))
+            .map(|(index, (is_chosen, part))| (index, *is_chosen, part.clone()))
+            .collect()
+    };
+    let set_all = |is_chosen: bool| {
+        Box::new(move |form: &Form<MoveDraft>| {
+            form.change(|draft| {
+                for (chosen, _) in &mut draft.parts {
+                    *chosen = is_chosen;
+                }
+            });
+        })
+    };
+    form.buttons(vec![("Select All", set_all(true)), ("Clear All", set_all(false))])?;
+    for (index, is_chosen, part) in parts {
+        form.check(&part.item.label(), is_chosen, move |draft, value| {
+            if let Some((is_chosen, _)) = draft.parts.get_mut(index) {
+                *is_chosen = value;
             }
         })?;
+        let size = if part.item.size_bytes == 0 {
+            String::new()
+        } else {
+            format!(" ({})", format_bytes(part.item.size_bytes))
+        };
+        form.note(&format!("{}{size}", part.item.path))?;
     }
+    Ok(())
+}
 
-    let cancel_btn = Button::new()?;
-    cancel_btn.set_content("Cancel")?;
-    {
-        let win = window.clone();
-        cancel_btn.on_click(&scope, move |_| {
-            let _ = win.close();
+fn locations_page(form: &Form<MoveDraft>) -> Result<()> {
+    let (parts, pools, other, needed) = {
+        let draft = form.draft();
+        let parts: Vec<(usize, ItemMove)> = draft
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(index, (is_chosen, _))| *is_chosen && draft.can_choose(*index))
+            .map(|(index, (_, part))| (index, part.clone()))
+            .collect();
+        let needed: u64 = parts.iter().map(|(_, part)| part.item.size_bytes).sum();
+        (parts, draft.target().0.to_vec(), draft.other_host(), needed)
+    };
+    show_space(form, needed)?;
+    form.browse_on(other);
+    for (index, part) in parts {
+        form.heading(&part.item.label())?;
+        form.fact("Current folder", part.item.folder())?;
+        form.path("New folder:", &part.folder, PathKind::Folder, move |draft, value| {
+            if let Some((_, part)) = draft.parts.get_mut(index) {
+                part.folder = value;
+            }
         })?;
-    }
-
-    footer.children()?.add(prev_btn.clone())?;
-    footer.children()?.add(next_btn.clone())?;
-    footer.children()?.add(cancel_btn)?;
-    let footer_border = Border::new()?;
-    footer_border.classes()?.add("status-bar")?;
-    footer_border.set_child(&footer)?;
-    DockPanel::set_dock(&footer_border, Dock::Bottom)?;
-
-    // Left step rail + right step body
-    let body = Grid::new()?;
-    body.set_column_definitions("210,*")?;
-
-    let rail = StackPanel::new()?;
-    rail.set_orientation(Orientation::Vertical)?;
-    rail.set_margin(Thickness::uniform(14.0))?;
-    rail.set_spacing(6.0)?;
-    let rail_border = Border::new()?;
-    rail_border.classes()?.add("pane")?;
-    rail_border.set_child(&rail)?;
-    Grid::set_column(&rail_border, 0)?;
-
-    let page = StackPanel::new()?;
-    page.set_orientation(Orientation::Vertical)?;
-    page.set_margin(Thickness::uniform(20.0))?;
-    page.set_spacing(10.0)?;
-    let page_scroll = ScrollViewer::new()?;
-    page_scroll.set_content(&page)?;
-    Grid::set_column(&page_scroll, 1)?;
-
-    {
-        let sc = scope.clone();
-        let rail_ref = rail;
-        let page_ref = page;
-        let d_ref = Rc::clone(&draft);
-        let prev_ref = prev_btn;
-        let next_ref = next_btn;
-        let _ = scope.effect(move || {
-            let cur = step_sig.get();
-            let _ = prev_ref.set_enabled(cur > 0);
-            let _ = next_ref.set_content(if cur + 1 == steps.len() { "Finish" } else { "Next >" });
-
-            if let Ok(r_children) = rail_ref.children() {
-                let _ = r_children.clear();
-                for (idx, label) in steps.iter().enumerate() {
-                    if let Ok(tb) = TextBlock::new() {
-                        let _ = tb.set_text(format!("{}. {label}", idx + 1));
-                        if idx == cur {
-                            let _ = tb.set_font_weight(FontWeight::DemiBold);
-                            let _ = tb.set_foreground(theme::ACCENT);
-                        } else {
-                            let _ = tb.classes().and_then(|c| c.add("muted"));
-                        }
-                        let _ = r_children.add(tb);
+        if part.item.kind.is_disk() {
+            let pools: Vec<&str> = pools.iter().map(String::as_str).collect();
+            pool_list(form, &pools, &part.pool, move |form, value| {
+                form.change(|draft| {
+                    if let Some((_, part)) = draft.parts.get_mut(index) {
+                        part.pool = value;
                     }
+                });
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn folders_page(form: &Form<MoveDraft>) -> Result<()> {
+    let (folders, other) = {
+        let draft = form.draft();
+        (draft.folders.clone(), draft.other_host())
+    };
+    let Some((folders, message)) = folders else {
+        return Ok(());
+    };
+    form.warning(&message)?;
+    form.note("The other server could not make the folders of the virtual machine. Choose others.")?;
+    form.browse_on(other);
+    show_folders(form, &folders, |draft, edit| {
+        if let Some((folders, _)) = &mut draft.folders {
+            edit(folders);
+        }
+    })
+}
+
+fn problems_page(form: &Form<MoveDraft>) -> Result<()> {
+    let (problems, host, other) = {
+        let draft = form.draft();
+        (draft.problems.clone(), draft.problems_host.clone(), draft.other_host())
+    };
+    form.browse_on(other);
+    show_problems(form, &problems, &host, |draft| &mut draft.problems)
+}
+
+fn summary_page(form: &Form<MoveDraft>) -> Result<()> {
+    let (spec, name, place) = {
+        let draft = form.draft();
+        (draft.spec(), draft.vm_name.clone(), draft.place)
+    };
+    form.fact("Virtual machine", &name)?;
+    if let Some(destination) = &spec.destination {
+        form.fact("Server", &destination.name)?;
+        form.fact("Transfer", destination.method())?;
+    }
+    let choices = Place::choices(spec.destination.is_some());
+    let label = choices.iter().find(|(option, ..)| *option == place);
+    form.fact("Files", label.map_or("", |(_, label, _)| label))?;
+    show_warnings(form, &spec.source, spec.destination.is_some())?;
+    for moved in spec.moves() {
+        form.heading(&moved.item.label())?;
+        form.fact("From", moved.item.folder())?;
+        form.fact("To", &moved.folder)?;
+        if !moved.pool.is_empty() {
+            form.fact("Resource pool", &moved.pool)?;
+        }
+    }
+    Ok(())
+}
+
+fn start(form: &Form<MoveDraft>) {
+    let (spec, answers, name) = {
+        let draft = form.draft();
+        (draft.spec(), draft.problems.clone(), draft.vm_name.clone())
+    };
+    form.submit_followed(
+        format!("Moving {name}…"),
+        move |client, follower| Box::pin(async move { client.move_vm(&spec, &answers, &follower).await }),
+        move |form, result| {
+            // The error is already shown.
+            let Ok(outcome) = result else { return };
+            match outcome {
+                MoveOutcome::Moved => {
+                    form.draft_mut().prepared = None;
+                    form.state.status_text.set(format!("Moved {name}."));
+                    form.close();
+                }
+                MoveOutcome::Folders { folders, message } => {
+                    form.draft_mut().folders = Some((folders, message));
+                    form.go_to(FOLDERS_PAGE);
+                }
+                MoveOutcome::Problems(problems, host) => {
+                    {
+                        let mut draft = form.draft_mut();
+                        let destination = draft.destination.clone();
+                        draft.prepared = destination;
+                        draft.problems = problems;
+                        draft.problems_host = *host;
+                    }
+                    form.go_to(PROBLEMS_PAGE);
+                    form.show_error("The other server cannot run the virtual machine as it is.");
                 }
             }
+        },
+    );
+}
 
-            let Ok(children) = page_ref.children() else {
-                return Ok(());
+#[cfg(test)]
+mod tests {
+    use hvmanager_core::MoveItem;
+
+    use super::*;
+
+    #[test]
+    fn only_what_is_chosen_moves() {
+        let part = |kind, is_chosen| {
+            let item = MoveItem {
+                kind,
+                path: r"C:\VMs\a".to_owned(),
+                ..Default::default()
             };
-            let _ = children.clear();
-            let _ = render_move_step(&sc, &vm_name, &d_ref, cur, &children);
-            Ok(())
-        });
-    }
-
-    body.children()?.add(rail_border)?;
-    body.children()?.add(page_scroll)?;
-    root.children()?.add(footer_border)?;
-    root.children()?.add(body)?;
-    window.set_content(&root)?;
-    scope.mount(window)?;
-    Ok(())
-}
-
-fn render_move_step(
-    scope: &rustolonia::AppScope,
-    vm_name: &str,
-    draft: &Rc<RefCell<MoveDraft>>,
-    step: usize,
-    children: &rustolonia::ControlList,
-) -> Result<()> {
-    match step {
-        0 => {
-            add_title(children, "Choose Move Type")?;
-            add_muted(
-                children,
-                &format!("Select how you want to move virtual machine '{vm_name}'."),
-            )?;
-            let combo = ComboBox::new()?;
-            for label in [
-                "Move the virtual machine to another Hyper-V host (Live Migration)",
-                "Move the virtual machine's storage on this host",
-            ] {
-                let item = ComboBoxItem::new()?;
-                item.set_content(label)?;
-                combo.items()?.add(item)?;
-            }
-            combo.set_selected_index(draft.borrow().move_kind as i32)?;
-            let d = Rc::clone(draft);
-            let c_ref = combo.clone();
-            combo.on_selection_changed(scope, move |_| {
-                d.borrow_mut().move_kind = usize::try_from(c_ref.selected_index().unwrap_or(1)).unwrap_or(1);
-            })?;
-            children.add(combo)?;
-        }
-        1 => {
-            let snap = draft.borrow();
-            if snap.move_kind == 0 {
-                let host = snap.destination_host.clone();
-                let inc = snap.include_storage;
-                let dest = snap.destination_storage_path.clone();
-                drop(snap);
-
-                add_title(children, "Specify Destination Computer")?;
-                add_field(
-                    scope,
-                    children,
-                    "Destination Hyper-V server name or FQDN:",
-                    &host,
-                    "e.g. hv02.corp.local",
-                    {
-                        let d = Rc::clone(draft);
-                        move |v| d.borrow_mut().destination_host = v
-                    },
-                )?;
-                let cb = CheckBox::new()?;
-                cb.set_content("Move virtual machine data (VHDs, checkpoints, configuration) along with VM")?;
-                cb.set_checked(Some(inc))?;
-                let d_cb = Rc::clone(draft);
-                let cb_ref = cb.clone();
-                cb.on_is_checked_changed(scope, move |_| {
-                    d_cb.borrow_mut().include_storage = cb_ref.is_checked().ok().flatten() == Some(true);
-                })?;
-                children.add(cb)?;
-                add_field(
-                    scope,
-                    children,
-                    "Destination folder on target host (when moving data):",
-                    &dest,
-                    r"C:\ProgramData\Microsoft\Windows\Hyper-V",
-                    {
-                        let d = Rc::clone(draft);
-                        move |v| d.borrow_mut().destination_storage_path = v
-                    },
-                )?;
-            } else {
-                let single = snap.move_all_single_folder;
-                let root = snap.destination_root.clone();
-                let vhd = snap.vhd_destination.clone();
-                let snap_dir = snap.snapshot_destination.clone();
-                let swap_dir = snap.smart_paging_destination.clone();
-                drop(snap);
-
-                add_title(children, "Choose Storage Destination")?;
-                let cb = CheckBox::new()?;
-                cb.set_content("Move all of the virtual machine's data to a single location")?;
-                cb.set_checked(Some(single))?;
-                let d_cb = Rc::clone(draft);
-                let cb_ref = cb.clone();
-                cb.on_is_checked_changed(scope, move |_| {
-                    d_cb.borrow_mut().move_all_single_folder = cb_ref.is_checked().ok().flatten() == Some(true);
-                })?;
-                children.add(cb)?;
-
-                add_field(
-                    scope,
-                    children,
-                    "Primary destination folder:",
-                    &root,
-                    r"D:\Hyper-V\VMs",
-                    {
-                        let d = Rc::clone(draft);
-                        move |v| d.borrow_mut().destination_root = v
-                    },
-                )?;
-                add_field(
-                    scope,
-                    children,
-                    "Optional Virtual Hard Disks folder (when placing items separately):",
-                    &vhd,
-                    "Leave blank to use primary folder",
-                    {
-                        let d = Rc::clone(draft);
-                        move |v| d.borrow_mut().vhd_destination = v
-                    },
-                )?;
-                add_field(
-                    scope,
-                    children,
-                    "Optional Checkpoints folder:",
-                    &snap_dir,
-                    "Leave blank to use primary folder",
-                    {
-                        let d = Rc::clone(draft);
-                        move |v| d.borrow_mut().snapshot_destination = v
-                    },
-                )?;
-                add_field(
-                    scope,
-                    children,
-                    "Optional Smart Paging folder:",
-                    &swap_dir,
-                    "Leave blank to use primary folder",
-                    {
-                        let d = Rc::clone(draft);
-                        move |v| d.borrow_mut().smart_paging_destination = v
-                    },
-                )?;
-            }
-        }
-        _ => {
-            let d = draft.borrow();
-            add_title(children, "Completing Move Wizard")?;
-            let summary = if d.move_kind == 0 {
-                format!(
-                    "Virtual Machine:  {vm_name}\n\
-                     Operation:        Move Virtual Machine to Host\n\
-                     Target Host:      {}\n\
-                     Move Storage:     {}\n\
-                     Storage Folder:   {}",
-                    d.destination_host,
-                    if d.include_storage {
-                        "Yes"
-                    } else {
-                        "No (shared storage)"
-                    },
-                    d.destination_storage_path
-                )
-            } else {
-                format!(
-                    "Virtual Machine:  {vm_name}\n\
-                     Operation:        Move Virtual Machine Storage\n\
-                     Single Location:  {}\n\
-                     Destination Root: {}",
-                    if d.move_all_single_folder {
-                        "Yes"
-                    } else {
-                        "Per-item folders"
-                    },
-                    d.destination_root
-                )
+            let part = ItemMove {
+                item,
+                folder: r"D:\VMs".to_owned(),
+                pool: String::new(),
             };
-            let tb = TextBlock::new()?;
-            tb.set_text(&summary)?;
-            tb.set_text_wrapping(rustolonia::TextWrapping::Wrap)?;
-            children.add(tb)?;
-        }
+            (is_chosen, part)
+        };
+        let mut draft = MoveDraft {
+            vm_id: String::new(),
+            vm_name: String::new(),
+            source: Some(MoveSource {
+                is_paging: true,
+                ..Default::default()
+            }),
+            drives: Vec::new(),
+            to_host: false,
+            host: String::new(),
+            destination: None,
+            place: Place::Parts,
+            folder: String::new(),
+            parts: vec![
+                part(MoveItemKind::Disk, true),
+                part(MoveItemKind::Disk, false),
+                part(MoveItemKind::Configuration, true),
+                part(MoveItemKind::SmartPaging, true),
+            ],
+            folders: None,
+            problems: Vec::new(),
+            problems_host: VmSettingsHost::default(),
+            prepared: None,
+        };
+        let kinds = |draft: &MoveDraft| -> Vec<MoveItemKind> {
+            let moves = draft.spec().moves();
+            moves.iter().map(|moved| moved.item.kind).collect()
+        };
+        assert_eq!(kinds(&draft), [MoveItemKind::Disk, MoveItemKind::Configuration]);
+        draft.place = Place::Disks;
+        assert_eq!(kinds(&draft), [MoveItemKind::Disk]);
+        draft.place = Place::Parts;
+        draft.to_host = true;
+        draft.destination = Some(MoveDestination::default());
+        assert_eq!(kinds(&draft).len(), 3);
     }
-    Ok(())
-}
-
-fn add_title(children: &rustolonia::ControlList, text: &str) -> Result<()> {
-    let tb = TextBlock::new()?;
-    tb.classes()?.add("dialog-title")?;
-    tb.set_text(text)?;
-    children.add(tb)?;
-    Ok(())
-}
-
-fn add_muted(children: &rustolonia::ControlList, text: &str) -> Result<()> {
-    let tb = TextBlock::new()?;
-    tb.classes()?.add("muted")?;
-    tb.set_text(text)?;
-    tb.set_text_wrapping(rustolonia::TextWrapping::Wrap)?;
-    children.add(tb)?;
-    Ok(())
-}
-
-fn add_field(
-    scope: &rustolonia::AppScope,
-    children: &rustolonia::ControlList,
-    label: &str,
-    initial: &str,
-    placeholder: &str,
-    mut on_change: impl FnMut(String) + 'static,
-) -> Result<()> {
-    let lbl = TextBlock::new()?;
-    lbl.set_text(label)?;
-    children.add(lbl)?;
-    let tb = TextBox::new()?;
-    tb.set_placeholder_text(placeholder)?;
-    tb.set_text(initial)?;
-    let tb_ref = tb.clone();
-    tb.on_text_changed(scope, move |_| {
-        if let Ok(Some(v)) = tb_ref.text() {
-            on_change(v);
-        }
-    })?;
-    children.add(tb)?;
-    Ok(())
 }

@@ -411,11 +411,11 @@ fn pool_choice(form: &VmForm, host: &VmSettingsHost, drive: &Drive) -> Result<()
     )
 }
 
-pub(super) fn pool_list(
-    form: &VmForm,
+pub(in crate::dialogs) fn pool_list<D: 'static>(
+    form: &Form<D>,
     pools: &[&str],
     current: &str,
-    set: impl Fn(&VmForm, String) + 'static,
+    set: impl Fn(&Form<D>, String) + 'static,
 ) -> Result<()> {
     if pools.is_empty() && current.is_empty() {
         return Ok(());

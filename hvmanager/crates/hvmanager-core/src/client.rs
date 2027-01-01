@@ -14,20 +14,26 @@ use crate::connection::{ServerConnectionConfig, TransportKind};
 use crate::error::{HvError, Result};
 use crate::format::{format_dmtf_datetime, format_mac_address, format_uptime, parse_wmi_interval_seconds};
 use crate::model::{
-    CheckpointNode, ControllerKind, DriveKind, ExportVmSpec, HostEventLogEntry, HostInfo, HostMigrationNetwork,
-    HostReplicationSettings, HostSettings, HostTime, HyperVJobInfo, ImportVmSpec, ImportVmType,
-    IntegrationServiceSetting, MoveVmSpec, PhysicalGpuInfo, VmDriveAttachment, VmMemoryDetails, VmNetworkAdapterInfo,
-    VmState, VmStorageController, VmSummary, VmThumbnail,
+    CheckpointNode, ControllerKind, DriveKind, HostEventLogEntry, HostInfo, HostMigrationNetwork,
+    HostReplicationSettings, HostSettings, HostTime, HyperVJobInfo, IntegrationServiceSetting, PhysicalGpuInfo,
+    VmDriveAttachment, VmMemoryDetails, VmNetworkAdapterInfo, VmState, VmStorageController, VmSummary, VmThumbnail,
 };
 
 mod create;
 mod files;
+mod import;
+mod jobs;
 mod keys;
+mod migration;
+mod planned;
 mod replication;
 mod san;
 mod settings;
 mod storage;
 mod switch;
+
+/// What `GetDefinitionFileSummaryInformation` answers for a file that is not a definition.
+const DEFINITION_SKIPPED: u32 = 32774;
 
 const HYPERV_NS: &str = "root\\virtualization\\v2";
 const CIMV2_NS: &str = "root\\cimv2";
@@ -607,6 +613,14 @@ impl HyperVClient {
             }
         };
 
+        let mut tasks = match self.vm_tasks().await {
+            Ok(tasks) => tasks,
+            Err(err) => {
+                warn!(%err, "Cannot read the operations that run");
+                BTreeMap::new()
+            }
+        };
+
         let mut list = Vec::with_capacity(summaries.len());
         for s in summaries {
             let id_upper = s.id.to_ascii_uppercase();
@@ -647,7 +661,7 @@ impl HyperVClient {
                 notes,
                 heartbeat,
                 replication,
-                active_task: String::new(),
+                task: tasks.remove(&id_upper),
             });
         }
 
@@ -1115,50 +1129,6 @@ impl HyperVClient {
             .collect())
     }
 
-    /// Export a specific checkpoint to a destination directory on the Hyper-V host.
-    pub async fn export_checkpoint(
-        &mut self,
-        vm_id: &str,
-        checkpoint_id: &str,
-        destination_directory: &str,
-    ) -> Result<()> {
-        if destination_directory.trim().is_empty() {
-            return Err(HvError::InvalidInput(
-                "Export destination directory is required.".to_owned(),
-            ));
-        }
-        let vm = self.require_vm(vm_id).await?;
-        let cp = self.find_checkpoint(vm_id, checkpoint_id).await?;
-        let service = self.singleton_service(VM_MANAGEMENT_SERVICE).await?;
-        let export_xml = self
-            .wmi
-            .cim_xml(
-                "Msvm_VirtualSystemExportSettingData",
-                &[
-                    ("CopySnapshotConfiguration", CimValue::Uint8(2)),
-                    ("SnapshotVirtualSystem", CimValue::String(cp.path)),
-                    ("CopyVmRuntimeInformation", CimValue::Boolean(true)),
-                    ("CopyVmStorage", CimValue::Boolean(true)),
-                    ("CreateVmExportSubdirectory", CimValue::Boolean(true)),
-                ],
-            )
-            .await?;
-        self.run_job(
-            &service,
-            "ExportSystemDefinition",
-            &[
-                ("ComputerSystem", CimValue::Reference(vm.path)),
-                (
-                    "ExportDirectory",
-                    CimValue::String(destination_directory.trim().to_owned()),
-                ),
-                ("ExportSettingData", CimValue::String(export_xml)),
-            ],
-        )
-        .await?;
-        Ok(())
-    }
-
     // -------------------------------------------------------------------------
     // Full VM Hardware & Management Settings
     // -------------------------------------------------------------------------
@@ -1293,233 +1263,6 @@ impl HyperVClient {
                 self.add_resource_settings(&service, &vssd_path, vec![xml]).await?;
             }
             (None, None) => {}
-        }
-        Ok(())
-    }
-
-    // -------------------------------------------------------------------------
-    // New Virtual Machine Wizard, Export & Import
-    // -------------------------------------------------------------------------
-
-    pub async fn export_vm(&mut self, spec: &ExportVmSpec) -> Result<()> {
-        if spec.destination_directory.trim().is_empty() {
-            return Err(HvError::InvalidInput(
-                "Export destination directory is required.".to_owned(),
-            ));
-        }
-        let vm = self.require_vm(&spec.vm_id).await?;
-        let service = self.singleton_service(VM_MANAGEMENT_SERVICE).await?;
-        let export_xml = self
-            .wmi
-            .cim_xml(
-                "Msvm_VirtualSystemExportSettingData",
-                &[
-                    ("CopySnapshotConfiguration", CimValue::Uint8(0)),
-                    ("CopyVmRuntimeInformation", CimValue::Boolean(true)),
-                    ("CopyVmStorage", CimValue::Boolean(true)),
-                    ("CreateVmExportSubdirectory", CimValue::Boolean(true)),
-                ],
-            )
-            .await?;
-        self.run_job(
-            &service,
-            "ExportSystemDefinition",
-            &[
-                ("ComputerSystem", CimValue::Reference(vm.path)),
-                (
-                    "ExportDirectory",
-                    CimValue::String(spec.destination_directory.trim().to_owned()),
-                ),
-                ("ExportSettingData", CimValue::String(export_xml)),
-            ],
-        )
-        .await?;
-        Ok(())
-    }
-
-    /// Import a virtual machine definition (`.vmcx` / `.xml`) on the Hyper-V host.
-    pub async fn import_vm(&mut self, spec: &ImportVmSpec) -> Result<()> {
-        if spec.definition_path.trim().is_empty() {
-            return Err(HvError::InvalidInput(
-                "Virtual machine definition file path is required.".to_owned(),
-            ));
-        }
-        let service = self.singleton_service(VM_MANAGEMENT_SERVICE).await?;
-        let generate_new_id = spec.import_type == ImportVmType::CopyNewId;
-        let out = self
-            .run_job(
-                &service,
-                "ImportSystemDefinition",
-                &[
-                    (
-                        "SystemDefinitionFile",
-                        CimValue::String(spec.definition_path.trim().to_owned()),
-                    ),
-                    (
-                        "SnapshotFolder",
-                        CimValue::String(spec.snapshot_folder.trim().to_owned()),
-                    ),
-                    ("GenerateNewSystemIdentifier", CimValue::Boolean(generate_new_id)),
-                ],
-            )
-            .await?;
-
-        if let Some(planned_path) = out.reference("ImportedSystem") {
-            self.run_job(
-                &service,
-                "ValidatePlannedSystem",
-                &[("PlannedSystem", CimValue::Reference(planned_path.clone()))],
-            )
-            .await?;
-            self.run_job(
-                &service,
-                "RealizePlannedSystem",
-                &[("PlannedSystem", CimValue::Reference(planned_path))],
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
-    // -------------------------------------------------------------------------
-    // Move Virtual Machine Wizard & Hyper-V Replica
-    // -------------------------------------------------------------------------
-
-    /// Live-migrate or storage-migrate a virtual machine (`Msvm_VirtualSystemMigrationService`).
-    pub async fn move_vm(&mut self, spec: &MoveVmSpec) -> Result<()> {
-        let service = self.singleton_service(MIGRATION_SERVICE).await?;
-        match spec {
-            MoveVmSpec::MoveToHost {
-                vm_id,
-                destination_host,
-                include_storage,
-                destination_storage_path,
-            } => {
-                if destination_host.trim().is_empty() {
-                    return Err(HvError::InvalidInput(
-                        "Destination Hyper-V server name is required.".to_owned(),
-                    ));
-                }
-                let vm = self.require_vm(vm_id).await?;
-                let mig_type: u16 = if *include_storage { 32771 } else { 32768 };
-                let mig_xml = self
-                    .wmi
-                    .cim_xml(
-                        "Msvm_VirtualSystemMigrationSettingData",
-                        &[
-                            ("MigrationType", CimValue::Uint16(mig_type)),
-                            ("TransportType", CimValue::Uint16(5)),
-                        ],
-                    )
-                    .await?;
-                let mut args = vec![
-                    ("ComputerSystem", CimValue::Reference(vm.path)),
-                    ("DestinationHost", CimValue::String(destination_host.trim().to_owned())),
-                    ("MigrationSettingData", CimValue::String(mig_xml)),
-                ];
-                if *include_storage && !destination_storage_path.trim().is_empty() {
-                    let vssd = self.realized_vssd(vm_id).await?;
-                    let dest = destination_storage_path.trim().to_owned();
-                    let new_vssd = self
-                        .wmi
-                        .row_cim_xml(
-                            &vssd,
-                            &[
-                                ("ConfigurationDataRoot", CimValue::String(dest.clone())),
-                                ("SnapshotDataRoot", CimValue::String(dest.clone())),
-                                ("SwapFileDataRoot", CimValue::String(dest)),
-                            ],
-                        )
-                        .await?;
-                    args.push(("NewSystemSettingData", CimValue::String(new_vssd)));
-                }
-                self.run_job(&service, "MigrateVirtualSystemToHost", &args).await?;
-            }
-            MoveVmSpec::MoveStorage {
-                vm_id,
-                destination_root,
-                move_all_to_single_location,
-                vhd_destination,
-                snapshot_destination,
-                smart_paging_destination,
-            } => {
-                if destination_root.trim().is_empty() {
-                    return Err(HvError::InvalidInput("Destination folder path is required.".to_owned()));
-                }
-                let vm = self.require_vm(vm_id).await?;
-                let vssd = self.realized_vssd(vm_id).await?;
-                let root = destination_root.trim().to_owned();
-                let snap_dir = if *move_all_to_single_location || snapshot_destination.trim().is_empty() {
-                    root.clone()
-                } else {
-                    snapshot_destination.trim().to_owned()
-                };
-                let swap_dir = if *move_all_to_single_location || smart_paging_destination.trim().is_empty() {
-                    root.clone()
-                } else {
-                    smart_paging_destination.trim().to_owned()
-                };
-                let vhd_dir = if *move_all_to_single_location || vhd_destination.trim().is_empty() {
-                    root.clone()
-                } else {
-                    vhd_destination.trim().to_owned()
-                };
-
-                let new_vssd = self
-                    .wmi
-                    .row_cim_xml(
-                        &vssd,
-                        &[
-                            ("ConfigurationDataRoot", CimValue::String(root)),
-                            ("SnapshotDataRoot", CimValue::String(snap_dir)),
-                            ("SwapFileDataRoot", CimValue::String(swap_dir)),
-                        ],
-                    )
-                    .await?;
-
-                let mig_xml = self
-                    .wmi
-                    .cim_xml(
-                        "Msvm_VirtualSystemMigrationSettingData",
-                        &[("MigrationType", CimValue::Uint16(32769))],
-                    )
-                    .await?;
-
-                // Retarget attached VHDs into `vhd_dir`
-                let id = vm_id.to_ascii_uppercase();
-                let disks = self
-                    .wmi
-                    .query(&format!(
-                        "SELECT * FROM Msvm_StorageAllocationSettingData WHERE InstanceID LIKE 'Microsoft:{id}%' AND ResourceSubType='Microsoft:Hyper-V:Virtual Hard Disk'"
-                    ))
-                    .await
-                    .unwrap_or_default();
-                let mut new_resources = Vec::new();
-                for d in disks {
-                    if let Some(old_path) = first_string_in_array(&d, "HostResource")
-                        && let Some(file_name) = old_path.rsplit(['\\', '/']).next()
-                    {
-                        let target = format!("{}\\{file_name}", vhd_dir.trim_end_matches(['\\', '/']));
-                        if let Ok(xml) = self
-                            .wmi
-                            .row_cim_xml(&d, &[("HostResource", CimValue::Array(vec![CimValue::String(target)]))])
-                            .await
-                        {
-                            new_resources.push(CimValue::String(xml));
-                        }
-                    }
-                }
-
-                let mut args = vec![
-                    ("ComputerSystem", CimValue::Reference(vm.path)),
-                    ("MigrationSettingData", CimValue::String(mig_xml)),
-                    ("NewSystemSettingData", CimValue::String(new_vssd)),
-                ];
-                if !new_resources.is_empty() {
-                    args.push(("NewResourceSettingData", CimValue::Array(new_resources)));
-                }
-                self.run_job(&service, "MigrateVirtualSystemToHost", &args).await?;
-            }
         }
         Ok(())
     }
@@ -1990,25 +1733,35 @@ fn migration_network_properties(network: &HostMigrationNetwork) -> Vec<(&'static
 
 /// The value of a property in the CIM-XML of an instance; `None` when it has none.
 fn extract_cim_xml_prop(xml: &str, name: &str) -> Option<String> {
+    extract_cim_xml_values(xml, name, "</PROPERTY>").next()
+}
+
+/// The values of an array property in the CIM-XML of an instance.
+fn extract_cim_xml_array(xml: &str, name: &str) -> Vec<String> {
+    extract_cim_xml_values(xml, name, "</PROPERTY.ARRAY>").collect()
+}
+
+fn extract_cim_xml_values<'a>(xml: &'a str, name: &str, end: &str) -> impl Iterator<Item = String> + 'a {
     let marker = format!(" NAME=\"{name}\"");
-    let rest = &xml[xml.find(&marker)?..];
-    let (tag, body) = rest.split_once('>')?;
-    if tag.ends_with('/') {
-        return None;
-    }
-    // A property without value must not take that of the next one.
-    let body = &body[..body.find("</PROPERTY>").unwrap_or(body.len())];
-    let value = &body[body.find("<VALUE>")? + "<VALUE>".len()..];
-    let value = &value[..value.find("</VALUE>")?];
+    let body = xml
+        .find(&marker)
+        .and_then(|start| xml.get(start..)?.split_once('>'))
+        .filter(|(tag, _)| !tag.ends_with('/'))
+        // A property without value must not take that of the next one.
+        .map_or("", |(_, body)| &body[..body.find(end).unwrap_or(body.len())]);
+    let values = body
+        .split("<VALUE>")
+        .skip(1)
+        .filter_map(|value| value.split_once("</VALUE>"));
     // `&amp;` comes last: what it gives is not to be unescaped again.
-    Some(
+    values.map(|(value, _)| {
         value
             .replace("&lt;", "<")
             .replace("&gt;", ">")
             .replace("&quot;", "\"")
             .replace("&apos;", "'")
-            .replace("&amp;", "&"),
-    )
+            .replace("&amp;", "&")
+    })
 }
 
 fn extract_cim_xml_u64(xml: &str, name: &str) -> Option<u64> {

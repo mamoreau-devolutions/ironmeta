@@ -655,10 +655,6 @@ impl AppState {
                     cb(server_key, vm_id, vm_name, disk_paths);
                 }
             }
-            UiEvent::OperationCompleted { message } => {
-                self.error_banner.set(None);
-                self.status_text.set(message);
-            }
         }
     }
 }

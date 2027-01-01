@@ -5,9 +5,9 @@ use std::future::Future;
 use std::pin::Pin;
 
 use hvmanager_core::{
-    CheckpointNode, ExportVmSpec, HostEventLogEntry, HostInfo, HvError, HyperVClient, HyperVJobInfo, ImportVmSpec,
-    MachineAction, MoveVmSpec, ServerConnectionConfig, VmDriveAttachment, VmMemoryDetails, VmNetworkAdapterInfo,
-    VmReplicationInfo, VmSummary, VmThumbnail,
+    CheckpointNode, HostEventLogEntry, HostInfo, HvError, HyperVClient, HyperVJobInfo, MachineAction,
+    ServerConnectionConfig, VmDriveAttachment, VmMemoryDetails, VmNetworkAdapterInfo, VmReplicationInfo, VmSummary,
+    VmThumbnail,
 };
 use rustolonia::UiSender;
 use tokio::sync::mpsc;
@@ -118,12 +118,6 @@ pub enum BackendCmd {
         checkpoint_id: String,
         new_name: String,
     },
-    ExportCheckpoint {
-        server_key: String,
-        vm_id: String,
-        checkpoint_id: String,
-        destination_directory: String,
-    },
     SetVmmsRunning {
         server_key: String,
         start: bool,
@@ -138,18 +132,6 @@ pub enum BackendCmd {
         server_key: String,
         vm_id: String,
         vfd_path: Option<String>,
-    },
-    ExportVm {
-        server_key: String,
-        spec: ExportVmSpec,
-    },
-    ImportVm {
-        server_key: String,
-        spec: ImportVmSpec,
-    },
-    MoveVm {
-        server_key: String,
-        spec: MoveVmSpec,
     },
     LoadJobs {
         server_key: String,
@@ -223,9 +205,6 @@ pub enum UiEvent {
         vm_id: String,
         vm_name: String,
         disk_paths: Vec<String>,
-    },
-    OperationCompleted {
-        message: String,
     },
 }
 
@@ -621,31 +600,6 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
                 }
             }
 
-            BackendCmd::ExportCheckpoint {
-                server_key,
-                vm_id,
-                checkpoint_id,
-                destination_directory,
-            } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Exporting checkpoint...".to_owned())));
-                    match client
-                        .export_checkpoint(&vm_id, &checkpoint_id, &destination_directory)
-                        .await
-                    {
-                        Ok(()) => {
-                            let _ = ui.send(UiEvent::OperationCompleted {
-                                message: format!("Checkpoint exported to '{destination_directory}'."),
-                            });
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Export checkpoint failed: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
             BackendCmd::SetVmmsRunning { server_key, start } => {
                 if let Some(client) = clients.get_mut(&server_key) {
                     let verb = if start { "Starting" } else { "Stopping" };
@@ -698,59 +652,6 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<BackendCmd>, ui: UiSender<UiE
                         }
                         Err(err) => {
                             let _ = ui.send(UiEvent::Error(format!("Failed to update DVD media: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::ExportVm { server_key, spec } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Exporting virtual machine...".to_owned())));
-                    match client.export_vm(&spec).await {
-                        Ok(()) => {
-                            let _ = ui.send(UiEvent::OperationCompleted {
-                                message: format!("Exported virtual machine to '{}'.", spec.destination_directory),
-                            });
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Export virtual machine failed: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::ImportVm { server_key, spec } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Importing virtual machine...".to_owned())));
-                    match client.import_vm(&spec).await {
-                        Ok(()) => {
-                            let _ = ui.send(UiEvent::OperationCompleted {
-                                message: "Virtual machine imported.".to_owned(),
-                            });
-                            refresh_and_emit(client, &server_key, &ui).await;
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Import virtual machine failed: {err}")));
-                        }
-                    }
-                    let _ = ui.send(UiEvent::Busy(None));
-                }
-            }
-
-            BackendCmd::MoveVm { server_key, spec } => {
-                if let Some(client) = clients.get_mut(&server_key) {
-                    let _ = ui.send(UiEvent::Busy(Some("Moving virtual machine...".to_owned())));
-                    match client.move_vm(&spec).await {
-                        Ok(()) => {
-                            let _ = ui.send(UiEvent::OperationCompleted {
-                                message: "Virtual machine move completed.".to_owned(),
-                            });
-                            refresh_and_emit(client, &server_key, &ui).await;
-                        }
-                        Err(err) => {
-                            let _ = ui.send(UiEvent::Error(format!("Move virtual machine failed: {err}")));
                         }
                     }
                     let _ = ui.send(UiEvent::Busy(None));

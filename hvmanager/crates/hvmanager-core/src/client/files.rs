@@ -1,12 +1,17 @@
 //! Files of the host over `root\cimv2`: what the "Browse" dialogs show, and the copies that an import needs.
 
+use std::time::Duration;
+
 use ironwmi::Row;
 use ironwmi::wmio::CimValue;
 
 use super::{CIMV2_NS, HyperVClient, row_path};
 use crate::error::{HvError, Result};
+use crate::follow::Follower;
 use crate::format::format_optional_datetime;
-use crate::model::{HostDrive, HostFile};
+use crate::model::{HostDrive, HostFile, host_file_name, host_parent_folder};
+
+const PROCESS_CLASS: &str = r"\\.\root\cimv2:Win32_Process";
 
 impl HyperVClient {
     /// The drives of the host.
@@ -81,6 +86,93 @@ impl HyperVClient {
         self.file_call(path, "Delete", &[]).await
     }
 
+    /// Copy a file of the host, however large: a process of the host does it, as a WMI call would not last long enough.
+    pub(super) async fn copy_large_file(
+        &mut self,
+        source: &str,
+        destination: &str,
+        label: &str,
+        follower: &Follower,
+    ) -> Result<()> {
+        const INTERVAL: Duration = Duration::from_millis(500);
+
+        follower.report(format!("{label}…"));
+        let size = self.file_state(source).await?.0.max(1);
+        let process = self.start_copy(source, destination).await?;
+        while let Some((path, written)) = self.copy_progress(process).await? {
+            if follower.is_cancelled() {
+                follower.report("Cancelling…");
+                self.wmi.invoke(&path, "Terminate", &[]).await?;
+                while self.copy_progress(process).await?.is_some() {
+                    tokio::time::sleep(INTERVAL).await;
+                }
+                return Err(HvError::Cancelled);
+            }
+            follower.report(format!("{label}: {}%", (written.saturating_mul(100) / size).min(100)));
+            tokio::time::sleep(INTERVAL).await;
+        }
+        // The copy gets the date of its source once it is complete.
+        let copied = self.file_state(destination).await.ok();
+        if copied.is_none() || copied != self.file_state(source).await.ok() {
+            return Err(HvError::OperationFailed {
+                operation: format!("Copy of '{source}'"),
+                code: 0,
+                message: format!("The server could not copy it to '{destination}'."),
+            });
+        }
+        Ok(())
+    }
+
+    /// The size and the date of a file, which a copy has too once it is complete.
+    async fn file_state(&mut self, path: &str) -> Result<(u64, String)> {
+        let file = self.data_file(path).await?.ok_or_else(|| HvError::NotFound {
+            kind: "File",
+            id: path.to_owned(),
+        })?;
+        Ok((file.number("FileSize"), file.text("LastModified").to_owned()))
+    }
+
+    /// Start the copy of a file to another folder, under the same name. Returns the process that does it.
+    async fn start_copy(&mut self, source: &str, destination: &str) -> Result<u32> {
+        let name = host_file_name(source);
+        // The program gets three names between quotes, so none can have one.
+        let is_valid = ![source, destination].iter().any(|path| path.contains('"'));
+        if !is_valid || !name.eq_ignore_ascii_case(host_file_name(destination)) {
+            return Err(HvError::InvalidInput(format!(
+                "'{source}' cannot be copied to '{destination}'."
+            )));
+        }
+        let (Some(from), Some(to)) = (host_parent_folder(source), host_parent_folder(destination)) else {
+            return Err(HvError::InvalidInput(format!("'{source}' is not a file in a folder.")));
+        };
+        let command = format!(
+            "robocopy.exe {} {} \"{name}\" /J /R:0 /W:0 /NP",
+            quoted_folder(from),
+            quoted_folder(to)
+        );
+        let output = self
+            .wmi
+            .invoke(PROCESS_CLASS, "Create", &[("CommandLine", CimValue::String(command))])
+            .await?;
+        match u32::try_from(output.return_value().unwrap_or(0)).unwrap_or(u32::MAX) {
+            0 => Ok(output.number("ProcessId")),
+            code => Err(HvError::OperationFailed {
+                operation: format!("Copy of '{source}'"),
+                code,
+                message: file_error(code).to_owned(),
+            }),
+        }
+    }
+
+    /// The path of a process that copies, and the bytes that it wrote; `None` once it has ended.
+    async fn copy_progress(&mut self, process: u32) -> Result<Option<(String, u64)>> {
+        let query = format!("SELECT * FROM Win32_Process WHERE ProcessId={process} AND Name='robocopy.exe'");
+        let rows = self.wmi.query_in(CIMV2_NS, &query).await?;
+        rows.first()
+            .map(|row| Ok((row_path(row)?, row.number("WriteTransferCount"))))
+            .transpose()
+    }
+
     async fn data_file(&mut self, path: &str) -> Result<Option<Row>> {
         let rows = self
             .wmi
@@ -145,6 +237,12 @@ fn split_drive(folder: &str) -> Result<(String, String)> {
             "'{folder}' is not a folder on a drive of the host. A network path can only be typed."
         ))),
     }
+}
+
+/// A folder as an argument of a program: a backslash before the closing quote would escape it.
+fn quoted_folder(folder: &str) -> String {
+    let dot = if folder.ends_with('\\') { "." } else { "" };
+    format!("\"{folder}{dot}\"")
 }
 
 fn escape_wql(text: &str) -> String {

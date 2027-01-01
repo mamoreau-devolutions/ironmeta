@@ -4,7 +4,7 @@ use hvmanager_core::format::format_bytes;
 use hvmanager_core::{VirtualHardDiskInfo, host_file_name};
 use rustolonia::Result;
 
-use super::browse::{VHD_FILES, open_host_browser};
+use super::browse::{HostPlace, VHD_FILES, open_host_browser};
 use super::form::{Dialog, Form, Page, open_dialog};
 use crate::state::AppState;
 
@@ -18,7 +18,11 @@ struct InspectDraft {
 pub fn open_inspect_vhd_dialog(state: &AppState, server_key: &str, path: &str) -> Result<()> {
     if path.trim().is_empty() {
         let (state, key) = (state.clone(), server_key.to_owned());
-        return open_host_browser(&state.clone(), server_key, VHD_FILES, "", move |path| {
+        let place = HostPlace {
+            server_key: server_key.to_owned(),
+            other_host: None,
+        };
+        return open_host_browser(&state.clone(), place, VHD_FILES, "", move |path| {
             let _ = open_inspect_vhd_dialog(&state, &key, &path);
         });
     }

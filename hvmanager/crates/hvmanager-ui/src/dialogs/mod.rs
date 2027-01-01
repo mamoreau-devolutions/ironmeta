@@ -12,6 +12,7 @@ pub mod move_wizard;
 pub mod new_floppy;
 pub mod new_vhd_wizard;
 pub mod new_vm_wizard;
+mod planned;
 pub mod quick_create;
 pub mod replication;
 mod replication_health;
@@ -22,7 +23,7 @@ pub mod vm_settings;
 
 pub use columns::open_columns_dialog;
 pub use edit_vhd_wizard::open_edit_vhd_wizard;
-pub use export_import::{open_export_vm_dialog, open_import_vm_wizard};
+pub use export_import::{open_export_checkpoint_dialog, open_export_vm_dialog, open_import_vm_wizard};
 pub use host_settings::open_host_settings_dialog;
 pub use inspect_vhd::open_inspect_vhd_dialog;
 pub use jobs_and_events::{open_events_dialog, open_jobs_dialog};

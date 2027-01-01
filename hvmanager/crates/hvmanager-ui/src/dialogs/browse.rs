@@ -4,13 +4,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use hvmanager_core::format::format_bytes;
-use hvmanager_core::{HostDrive, HostFile, host_file_name, host_join, host_parent_folder};
+use hvmanager_core::{HostDrive, HostFile, HyperVClient, host_file_name, host_join, host_parent_folder};
 use rustolonia::{
     AutomationProperties, Border, Button, Dock, DockPanel, Grid, HorizontalAlignment, ListBox, ListBoxItem,
     Orientation, Result, StackPanel, TextBlock, TextBox, Thickness, VerticalAlignment, Window,
 };
 
-use crate::backend::Lane;
+use crate::backend::{ClientFuture, Lane};
 use crate::icons;
 use crate::state::AppState;
 use crate::theme;
@@ -65,9 +65,49 @@ struct Listing {
 
 type Picked = Box<dyn FnOnce(String)>;
 
+/// The host to browse.
+#[derive(Clone)]
+pub struct HostPlace {
+    pub server_key: String,
+    /// Another host, which is reached with the account of the server.
+    pub other_host: Option<String>,
+}
+
+impl HostPlace {
+    fn read<T, W>(
+        &self,
+        state: &AppState,
+        label: impl Into<String>,
+        work: W,
+        done: impl FnOnce(hvmanager_core::Result<T>) + 'static,
+    ) where
+        T: Send + 'static,
+        W: for<'a> FnOnce(&'a mut HyperVClient) -> ClientFuture<'a, T> + Send + 'static,
+    {
+        let other = self.other_host.clone();
+        state.run(
+            &self.server_key,
+            Lane::Shared,
+            label,
+            move |client| {
+                Box::pin(async move {
+                    let Some(other) = other else {
+                        return work(client).await;
+                    };
+                    let mut other = client.connect_other(&other).await?;
+                    let result = work(&mut other).await;
+                    let _ = other.close().await;
+                    result
+                })
+            },
+            move |_, result| done(result),
+        );
+    }
+}
+
 struct Browser {
     state: AppState,
-    server_key: String,
+    place: HostPlace,
     kind: PathKind,
     window: Window,
     listing: RefCell<Listing>,
@@ -81,7 +121,7 @@ struct Browser {
 /// Let the user pick a path of the host. `current` is where to start.
 pub fn open_host_browser(
     state: &AppState,
-    server_key: &str,
+    place: HostPlace,
     kind: PathKind,
     current: &str,
     picked: impl FnOnce(String) + 'static,
@@ -148,7 +188,7 @@ pub fn open_host_browser(
 
     let browser = Rc::new(Browser {
         state: state.clone(),
-        server_key: server_key.to_owned(),
+        place,
         kind,
         window: window.clone(),
         listing: RefCell::default(),
@@ -214,19 +254,17 @@ impl Browser {
         let this = Rc::clone(self);
         let folder = folder.to_owned();
         if folder.is_empty() {
-            self.state.run(
-                &self.server_key,
-                Lane::Shared,
+            self.place.read(
+                &self.state,
                 "Reading the drives…",
                 |client| Box::pin(client.list_drives()),
-                move |_, result| this.loaded(folder, result.map(|drives| drives.iter().map(drive_entry).collect())),
+                move |result| this.loaded(folder, result.map(|drives| drives.iter().map(drive_entry).collect())),
             );
             return;
         }
         let (kind, path) = (self.kind, folder.clone());
-        self.state.run(
-            &self.server_key,
-            Lane::Shared,
+        self.place.read(
+            &self.state,
             format!("Reading {folder}…"),
             move |client| {
                 Box::pin(async move {
@@ -237,7 +275,7 @@ impl Browser {
                     Ok(entries)
                 })
             },
-            move |_, result| this.loaded(folder, result),
+            move |result| this.loaded(folder, result),
         );
     }
 

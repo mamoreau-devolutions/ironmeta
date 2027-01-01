@@ -555,7 +555,7 @@ impl HyperVClient {
         self.save_replication(saved, wanted).await
     }
 
-    async fn modify_system(&mut self, service: &str, path: &str, changes: &Changes) -> Result<()> {
+    pub(super) async fn modify_system(&mut self, service: &str, path: &str, changes: &Changes) -> Result<()> {
         let row = self.wmi.get(path).await?;
         let xml = self.wmi.row_cim_xml(&row, changes).await?;
         self.run_job(
@@ -567,7 +567,7 @@ impl HyperVClient {
         Ok(())
     }
 
-    async fn modify_device(&mut self, service: &str, path: &str, changes: &Changes) -> Result<()> {
+    pub(super) async fn modify_device(&mut self, service: &str, path: &str, changes: &Changes) -> Result<()> {
         if changes.is_empty() {
             return Ok(());
         }
@@ -1028,7 +1028,7 @@ impl HyperVClient {
     }
 
     /// The path of a virtual switch with its server, as connections hold it.
-    async fn switch_path(&mut self, id: &str) -> Result<String> {
+    pub(super) async fn switch_path(&mut self, id: &str) -> Result<String> {
         let rows = self
             .wmi
             .query(&format!("SELECT * FROM Msvm_VirtualEthernetSwitch WHERE Name='{id}'"))
@@ -1289,7 +1289,7 @@ impl HyperVClient {
 }
 
 /// An array with `text`, or empty without text.
-fn string_array(text: &str) -> CimValue {
+pub(super) fn string_array(text: &str) -> CimValue {
     let text = text.trim();
     CimValue::Array(if text.is_empty() {
         Vec::new()

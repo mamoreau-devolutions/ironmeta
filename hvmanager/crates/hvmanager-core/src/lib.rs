@@ -6,6 +6,7 @@
 pub mod client;
 pub mod connection;
 pub mod error;
+pub mod follow;
 pub mod format;
 pub mod model;
 pub mod persistence;
@@ -13,6 +14,7 @@ pub mod persistence;
 pub use client::HyperVClient;
 pub use connection::{AuthMethod, ServerConnectionConfig, TransportKind};
 pub use error::{HvError, Result};
+pub use follow::Follower;
 pub use ironwmi::{MachineAction, WmiTransport};
 pub use model::*;
 pub use persistence::{AppPreferences, KeyboardMode, MOUSE_RELEASE_KEYS, ThemePreference, default_config_path};

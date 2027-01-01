@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use hvmanager_core::format::{format_memory_mb, format_uptime};
-use hvmanager_core::{MachineAction, ThemePreference, VmState, VmSummary};
+use hvmanager_core::{MachineAction, ThemePreference, VmState, VmSummary, VmTask};
 use rustolonia::pixel_surface::{Interpolation, PixelFormat, Placement};
 use rustolonia::{
     AppScope, Border, Button, Color, ContextMenu, Dock, DockPanel, FontWeight, Grid, HorizontalAlignment, Key, MenuBar,
@@ -94,7 +94,7 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
                 });
                 action.action("_Import Virtual Machine...", None, move || {
                     if let Some(srv) = st_import.active_server_untracked() {
-                        let _ = dialogs::open_import_vm_wizard(&st_import, srv.key);
+                        let _ = dialogs::open_import_vm_wizard(&st_import, &srv.key);
                     }
                 });
                 action.separator();
@@ -146,7 +146,7 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
                 });
                 action.action("_Move Virtual Machine...", None, move || {
                     if let (Some(srv), Some(vm)) = (st_move.active_server_untracked(), st_move.active_vm_untracked()) {
-                        let _ = dialogs::open_move_vm_wizard(&st_move, srv.key, vm.id, vm.name);
+                        let _ = dialogs::open_move_vm_wizard(&st_move, &srv.key, &vm.id, &vm.name);
                     }
                 });
                 action.action("_Replication...", None, move || {
@@ -951,7 +951,7 @@ fn build_vm_row(
                 grid.children()?.add(tb)?;
             }
             "Status" => {
-                let tb = cell_text(&vm.status)?;
+                let tb = cell_text(&vm.task.as_ref().map_or_else(|| vm.status.clone(), VmTask::label))?;
                 Grid::set_column(&tb, col_idx)?;
                 grid.children()?.add(tb)?;
             }
@@ -1524,7 +1524,7 @@ fn build_right_actions_pane(state: &AppState) -> Result<Border> {
                         "Import Virtual Machine...",
                         None,
                         move || {
-                            let _ = dialogs::open_import_vm_wizard(&st_n, sk_n.clone());
+                            let _ = dialogs::open_import_vm_wizard(&st_n, &sk_n);
                         },
                     );
                 }
@@ -1847,7 +1847,7 @@ fn build_right_actions_pane(state: &AppState) -> Result<Border> {
                 let vid = vm.id.clone();
                 let vname = vm.name.clone();
                 let _ = add_action_btn(&st.scope, &children, icons::EXPORT, "Export...", None, move || {
-                    let _ = dialogs::open_export_vm_dialog(&st_ex, sk.clone(), vid.clone(), vname.clone());
+                    let _ = dialogs::open_export_vm_dialog(&st_ex, &sk, &vid, &vname);
                 });
             }
             {
@@ -1856,7 +1856,7 @@ fn build_right_actions_pane(state: &AppState) -> Result<Border> {
                 let vid = vm.id.clone();
                 let vname = vm.name.clone();
                 let _ = add_action_btn(&st.scope, &children, icons::EXPORT, "Move...", None, move || {
-                    let _ = dialogs::open_move_vm_wizard(&st_mv, sk.clone(), vid.clone(), vname.clone());
+                    let _ = dialogs::open_move_vm_wizard(&st_mv, &sk, &vid, &vname);
                 });
             }
             for action in vm.replication.available_actions(vm.state == VmState::Paused) {
@@ -2025,37 +2025,11 @@ fn build_right_actions_pane(state: &AppState) -> Result<Border> {
                 }
                 {
                     let st_ec = st.clone();
-                    let sk = srv.key.clone();
-                    let vid = vm.id.clone();
-                    let cid = cp.id.clone();
-                    let _ = add_action_btn(
-                        &st.scope,
-                        &children,
-                        icons::EXPORT,
-                        "Export Checkpoint...",
-                        None,
-                        move || {
-                            let st_ok = st_ec.clone();
-                            let sk = sk.clone();
-                            let vid = vid.clone();
-                            let cid = cid.clone();
-                            let _ = dialogs::open_prompt_dialog(
-                                &st_ec,
-                                "Export Checkpoint",
-                                "Destination folder on Hyper-V host:",
-                                r"C:\HyperV-Exports",
-                                "Export",
-                                move |dest| {
-                                    st_ok.backend.send(BackendCmd::ExportCheckpoint {
-                                        server_key: sk.clone(),
-                                        vm_id: vid.clone(),
-                                        checkpoint_id: cid.clone(),
-                                        destination_directory: dest,
-                                    });
-                                },
-                            );
-                        },
-                    );
+                    let (sk, vid) = (srv.key.clone(), vm.id.clone());
+                    let (cid, cname) = (cp.id.clone(), cp.name.clone());
+                    let _ = add_action_btn(&st.scope, &children, icons::EXPORT, "Export...", None, move || {
+                        let _ = dialogs::open_export_checkpoint_dialog(&st_ec, &sk, &vid, (&cid, &cname));
+                    });
                 }
                 {
                     let st_rn = st.clone();
@@ -2409,7 +2383,7 @@ fn build_server_context_menu(state: &AppState, entry: &crate::state::ServerEntry
             let st = state.clone();
             let k = sk.clone();
             add_ctx_item(scope, &menu, "Import Virtual Machine...", move || {
-                let _ = dialogs::open_import_vm_wizard(&st, k.clone());
+                let _ = dialogs::open_import_vm_wizard(&st, &k);
             })?;
         }
         add_ctx_sep(&menu)?;
@@ -2617,7 +2591,7 @@ fn build_vm_context_menu(state: &AppState, vm: &VmSummary) -> Result<ContextMenu
         let name = vname.clone();
         add_ctx_item(scope, &menu, "Export...", move || {
             if let Some(srv) = st.active_server_untracked() {
-                let _ = dialogs::open_export_vm_dialog(&st, srv.key, id.clone(), name.clone());
+                let _ = dialogs::open_export_vm_dialog(&st, &srv.key, &id, &name);
             }
         })?;
     }
@@ -2627,7 +2601,7 @@ fn build_vm_context_menu(state: &AppState, vm: &VmSummary) -> Result<ContextMenu
         let name = vname.clone();
         add_ctx_item(scope, &menu, "Move...", move || {
             if let Some(srv) = st.active_server_untracked() {
-                let _ = dialogs::open_move_vm_wizard(&st, srv.key, id.clone(), name.clone());
+                let _ = dialogs::open_move_vm_wizard(&st, &srv.key, &id, &name);
             }
         })?;
     }
@@ -2777,28 +2751,10 @@ fn build_checkpoint_context_menu(state: &AppState, cp: &hvmanager_core::Checkpoi
     }
     {
         let st = state.clone();
-        let id = cid.clone();
+        let (id, name) = (cid.clone(), cname.clone());
         add_ctx_item(scope, &menu, "Export...", move || {
             if let (Some(srv), Some(vm)) = (st.active_server_untracked(), st.active_vm_untracked()) {
-                let st_ok = st.clone();
-                let sk = srv.key;
-                let vid = vm.id;
-                let id_c = id.clone();
-                let _ = dialogs::open_prompt_dialog(
-                    &st,
-                    "Export Checkpoint",
-                    "Destination folder on Hyper-V host:",
-                    r"C:\HyperV-Exports",
-                    "Export",
-                    move |dest| {
-                        st_ok.backend.send(BackendCmd::ExportCheckpoint {
-                            server_key: sk.clone(),
-                            vm_id: vid.clone(),
-                            checkpoint_id: id_c.clone(),
-                            destination_directory: dest,
-                        });
-                    },
-                );
+                let _ = dialogs::open_export_checkpoint_dialog(&st, &srv.key, &vm.id, (&id, &name));
             }
         })?;
     }
