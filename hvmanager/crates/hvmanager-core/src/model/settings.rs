@@ -102,12 +102,17 @@ pub enum Edit {
 pub struct BiosBootDevice(pub u16);
 
 impl BiosBootDevice {
+    pub const FLOPPY: Self = Self(0);
+    pub const CD: Self = Self(1);
+    pub const HARD_DRIVE: Self = Self(2);
+    pub const NETWORK: Self = Self(3);
+
     pub const fn label(self) -> &'static str {
-        match self.0 {
-            0 => "Floppy",
-            1 => "CD",
-            2 => "IDE hard drive",
-            3 => "Legacy network adapter",
+        match self {
+            Self::FLOPPY => "Floppy",
+            Self::CD => "CD",
+            Self::HARD_DRIVE => "IDE hard drive",
+            Self::NETWORK => "Legacy network adapter",
             _ => "Other device",
         }
     }
@@ -154,6 +159,11 @@ pub struct BootEntry {
 }
 
 impl BootEntry {
+    /// Identifier of the drive or network adapter that the entry starts from.
+    pub fn device_id(&self) -> &str {
+        self.instance_id.strip_suffix(r"\B").unwrap_or(&self.instance_id)
+    }
+
     /// The file that a [`BootEntryKind::File`] entry starts, from its UEFI device path.
     pub fn file(&self) -> Option<&str> {
         if self.kind != BootEntryKind::File {
@@ -715,6 +725,21 @@ impl VmSettings {
 
     pub fn drive(&self, id: &str) -> Option<&Drive> {
         self.drives.iter().find(|drive| drive.id == id)
+    }
+
+    /// What a boot entry starts: a disk image, a network adapter or a file.
+    pub fn boot_value(&self, entry: &BootEntry) -> String {
+        let id = entry.device_id();
+        if let Some(drive) = self.drive(id) {
+            return match drive.file() {
+                Some(file) => format!("{}, {file}", drive.kind.label()),
+                None => drive.kind.label().to_owned(),
+            };
+        }
+        if let Some(adapter) = self.network_adapter(id) {
+            return adapter.name.clone();
+        }
+        entry.file().unwrap_or(&entry.description).to_owned()
     }
 
     pub fn drive_mut(&mut self, id: &str) -> Option<&mut Drive> {

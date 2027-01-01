@@ -34,6 +34,13 @@ pub const UPGRADE: &str = "M12 3l7 7h-4v7H9v-7H5l7-7zM5 19h14v2H5v-2z";
 pub const SHIELD: &str = "M12 2l8 3v6c0 5.25-3.4 9.74-8 11-4.6-1.26-8-5.75-8-11V5l8-3zm0 2.18L6 6.43V11c0 4.1 2.55 7.64 6 8.82 3.45-1.18 6-4.72 6-8.82V6.43l-6-2.25z";
 pub const CPU: &str = "M7 7h10v10H7V7zm2 2v6h6V9H9zm-5 1h2v2H4v-2zm0 4h2v2H4v-2zm14-4h2v2h-2v-2zm0 4h2v2h-2v-2zM10 4h2v2h-2V4zm4 0h2v2h-2V4zm-4 14h2v2h-2v-2zm4 0h2v2h-2v-2z";
 pub const MEMORY: &str = "M3 7h18v9H3V7zm2 2v5h14V9H5zm2 1h2v3H7v-3zm4 0h2v3h-2v-3zm4 0h2v3h-2v-3zM5 17h2v2H5v-2zm4 0h2v2H9v-2zm4 0h2v2h-2v-2zm4 0h2v2h-2v-2z";
+pub const CONTROLLER: &str = "M3 8h18v8H3V8zm2 2v4h14v-4H5zm1 1h2v2H6v-2zm3 0h2v2H9v-2zm3 0h2v2h-2v-2zM5 17h14v2H5v-2z";
+pub const FOLDER: &str = "M3 5h6l2 2h10v12H3V5zm2 4v8h14V9H5z";
+pub const FILE: &str = "M6 3h8l5 5v13H6V3zm2 2v14h9V9h-4V5H8z";
+pub const DVD: &str = "M12 3a9 9 0 1 1 0 18 9 9 0 0 1 0-18zm0 2a7 7 0 1 0 0 14 7 7 0 0 0 0-14zm0 4a3 3 0 1 1 0 6 3 3 0 0 1 0-6zm0 2a1 1 0 1 0 0 2 1 1 0 0 0 0-2z";
+pub const NETWORK: &str =
+    "M9 3h6v6h-2v3h7v3h2v6h-6v-6h2v-1H6v1h2v6H2v-6h2v-3h7V9H9V3zm2 2v2h2V5h-2zM4 17v2h2v-2H4zm14 0v2h2v-2h-2z";
+pub const COM_PORT: &str = "M2 7h20l-3 10H5L2 7zm2.7 2l1.8 6h11l1.8-6H4.7zM8 10h2v1.5H8V10zm3 0h2v1.5h-2V10zm3 0h2v1.5h-2V10zM9.5 12.5h2V14h-2v-1.5zm3 0h2V14h-2v-1.5z";
 
 /// Create a crisp vector `PathIcon` element sized to `size`x`size` logical pixels.
 pub fn icon_el(svg_data: &'static str, size: f64, tint: Option<Color>) -> El<PathIcon> {

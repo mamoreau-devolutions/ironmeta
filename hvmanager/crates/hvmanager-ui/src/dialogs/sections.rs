@@ -56,6 +56,9 @@ impl<K> Section<K> {
     }
 }
 
+/// Fills the bar above the page.
+type Toolbar<D> = fn(&Form<D>, &StackPanel) -> Result<()>;
+
 pub struct SectionDialog<D: 'static, K: 'static> {
     pub title: String,
     pub size: (f64, f64),
@@ -65,6 +68,8 @@ pub struct SectionDialog<D: 'static, K: 'static> {
     pub problem: fn(&D) -> Option<(K, String)>,
     /// Save. The dialog is to be closed when the second argument is true.
     pub save: fn(&Form<D>, bool),
+    /// Controls above the list and the page, drawn again with them.
+    pub toolbar: Option<Toolbar<D>>,
 }
 
 /// Open a settings dialog on the section `initial`.
@@ -121,8 +126,18 @@ where
     let list_border = Border::new()?;
     list_border.classes()?.add("pane")?;
     list_border.set_child(&list_scroller)?;
+    let toolbar = StackPanel::new()?;
+    toolbar.set_orientation(Orientation::Horizontal)?;
+    toolbar.set_spacing(8.0)?;
+    toolbar.set_margin(Thickness::new(12.0, 8.0, 12.0, 8.0))?;
+    toolbar.set_visible(dialog.toolbar.is_some())?;
+    Grid::set_column_span(&toolbar, 2)?;
     let body = Grid::new()?;
     body.set_column_definitions("280,*")?;
+    body.set_row_definitions("Auto,*")?;
+    Grid::set_row(&list_border, 1)?;
+    Grid::set_row(&page, 1)?;
+    body.children()?.add(&toolbar)?;
     Grid::set_column(&list_border, 0)?;
     Grid::set_column(&page, 1)?;
     body.children()?.add(&list_border)?;
@@ -130,7 +145,7 @@ where
 
     {
         let form = form.clone();
-        let (sections, render) = (dialog.sections, dialog.render);
+        let (sections, render, tools) = (dialog.sections, dialog.render, dialog.toolbar);
         scope.effect(move || {
             let mut current = selected.get();
             form.begin_page()?;
@@ -145,6 +160,10 @@ where
             children.clear()?;
             for line in &lines {
                 children.add(section_line(&form, line, &current, selected)?)?;
+            }
+            if let Some(tools) = tools {
+                toolbar.children()?.clear()?;
+                tools(&form, &toolbar)?;
             }
             render(&form, &current)
         })?;

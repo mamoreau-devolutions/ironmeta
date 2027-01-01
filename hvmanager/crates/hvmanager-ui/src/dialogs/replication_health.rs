@@ -23,6 +23,7 @@ pub fn open_replication_health(state: &AppState, server_key: &str, vm: &VmSummar
             size: (640.0, 620.0),
             accept: "Close",
             is_danger: false,
+            finishes_early: false,
             pages: vec![Page::new("Health", health_page)],
             submit: Form::close,
         },

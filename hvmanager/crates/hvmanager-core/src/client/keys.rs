@@ -111,7 +111,7 @@ impl HyperVClient {
     }
 
     /// Call a method on a connection of its own, for the values as WinRM gives them.
-    async fn call_over_winrm(&self, path: &str, method: &str, arguments: &[(&str, Value)]) -> Result<Instance> {
+    async fn call_over_winrm(&mut self, path: &str, method: &str, arguments: &[(&str, Value)]) -> Result<Instance> {
         let parts = parse(path)?;
         let selectors: Vec<(&str, &str)> = parts
             .keys

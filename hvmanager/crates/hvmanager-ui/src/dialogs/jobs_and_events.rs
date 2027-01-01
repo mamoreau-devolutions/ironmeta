@@ -145,7 +145,7 @@ fn show_jobs_window(state: &AppState, server_key: String, initial_jobs: Vec<Hype
                     let _ = cancel_b.set_content("Cancel Job");
                     let st_c = st.clone();
                     let sk_c = sk.clone();
-                    let jp = job.path.clone();
+                    let jp = job.path;
                     let _ = cancel_b.on_click(&sc, move |_| {
                         st_c.backend.send(BackendCmd::CancelJob {
                             server_key: sk_c.clone(),

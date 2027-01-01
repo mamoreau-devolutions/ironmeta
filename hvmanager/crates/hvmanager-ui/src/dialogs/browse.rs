@@ -6,11 +6,12 @@ use std::rc::Rc;
 use hvmanager_core::format::format_bytes;
 use hvmanager_core::{HostDrive, HostFile, host_file_name, host_join, host_parent_folder};
 use rustolonia::{
-    Border, Button, Dock, DockPanel, Grid, HorizontalAlignment, ListBox, ListBoxItem, Orientation, Result, StackPanel,
-    TextBlock, TextBox, Thickness, VerticalAlignment, Window,
+    AutomationProperties, Border, Button, Dock, DockPanel, Grid, HorizontalAlignment, ListBox, ListBoxItem,
+    Orientation, Result, StackPanel, TextBlock, TextBox, Thickness, VerticalAlignment, Window,
 };
 
 use crate::backend::Lane;
+use crate::icons;
 use crate::state::AppState;
 use crate::theme;
 
@@ -259,26 +260,27 @@ impl Browser {
         items.clear()?;
         for entry in &self.listing.borrow().entries {
             let row = Grid::new()?;
-            row.set_column_definitions("26,*,90,140")?;
-            let details = if entry.is_folder {
-                [("📁", 0), (entry.name(), 1), ("", 2), (entry.modified.as_str(), 3)].map(own)
+            row.set_column_definitions("26,*,90,150")?;
+            let icon = if entry.is_folder { icons::FOLDER } else { icons::FILE };
+            let icon = icons::icon_el(icon, 13.0, Some(theme::MUTED)).build(&self.state.scope)?;
+            icon.set_horizontal_alignment(HorizontalAlignment::Left)?;
+            row.children()?.add(icon)?;
+            let size = if entry.is_folder {
+                String::new()
             } else {
-                let size = format_bytes(entry.size_bytes);
-                [
-                    ("📄", 0),
-                    (entry.name(), 1),
-                    (size.as_str(), 2),
-                    (entry.modified.as_str(), 3),
-                ]
-                .map(own)
+                format_bytes(entry.size_bytes)
             };
+            let details = [(entry.name().to_owned(), 1), (size, 2), (entry.modified.clone(), 3)];
             for (text, column) in details {
                 let block = TextBlock::new()?;
                 block.set_text(text)?;
+                block.set_text_trimming("CharacterEllipsis")?;
+                block.set_margin(Thickness::new(0.0, 0.0, 10.0, 0.0))?;
                 Grid::set_column(&block, column)?;
                 row.children()?.add(block)?;
             }
             let item = ListBoxItem::new()?;
+            AutomationProperties::set_name(&item, entry.name())?;
             item.set_padding(Thickness::symmetric(8.0, 3.0))?;
             item.set_content(&row)?;
             items.add(item)?;
@@ -325,10 +327,6 @@ impl Browser {
         }
         let _ = self.window.close();
     }
-}
-
-fn own((text, column): (&str, i32)) -> (String, i32) {
-    (text.to_owned(), column)
 }
 
 fn drive_entry(drive: &HostDrive) -> HostFile {

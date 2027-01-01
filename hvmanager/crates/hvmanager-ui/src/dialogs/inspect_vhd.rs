@@ -1,170 +1,104 @@
-//! Inspect Virtual Hard Disk dialog (`Msvm_ImageManagementService::GetVirtualHardDiskSettingData` / `State`).
+//! What a virtual hard disk is.
 
-use hvmanager_core::VirtualHardDiskInfo;
 use hvmanager_core::format::format_bytes;
-use rustolonia::{
-    Border, Button, Dock, DockPanel, HorizontalAlignment, Orientation, Result, ScrollViewer, StackPanel, TextBlock,
-    TextBox, Thickness, Window,
-};
+use hvmanager_core::{VirtualHardDiskInfo, host_file_name};
+use rustolonia::Result;
 
-use crate::backend::BackendCmd;
+use super::browse::{VHD_FILES, open_host_browser};
+use super::form::{Dialog, Form, Page, open_dialog};
 use crate::state::AppState;
 
-/// Open the Inspect Virtual Hard Disk dialog for `server_key`.
-pub fn open_inspect_vhd_dialog(state: &AppState, server_key: String) -> Result<()> {
-    open_inspect_vhd_dialog_with_path(state, server_key, None)
+struct InspectDraft {
+    /// The disk to look at next.
+    path: String,
+    info: Option<VirtualHardDiskInfo>,
 }
 
-/// Open the Inspect Virtual Hard Disk dialog optionally pre-populated with a disk path (auto-inspects if set).
-pub fn open_inspect_vhd_dialog_with_path(
-    state: &AppState,
-    server_key: String,
-    initial_path: Option<String>,
-) -> Result<()> {
-    let scope = state.scope.clone();
-    let info_sig = scope.signal::<Option<VirtualHardDiskInfo>>(None);
-
-    {
-        let sig = info_sig;
-        state.dialog_handlers.borrow_mut().on_vhd_inspected = Some(Box::new(move |info| {
-            sig.set(Some(info));
-        }));
-    }
-
-    let window = Window::new()?;
-    crate::theme::apply_app_icon(&window);
-    window.set_title("Inspect Virtual Hard Disk")?;
-    window.set_width(580.0)?;
-    window.set_height(460.0)?;
-
-    let root = DockPanel::new()?;
-
-    let body = StackPanel::new()?;
-    body.set_orientation(Orientation::Vertical)?;
-    body.set_margin(Thickness::uniform(18.0))?;
-    body.set_spacing(10.0)?;
-
-    let title = TextBlock::new()?;
-    title.classes()?.add("dialog-title")?;
-    title.set_text("Inspect Virtual Hard Disk")?;
-    body.children()?.add(title)?;
-
-    let lbl = TextBlock::new()?;
-    lbl.set_text("Full path to .vhd, .vhdx, or .vhds file on the Hyper-V host:")?;
-    body.children()?.add(lbl)?;
-
-    let input_row = StackPanel::new()?;
-    input_row.set_orientation(Orientation::Horizontal)?;
-    input_row.set_spacing(8.0)?;
-    let path_box = TextBox::new()?;
-    path_box.set_width(420.0)?;
-    path_box.set_placeholder_text(r"C:\ProgramData\Microsoft\Windows\Virtual Hard Disks\disk.vhdx")?;
-    if let Some(p) = initial_path.as_deref().filter(|s| !s.trim().is_empty()) {
-        path_box.set_text(p)?;
-    }
-
-    let inspect_btn = Button::new()?;
-    inspect_btn.classes()?.add("primary")?;
-    inspect_btn.set_content("Inspect")?;
-    {
-        let st = state.clone();
-        let sk = server_key.clone();
-        let pb = path_box.clone();
-        inspect_btn.on_click(&scope, move |_| {
-            let path = pb.text().ok().flatten().unwrap_or_default().trim().to_owned();
-            if !path.is_empty() {
-                st.backend.send(BackendCmd::InspectVhd {
-                    server_key: sk.clone(),
-                    path,
-                });
-            }
-        })?;
-    }
-    input_row.children()?.add(path_box)?;
-    input_row.children()?.add(inspect_btn)?;
-    body.children()?.add(input_row)?;
-
-    if let Some(p) = initial_path.filter(|s| !s.trim().is_empty()) {
-        state.backend.send(BackendCmd::InspectVhd { server_key, path: p });
-    }
-
-    let results = StackPanel::new()?;
-    results.set_orientation(Orientation::Vertical)?;
-    results.set_spacing(6.0)?;
-    results.set_margin(Thickness::new(0.0, 10.0, 0.0, 0.0))?;
-
-    {
-        let res_ref = results.clone();
-        let _ = scope.effect(move || {
-            let info = info_sig.get();
-            let Ok(children) = res_ref.children() else {
-                return Ok(());
-            };
-            let _ = children.clear();
-            let Some(i) = info else {
-                if let Ok(tb) = TextBlock::new() {
-                    let _ = tb.classes().and_then(|c| c.add("muted"));
-                    let _ = tb.set_text("Enter a virtual hard disk path and click Inspect to query Hyper-V.");
-                    let _ = children.add(tb);
-                }
-                return Ok(());
-            };
-
-            let rows = [
-                ("Path:", i.path.clone()),
-                ("Format:", i.format.label().to_owned()),
-                ("Type:", i.disk_type.label().to_owned()),
-                ("Current File Size:", format_bytes(i.file_size_bytes)),
-                ("Maximum Disk Size:", format_bytes(i.max_internal_size_bytes)),
-                ("Minimum Internal Size:", format_bytes(i.min_internal_size_bytes)),
-                ("Block Size:", format_bytes(u64::from(i.block_size_bytes))),
-                (
-                    "Sector Size (Logical / Physical):",
-                    format!("{} B / {} B", i.logical_sector_size, i.physical_sector_size),
-                ),
-                (
-                    "Parent Path:",
-                    if i.parent_path.is_empty() {
-                        "None".to_owned()
-                    } else {
-                        i.parent_path
-                    },
-                ),
-                ("In Use:", if i.in_use { "Yes" } else { "No" }.to_owned()),
-            ];
-            for (k, v) in rows {
-                if let Ok(tb) = TextBlock::new() {
-                    let _ = tb.set_text(format!("{k}  {v}"));
-                    let _ = tb.set_text_wrapping(rustolonia::TextWrapping::Wrap);
-                    let _ = children.add(tb);
-                }
-            }
-            Ok(())
+/// Show what `path` is, or ask for a disk when it is empty.
+pub fn open_inspect_vhd_dialog(state: &AppState, server_key: &str, path: &str) -> Result<()> {
+    if path.trim().is_empty() {
+        let (state, key) = (state.clone(), server_key.to_owned());
+        return open_host_browser(&state.clone(), server_key, VHD_FILES, "", move |path| {
+            let _ = open_inspect_vhd_dialog(&state, &key, &path);
         });
     }
-    body.children()?.add(results)?;
+    let dialog = Dialog {
+        title: "Inspect Virtual Hard Disk".to_owned(),
+        size: (640.0, 560.0),
+        accept: "Close",
+        is_danger: false,
+        finishes_early: false,
+        pages: vec![Page::new("Virtual Hard Disk", render)],
+        submit: Form::close,
+    };
+    let draft = InspectDraft {
+        path: path.trim().to_owned(),
+        info: None,
+    };
+    let form = open_dialog(state, server_key, dialog, draft)?;
+    inspect(&form);
+    Ok(())
+}
 
-    let footer = StackPanel::new()?;
-    footer.set_orientation(Orientation::Horizontal)?;
-    footer.set_horizontal_alignment(HorizontalAlignment::Right)?;
-    footer.set_margin(Thickness::uniform(10.0))?;
-    let close_btn = Button::new()?;
-    close_btn.set_content("Close")?;
-    let win = window.clone();
-    close_btn.on_click(&scope, move |_| {
-        let _ = win.close();
-    })?;
-    footer.children()?.add(close_btn)?;
-    let footer_border = Border::new()?;
-    footer_border.classes()?.add("status-bar")?;
-    footer_border.set_child(&footer)?;
-    DockPanel::set_dock(&footer_border, Dock::Bottom)?;
+fn inspect(form: &Form<InspectDraft>) {
+    let path = form.draft().path.trim().to_owned();
+    form.load(
+        "Reading the virtual hard disk…",
+        move |client| Box::pin(async move { client.inspect_vhd(&path).await }),
+        |form, info| form.change(|draft| draft.info = Some(info)),
+    );
+}
 
-    let scroller = ScrollViewer::new()?;
-    scroller.set_content(&body)?;
-    root.children()?.add(footer_border)?;
-    root.children()?.add(scroller)?;
-    window.set_content(&root)?;
-    scope.mount(window)?;
+fn render(form: &Form<InspectDraft>) -> Result<()> {
+    let (path, info) = {
+        let draft = form.draft();
+        (draft.path.clone(), draft.info.clone())
+    };
+    form.title(host_file_name(&path))?;
+    if let Some(info) = &info {
+        describe(form, info)?;
+        if !info.parent_path.is_empty() {
+            let parent = info.parent_path.clone();
+            form.buttons(vec![(
+                "Inspect Parent",
+                Box::new(move |form| {
+                    form.draft_mut().path.clone_from(&parent);
+                    inspect(form);
+                }),
+            )])?;
+        }
+    }
+    form.heading("Another disk")?;
+    form.path("File:", &path, VHD_FILES, |draft, value| draft.path = value)?;
+    form.buttons(vec![("Inspect", Box::new(inspect))])
+}
+
+/// The facts about a disk, for this dialog and the Edit wizard.
+pub(super) fn describe<D>(form: &Form<D>, info: &VirtualHardDiskInfo) -> Result<()> {
+    form.fact("Path:", &info.path)?;
+    form.fact("Format:", info.format.label())?;
+    form.fact("Type:", info.disk_type.label())?;
+    form.fact("Current file size:", &format_bytes(info.file_size_bytes))?;
+    form.fact("Maximum disk size:", &format_bytes(info.max_internal_size_bytes))?;
+    if let Some(smallest) = info.min_internal_size_bytes {
+        form.fact("Smallest size to shrink to:", &format_bytes(smallest))?;
+    }
+    if info.block_size_bytes != 0 {
+        form.fact("Block size:", &format_bytes(u64::from(info.block_size_bytes)))?;
+    }
+    form.fact(
+        "Logical and physical sectors:",
+        &format!("{} and {} bytes", info.logical_sector_size, info.physical_sector_size),
+    )?;
+    if let Some(percent) = info.fragmentation_percent {
+        form.fact("Fragmentation:", &format!("{percent} %"))?;
+    }
+    if !info.parent_path.is_empty() {
+        form.fact("Parent:", &info.parent_path)?;
+    }
+    form.fact("In use:", if info.in_use { "Yes" } else { "No" })?;
+    if let Some(problem) = &info.chain_problem {
+        form.warning(&format!("The disk cannot be read with its parents. {problem}"))?;
+    }
     Ok(())
 }

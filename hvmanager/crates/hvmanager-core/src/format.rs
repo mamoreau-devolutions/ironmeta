@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
+
 /// Format a VM uptime duration as `d.hh:mm:ss` or `hh:mm:ss` (empty when zero).
 pub fn format_uptime(uptime: Duration) -> String {
     let total_secs = uptime.as_secs();
@@ -66,24 +68,59 @@ pub fn format_mac_address(raw: &str) -> String {
     out
 }
 
-/// Parse a DMTF WMI timestamp (`20261230143025.000000-300`) or ISO-8601 string into a readable label.
+/// Show a time of WMI, in the DMTF form (`20261230143025.000000-300`) or that of WinRM (`2026-12-30T19:30:25.123456Z`),
+/// on the clock of this computer.
 pub fn format_dmtf_datetime(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 14 && trimmed.as_bytes()[..14].iter().all(u8::is_ascii_digit) {
-        let year = &trimmed[0..4];
-        let month = &trimmed[4..6];
-        let day = &trimmed[6..8];
-        let hour = &trimmed[8..10];
-        let minute = &trimmed[10..12];
-        let second = &trimmed[12..14];
-        return format!("{year}-{month}-{day} {hour}:{minute}:{second}");
-    }
-    // ISO-8601 from WinRM (e.g. `2026-12-30T19:30:25.123456Z`)
-    if let Some((date, time)) = trimmed.split_once('T') {
-        let time_short = time.split('.').next().unwrap_or(time).trim_end_matches('Z');
-        return format!("{date} {time_short}");
-    }
-    trimmed.to_owned()
+    let Some(time) = parse_datetime(raw) else {
+        return raw.trim().to_owned();
+    };
+    // Not every system tells its offset: keep that of the time then.
+    show_datetime(time, UtcOffset::local_offset_at(time).unwrap_or(time.offset()))
+}
+
+fn show_datetime(time: OffsetDateTime, offset: UtcOffset) -> String {
+    let time = time.to_offset(offset);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        time.year(),
+        u8::from(time.month()),
+        time.day(),
+        time.hour(),
+        time.minute(),
+        time.second()
+    )
+}
+
+fn parse_datetime(raw: &str) -> Option<OffsetDateTime> {
+    let raw = raw.trim();
+    // The date and the time, then the rest from the fraction of the second on.
+    let is_iso = raw.contains('T');
+    let digits: String = raw.chars().filter(char::is_ascii_digit).take(14).collect();
+    let number = |range: std::ops::Range<usize>| digits.get(range)?.parse::<u8>().ok();
+    let date = Date::from_calendar_date(
+        digits.get(..4)?.parse().ok()?,
+        Month::try_from(number(4..6)?).ok()?,
+        number(6..8)?,
+    );
+    let time = Time::from_hms(number(8..10)?, number(10..12)?, number(12..14)?);
+    let rest = raw.get(if is_iso { 19 } else { 14 }..)?;
+    let offset = match rest.rfind(['+', '-']) {
+        Some(sign) => {
+            let minutes: i32 = match rest[sign + 1..].split_once(':') {
+                Some((hours, minutes)) => hours.parse::<i32>().ok()? * 60 + minutes.parse::<i32>().ok()?,
+                None => rest[sign + 1..].parse().ok()?,
+            };
+            let seconds = minutes * 60;
+            UtcOffset::from_whole_seconds(if rest[sign..].starts_with('-') {
+                -seconds
+            } else {
+                seconds
+            })
+            .ok()?
+        }
+        None => UtcOffset::UTC,
+    };
+    Some(PrimitiveDateTime::new(date.ok()?, time.ok()?).assume_offset(offset))
 }
 
 /// As [`format_dmtf_datetime`], but empty for the zero of Windows file times: Hyper-V gives it for "never".
@@ -185,18 +222,20 @@ mod tests {
     fn the_zero_of_file_times_is_never() {
         assert_eq!(format_optional_datetime("16010101000000.000000-000"), "");
         assert_eq!(format_optional_datetime("16001231190000.000000-300"), "");
-        assert_eq!(
-            format_optional_datetime("20261230143025.000000-300"),
-            "2026-12-30 14:30:25"
-        );
+        assert_ne!(format_optional_datetime("20261230143025.000000-300"), "");
     }
 
     #[test]
     fn datetimes_parse_both_dmtf_and_iso() {
-        assert_eq!(format_dmtf_datetime("20261230143025.000000-300"), "2026-12-30 14:30:25");
-        assert_eq!(
-            format_dmtf_datetime("2026-12-30T19:30:25.123456Z"),
-            "2026-12-30 19:30:25"
-        );
+        let show = |raw, minutes: i32| {
+            let time = parse_datetime(raw).expect("a time");
+            show_datetime(time, UtcOffset::from_whole_seconds(minutes * 60).expect("an offset"))
+        };
+        assert_eq!(show("20261230143025.000000-300", 0), "2026-12-30 19:30:25");
+        assert_eq!(show("20261230143025.000000-300", -300), "2026-12-30 14:30:25");
+        assert_eq!(show("2026-12-30T19:30:25.123456Z", 60), "2026-12-30 20:30:25");
+        assert_eq!(show("2026-12-30T19:30:25-05:00", 0), "2026-12-31 00:30:25");
+        assert_eq!(format_dmtf_datetime("soon"), "soon");
+        assert_eq!(format_dmtf_datetime(""), "");
     }
 }

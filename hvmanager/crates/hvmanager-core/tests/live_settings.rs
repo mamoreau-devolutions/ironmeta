@@ -2,7 +2,7 @@
 
 use hvmanager_core::{
     AutoStartAction, AutoStopAction, CheckpointPolicy, ControllerKind, DiskDriveKind, DriveMedia, HyperVClient,
-    MachineAction, NewVmDiskOption, NewVmSpec, PortMirroring, ServerConnectionConfig, VmSettings,
+    MachineAction, NewVmDisk, NewVmSpec, PortMirroring, ServerConnectionConfig, VmSettings,
 };
 
 const SETTINGS_VM: &str = "hvmanager-e2e-settings-vm";
@@ -67,16 +67,13 @@ async fn new_vm(client: &mut HyperVClient, generation: u8, disk: &str) -> VmSett
     let vm_id = client
         .create_vm(&NewVmSpec {
             name: SETTINGS_VM.to_owned(),
-            store_path: None,
             generation,
             startup_memory_mb: 512,
-            dynamic_memory: false,
-            switch_id: None,
-            disk_option: NewVmDiskOption::CreateNew {
+            disk: NewVmDisk::New {
                 path: disk.to_owned(),
                 size_gb: 1,
             },
-            install_iso_path: None,
+            ..Default::default()
         })
         .await
         .expect("create_vm");

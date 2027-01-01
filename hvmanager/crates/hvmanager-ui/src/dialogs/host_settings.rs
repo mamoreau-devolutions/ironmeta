@@ -85,6 +85,7 @@ fn show(state: &AppState, server_key: &str, settings: HostSettings, certificates
             render,
             problem,
             save,
+            toolbar: None,
         },
         draft,
         Key::VirtualHardDisks,
@@ -509,6 +510,7 @@ fn edit_network(owner: &Form<HostDraft>, index: Option<usize>) {
             size: (460.0, 240.0),
             accept: "OK",
             is_danger: false,
+            finishes_early: false,
             pages: vec![
                 Page::new("Network", |form: &Form<NetworkDraft>| {
                     form.note(
@@ -736,6 +738,7 @@ fn edit_entry(owner: &Form<HostDraft>, index: Option<usize>) {
             size: (520.0, 380.0),
             accept: "OK",
             is_danger: false,
+            finishes_early: false,
             pages: vec![
                 Page::new("Server", |form: &Form<EntryDraft>| {
                     let entry = form.draft().entry.clone();

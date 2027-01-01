@@ -3,7 +3,7 @@
 //! A [`Dialog`] with one page is a plain dialog; with several it is a wizard with a list of steps. The window stays
 //! open while its operation runs and shows why it failed, so that nothing has to be typed again.
 
-use std::cell::{Ref, RefCell, RefMut};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::rc::Rc;
 
 use hvmanager_core::HyperVClient;
@@ -69,6 +69,8 @@ pub struct Dialog<D: 'static> {
     /// Label of the button that runs `submit`.
     pub accept: &'static str,
     pub is_danger: bool,
+    /// Whether a wizard has a "Finish" button on every page, for those whose other pages have usable values.
+    pub finishes_early: bool,
     pub pages: Vec<Page<D>>,
     /// Starts the operation, usually with [`Form::submit`].
     pub submit: fn(&Form<D>),
@@ -84,6 +86,8 @@ pub struct Form<D: 'static> {
     revision: Signal<u64>,
     is_running: Signal<bool>,
     message: Signal<Option<Message>>,
+    /// Whether the controls that are added now can be used.
+    is_editable: Rc<Cell<bool>>,
 }
 
 #[derive(Clone)]
@@ -103,6 +107,7 @@ impl<D: 'static> Clone for Form<D> {
             revision: self.revision,
             is_running: self.is_running,
             message: self.message,
+            is_editable: Rc::clone(&self.is_editable),
         }
     }
 }
@@ -157,6 +162,28 @@ pub fn open_dialog<D: 'static>(state: &AppState, server_key: &str, dialog: Dialo
         })?;
     }
 
+    let finishes_early = is_wizard && dialog.finishes_early;
+    let finish = Button::new()?;
+    finish.set_content(dialog.accept)?;
+    finish.set_visible(finishes_early)?;
+    {
+        let (form, pages, submit) = (form.clone(), Rc::clone(&pages), dialog.submit);
+        finish.on_click(&scope, move |()| {
+            let problem = {
+                let draft = form.draft();
+                let mut shown = pages.iter().enumerate().filter(|(_, page)| (page.is_shown)(&draft));
+                shown.find_map(|(index, page)| Some((index, (page.problem)(&draft)?)))
+            };
+            if let Some((index, problem)) = problem {
+                step.set(index);
+                form.show_error(problem);
+                return;
+            }
+            form.message.set(None);
+            submit(&form);
+        })?;
+    }
+
     let cancel = Button::new()?;
     cancel.set_content("Cancel")?;
     cancel.set_visible(dialog.accept != "Close")?;
@@ -164,7 +191,7 @@ pub fn open_dialog<D: 'static>(state: &AppState, server_key: &str, dialog: Dialo
         let form = form.clone();
         cancel.on_click(&scope, move |()| form.close())?;
     }
-    let footer = form.footer(&[&previous, &accept, &cancel])?;
+    let footer = form.footer(&[&previous, &accept, &finish, &cancel])?;
 
     let rail = StackPanel::new()?;
     rail.set_orientation(Orientation::Vertical)?;
@@ -186,6 +213,7 @@ pub fn open_dialog<D: 'static>(state: &AppState, server_key: &str, dialog: Dialo
     {
         let (form, pages) = (form.clone(), Rc::clone(&pages));
         let (previous, accept, accept_label) = (previous, accept.clone(), dialog.accept);
+        let finish = finish.clone();
         scope.effect(move || {
             let index = step.get();
             form.begin_page()?;
@@ -194,6 +222,7 @@ pub fn open_dialog<D: 'static>(state: &AppState, server_key: &str, dialog: Dialo
                 previous.set_enabled(shown_before(&pages, &draft, index).is_some())?;
                 let is_last = shown_after(&pages, &draft, index).is_none();
                 accept.set_content(if is_last { accept_label } else { "Next >" })?;
+                finish.set_visible(finishes_early && !is_last)?;
                 if is_wizard {
                     draw_rail(&rail.children()?, &pages, &draft, index)?;
                 }
@@ -208,6 +237,7 @@ pub fn open_dialog<D: 'static>(state: &AppState, server_key: &str, dialog: Dialo
         })?;
     }
     form.disable_while_running(&accept)?;
+    form.disable_while_running(&finish)?;
     form.show(&footer, &body)?;
     Ok(form)
 }
@@ -273,6 +303,7 @@ impl<D: 'static> Form<D> {
             revision: scope.signal(0),
             is_running: scope.signal(false),
             message: scope.signal(None),
+            is_editable: Rc::new(Cell::new(true)),
         };
         Ok((form, scroller))
     }
@@ -329,7 +360,17 @@ impl<D: 'static> Form<D> {
     /// Empty the page before it is drawn again. Tracked: an effect that calls this runs again on [`Self::redraw`].
     pub(super) fn begin_page(&self) -> Result<()> {
         self.revision.get();
+        self.is_editable.set(true);
         self.children.clear()
+    }
+
+    /// Whether the inputs and buttons that the page adds from now on can be used, for what cannot change at the moment.
+    pub fn set_editable(&self, is_editable: bool) {
+        self.is_editable.set(is_editable);
+    }
+
+    pub fn is_editable(&self) -> bool {
+        self.is_editable.get()
     }
 
     pub(super) fn clear_message(&self) {
@@ -444,6 +485,15 @@ impl<D: 'static> Form<D> {
         );
     }
 
+    /// Put text on the clipboard.
+    pub fn copy(&self, text: String) {
+        let form = self.clone();
+        self.state.copy_text(&self.window, text, move |result| match result {
+            Ok(()) => form.show_message("Copied."),
+            Err(err) => form.show_error(format!("The clipboard cannot be used: {err}")),
+        });
+    }
+
     // ---------------------------------------------------------------------
     // Text
     // ---------------------------------------------------------------------
@@ -493,6 +543,11 @@ impl<D: 'static> Form<D> {
 
     /// A name and its value, for summaries.
     pub fn fact(&self, name: &str, value: &str) -> Result<()> {
+        self.live_fact(name, value).map(drop)
+    }
+
+    /// As [`Self::fact`], with the control of the value, for one that follows an input of the page.
+    pub fn live_fact(&self, name: &str, value: &str) -> Result<TextBlock> {
         let row = Grid::new()?;
         row.set_column_definitions("190,*")?;
         let name_block = TextBlock::new()?;
@@ -503,8 +558,9 @@ impl<D: 'static> Form<D> {
         value_block.set_text_wrapping(TextWrapping::Wrap)?;
         Grid::set_column(&value_block, 1)?;
         row.children()?.add(name_block)?;
-        row.children()?.add(value_block)?;
-        self.add(row)
+        row.children()?.add(&value_block)?;
+        self.add(row)?;
+        Ok(value_block)
     }
 
     // ---------------------------------------------------------------------
@@ -518,7 +574,7 @@ impl<D: 'static> Form<D> {
         self.add(block)
     }
 
-    pub fn text(&self, label: &str, value: &str, set: fn(&mut D, String)) -> Result<TextBox> {
+    pub fn text(&self, label: &str, value: &str, set: impl Fn(&mut D, String) + 'static) -> Result<TextBox> {
         self.label(label)?;
         let input = self.text_box(value, set)?;
         AutomationProperties::set_name(&input, label)?;
@@ -526,21 +582,17 @@ impl<D: 'static> Form<D> {
         Ok(input)
     }
 
-    pub fn multiline(&self, label: &str, value: &str, set: fn(&mut D, String)) -> Result<()> {
+    pub fn multiline(&self, label: &str, value: &str, set: impl Fn(&mut D, String) + 'static) -> Result<()> {
         let input = self.text(label, value, set)?;
         input.set_accepts_return(true)?;
         input.set_text_wrapping(TextWrapping::Wrap)?;
         input.set_height(90.0)
     }
 
-    pub fn password(&self, label: &str, value: &str, set: fn(&mut D, String)) -> Result<()> {
-        let input = self.text(label, value, set)?;
-        input.set_password_char(u16::try_from('●').unwrap_or(0x2a))
-    }
-
     /// A text box that is not added to the page yet.
-    pub fn text_box(&self, value: &str, set: fn(&mut D, String)) -> Result<TextBox> {
+    pub fn text_box(&self, value: &str, set: impl Fn(&mut D, String) + 'static) -> Result<TextBox> {
         let input = TextBox::new()?;
+        input.set_enabled(self.is_editable())?;
         input.set_text(value)?;
         let (form, source) = (self.clone(), input.clone());
         input.on_text_changed(self.scope(), move |_| {
@@ -551,11 +603,12 @@ impl<D: 'static> Form<D> {
     }
 
     /// A path on the host with a "Browse" button.
-    pub fn path(&self, label: &str, value: &str, kind: PathKind, set: fn(&mut D, String)) -> Result<()> {
+    pub fn path(&self, label: &str, value: &str, kind: PathKind, set: impl Fn(&mut D, String) + 'static) -> Result<()> {
         self.label(label)?;
         let row = DockPanel::new()?;
         let browse = Button::new()?;
         browse.set_content("Browse…")?;
+        browse.set_enabled(self.is_editable())?;
         browse.set_margin(Thickness::new(8.0, 0.0, 0.0, 0.0))?;
         DockPanel::set_dock(&browse, Dock::Right)?;
         let input = self.text_box(value, set)?;
@@ -576,12 +629,12 @@ impl<D: 'static> Form<D> {
         self.add(row)
     }
 
-    pub fn check(&self, label: &str, is_checked: bool, set: fn(&mut D, bool)) -> Result<CheckBox> {
+    pub fn check(&self, label: &str, is_checked: bool, set: impl Fn(&mut D, bool) + 'static) -> Result<CheckBox> {
         self.check_box(label, is_checked, move |form, value| set(&mut form.draft_mut(), value))
     }
 
     /// A check box that other controls of the page depend on.
-    pub fn toggle(&self, label: &str, is_checked: bool, set: fn(&mut D, bool)) -> Result<()> {
+    pub fn toggle(&self, label: &str, is_checked: bool, set: impl Fn(&mut D, bool) + 'static) -> Result<()> {
         self.check_box(label, is_checked, move |form, value| {
             form.change(|draft| set(draft, value));
         })?;
@@ -595,6 +648,7 @@ impl<D: 'static> Form<D> {
         changed: impl Fn(&Self, bool) + 'static,
     ) -> Result<CheckBox> {
         let input = CheckBox::new()?;
+        input.set_enabled(self.is_editable())?;
         input.set_content(label)?;
         input.set_checked(Some(is_checked))?;
         let (form, source) = (self.clone(), input.clone());
@@ -610,15 +664,17 @@ impl<D: 'static> Form<D> {
         &self,
         options: &[(T, &str)],
         current: &T,
-        set: fn(&mut D, T),
+        set: impl Fn(&mut D, T) + 'static,
     ) -> Result<()> {
+        let set = Rc::new(set);
         for (value, label) in options {
             let input = RadioButton::new()?;
+            input.set_enabled(self.is_editable())?;
             input.set_content(*label)?;
             input.set_checked(Some(value == current))?;
-            let (form, value) = (self.clone(), value.clone());
+            let (form, value, set) = (self.clone(), value.clone(), Rc::clone(&set));
             input.on_click(self.scope(), move |()| {
-                let value = value.clone();
+                let (value, set) = (value.clone(), Rc::clone(&set));
                 form.change(|draft| set(draft, value));
             })?;
             self.add(input)?;
@@ -638,6 +694,7 @@ impl<D: 'static> Form<D> {
             self.label(label)?;
         }
         let input = ComboBox::new()?;
+        input.set_enabled(self.is_editable())?;
         AutomationProperties::set_name(&input, label)?;
         input.set_horizontal_alignment(HorizontalAlignment::Stretch)?;
         for option in options {
@@ -662,7 +719,7 @@ impl<D: 'static> Form<D> {
         label: &str,
         value: u64,
         range: std::ops::RangeInclusive<u64>,
-        set: fn(&mut D, u64),
+        set: impl Fn(&mut D, u64) + 'static,
     ) -> Result<NumericUpDown> {
         let row = Grid::new()?;
         row.set_column_definitions("*,190")?;
@@ -671,6 +728,7 @@ impl<D: 'static> Form<D> {
         text.set_text_wrapping(TextWrapping::Wrap)?;
         text.set_vertical_alignment(VerticalAlignment::Center)?;
         let input = NumericUpDown::new()?;
+        input.set_enabled(self.is_editable())?;
         AutomationProperties::set_name(&input, label)?;
         let decimal = |value: u64| Decimal::from_i64(i64::try_from(value).unwrap_or(i64::MAX));
         input.set_minimum(decimal(*range.start()))?;
@@ -698,7 +756,7 @@ impl<D: 'static> Form<D> {
         &self,
         label: &str,
         value: (CivilDate, CivilTime),
-        set: fn(&mut D, CivilDate, CivilTime),
+        set: impl Fn(&mut D, CivilDate, CivilTime) + 'static,
     ) -> Result<()> {
         self.label(label)?;
         let row = StackPanel::new()?;
@@ -710,13 +768,13 @@ impl<D: 'static> Form<D> {
         time.set_selected_time(value.1)?;
         let update = {
             let (form, date, time) = (self.clone(), date.clone(), time.clone());
-            move || {
+            Rc::new(move || {
                 if let (Ok(Some(date)), Ok(Some(time))) = (date.selected_date(), time.selected_time()) {
                     set(&mut form.draft_mut(), date, time);
                 }
-            }
+            })
         };
-        let update_time = update.clone();
+        let update_time = Rc::clone(&update);
         date.on_selected_date_changed(self.scope(), move |_| update())?;
         time.on_selected_time_changed(self.scope(), move |_| update_time())?;
         row.children()?.add(date)?;
@@ -724,9 +782,10 @@ impl<D: 'static> Form<D> {
         self.add(row)
     }
 
-    pub fn time(&self, label: &str, value: CivilTime, set: fn(&mut D, CivilTime)) -> Result<()> {
+    pub fn time(&self, label: &str, value: CivilTime, set: impl Fn(&mut D, CivilTime) + 'static) -> Result<()> {
         self.label(label)?;
         let input = TimePicker::new()?;
+        input.set_enabled(self.is_editable())?;
         AutomationProperties::set_name(&input, label)?;
         input.set_selected_time(value)?;
         let (form, source) = (self.clone(), input.clone());
@@ -745,6 +804,7 @@ impl<D: 'static> Form<D> {
         row.set_spacing(8.0)?;
         for (label, clicked) in buttons {
             let button = Button::new()?;
+            button.set_enabled(self.is_editable())?;
             button.set_content(label)?;
             let form = self.clone();
             button.on_click(self.scope(), move |()| clicked(&form))?;
@@ -762,6 +822,7 @@ impl<D: 'static> Form<D> {
         DockPanel::set_dock(&tools, Dock::Right)?;
         for (label, clicked) in buttons {
             let button = Button::new()?;
+            button.set_enabled(self.is_editable())?;
             button.set_content(label)?;
             let form = self.clone();
             button.on_click(self.scope(), move |()| clicked(&form))?;

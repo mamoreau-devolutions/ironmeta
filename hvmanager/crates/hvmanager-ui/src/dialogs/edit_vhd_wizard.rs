@@ -1,193 +1,466 @@
-//! Edit Virtual Hard Disk Wizard (Compact, Expand, Convert, Merge via `Msvm_ImageManagementService`).
+//! Edit Virtual Hard Disk Wizard.
 
-use hvmanager_core::{EditVhdOperation, VhdFormat, VhdType};
-use rustolonia::{
-    Border, Button, ComboBox, ComboBoxItem, Dock, DockPanel, HorizontalAlignment, Orientation, Result, ScrollViewer,
-    StackPanel, TextBlock, TextBox, Thickness, Window,
-};
+use hvmanager_core::format::format_bytes;
+use hvmanager_core::{EditVhdOperation, VhdAction, VhdFormat, VhdType, VirtualHardDiskInfo};
+use rustolonia::Result;
 
-use crate::backend::BackendCmd;
+use super::browse::{PathKind, VHD_FILES};
+use super::form::{Dialog, Form, Page, open_dialog};
+use super::inspect_vhd::describe;
+use super::new_vhd_wizard::{extension_problem, format_note, type_note, with_extension};
+use crate::backend::Lane;
 use crate::state::AppState;
 
-/// Open the Edit Virtual Hard Disk Wizard for `server_key`.
-pub fn open_edit_vhd_wizard(state: &AppState, server_key: String) -> Result<()> {
-    open_edit_vhd_wizard_with_path(state, server_key, None)
+const GB: u64 = 1024 * 1024 * 1024;
+
+struct EditVhdDraft {
+    path: String,
+    /// What `path` is, once it is read.
+    info: Option<VirtualHardDiskInfo>,
+    action: Option<VhdAction>,
+    size_gb: u64,
+    /// Whether a merge goes to a new disk and not to the parent.
+    merges_to_new: bool,
+    format: VhdFormat,
+    disk_type: VhdType,
+    destination: String,
+    parent: String,
+    ignores_mismatch: bool,
 }
 
-/// Open the Edit Virtual Hard Disk Wizard optionally pre-populated with a virtual disk path.
-pub fn open_edit_vhd_wizard_with_path(
-    state: &AppState,
-    server_key: String,
-    initial_path: Option<String>,
-) -> Result<()> {
-    let scope = state.scope.clone();
-    let window = Window::new()?;
-    crate::theme::apply_app_icon(&window);
-    window.set_title(format!("Edit Virtual Hard Disk Wizard — {server_key}"))?;
-    window.set_width(580.0)?;
-    window.set_height(500.0)?;
-
-    let root = DockPanel::new()?;
-    let form = StackPanel::new()?;
-    form.set_orientation(Orientation::Vertical)?;
-    form.set_margin(Thickness::uniform(18.0))?;
-    form.set_spacing(10.0)?;
-
-    let title = TextBlock::new()?;
-    title.classes()?.add("dialog-title")?;
-    title.set_text("Edit Virtual Hard Disk")?;
-    form.children()?.add(title)?;
-
-    let src_lbl = TextBlock::new()?;
-    src_lbl.set_text("Source virtual hard disk path (.vhd / .vhdx / .vhds) on Hyper-V host:")?;
-    form.children()?.add(src_lbl)?;
-    let src_box = TextBox::new()?;
-    src_box.set_placeholder_text(r"C:\ProgramData\Microsoft\Windows\Virtual Hard Disks\disk.vhdx")?;
-    if let Some(p) = initial_path.as_deref().filter(|s| !s.trim().is_empty()) {
-        src_box.set_text(p)?;
-    }
-    form.children()?.add(src_box.clone())?;
-
-    let op_lbl = TextBlock::new()?;
-    op_lbl.set_text("Action:")?;
-    form.children()?.add(op_lbl)?;
-    let op_combo = ComboBox::new()?;
-    for label in [
-        "Compact (reclaim unused space)",
-        "Expand (increase maximum capacity)",
-        "Convert (change format or type to a new file)",
-        "Merge (merge differencing disk into parent or new file)",
-    ] {
-        let item = ComboBoxItem::new()?;
-        item.set_content(label)?;
-        op_combo.items()?.add(item)?;
-    }
-    op_combo.set_selected_index(0)?;
-    form.children()?.add(op_combo.clone())?;
-
-    let size_lbl = TextBlock::new()?;
-    size_lbl.set_text("New maximum size in GB (Expand only):")?;
-    form.children()?.add(size_lbl)?;
-    let size_box = TextBox::new()?;
-    size_box.set_text("128")?;
-    form.children()?.add(size_box.clone())?;
-
-    let dest_lbl = TextBlock::new()?;
-    dest_lbl.set_text("Destination path (Convert, or optional for Merge into new disk):")?;
-    form.children()?.add(dest_lbl)?;
-    let dest_box = TextBox::new()?;
-    dest_box.set_placeholder_text(r"C:\ProgramData\Microsoft\Windows\Virtual Hard Disks\converted.vhdx")?;
-    form.children()?.add(dest_box.clone())?;
-
-    let fmt_lbl = TextBlock::new()?;
-    fmt_lbl.set_text("Target format (Convert / Compact):")?;
-    form.children()?.add(fmt_lbl)?;
-    let fmt_combo = ComboBox::new()?;
-    for label in ["VHDX", "VHD", "VHD Set (VHDS)"] {
-        let item = ComboBoxItem::new()?;
-        item.set_content(label)?;
-        fmt_combo.items()?.add(item)?;
-    }
-    fmt_combo.set_selected_index(0)?;
-    form.children()?.add(fmt_combo.clone())?;
-
-    let type_lbl = TextBlock::new()?;
-    type_lbl.set_text("Target disk type (Convert):")?;
-    form.children()?.add(type_lbl)?;
-    let type_combo = ComboBox::new()?;
-    for label in ["Dynamically expanding", "Fixed size"] {
-        let item = ComboBoxItem::new()?;
-        item.set_content(label)?;
-        type_combo.items()?.add(item)?;
-    }
-    type_combo.set_selected_index(0)?;
-    form.children()?.add(type_combo.clone())?;
-
-    let footer = StackPanel::new()?;
-    footer.set_orientation(Orientation::Horizontal)?;
-    footer.set_horizontal_alignment(HorizontalAlignment::Right)?;
-    footer.set_spacing(8.0)?;
-    footer.set_margin(Thickness::uniform(12.0))?;
-
-    let run_btn = Button::new()?;
-    run_btn.classes()?.add("primary")?;
-    run_btn.set_content("Finish")?;
-    {
-        let st = state.clone();
-        let sk = server_key;
-        let win = window.clone();
-        run_btn.on_click(&scope, move |_| {
-            let src = src_box.text().ok().flatten().unwrap_or_default().trim().to_owned();
-            if src.is_empty() {
-                return;
-            }
-            let format = match fmt_combo.selected_index().unwrap_or(0) {
-                1 => VhdFormat::Vhd,
-                2 => VhdFormat::Vhds,
-                _ => VhdFormat::Vhdx,
-            };
-            let disk_type = if type_combo.selected_index().unwrap_or(0) == 1 {
-                VhdType::Fixed
-            } else {
-                VhdType::Dynamic
-            };
-            let dest = dest_box.text().ok().flatten().unwrap_or_default().trim().to_owned();
-            let size_gb: u64 = size_box
-                .text()
-                .ok()
-                .flatten()
-                .unwrap_or_default()
-                .trim()
-                .parse()
-                .unwrap_or(128);
-
-            let op = match op_combo.selected_index().unwrap_or(0) {
-                0 => EditVhdOperation::Compact { path: src, format },
-                1 => EditVhdOperation::Expand {
-                    path: src,
-                    new_size_bytes: size_gb.saturating_mul(1024 * 1024 * 1024),
-                },
-                2 => EditVhdOperation::Convert {
-                    source_path: src,
-                    destination_path: dest,
-                    format,
-                    disk_type,
-                },
-                _ => EditVhdOperation::Merge {
-                    source_path: src,
-                    destination_path: (!dest.is_empty()).then_some(dest),
-                },
-            };
-
-            st.backend.send(BackendCmd::EditVhd {
-                server_key: sk.clone(),
-                op,
-            });
-            let _ = win.close();
-        })?;
+impl EditVhdDraft {
+    fn info(&self) -> Option<&VirtualHardDiskInfo> {
+        let info = self.info.as_ref()?;
+        info.path.eq_ignore_ascii_case(self.path.trim()).then_some(info)
     }
 
-    let cancel_btn = Button::new()?;
-    cancel_btn.set_content("Cancel")?;
-    {
-        let win = window.clone();
-        cancel_btn.on_click(&scope, move |_| {
-            let _ = win.close();
-        })?;
+    fn set_info(&mut self, info: VirtualHardDiskInfo) {
+        self.path.clone_from(&info.path);
+        self.format = if info.format == VhdFormat::Vhd {
+            VhdFormat::Vhdx
+        } else {
+            VhdFormat::Vhd
+        };
+        self.disk_type = info.disk_type;
+        self.parent.clone_from(&info.parent_path);
+        self.destination.clear();
+        self.merges_to_new = false;
+        self.ignores_mismatch = false;
+        self.action = None;
+        if let Some(action) = info.actions().first() {
+            self.set_action(*action, &info);
+        }
+        self.info = Some(info);
     }
 
-    footer.children()?.add(run_btn)?;
-    footer.children()?.add(cancel_btn)?;
-    let footer_border = Border::new()?;
-    footer_border.classes()?.add("status-bar")?;
-    footer_border.set_child(&footer)?;
-    DockPanel::set_dock(&footer_border, Dock::Bottom)?;
+    fn set_action(&mut self, action: VhdAction, info: &VirtualHardDiskInfo) {
+        self.action = Some(action);
+        match action {
+            VhdAction::Expand => self.size_gb = info.expand_range_gb().0,
+            VhdAction::Shrink => self.size_gb = info.shrink_range_gb().map_or(1, |(smallest, _)| smallest),
+            // The merged disk stands by itself.
+            VhdAction::Merge => self.disk_type = VhdType::Dynamic,
+            VhdAction::Convert => self.disk_type = info.disk_type,
+            VhdAction::Compact | VhdAction::Reconnect => {}
+        }
+    }
 
-    let scroller = ScrollViewer::new()?;
-    scroller.set_content(&form)?;
-    root.children()?.add(footer_border)?;
-    root.children()?.add(scroller)?;
-    window.set_content(&root)?;
-    scope.mount(window)?;
+    /// Whether the operation writes a new file.
+    fn makes_disk(&self) -> bool {
+        self.action == Some(VhdAction::Convert) || (self.action == Some(VhdAction::Merge) && self.merges_to_new)
+    }
+
+    fn operation(&self) -> Option<EditVhdOperation> {
+        let info = self.info()?;
+        let path = info.path.clone();
+        Some(match self.action? {
+            _ if self.makes_disk() => EditVhdOperation::Convert {
+                source_path: path,
+                destination_path: self.destination.trim().to_owned(),
+                format: self.format,
+                disk_type: self.disk_type,
+                parent_path: self.parent.trim().to_owned(),
+            },
+            VhdAction::Compact => EditVhdOperation::Compact {
+                path,
+                format: info.format,
+            },
+            VhdAction::Expand | VhdAction::Shrink => EditVhdOperation::Resize {
+                path,
+                new_size_bytes: self.size_gb * GB,
+            },
+            VhdAction::Merge | VhdAction::Convert => EditVhdOperation::MergeToParent {
+                path,
+                parent_path: info.parent_path.clone(),
+            },
+            VhdAction::Reconnect => EditVhdOperation::Reconnect {
+                path,
+                parent_path: self.parent.trim().to_owned(),
+                ignores_mismatch: self.ignores_mismatch,
+            },
+        })
+    }
+}
+
+/// Open the wizard for a disk, or for one to choose when `path` is empty.
+pub fn open_edit_vhd_wizard(state: &AppState, server_key: &str, path: &str) -> Result<()> {
+    let dialog = Dialog {
+        title: "Edit Virtual Hard Disk Wizard".to_owned(),
+        size: (840.0, 600.0),
+        accept: "Finish",
+        is_danger: false,
+        finishes_early: false,
+        pages: vec![
+            Page::new("Virtual Hard Disk", disk_page).checked(|draft| {
+                let is_missing = draft.path.trim().is_empty();
+                is_missing.then(|| "Enter the path of a virtual hard disk.".to_owned())
+            }),
+            Page::new("Action", action_page).checked(action_problem),
+            Page::new("Options", options_page)
+                .checked(options_problem)
+                .shown_if(|draft| draft.action.is_some_and(|action| action != VhdAction::Compact)),
+            Page::new("Summary", summary_page),
+        ],
+        submit: edit,
+    };
+    let draft = EditVhdDraft {
+        path: path.trim().to_owned(),
+        info: None,
+        action: None,
+        size_gb: 1,
+        merges_to_new: false,
+        format: VhdFormat::Vhdx,
+        disk_type: VhdType::Dynamic,
+        destination: String::new(),
+        parent: String::new(),
+        ignores_mismatch: false,
+    };
+    open_dialog(state, server_key, dialog, draft)?;
     Ok(())
+}
+
+fn disk_page(form: &Form<EditVhdDraft>) -> Result<()> {
+    let path = form.draft().path.clone();
+    form.path("File:", &path, VHD_FILES, |draft, value| draft.path = value)?;
+    form.warning(
+        "Do not edit a disk that has checkpoints or that is the parent of differencing disks: they would be lost. Nor one that is replicated, or that a virtual machine uses in a chain.",
+    )
+}
+
+const fn action_label(action: VhdAction) -> (&'static str, &'static str) {
+    match action {
+        VhdAction::Compact => (
+            "Compact",
+            "Makes the file smaller, by dropping the space that the guest freed. The size of the disk stays the same.",
+        ),
+        VhdAction::Convert => (
+            "Convert",
+            "Copies the disk to another one with another format or type. The disk stays as it is.",
+        ),
+        VhdAction::Expand => (
+            "Expand",
+            "Makes the disk larger. The guest must extend its partitions afterwards.",
+        ),
+        VhdAction::Shrink => (
+            "Shrink",
+            "Makes the disk smaller, by the space after its last partition.",
+        ),
+        VhdAction::Merge => (
+            "Merge",
+            "Puts the changes that a differencing disk holds together with its parent, in the parent or in a new disk.",
+        ),
+        VhdAction::Reconnect => ("Reconnect", "Tells the disk where its parent is now."),
+    }
+}
+
+fn action_page(form: &Form<EditVhdDraft>) -> Result<()> {
+    let (path, info, current) = {
+        let draft = form.draft();
+        (draft.path.trim().to_owned(), draft.info().cloned(), draft.action)
+    };
+    let Some(info) = info else {
+        form.draft_mut().action = None;
+        let asked = path.clone();
+        form.load(
+            "Reading the virtual hard disk…",
+            move |client| Box::pin(async move { client.inspect_vhd(&path).await }),
+            move |form, info| {
+                // The user may have gone back to another path meanwhile.
+                if form.draft().path.trim() == asked {
+                    form.change(|draft| draft.set_info(info));
+                }
+            },
+        );
+        return Ok(());
+    };
+    let actions = info.actions();
+    if actions.is_empty() {
+        form.warning("Nothing can be done with this disk while it is in use.")?;
+    }
+    for action in actions {
+        let (label, note) = action_label(action);
+        let info = info.clone();
+        form.choices(&[(Some(action), label)], &current, move |draft, _| {
+            draft.set_action(action, &info);
+        })?;
+        form.note(note)?;
+    }
+    form.heading("The disk")?;
+    describe(form, &info)
+}
+
+fn action_problem(draft: &EditVhdDraft) -> Option<String> {
+    if draft.info().is_none() {
+        return Some("The disk was not read.".to_owned());
+    }
+    draft
+        .action
+        .is_none()
+        .then(|| "Nothing can be done with this disk.".to_owned())
+}
+
+fn options_page(form: &Form<EditVhdDraft>) -> Result<()> {
+    let (info, action, size_gb) = {
+        let draft = form.draft();
+        (draft.info().cloned(), draft.action, draft.size_gb)
+    };
+    let (Some(info), Some(action)) = (info, action) else {
+        return Ok(());
+    };
+    match action {
+        VhdAction::Compact => Ok(()),
+        VhdAction::Convert => new_disk(form, &info),
+        VhdAction::Expand => {
+            let (smallest, largest) = info.expand_range_gb();
+            form.fact("Current size:", &format_bytes(info.max_internal_size_bytes))?;
+            form.number("New size (GB):", size_gb, smallest..=largest, |draft, value| {
+                draft.size_gb = value;
+            })?;
+            form.note(&format!("From {smallest} to {largest} GB."))
+        }
+        VhdAction::Shrink => {
+            let (smallest, largest) = info.shrink_range_gb().unwrap_or((1, 1));
+            form.fact("Current size:", &format_bytes(info.max_internal_size_bytes))?;
+            form.number("New size (GB):", size_gb, smallest..=largest, |draft, value| {
+                draft.size_gb = value;
+            })?;
+            form.note(&format!("From {smallest} to {largest} GB."))
+        }
+        VhdAction::Merge => {
+            let merges_to_new = form.draft().merges_to_new;
+            form.choices(
+                &[(false, "To the parent disk"), (true, "To a new disk")],
+                &merges_to_new,
+                |draft, value| draft.merges_to_new = value,
+            )?;
+            if merges_to_new {
+                return new_disk(form, &info);
+            }
+            form.fact("Parent disk:", &info.parent_path)?;
+            form.warning("The parent takes the changes, and this disk is deleted. Other disks with the same parent stop working.")
+        }
+        VhdAction::Reconnect => {
+            let (parent, ignores_mismatch) = {
+                let draft = form.draft();
+                (draft.parent.clone(), draft.ignores_mismatch)
+            };
+            form.path("Parent disk:", &parent, VHD_FILES, |draft, value| draft.parent = value)?;
+            form.check(
+                "Accept a parent that does not match the one that the disk was made from",
+                ignores_mismatch,
+                |draft, value| draft.ignores_mismatch = value,
+            )?;
+            form.warning("With another parent, or one that changed, the data on the disk can be damaged. Accept it only when you know that the content is the same.")
+        }
+    }
+}
+
+/// The format, the type and the file of a new disk.
+fn new_disk(form: &Form<EditVhdDraft>, info: &VirtualHardDiskInfo) -> Result<()> {
+    let (format, disk_type, destination, parent, is_merge) = {
+        let draft = form.draft();
+        (
+            draft.format,
+            draft.disk_type,
+            draft.destination.clone(),
+            draft.parent.clone(),
+            draft.action == Some(VhdAction::Merge),
+        )
+    };
+    form.heading("Format")?;
+    for option in [VhdFormat::Vhd, VhdFormat::Vhdx] {
+        form.choices(&[(option, option.label())], &format, |draft, value| {
+            draft.format = value;
+            draft.destination = with_extension(&draft.destination, value);
+        })?;
+        form.note(format_note(option))?;
+    }
+    form.heading("Type")?;
+    let mut types = vec![VhdType::Fixed, VhdType::Dynamic];
+    if info.disk_type == VhdType::Differencing && !is_merge {
+        types.push(VhdType::Differencing);
+    }
+    for option in types {
+        form.choices(&[(option, option.label())], &disk_type, |draft, value| {
+            draft.disk_type = value;
+        })?;
+        form.note(type_note(option))?;
+    }
+    form.heading("File")?;
+    form.path(
+        "New disk:",
+        &destination,
+        PathKind::Save(format.extension()),
+        |draft, value| draft.destination = value,
+    )?;
+    if disk_type == VhdType::Differencing {
+        form.path("Parent of the new disk:", &parent, VHD_FILES, |draft, value| {
+            draft.parent = value;
+        })?;
+        form.note("It must have the same content as the parent of this disk, and the format of the new one.")?;
+    }
+    Ok(())
+}
+
+fn options_problem(draft: &EditVhdDraft) -> Option<String> {
+    let needs_parent =
+        draft.action == Some(VhdAction::Reconnect) || (draft.makes_disk() && draft.disk_type == VhdType::Differencing);
+    if needs_parent && draft.parent.trim().is_empty() {
+        return Some("Enter the path of the parent disk.".to_owned());
+    }
+    if !draft.makes_disk() {
+        return None;
+    }
+    let destination = draft.destination.trim();
+    if destination.is_empty() {
+        return Some("Enter the path of the new disk.".to_owned());
+    }
+    if destination.eq_ignore_ascii_case(draft.path.trim()) {
+        return Some("The new disk needs another file.".to_owned());
+    }
+    extension_problem(destination, draft.format)
+}
+
+fn summary_page(form: &Form<EditVhdDraft>) -> Result<()> {
+    let (operation, action) = {
+        let draft = form.draft();
+        (draft.operation(), draft.action)
+    };
+    let (Some(operation), Some(action)) = (operation, action) else {
+        return Ok(());
+    };
+    form.note("The wizard will do this.")?;
+    form.fact("Action:", action_label(action).0)?;
+    match &operation {
+        EditVhdOperation::Compact { path, .. } => form.fact("Disk:", path),
+        EditVhdOperation::Resize { path, new_size_bytes } => {
+            form.fact("Disk:", path)?;
+            form.fact("New size:", &format_bytes(*new_size_bytes))
+        }
+        EditVhdOperation::Convert {
+            source_path,
+            destination_path,
+            format,
+            disk_type,
+            parent_path,
+        } => {
+            form.fact("Disk:", source_path)?;
+            form.fact("New disk:", destination_path)?;
+            form.fact("Format:", format.label())?;
+            form.fact("Type:", disk_type.label())?;
+            if *disk_type == VhdType::Differencing {
+                form.fact("Parent of the new disk:", parent_path)?;
+            }
+            Ok(())
+        }
+        EditVhdOperation::MergeToParent { path, parent_path } => {
+            form.fact("Disk, which is deleted:", path)?;
+            form.fact("Parent, which takes the changes:", parent_path)
+        }
+        EditVhdOperation::Reconnect {
+            path,
+            parent_path,
+            ignores_mismatch,
+        } => {
+            form.fact("Disk:", path)?;
+            form.fact("Parent:", parent_path)?;
+            form.fact(
+                "Accept a parent that does not match:",
+                if *ignores_mismatch { "Yes" } else { "No" },
+            )
+        }
+    }
+}
+
+fn edit(form: &Form<EditVhdDraft>) {
+    let Some(operation) = form.draft().operation() else {
+        form.show_error("The disk was not read.");
+        return;
+    };
+    let path = form.draft().path.clone();
+    form.submit(
+        Lane::Dedicated,
+        format!("Editing {path}…"),
+        format!("The virtual hard disk {path} was edited."),
+        move |client| Box::pin(async move { client.edit_vhd(&operation).await }),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draft(info: VirtualHardDiskInfo) -> EditVhdDraft {
+        let mut draft = EditVhdDraft {
+            path: String::new(),
+            info: None,
+            action: None,
+            size_gb: 1,
+            merges_to_new: false,
+            format: VhdFormat::Vhdx,
+            disk_type: VhdType::Dynamic,
+            destination: String::new(),
+            parent: String::new(),
+            ignores_mismatch: false,
+        };
+        draft.set_info(info);
+        draft
+    }
+
+    #[test]
+    fn a_merge_goes_to_the_parent_or_to_a_disk_that_stands_alone() {
+        let info = VirtualHardDiskInfo {
+            path: r"C:\child.vhdx".to_owned(),
+            parent_path: r"C:\parent.vhdx".to_owned(),
+            disk_type: VhdType::Differencing,
+            max_internal_size_bytes: GB,
+            ..Default::default()
+        };
+        let mut draft = draft(info.clone());
+        draft.set_action(VhdAction::Merge, &info);
+        assert!(matches!(
+            draft.operation(),
+            Some(EditVhdOperation::MergeToParent { .. })
+        ));
+        draft.merges_to_new = true;
+        draft.destination = r"C:\merged.vhd".to_owned();
+        assert_eq!(options_problem(&draft), None);
+        let Some(EditVhdOperation::Convert { disk_type, .. }) = draft.operation() else {
+            panic!("a merge to a new disk is a conversion");
+        };
+        assert_eq!(disk_type, VhdType::Dynamic);
+    }
+
+    #[test]
+    fn another_path_needs_to_be_read_again() {
+        let mut draft = draft(VirtualHardDiskInfo {
+            path: r"C:\a.vhdx".to_owned(),
+            ..Default::default()
+        });
+        assert!(draft.info().is_some());
+        draft.path = r"C:\b.vhdx".to_owned();
+        assert!(draft.info().is_none());
+        assert!(draft.operation().is_none());
+        assert!(action_problem(&draft).is_some());
+    }
 }

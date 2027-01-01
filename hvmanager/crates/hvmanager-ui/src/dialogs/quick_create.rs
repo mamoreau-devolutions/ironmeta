@@ -1,291 +1,341 @@
-//! Quick Create Virtual Machine dialog (single-step rapid VM provisioning from ISO or VHDX).
+//! Quick Create: a virtual machine from an installation image or a virtual hard disk, on one page.
 
-use hvmanager_core::{QuickCreateSpec, SECURE_BOOT_TEMPLATES, VirtualSwitchInfo};
-use rustolonia::{
-    Border, Button, CheckBox, ComboBox, ComboBoxItem, Dock, DockPanel, HorizontalAlignment, Orientation, Result,
-    ScrollViewer, StackPanel, TextBlock, TextBox, Thickness, Window,
-};
+use hvmanager_core::{QuickCreateSpec, SecureBootSetup, VirtualSwitchType, VmSettingsHost};
+use rustolonia::Result;
 
-use crate::backend::BackendCmd;
+use super::browse::PathKind;
+use super::form::{Dialog, Form, Page, open_dialog};
+use super::{open_switch_manager_dialog, open_vm_settings_dialog};
+use crate::backend::Lane;
 use crate::state::AppState;
-use crate::theme;
+use crate::vm_console::open_vm_console_by_id;
 
-/// Open the Quick Create Virtual Machine dialog for `server_key`.
-pub fn open_quick_create_dialog(state: &AppState, server_key: String, switches: Vec<VirtualSwitchInfo>) -> Result<()> {
-    let scope = state.scope.clone();
-    let window = Window::new()?;
-    theme::apply_app_icon(&window);
-    window.set_title(format!("Quick Create Virtual Machine — {server_key}"))?;
-    window.set_width(600.0)?;
-    window.set_height(600.0)?;
+const SOURCES: PathKind = PathKind::Open(&["iso", "vhdx", "vhd"]);
+/// The switch that Windows makes for itself, which gives access to the network of the host.
+const DEFAULT_SWITCH: &str = "C08CB7B8-9B3C-408E-8E30-5E16A3AEB444";
+/// The template for systems whose loader Microsoft signed for others, such as Linux distributions.
+const OTHER_SYSTEMS_TEMPLATE: &str = "272E7447-90A4-4563-A4B9-8E4AB00526CE";
+const MAX_NAME_LENGTH: usize = 100;
 
-    let root = DockPanel::new()?;
-    let form = StackPanel::new()?;
-    form.set_orientation(Orientation::Vertical)?;
-    form.set_margin(Thickness::uniform(18.0))?;
-    form.set_spacing(10.0)?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Guest {
+    Windows,
+    /// Secure Boot with the certificate for other systems.
+    Linux,
+    Unsigned,
+}
 
-    let title = TextBlock::new()?;
-    title.classes()?.add("dialog-title")?;
-    title.set_text("Quick Create Virtual Machine")?;
-    form.children()?.add(title)?;
+struct QuickDraft {
+    host: VmSettingsHost,
+    name: String,
+    source: String,
+    guest: Guest,
+    switch: Option<String>,
+    shows_more: bool,
+    generation: u8,
+    memory_mb: u64,
+    processors: u32,
+    disk_size_gb: u64,
+}
 
-    let sub = TextBlock::new()?;
-    sub.classes()?.add("muted")?;
-    sub.set_text("Rapidly create a Generation 2 virtual machine from a local ISO image or existing VHD/VHDX disk.")?;
-    sub.set_text_wrapping(rustolonia::TextWrapping::Wrap)?;
-    form.children()?.add(sub)?;
-
-    // Quick OS Preset strip
-    let preset_lbl = TextBlock::new()?;
-    preset_lbl.classes()?.add("section-heading")?;
-    preset_lbl.set_text("Operating System Preset")?;
-    form.children()?.add(preset_lbl)?;
-
-    let name_box = TextBox::new()?;
-    name_box.set_text("Quick VM")?;
-
-    let src_box = TextBox::new()?;
-    src_box.set_placeholder_text(r"C:\ISOs\install.iso  or  C:\VMs\template.vhdx (optional)")?;
-
-    let mem_box = TextBox::new()?;
-    mem_box.set_text("4096")?;
-
-    let cpu_box = TextBox::new()?;
-    cpu_box.set_text("2")?;
-
-    let disk_box = TextBox::new()?;
-    disk_box.set_text("64")?;
-
-    let gen_combo = ComboBox::new()?;
-    for label in [
-        "Generation 2 (UEFI, Secure Boot, SCSI — Recommended)",
-        "Generation 1 (Legacy BIOS, IDE)",
-    ] {
-        let item = ComboBoxItem::new()?;
-        item.set_content(label)?;
-        gen_combo.items()?.add(item)?;
+impl QuickDraft {
+    fn new(host: VmSettingsHost) -> Self {
+        let switches = &host.switches;
+        let switch = switches
+            .iter()
+            .find(|switch| switch.id.eq_ignore_ascii_case(DEFAULT_SWITCH))
+            .or_else(|| {
+                let mut switches = switches.iter();
+                switches.find(|switch| switch.switch_type == VirtualSwitchType::External)
+            })
+            .or(switches.first())
+            .map(|switch| switch.id.clone());
+        let (smallest, largest) = host.memory_range_mb;
+        Self {
+            name: "New Virtual Machine".to_owned(),
+            source: String::new(),
+            guest: Guest::Windows,
+            switch,
+            shows_more: false,
+            generation: 2,
+            memory_mb: 4096.clamp(smallest, largest.max(smallest)),
+            processors: (host.logical_processors / 2).max(1),
+            disk_size_gb: 127,
+            host,
+        }
     }
-    gen_combo.set_selected_index(0)?;
 
-    let sb_cb = CheckBox::new()?;
-    sb_cb.set_content("Enable UEFI Secure Boot (Generation 2)")?;
-    sb_cb.set_checked(Some(true))?;
-
-    let sb_combo = ComboBox::new()?;
-    for tmpl in SECURE_BOOT_TEMPLATES {
-        let item = ComboBoxItem::new()?;
-        item.set_content(tmpl.label)?;
-        sb_combo.items()?.add(item)?;
+    fn spec(&self) -> QuickCreateSpec {
+        QuickCreateSpec {
+            name: self.name.trim().to_owned(),
+            generation: self.generation,
+            processors: Some(self.processors),
+            startup_memory_mb: self.memory_mb,
+            switch_id: self.switch.clone(),
+            source: self.source.trim().to_owned(),
+            disk_size_gb: self.disk_size_gb,
+            secure_boot: match self.guest {
+                Guest::Windows => SecureBootSetup::Default,
+                Guest::Linux => SecureBootSetup::Template(OTHER_SYSTEMS_TEMPLATE.to_owned()),
+                Guest::Unsigned => SecureBootSetup::Off,
+            },
+        }
     }
-    sb_combo.set_selected_index(0)?;
+}
 
-    let preset_row = StackPanel::new()?;
-    preset_row.set_orientation(Orientation::Horizontal)?;
-    preset_row.set_spacing(6.0)?;
-
-    let presets: [(&str, &str, &str, &str, &str, i32); 3] = [
-        ("Windows 11", "Windows 11 Dev", "4096", "4", "80", 0),
-        ("Windows Server 2025", "WinServer2025", "4096", "2", "64", 0),
-        ("Ubuntu Linux", "Ubuntu 24.04 LTS", "2048", "2", "40", 1),
-    ];
-    for (btn_label, vm_name, ram, cpus, disk_gb, sb_idx) in presets {
-        let btn = Button::new()?;
-        btn.set_content(btn_label)?;
-        let nb = name_box.clone();
-        let mb = mem_box.clone();
-        let cb = cpu_box.clone();
-        let db = disk_box.clone();
-        let gc = gen_combo.clone();
-        let sb = sb_cb.clone();
-        let sbc = sb_combo.clone();
-        btn.on_click(&scope, move |_| {
-            let _ = nb.set_text(vm_name);
-            let _ = mb.set_text(ram);
-            let _ = cb.set_text(cpus);
-            let _ = db.set_text(disk_gb);
-            let _ = gc.set_selected_index(0);
-            let _ = sb.set_checked(Some(true));
-            let _ = sbc.set_selected_index(sb_idx);
-        })?;
-        preset_row.children()?.add(btn)?;
-    }
-    form.children()?.add(preset_row)?;
-
-    // VM Name
-    let name_lbl = TextBlock::new()?;
-    name_lbl.set_text("Virtual machine name:")?;
-    form.children()?.add(name_lbl)?;
-    form.children()?.add(name_box.clone())?;
-
-    // Local Installation Source
-    let src_lbl = TextBlock::new()?;
-    src_lbl.set_text("Local installation source (.iso or .vhdx/.vhd on Hyper-V host):")?;
-    form.children()?.add(src_lbl)?;
-    form.children()?.add(src_box.clone())?;
-
-    // Virtual Switch
-    let sw_lbl = TextBlock::new()?;
-    sw_lbl.set_text("Virtual Switch:")?;
-    form.children()?.add(sw_lbl)?;
-    let sw_combo = ComboBox::new()?;
-    let none_item = ComboBoxItem::new()?;
-    none_item.set_content("Not Connected")?;
-    sw_combo.items()?.add(none_item)?;
-    for sw in &switches {
-        let item = ComboBoxItem::new()?;
-        item.set_content(format!("{} ({})", sw.name, sw.switch_type.label()))?;
-        sw_combo.items()?.add(item)?;
-    }
-    sw_combo.set_selected_index(if switches.is_empty() { 0 } else { 1 })?;
-    form.children()?.add(sw_combo.clone())?;
-
-    // Hardware quick row (RAM / vCPUs / New Disk Size GB)
-    let hw_row = StackPanel::new()?;
-    hw_row.set_orientation(Orientation::Horizontal)?;
-    hw_row.set_spacing(10.0)?;
-
-    let add_num_col = |label: &str, box_ref: &TextBox| -> Result<StackPanel> {
-        let col = StackPanel::new()?;
-        col.set_orientation(Orientation::Vertical)?;
-        col.set_spacing(4.0)?;
-        let l = TextBlock::new()?;
-        l.classes()?.add("muted")?;
-        l.set_text(label)?;
-        box_ref.set_width(140.0)?;
-        col.children()?.add(l)?;
-        col.children()?.add(box_ref.clone())?;
-        Ok(col)
-    };
-    hw_row.children()?.add(add_num_col("Startup RAM (MB):", &mem_box)?)?;
-    hw_row.children()?.add(add_num_col("Virtual CPUs:", &cpu_box)?)?;
-    hw_row.children()?.add(add_num_col("New VHDX Size (GB):", &disk_box)?)?;
-    form.children()?.add(hw_row)?;
-
-    let gen_lbl = TextBlock::new()?;
-    gen_lbl.set_text("Generation:")?;
-    form.children()?.add(gen_lbl)?;
-    form.children()?.add(gen_combo.clone())?;
-
-    form.children()?.add(sb_cb.clone())?;
-    let sb_lbl = TextBlock::new()?;
-    sb_lbl.classes()?.add("muted")?;
-    sb_lbl.set_text("Secure Boot template:")?;
-    form.children()?.add(sb_lbl)?;
-    form.children()?.add(sb_combo.clone())?;
-
-    let start_cb = CheckBox::new()?;
-    start_cb.set_content("Start virtual machine immediately after creation")?;
-    start_cb.set_checked(Some(false))?;
-    form.children()?.add(start_cb.clone())?;
-
-    // Footer buttons
-    let footer = StackPanel::new()?;
-    footer.set_orientation(Orientation::Horizontal)?;
-    footer.set_horizontal_alignment(HorizontalAlignment::Right)?;
-    footer.set_spacing(8.0)?;
-    footer.set_margin(Thickness::uniform(12.0))?;
-
-    let create_btn = Button::new()?;
-    create_btn.classes()?.add("primary")?;
-    create_btn.set_content("Create Virtual Machine")?;
-    {
-        let st = state.clone();
-        let sk = server_key;
-        let sw_ids: Vec<String> = switches.into_iter().map(|s| s.id).collect();
-        let win = window.clone();
-        create_btn.on_click(&scope, move |_| {
-            let name = name_box.text().ok().flatten().unwrap_or_default().trim().to_owned();
-            if name.is_empty() {
-                return;
+/// Read what the host offers, then open the dialog.
+pub fn open_quick_create_dialog(state: &AppState, server_key: &str) -> Result<()> {
+    let key = server_key.to_owned();
+    state.run(
+        server_key,
+        Lane::Shared,
+        "Reading what the server offers…",
+        |client| Box::pin(async move { client.vm_settings_host().await }),
+        move |state, result| match result {
+            Ok(host) => {
+                if let Err(err) = show(state, &key, host) {
+                    state.report_error(err.to_string());
+                }
             }
-            let install_source_path = src_box.text().ok().flatten().unwrap_or_default().trim().to_owned();
-            let startup_memory_mb = mem_box
-                .text()
-                .ok()
-                .flatten()
-                .unwrap_or_default()
-                .trim()
-                .parse::<u64>()
-                .unwrap_or(4096)
-                .max(512);
-            let virtual_processors = cpu_box
-                .text()
-                .ok()
-                .flatten()
-                .unwrap_or_default()
-                .trim()
-                .parse::<u32>()
-                .unwrap_or(2)
-                .max(1);
-            let new_disk_size_gb = disk_box
-                .text()
-                .ok()
-                .flatten()
-                .unwrap_or_default()
-                .trim()
-                .parse::<u64>()
-                .unwrap_or(64)
-                .max(16);
-            let generation = if gen_combo.selected_index().unwrap_or(0) == 1 {
-                1
-            } else {
-                2
-            };
-            let sw_idx = sw_combo.selected_index().unwrap_or(0);
-            let switch_id = if sw_idx > 0 {
-                sw_ids.get((sw_idx - 1) as usize).cloned()
-            } else {
-                None
-            };
-            let enable_secure_boot = sb_cb.is_checked().ok().flatten() == Some(true);
-            let sb_idx = usize::try_from(sb_combo.selected_index().unwrap_or(0)).unwrap_or(0);
-            let secure_boot_template_id = SECURE_BOOT_TEMPLATES
-                .get(sb_idx)
-                .map(|t| t.id.to_owned())
-                .unwrap_or_default();
-            let start_after_create = start_cb.is_checked().ok().flatten() == Some(true);
-
-            st.backend.send(BackendCmd::QuickCreateVm {
-                server_key: sk.clone(),
-                spec: QuickCreateSpec {
-                    name,
-                    generation,
-                    startup_memory_mb,
-                    virtual_processors,
-                    switch_id,
-                    install_source_path,
-                    new_disk_size_gb,
-                    enable_secure_boot,
-                    secure_boot_template_id,
-                    start_after_create,
-                },
-            });
-            let _ = win.close();
-        })?;
-    }
-
-    let cancel_btn = Button::new()?;
-    cancel_btn.set_content("Cancel")?;
-    {
-        let win = window.clone();
-        cancel_btn.on_click(&scope, move |_| {
-            let _ = win.close();
-        })?;
-    }
-
-    footer.children()?.add(create_btn)?;
-    footer.children()?.add(cancel_btn)?;
-    let footer_border = Border::new()?;
-    footer_border.classes()?.add("status-bar")?;
-    footer_border.set_child(&footer)?;
-    DockPanel::set_dock(&footer_border, Dock::Bottom)?;
-
-    let scroller = ScrollViewer::new()?;
-    scroller.set_content(&form)?;
-    root.children()?.add(footer_border)?;
-    root.children()?.add(scroller)?;
-    window.set_content(&root)?;
-    scope.mount(window)?;
+            Err(err) => state.report_error(err.to_string()),
+        },
+    );
     Ok(())
+}
+
+fn show(state: &AppState, server_key: &str, host: VmSettingsHost) -> Result<()> {
+    let dialog = Dialog {
+        title: format!("Quick Create — {}", host.name),
+        size: (680.0, 640.0),
+        accept: "Create Virtual Machine",
+        is_danger: false,
+        finishes_early: false,
+        pages: vec![Page::new("Quick Create", render).checked(problem)],
+        submit: create,
+    };
+    open_dialog(state, server_key, dialog, QuickDraft::new(host))?;
+    Ok(())
+}
+
+fn problem(draft: &QuickDraft) -> Option<String> {
+    let source = draft.source.trim().to_ascii_lowercase();
+    let problem = if draft.name.trim().is_empty() {
+        "Enter the name of the virtual machine."
+    } else if draft.name.trim().chars().count() > MAX_NAME_LENGTH {
+        "The name is too long."
+    } else if !source.is_empty() && ![".iso", ".vhdx", ".vhd"].iter().any(|end| source.ends_with(end)) {
+        "The installation source is an image (.iso) or a virtual hard disk (.vhdx, .vhd)."
+    } else {
+        return None;
+    };
+    Some(problem.to_owned())
+}
+
+fn render(form: &Form<QuickDraft>) -> Result<()> {
+    let (name, source, guest, generation, shows_more) = {
+        let draft = form.draft();
+        (
+            draft.name.clone(),
+            draft.source.clone(),
+            draft.guest,
+            draft.generation,
+            draft.shows_more,
+        )
+    };
+    form.title("Quick Create")?;
+    form.text("Name:", &name, |draft, value| draft.name = value)?;
+    form.path("Installation source:", &source, SOURCES, |draft, value| {
+        draft.source = value
+    })?;
+    form.note("An image to install from (.iso), or a virtual hard disk that holds a system (.vhdx, .vhd): it is copied, and stays as it is.")?;
+    if generation == 2 {
+        form.heading("Operating system")?;
+        form.choices(
+            &[
+                (Guest::Windows, "Windows: Secure Boot for Windows"),
+                (Guest::Linux, "Linux or another signed system: Secure Boot for them"),
+                (Guest::Unsigned, "A system that is not signed: no Secure Boot"),
+            ],
+            &guest,
+            |draft, value| draft.guest = value,
+        )?;
+    }
+    network(form)?;
+    form.toggle("More options", shows_more, |draft, value| draft.shows_more = value)?;
+    if shows_more {
+        more_options(form)?;
+    }
+    Ok(())
+}
+
+fn network(form: &Form<QuickDraft>) -> Result<()> {
+    let (switches, current) = {
+        let draft = form.draft();
+        (draft.host.switches.clone(), draft.switch.clone())
+    };
+    form.heading("Network")?;
+    if switches.is_empty() {
+        form.note("The server has no virtual switch: the virtual machine would have no network.")?;
+        return form.buttons(vec![
+            (
+                "Virtual Switch Manager…",
+                Box::new(|form| open_switch_manager_dialog(&form.state, form.server_key.to_string())),
+            ),
+            (
+                "Look Again",
+                Box::new(|form| {
+                    form.load(
+                        "Reading what the server offers…",
+                        |client| Box::pin(async move { client.vm_settings_host().await }),
+                        |form, host| {
+                            form.change(|draft| {
+                                let switch = QuickDraft::new(host.clone()).switch;
+                                draft.host = host;
+                                draft.switch = switch;
+                            });
+                        },
+                    );
+                }),
+            ),
+        ]);
+    }
+    let mut names = vec!["Not connected".to_owned()];
+    names.extend(switches.iter().map(|switch| switch.name.clone()));
+    let selected = switches
+        .iter()
+        .position(|switch| Some(&switch.id) == current.as_ref())
+        .map_or(0, |index| index + 1);
+    form.select("Virtual switch:", &names, Some(selected), move |form, index| {
+        let switch = index.checked_sub(1).and_then(|index| switches.get(index));
+        form.draft_mut().switch = switch.map(|switch| switch.id.clone());
+    })?;
+    Ok(())
+}
+
+fn more_options(form: &Form<QuickDraft>) -> Result<()> {
+    let (generation, memory, range, processors, most_processors, disk) = {
+        let draft = form.draft();
+        (
+            draft.generation,
+            draft.memory_mb,
+            draft.host.memory_range_mb,
+            draft.processors,
+            draft.host.logical_processors.max(1),
+            draft.disk_size_gb,
+        )
+    };
+    form.choices(
+        &[(2, "Generation 2"), (1, "Generation 1")],
+        &generation,
+        |draft, value| {
+            draft.generation = value;
+        },
+    )?;
+    form.number("Memory at startup (MB):", memory, range.0..=range.1, |draft, value| {
+        draft.memory_mb = value;
+    })?;
+    form.number(
+        "Virtual processors:",
+        u64::from(processors),
+        1..=u64::from(most_processors),
+        |draft, value| draft.processors = u32::try_from(value).unwrap_or(1),
+    )?;
+    form.number("Size of a new disk (GB):", disk, 1..=64 * 1024, |draft, value| {
+        draft.disk_size_gb = value;
+    })?;
+    Ok(())
+}
+
+/// A virtual machine that was just created.
+struct Created {
+    id: String,
+    name: String,
+}
+
+fn show_created(form: &Form<QuickDraft>, created: Created) -> Result<()> {
+    let dialog = Dialog {
+        title: "Quick Create".to_owned(),
+        size: (560.0, 280.0),
+        accept: "Close",
+        is_danger: false,
+        finishes_early: false,
+        pages: vec![Page::new("Created", created_page)],
+        submit: Form::close,
+    };
+    open_dialog(&form.state, &form.server_key, dialog, created)?;
+    Ok(())
+}
+
+fn created_page(form: &Form<Created>) -> Result<()> {
+    let name = form.draft().name.clone();
+    form.title("The virtual machine is created")?;
+    form.paragraph(&format!(
+        "{name} is ready. Connect to it to start it and to install its operating system."
+    ))?;
+    form.buttons(vec![
+        (
+            "Connect…",
+            Box::new(|form| {
+                let id = form.draft().id.clone();
+                open_vm_console_by_id(&form.state, &form.server_key, id);
+                form.close();
+            }),
+        ),
+        (
+            "Edit Settings…",
+            Box::new(|form| {
+                let id = form.draft().id.clone();
+                open_vm_settings_dialog(&form.state, form.server_key.to_string(), id);
+                form.close();
+            }),
+        ),
+    ])
+}
+
+fn create(form: &Form<QuickDraft>) {
+    let spec = form.draft().spec();
+    let name = spec.name.clone();
+    form.submit_then(
+        Lane::Dedicated,
+        format!("Creating {name}…"),
+        format!("Created {name}."),
+        move |client| Box::pin(async move { client.quick_create_vm(&spec).await }),
+        |form, id| {
+            form.state.select_vm(Some(id.clone()));
+            let name = form.draft().name.trim().to_owned();
+            if let Err(err) = show_created(form, Created { id, name }) {
+                form.state.report_error(err.to_string());
+            }
+            form.close();
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hvmanager_core::VirtualSwitchInfo;
+
+    #[test]
+    fn the_default_switch_is_chosen_first() {
+        let switch = |id: &str, switch_type| VirtualSwitchInfo {
+            id: id.to_owned(),
+            switch_type,
+            ..Default::default()
+        };
+        let mut host = VmSettingsHost {
+            memory_range_mb: (32, 65536),
+            switches: vec![
+                switch("a", VirtualSwitchType::Internal),
+                switch("b", VirtualSwitchType::External),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(QuickDraft::new(host.clone()).switch.as_deref(), Some("b"));
+        host.switches.push(switch(
+            &DEFAULT_SWITCH.to_ascii_lowercase(),
+            VirtualSwitchType::Internal,
+        ));
+        assert_eq!(QuickDraft::new(host).switch, Some(DEFAULT_SWITCH.to_ascii_lowercase()));
+    }
 }

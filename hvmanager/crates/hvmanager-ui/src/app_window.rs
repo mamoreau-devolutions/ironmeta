@@ -8,13 +8,14 @@ use hvmanager_core::format::{format_memory_mb, format_uptime};
 use hvmanager_core::{MachineAction, ThemePreference, VmState, VmSummary};
 use rustolonia::pixel_surface::{Interpolation, PixelFormat, Placement};
 use rustolonia::{
-    Border, Button, Color, ContextMenu, Dock, DockPanel, FontWeight, Grid, HorizontalAlignment, Key, MenuBar, MenuItem,
-    Orientation, PixelSurface, Result, ScrollViewer, Separator, Shortcut, StackPanel, TabControl, TabItem, TextBlock,
-    TextBox, Thickness, VerticalAlignment, Window,
+    AppScope, Border, Button, Color, ContextMenu, Dock, DockPanel, FontWeight, Grid, HorizontalAlignment, Key, MenuBar,
+    MenuItem, Orientation, PixelSurface, Result, ScrollViewer, Separator, Shortcut, StackPanel, TabControl, TabItem,
+    TextBlock, TextBox, Thickness, VerticalAlignment, Window,
 };
 
 use crate::backend::BackendCmd;
 use crate::dialogs;
+use crate::dialogs::new_vhd_wizard::NewDiskUse;
 use crate::icons;
 use crate::state::{AppState, ServerStatus, SortColumn};
 use crate::theme;
@@ -73,22 +74,22 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
             .submenu("_Action", |action| {
                 action.action("_Quick Create...", None, move || {
                     if let Some(srv) = st_quick.active_server_untracked() {
-                        let _ = dialogs::open_quick_create_dialog(&st_quick, srv.key, srv.switches);
+                        let _ = dialogs::open_quick_create_dialog(&st_quick, &srv.key);
                     }
                 });
                 action.action("_New Virtual Machine...", Some(Shortcut::primary(Key::N)), move || {
                     if let Some(srv) = st_new_vm.active_server_untracked() {
-                        let _ = dialogs::open_new_vm_wizard(&st_new_vm, srv.key, srv.switches);
+                        let _ = dialogs::open_new_vm_wizard(&st_new_vm, &srv.key);
                     }
                 });
                 action.action("New Virtual _Hard Disk...", None, move || {
                     if let Some(srv) = st_new_vhd.active_server_untracked() {
-                        let _ = dialogs::open_new_vhd_wizard(&st_new_vhd, srv.key);
+                        let _ = dialogs::open_new_vhd_wizard(&st_new_vhd, &srv.key, NewDiskUse::Any, |_| {});
                     }
                 });
                 action.action("New _Floppy Disk...", None, move || {
                     if let Some(srv) = st_new_vfd.active_server_untracked() {
-                        let _ = dialogs::open_new_floppy_dialog(&st_new_vfd, srv.key);
+                        let _ = dialogs::open_new_floppy_dialog(&st_new_vfd, &srv.key);
                     }
                 });
                 action.action("_Import Virtual Machine...", None, move || {
@@ -114,12 +115,12 @@ pub fn build_main_window(state: &AppState) -> Result<()> {
                 });
                 action.action("_Edit Disk...", None, move || {
                     if let Some(srv) = st_edit_vhd.active_server_untracked() {
-                        let _ = dialogs::open_edit_vhd_wizard(&st_edit_vhd, srv.key);
+                        let _ = dialogs::open_edit_vhd_wizard(&st_edit_vhd, &srv.key, "");
                     }
                 });
                 action.action("Ins_pect Disk...", None, move || {
                     if let Some(srv) = st_inspect_vhd.active_server_untracked() {
-                        let _ = dialogs::open_inspect_vhd_dialog(&st_inspect_vhd, srv.key);
+                        let _ = dialogs::open_inspect_vhd_dialog(&st_inspect_vhd, &srv.key, "");
                     }
                 });
                 action.action("Active _Jobs / Tasks...", None, move || {
@@ -360,7 +361,7 @@ fn build_toolbar(state: &AppState) -> Result<Border> {
             Some(theme::ACCENT),
             Box::new(move || {
                 if let Some(srv) = st.active_server_untracked() {
-                    let _ = dialogs::open_quick_create_dialog(&st, srv.key, srv.switches);
+                    let _ = dialogs::open_quick_create_dialog(&st, &srv.key);
                 }
             }),
         )?;
@@ -373,7 +374,7 @@ fn build_toolbar(state: &AppState) -> Result<Border> {
             Some(theme::ACCENT),
             Box::new(move || {
                 if let Some(srv) = st.active_server_untracked() {
-                    let _ = dialogs::open_new_vm_wizard(&st, srv.key, srv.switches);
+                    let _ = dialogs::open_new_vm_wizard(&st, &srv.key);
                 }
             }),
         )?;
@@ -1075,13 +1076,11 @@ fn build_checkpoints_pane(state: &AppState) -> Result<Border> {
                 let _ = row.set_orientation(Orientation::Horizontal);
                 let _ = row.set_spacing(6.0);
                 let _ = row.set_margin(Thickness::new((cp.depth as f64) * 18.0, 0.0, 0.0, 0.0));
-                let tint = if cp.is_current { theme::SUCCESS } else { theme::ACCENT };
-                if let Ok(ic) = icons::icon_el(icons::CHECKPOINT, 13.0, Some(tint)).build(&st.scope) {
+                if let Ok(ic) = icons::icon_el(icons::CHECKPOINT, 13.0, Some(theme::ACCENT)).build(&st.scope) {
                     let _ = row.children().and_then(|c| c.add(ic));
                 }
                 if let Ok(lbl) = TextBlock::new() {
-                    let suffix = if cp.is_current { "  [Now]" } else { "" };
-                    let _ = lbl.set_text(format!("{}{suffix}  —  {}", cp.name, cp.creation_time));
+                    let _ = lbl.set_text(format!("{}  —  {}", cp.name, cp.creation_time));
                     let _ = row.children().and_then(|c| c.add(lbl));
                 }
                 let _ = btn.set_content(&row);
@@ -1096,6 +1095,9 @@ fn build_checkpoints_pane(state: &AppState) -> Result<Border> {
                 let _ = btn.set_context_menu(Some(&ctx));
             }
             let _ = children.add(btn);
+            if cp.is_current {
+                children.add(now_row(&st.scope, cp.depth + 1)?)?;
+            }
         }
         Ok(())
     });
@@ -1110,6 +1112,20 @@ fn build_checkpoints_pane(state: &AppState) -> Result<Border> {
     border.classes()?.add("pane")?;
     border.set_child(&dock)?;
     Ok(border)
+}
+
+/// What the virtual machine is now, under the checkpoint that it continues from.
+fn now_row(scope: &AppScope, depth: usize) -> Result<StackPanel> {
+    let row = StackPanel::new()?;
+    row.set_orientation(Orientation::Horizontal)?;
+    row.set_spacing(6.0)?;
+    row.set_margin(Thickness::new(depth as f64 * 18.0 + 10.0, 4.0, 0.0, 4.0))?;
+    let icon = icons::icon_el(icons::PLAY, 11.0, Some(theme::SUCCESS)).build(scope)?;
+    let label = TextBlock::new()?;
+    label.set_text("Now")?;
+    row.children()?.add(icon)?;
+    row.children()?.add(label)?;
+    Ok(row)
 }
 
 fn build_details_pane(state: &AppState) -> Result<Border> {
@@ -1452,7 +1468,6 @@ fn build_right_actions_pane(state: &AppState) -> Result<Border> {
                 {
                     let st_n = st.clone();
                     let sk_n = sk.clone();
-                    let sw_n = srv.switches.clone();
                     let _ = add_action_btn(
                         &st.scope,
                         &children,
@@ -1460,14 +1475,13 @@ fn build_right_actions_pane(state: &AppState) -> Result<Border> {
                         "Quick Create...",
                         Some(theme::ACCENT),
                         move || {
-                            let _ = dialogs::open_quick_create_dialog(&st_n, sk_n.clone(), sw_n.clone());
+                            let _ = dialogs::open_quick_create_dialog(&st_n, &sk_n);
                         },
                     );
                 }
                 {
                     let st_n = st.clone();
                     let sk_n = sk.clone();
-                    let sw_n = srv.switches.clone();
                     let _ = add_action_btn(
                         &st.scope,
                         &children,
@@ -1475,7 +1489,7 @@ fn build_right_actions_pane(state: &AppState) -> Result<Border> {
                         "New Virtual Machine...",
                         Some(theme::ACCENT),
                         move || {
-                            let _ = dialogs::open_new_vm_wizard(&st_n, sk_n.clone(), sw_n.clone());
+                            let _ = dialogs::open_new_vm_wizard(&st_n, &sk_n);
                         },
                     );
                 }
@@ -1483,7 +1497,7 @@ fn build_right_actions_pane(state: &AppState) -> Result<Border> {
                     let st_n = st.clone();
                     let sk_n = sk.clone();
                     let _ = add_action_btn(&st.scope, &children, icons::DISK, "New Hard Disk...", None, move || {
-                        let _ = dialogs::open_new_vhd_wizard(&st_n, sk_n.clone());
+                        let _ = dialogs::open_new_vhd_wizard(&st_n, &sk_n, NewDiskUse::Any, |_| {});
                     });
                 }
                 {
@@ -1496,7 +1510,7 @@ fn build_right_actions_pane(state: &AppState) -> Result<Border> {
                         "New Floppy Disk...",
                         None,
                         move || {
-                            let _ = dialogs::open_new_floppy_dialog(&st_n, sk_n.clone());
+                            let _ = dialogs::open_new_floppy_dialog(&st_n, &sk_n);
                         },
                     );
                 }
@@ -1560,7 +1574,7 @@ fn build_right_actions_pane(state: &AppState) -> Result<Border> {
                     let st_n = st.clone();
                     let sk_n = sk.clone();
                     let _ = add_action_btn(&st.scope, &children, icons::DISK, "Edit Disk...", None, move || {
-                        let _ = dialogs::open_edit_vhd_wizard(&st_n, sk_n.clone());
+                        let _ = dialogs::open_edit_vhd_wizard(&st_n, &sk_n, "");
                     });
                 }
                 {
@@ -1573,7 +1587,7 @@ fn build_right_actions_pane(state: &AppState) -> Result<Border> {
                         "Inspect Disk...",
                         None,
                         move || {
-                            let _ = dialogs::open_inspect_vhd_dialog(&st_n, sk_n.clone());
+                            let _ = dialogs::open_inspect_vhd_dialog(&st_n, &sk_n, "");
                         },
                     );
                 }
@@ -2278,7 +2292,7 @@ fn add_section_heading(children: &rustolonia::ControlList, title: &str) -> Resul
 }
 
 fn add_action_btn(
-    scope: &rustolonia::AppScope,
+    scope: &AppScope,
     children: &rustolonia::ControlList,
     svg: &'static str,
     label: &str,
@@ -2293,7 +2307,7 @@ fn add_action_btn(
 }
 
 fn make_icon_button(
-    scope: &rustolonia::AppScope,
+    scope: &AppScope,
     class_name: &str,
     svg: &'static str,
     label: &str,
@@ -2343,7 +2357,7 @@ const fn state_pill_class(state: VmState) -> &'static str {
 }
 
 fn add_ctx_item(
-    scope: &rustolonia::AppScope,
+    scope: &AppScope,
     menu: &ContextMenu,
     header: &str,
     mut on_click: impl FnMut() + 'static,
@@ -2365,7 +2379,6 @@ fn build_server_context_menu(state: &AppState, entry: &crate::state::ServerEntry
     let scope = &state.scope;
     let menu = ContextMenu::new()?;
     let sk = entry.key.clone();
-    let switches = entry.switches.clone();
     let connected = matches!(entry.status, ServerStatus::Connected { .. });
 
     {
@@ -2381,17 +2394,15 @@ fn build_server_context_menu(state: &AppState, entry: &crate::state::ServerEntry
         {
             let st = state.clone();
             let k = sk.clone();
-            let sw = switches.clone();
             add_ctx_item(scope, &menu, "Quick Create...", move || {
-                let _ = dialogs::open_quick_create_dialog(&st, k.clone(), sw.clone());
+                let _ = dialogs::open_quick_create_dialog(&st, &k);
             })?;
         }
         {
             let st = state.clone();
             let k = sk.clone();
-            let sw = switches;
             add_ctx_item(scope, &menu, "New Virtual Machine...", move || {
-                let _ = dialogs::open_new_vm_wizard(&st, k.clone(), sw.clone());
+                let _ = dialogs::open_new_vm_wizard(&st, &k);
             })?;
         }
         {

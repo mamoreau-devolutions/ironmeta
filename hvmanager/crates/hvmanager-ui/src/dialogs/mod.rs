@@ -1,7 +1,6 @@
 //! Management dialogs and wizards for Hyper-V Manager.
 
 pub mod browse;
-pub mod checkpoint_settings;
 pub mod columns;
 pub mod edit_vhd_wizard;
 pub mod export_import;
@@ -21,12 +20,11 @@ mod sections;
 pub mod switch_manager;
 pub mod vm_settings;
 
-pub use checkpoint_settings::open_checkpoint_settings_dialog;
 pub use columns::open_columns_dialog;
-pub use edit_vhd_wizard::{open_edit_vhd_wizard, open_edit_vhd_wizard_with_path};
+pub use edit_vhd_wizard::open_edit_vhd_wizard;
 pub use export_import::{open_export_vm_dialog, open_import_vm_wizard};
 pub use host_settings::open_host_settings_dialog;
-pub use inspect_vhd::{open_inspect_vhd_dialog, open_inspect_vhd_dialog_with_path};
+pub use inspect_vhd::open_inspect_vhd_dialog;
 pub use jobs_and_events::{open_events_dialog, open_jobs_dialog};
 pub use move_wizard::open_move_vm_wizard;
 pub use new_floppy::open_new_floppy_dialog;
@@ -36,7 +34,7 @@ pub use quick_create::open_quick_create_dialog;
 pub use replication::{open_replication_action, open_replication_menu};
 pub use san_manager::open_san_manager_dialog;
 pub use switch_manager::open_switch_manager_dialog;
-pub use vm_settings::open_vm_settings_dialog;
+pub use vm_settings::{open_checkpoint_settings_dialog, open_vm_settings_dialog};
 
 use hvmanager_core::{AuthMethod, ServerConnectionConfig, TransportKind};
 use rustolonia::{

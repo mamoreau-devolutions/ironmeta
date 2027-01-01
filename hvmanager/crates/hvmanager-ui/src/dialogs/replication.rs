@@ -127,6 +127,7 @@ pub fn open_replication_menu(state: &AppState, server_key: &str, vm: &VmSummary)
             size: (420.0, 420.0),
             accept: "Close",
             is_danger: false,
+            finishes_early: false,
             pages: vec![Page::new("Replication", |form: &Form<VmSummary>| {
                 let vm = form.draft().clone();
                 form.fact("Role:", vm.replication.mode.label())?;
@@ -199,7 +200,7 @@ const FALLBACK_DATE: CivilDate = match CivilDate::ymd(2000, 1, 1) {
     Some(date) => date,
     None => panic!("a valid date"),
 };
-const MIDNIGHT: CivilTime = match CivilTime::hm(0, 0) {
+pub(super) const MIDNIGHT: CivilTime = match CivilTime::hm(0, 0) {
     Some(time) => time,
     None => panic!("a valid time"),
 };
@@ -478,6 +479,7 @@ fn show_wizard(state: &AppState, server_key: &str, draft: WizardDraft) -> Result
             size: (760.0, 560.0),
             accept: "Finish",
             is_danger: false,
+            finishes_early: false,
             pages: vec![
                 Page::new("Replica Server", server_page).checked(|draft| {
                     draft
@@ -618,7 +620,7 @@ pub(super) fn certificate_choice<D: 'static>(
     form: &Form<D>,
     certificates: &[HostCertificate],
     current: &str,
-    set: fn(&mut D, String),
+    set: impl Fn(&mut D, String) + 'static,
 ) -> Result<()> {
     if certificates.is_empty() {
         form.warning(
@@ -897,6 +899,7 @@ fn open_initial_replication(state: &AppState, server_key: &str, vm: &VmSummary) 
                         size: (560.0, 460.0),
                         accept: "Start",
                         is_danger: false,
+                        finishes_early: false,
                         pages: vec![
                             Page::new("Initial Replication", initial_page).checked(WizardDraft::initial_problem),
                         ],
@@ -940,6 +943,7 @@ fn open_import_initial_replica(state: &AppState, server_key: &str, vm: &VmSummar
             size: (560.0, 260.0),
             accept: "Import",
             is_danger: false,
+            finishes_early: false,
             pages: vec![
                 Page::new("Import", |form: &Form<(String, String)>| {
                     form.note("Select the folder that the primary server exported, once it is copied to this server.")?;
@@ -992,6 +996,7 @@ fn open_resynchronize(state: &AppState, server_key: &str, vm: &VmSummary) -> Res
             size: (540.0, 380.0),
             accept: "Resynchronize",
             is_danger: false,
+            finishes_early: false,
             pages: vec![
                 Page::new("Resynchronize", |form: &Form<ResyncDraft>| {
                     form.note("Replication cannot go on from where it stopped. Resynchronizing compares the disks of both servers block by block and sends the differences, which takes long and loads their disks.")?;
@@ -1043,6 +1048,7 @@ fn open_failover(state: &AppState, server_key: &str, vm: &VmSummary, is_test: bo
             size: (560.0, 340.0),
             accept: if is_test { "Test Failover" } else { "Fail Over" },
             is_danger: !is_test,
+            finishes_early: false,
             pages: vec![Page::new("Failover", failover_page)],
             submit: |form| {
                 let (vm_id, is_test, point) = {
@@ -1126,6 +1132,7 @@ fn open_planned_failover(state: &AppState, server_key: &str, vm: &VmSummary) -> 
             size: (560.0, 460.0),
             accept: "Fail Over",
             is_danger: false,
+            finishes_early: false,
             pages: vec![Page::new("Planned Failover", planned_failover_page)],
             submit: |form| {
                 let spec = form.draft().spec.clone();
@@ -1186,7 +1193,7 @@ fn planned_failover_page(form: &Form<PlannedFailoverDraft>) -> Result<()> {
         }
         let mark = match current {
             Some(current) if index < current => "✓",
-            Some(current) if index == current => "▶",
+            Some(current) if index == current => ">",
             _ => "○",
         };
         form.paragraph(&format!("{mark}  {}", step.label()))?;
@@ -1215,6 +1222,7 @@ fn open_remove(state: &AppState, server_key: &str, vm: &VmSummary) -> Result<()>
             size: (540.0, 280.0),
             accept: "Remove",
             is_danger: true,
+            finishes_early: false,
             pages: vec![Page::new("Remove", |form: &Form<(String, bool)>| {
                 let only_extended = form.draft().1;
                 form.note("Two replications use this virtual machine: the one that it receives, and the one that it sends to a third server.")?;

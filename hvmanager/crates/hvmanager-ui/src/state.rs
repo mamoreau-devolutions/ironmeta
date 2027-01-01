@@ -5,12 +5,13 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use hvmanager_core::{
-    AppPreferences, CheckpointDetails, CheckpointNode, HostEventLogEntry, HostHbaPort, HostInfo, HyperVClient,
-    HyperVJobInfo, MachineAction, PhysicalNetworkAdapter, ServerConnectionConfig, ThemePreference, VirtualHardDiskInfo,
-    VirtualSanInfo, VirtualSwitchExtensionInfo, VirtualSwitchInfo, VmDriveAttachment, VmFullConfig, VmMemoryDetails,
-    VmNetworkAdapterInfo, VmReplicationInfo, VmSummary, VmThumbnail,
+    AppPreferences, CheckpointNode, HostEventLogEntry, HostHbaPort, HostInfo, HyperVClient, HyperVJobInfo,
+    MachineAction, PhysicalNetworkAdapter, ServerConnectionConfig, ThemePreference, VirtualSanInfo,
+    VirtualSwitchExtensionInfo, VirtualSwitchInfo, VmDriveAttachment, VmMemoryDetails, VmNetworkAdapterInfo,
+    VmReplicationInfo, VmSummary, VmThumbnail,
 };
 use rustolonia::{AppScope, Signal, ThemeVariant};
+use tracing::warn;
 
 use crate::backend::{BackendCmd, BackendHandle, ClientFuture, Lane, UiEvent};
 
@@ -64,12 +65,9 @@ pub enum SortColumn {
     IpAddresses,
 }
 
-pub type VmConfigHandler = Box<dyn FnMut(String, VmFullConfig, Vec<VirtualSwitchInfo>)>;
 pub type SwitchesHandler = Box<dyn FnMut(String, Vec<VirtualSwitchInfo>, Vec<PhysicalNetworkAdapter>, String, String)>;
 pub type SwitchExtensionsHandler = Box<dyn FnMut(String, Vec<VirtualSwitchExtensionInfo>)>;
 pub type SansHandler = Box<dyn FnMut(String, Vec<VirtualSanInfo>, Vec<HostHbaPort>, String, String, String)>;
-pub type VhdInspectedHandler = Box<dyn FnMut(VirtualHardDiskInfo)>;
-pub type CheckpointDetailsHandler = Box<dyn FnMut(String, CheckpointDetails)>;
 pub type JobsHandler = Box<dyn FnMut(String, Vec<HyperVJobInfo>)>;
 pub type EventsHandler = Box<dyn FnMut(String, Vec<HostEventLogEntry>)>;
 pub type VmDvdDrivesHandler = Box<dyn FnMut(String, String, Vec<VmDriveAttachment>)>;
@@ -78,12 +76,9 @@ pub type DeleteVmDisksHandler = Box<dyn FnMut(String, String, String, Vec<String
 /// Callbacks for modal/secondary dialog events delivered asynchronously from WMI.
 #[derive(Default)]
 pub struct PendingDialogHandlers {
-    pub on_vm_config: Option<VmConfigHandler>,
     pub on_switches: Option<SwitchesHandler>,
     pub on_switch_extensions: Option<SwitchExtensionsHandler>,
     pub on_sans: Option<SansHandler>,
-    pub on_vhd_inspected: Option<VhdInspectedHandler>,
-    pub on_checkpoint_details: Option<CheckpointDetailsHandler>,
     pub on_jobs: Option<JobsHandler>,
     pub on_events: Option<EventsHandler>,
     pub on_vm_dvd_drives: Option<VmDvdDrivesHandler>,
@@ -128,6 +123,12 @@ pub struct AppState {
     pub dialog_handlers: Rc<RefCell<PendingDialogHandlers>>,
     /// Cache of last selected VM details keyed by `(server_key, vm_id)`.
     pub thumbnail_cache: Rc<RefCell<HashMap<String, VmThumbnail>>>,
+}
+
+fn set_changed<T: Clone + PartialEq + 'static>(signal: Signal<T>, value: T) {
+    if signal.get_untracked() != value {
+        signal.set(value);
+    }
 }
 
 impl AppState {
@@ -313,8 +314,27 @@ impl AppState {
         });
     }
 
+    /// Put text on the clipboard.
+    pub fn copy_text(
+        &self,
+        window: &rustolonia::Window,
+        text: String,
+        done: impl FnOnce(rustolonia::Result<()>) + 'static,
+    ) {
+        let written = self
+            .scope
+            .clipboard_write(window, &rustolonia::ClipboardData::text(text));
+        let _ = self.scope.spawn_local(async move {
+            done(match written {
+                Ok(operation) => operation.await,
+                Err(err) => Err(err),
+            });
+        });
+    }
+
     pub fn report_error(&self, message: impl Into<String>) {
         let message = message.into();
+        warn!("{message}");
         self.error_banner.set(Some(message.clone()));
         self.status_text.set(message);
     }
@@ -328,8 +348,10 @@ impl AppState {
 
     /// Select a VM and asynchronously load its checkpoints, memory, adapters, replication, and thumbnail.
     pub fn select_vm(&self, vm_id: Option<String>) {
-        self.selected_vm_id.set(vm_id.clone());
-        self.selected_checkpoint_id.set(None);
+        if self.selected_vm_id.get_untracked() != vm_id {
+            self.selected_vm_id.set(vm_id.clone());
+            self.selected_checkpoint_id.set(None);
+        }
         let Some(vm_id) = vm_id else {
             self.checkpoints.set(Vec::new());
             self.vm_memory.set(None);
@@ -590,28 +612,15 @@ impl AppState {
                 if self.selected_server_key.get_untracked().as_deref() == Some(server_key.as_str())
                     && self.selected_vm_id.get_untracked().as_deref() == Some(vm_id.as_str())
                 {
-                    self.checkpoints.set(checkpoints);
-                    self.vm_memory.set(Some(memory));
-                    self.vm_adapters.set(adapters);
-                    self.vm_replication.set(Some(replication));
+                    // What did not change is not drawn again: that would close the menus.
+                    set_changed(self.checkpoints, checkpoints);
+                    set_changed(self.vm_memory, Some(memory));
+                    set_changed(self.vm_adapters, adapters);
+                    set_changed(self.vm_replication, Some(*replication));
                     if let Some(t) = thumbnail.clone() {
                         self.thumbnail_cache.borrow_mut().insert(vm_id, t);
                     }
                     self.vm_thumbnail.set(thumbnail);
-                }
-            }
-            UiEvent::VmConfigLoaded {
-                server_key,
-                config,
-                switches,
-            } => {
-                let cb = self.dialog_handlers.borrow_mut().on_vm_config.take();
-                if let Some(mut cb) = cb {
-                    cb(server_key, *config, switches);
-                    let mut guard = self.dialog_handlers.borrow_mut();
-                    if guard.on_vm_config.is_none() {
-                        guard.on_vm_config = Some(cb);
-                    }
                 }
             }
             UiEvent::SwitchesLoaded {
@@ -654,26 +663,6 @@ impl AppState {
                     let mut guard = self.dialog_handlers.borrow_mut();
                     if guard.on_sans.is_none() {
                         guard.on_sans = Some(cb);
-                    }
-                }
-            }
-            UiEvent::VhdInspected { info } => {
-                let cb = self.dialog_handlers.borrow_mut().on_vhd_inspected.take();
-                if let Some(mut cb) = cb {
-                    cb(*info);
-                    let mut guard = self.dialog_handlers.borrow_mut();
-                    if guard.on_vhd_inspected.is_none() {
-                        guard.on_vhd_inspected = Some(cb);
-                    }
-                }
-            }
-            UiEvent::CheckpointDetailsLoaded { server_key, details } => {
-                let cb = self.dialog_handlers.borrow_mut().on_checkpoint_details.take();
-                if let Some(mut cb) = cb {
-                    cb(server_key, *details);
-                    let mut guard = self.dialog_handlers.borrow_mut();
-                    if guard.on_checkpoint_details.is_none() {
-                        guard.on_checkpoint_details = Some(cb);
                     }
                 }
             }

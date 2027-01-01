@@ -6,14 +6,18 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 mod clock;
+mod create;
 mod files;
 mod replication;
 mod settings;
+mod storage;
 
 pub use clock::*;
+pub use create::*;
 pub use files::*;
 pub use replication::*;
 pub use settings::*;
+pub use storage::*;
 
 /// Enabled state of a Hyper-V virtual machine (`Msvm_ComputerSystem.EnabledState`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -478,119 +482,6 @@ impl CheckpointPolicy {
     ];
 }
 
-/// Processor settings for a VM (`Msvm_ProcessorSettingData`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VmProcessorConfig {
-    pub path: String,
-    pub virtual_processors: u32,
-    /// Reserve percentage (0..=100; WMI uses 0..=100_000).
-    pub reserve_percent: u32,
-    /// Maximum limit percentage (0..=100; WMI uses 0..=100_000).
-    pub limit_percent: u32,
-    /// Relative weight (0..=10_000).
-    pub weight: u32,
-    /// Migrate to a physical computer with a different processor version (`LimitProcessorFeatures`).
-    pub compatibility_for_migration: bool,
-    /// Run an older operating system such as Windows NT (`LimitCPUID`).
-    pub limit_cpuid: bool,
-    /// Expose hardware virtualization extensions for nested virtualization (`ExposeVirtualizationExtensions`).
-    pub expose_virtualization_extensions: bool,
-    /// Hardware threads per core (0 = host default, 1, 2).
-    pub hw_threads_per_core: u32,
-    /// Maximum virtual processors per NUMA node (`MaxProcessorsPerNumaNode`).
-    pub max_processors_per_numa_node: u32,
-    /// Maximum memory (MB) per NUMA node (`MaxMemoryBlocksPerNumaNode`).
-    pub max_memory_mb_per_numa_node: u64,
-    /// Maximum NUMA nodes allowed on a single physical socket (`MaxNumaNodesPerSocket`).
-    pub max_numa_nodes_per_socket: u32,
-}
-
-/// Synthetic Fibre Channel adapter attached to a VM (`Msvm_SyntheticFcPortSettingData`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VmFcAdapterInfo {
-    pub path: String,
-    pub name: String,
-    pub san_pool_id: String,
-    pub primary_wwnn: String,
-    pub primary_wwpn: String,
-    pub secondary_wwnn: String,
-    pub secondary_wwpn: String,
-}
-
-/// Known UEFI Secure Boot template IDs for Generation 2 VMs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SecureBootTemplate {
-    pub id: &'static str,
-    pub label: &'static str,
-}
-
-pub const SECURE_BOOT_TEMPLATES: [SecureBootTemplate; 3] = [
-    SecureBootTemplate {
-        id: "1734C6E8-3154-4DDA-BA5F-A874CC483422",
-        label: "Microsoft Windows",
-    },
-    SecureBootTemplate {
-        id: "272E7447-90A4-4563-A4B9-8E4AB00526CE",
-        label: "Microsoft UEFI Certificate Authority",
-    },
-    SecureBootTemplate {
-        id: "4292AE2B-EE2C-42B5-A969-DD8F8689F6F3",
-        label: "Open Source Shielded VM",
-    },
-];
-
-/// Security / vTPM settings for a Gen 2 VM (`Msvm_SecuritySettingData`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct VmSecurityConfig {
-    pub path: String,
-    pub tpm_enabled: bool,
-    pub encrypt_state_and_migration: bool,
-    pub shielded: bool,
-    pub secure_boot_enabled: bool,
-    pub secure_boot_template_id: String,
-}
-
-/// Serial COM port configuration (Generation 1 VMs).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VmComPortConfig {
-    pub path: String,
-    pub name: String,
-    pub pipe_path: String,
-}
-
-/// Complete editable hardware & management configuration for the VM Settings dialog.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VmFullConfig {
-    pub vm_id: String,
-    pub vssd_path: String,
-    pub name: String,
-    pub notes: String,
-    pub generation: u8,
-    pub configuration_version: String,
-    pub bios_num_lock: bool,
-    pub boot_order: Vec<String>,
-    /// WMI object paths for Gen 2 `Msvm_BootSourceSettingData` entries (matching `boot_order` indices).
-    pub boot_source_paths: Vec<String>,
-    /// Virtual floppy disk `.vfd` path for Gen 1 VMs (empty if None).
-    pub floppy_path: String,
-    pub memory_path: String,
-    pub memory: VmMemoryDetails,
-    pub processor: VmProcessorConfig,
-    pub security: VmSecurityConfig,
-    pub controllers: Vec<VmStorageController>,
-    pub network_adapters: Vec<VmNetworkAdapterInfo>,
-    pub fc_adapters: Vec<VmFcAdapterInfo>,
-    pub com_ports: Vec<VmComPortConfig>,
-    pub integration_services: Vec<IntegrationServiceSetting>,
-    pub checkpoint_policy: CheckpointPolicy,
-    pub automatic_checkpoints_enabled: bool,
-    pub checkpoint_file_location: String,
-    pub smart_paging_file_location: String,
-    pub auto_start_action: AutoStartAction,
-    pub auto_start_delay_secs: u32,
-    pub auto_stop_action: AutoStopAction,
-}
-
 /// Physical GPU reported by the Hyper-V host (`Msvm_PartitionableGpu` / `Win32_VideoController`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhysicalGpuInfo {
@@ -611,7 +502,7 @@ pub struct HostMigrationNetwork {
 }
 
 /// Hyper-V Host Settings (`Msvm_VirtualSystemManagementServiceSettingData` + migration + replication).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostSettings {
     pub service_setting_path: String,
     pub migration_setting_path: Option<String>,
@@ -694,7 +585,7 @@ impl VirtualSwitchType {
 }
 
 /// Virtual Switch displayed in Virtual Switch Manager.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VirtualSwitchInfo {
     /// Switch GUID (`Msvm_VirtualEthernetSwitch.Name`).
     pub id: String,
@@ -733,152 +624,6 @@ pub struct VirtualSanInfo {
     pub name: String,
     pub notes: String,
     pub hba_ports: Vec<String>,
-}
-
-/// Virtual hard disk format.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum VhdFormat {
-    Vhd = 2,
-    #[default]
-    Vhdx = 3,
-    Vhds = 4,
-}
-
-impl VhdFormat {
-    pub const fn from_cim(v: u16) -> Self {
-        match v {
-            2 => Self::Vhd,
-            4 => Self::Vhds,
-            _ => Self::Vhdx,
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Vhd => "VHD",
-            Self::Vhdx => "VHDX",
-            Self::Vhds => "VHD Set (VHDS)",
-        }
-    }
-
-    pub const fn extension(self) -> &'static str {
-        match self {
-            Self::Vhd => "vhd",
-            Self::Vhdx => "vhdx",
-            Self::Vhds => "vhds",
-        }
-    }
-
-    pub const ALL: [Self; 3] = [Self::Vhdx, Self::Vhd, Self::Vhds];
-}
-
-/// Virtual hard disk allocation type.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum VhdType {
-    Fixed = 2,
-    #[default]
-    Dynamic = 3,
-    Differencing = 4,
-}
-
-impl VhdType {
-    pub const fn from_cim(v: u16) -> Self {
-        match v {
-            2 => Self::Fixed,
-            4 => Self::Differencing,
-            _ => Self::Dynamic,
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Fixed => "Fixed size",
-            Self::Dynamic => "Dynamically expanding",
-            Self::Differencing => "Differencing",
-        }
-    }
-}
-
-/// Result of inspecting a virtual hard disk on the Hyper-V host.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VirtualHardDiskInfo {
-    pub path: String,
-    pub format: VhdFormat,
-    pub disk_type: VhdType,
-    pub max_internal_size_bytes: u64,
-    pub file_size_bytes: u64,
-    pub min_internal_size_bytes: u64,
-    pub parent_path: String,
-    pub block_size_bytes: u32,
-    pub logical_sector_size: u32,
-    pub physical_sector_size: u32,
-    pub in_use: bool,
-}
-
-/// Specification submitted by the New Virtual Machine Wizard.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewVmSpec {
-    pub name: String,
-    /// Optional custom path to store VM configuration files (empty uses host default).
-    pub store_path: Option<String>,
-    /// Generation 1 or Generation 2.
-    pub generation: u8,
-    /// Startup memory in MB.
-    pub startup_memory_mb: u64,
-    /// Enable Dynamic Memory.
-    pub dynamic_memory: bool,
-    /// Optional Virtual Switch ID to connect the default network adapter.
-    pub switch_id: Option<String>,
-    /// Disk option for the new VM.
-    pub disk_option: NewVmDiskOption,
-    /// Optional ISO image path to attach to the virtual DVD drive.
-    pub install_iso_path: Option<String>,
-}
-
-/// Virtual hard disk option in the New Virtual Machine Wizard.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NewVmDiskOption {
-    /// Create a new dynamically expanding VHDX.
-    CreateNew { path: String, size_gb: u64 },
-    /// Attach an existing VHD/VHDX file.
-    UseExisting { path: String },
-    /// Create the VM without a hard disk (attach later).
-    AttachLater,
-}
-
-/// Specification submitted by the New Virtual Hard Disk Wizard.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewVhdSpec {
-    pub path: String,
-    pub format: VhdFormat,
-    pub disk_type: VhdType,
-    /// Maximum size in bytes (ignored for Differencing disks).
-    pub max_size_bytes: u64,
-    /// Parent VHD/VHDX path (required when `disk_type == VhdType::Differencing`).
-    pub parent_path: Option<String>,
-}
-
-/// Operation submitted by the Edit Virtual Hard Disk Wizard.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EditVhdOperation {
-    Compact {
-        path: String,
-        format: VhdFormat,
-    },
-    Expand {
-        path: String,
-        new_size_bytes: u64,
-    },
-    Convert {
-        source_path: String,
-        destination_path: String,
-        format: VhdFormat,
-        disk_type: VhdType,
-    },
-    Merge {
-        source_path: String,
-        destination_path: Option<String>,
-    },
 }
 
 /// Specification submitted by the New Virtual Switch action.
@@ -957,44 +702,6 @@ pub enum MoveVmSpec {
         snapshot_destination: String,
         smart_paging_destination: String,
     },
-}
-
-/// Specification submitted by the Quick Create Virtual Machine dialog.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QuickCreateSpec {
-    pub name: String,
-    pub generation: u8,
-    pub startup_memory_mb: u64,
-    pub virtual_processors: u32,
-    pub switch_id: Option<String>,
-    /// Local installation source path (`.iso` image or existing `.vhdx`/`.vhd` disk).
-    pub install_source_path: String,
-    /// Size in GB when creating a new virtual hard disk (used for `.iso` or blank VM).
-    pub new_disk_size_gb: u64,
-    pub enable_secure_boot: bool,
-    pub secure_boot_template_id: String,
-    pub start_after_create: bool,
-}
-
-/// Detailed metadata and editable properties for a Hyper-V checkpoint (`Checkpoint Settings`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckpointDetails {
-    pub vm_id: String,
-    pub checkpoint_id: String,
-    pub path: String,
-    pub name: String,
-    pub notes: String,
-    pub creation_time: String,
-    pub kind: String,
-    pub is_current: bool,
-    pub is_automatic: bool,
-    pub generation: u8,
-    pub configuration_version: String,
-    pub memory_mb: u64,
-    pub dynamic_memory: bool,
-    pub virtual_processors: u32,
-    pub disks: Vec<String>,
-    pub network_adapters: Vec<String>,
 }
 
 /// Active or recent Hyper-V background job (`Msvm_ConcreteJob`).

@@ -1,443 +1,511 @@
-//! Multi-step New Virtual Machine Wizard wired to `Msvm_VirtualSystemManagementService::DefineSystem`.
+//! New Virtual Machine Wizard.
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
-use hvmanager_core::{NewVmDiskOption, NewVmSpec, VirtualSwitchInfo};
-use rustolonia::{
-    Border, Button, CheckBox, ComboBox, ComboBoxItem, Dock, DockPanel, FontWeight, Grid, HorizontalAlignment,
-    Orientation, Result, ScrollViewer, StackPanel, TextBlock, TextBox, Thickness, Window,
+use hvmanager_core::{
+    HostSettings, InstallSource, NewVmDisk, NewVmSpec, SecureBootSetup, VmSettingsHost, file_name_of, host_join,
 };
+use rustolonia::Result;
 
-use crate::backend::BackendCmd;
+use super::browse::{FLOPPY_FILES, ISO_FILES, PathKind, VHD_FILES};
+use super::form::{Dialog, Form, Page, open_dialog};
+use crate::backend::Lane;
 use crate::state::AppState;
 
-#[derive(Clone)]
-struct WizardDraft {
-    name: String,
-    store_path: String,
-    generation: u8,
-    startup_memory_mb: u64,
-    dynamic_memory: bool,
-    switch_idx: usize, // 0 == Not Connected, 1.. == switches[idx - 1]
-    disk_mode: usize,  // 0 == Create New, 1 == Use Existing, 2 == Attach Later
-    vhd_path: String,
-    vhd_size_gb: u64,
-    iso_path: String,
+const MAX_DISK_GB: u64 = 64 * 1024;
+const DEFAULT_MEMORY_MB: u64 = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskChoice {
+    New,
+    Existing,
+    Later,
 }
 
-const STEPS: [&str; 7] = [
-    "1. Specify Name and Location",
-    "2. Specify Generation",
-    "3. Assign Memory",
-    "4. Configure Networking",
-    "5. Connect Virtual Hard Disk",
-    "6. Installation Options",
-    "7. Summary",
-];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallChoice {
+    Later,
+    Image,
+    HostDvd,
+    Floppy,
+    Network,
+}
 
-/// Open the multi-step New Virtual Machine Wizard for `server_key`.
-pub fn open_new_vm_wizard(state: &AppState, server_key: String, switches: Vec<VirtualSwitchInfo>) -> Result<()> {
-    let scope = state.scope.clone();
-    let step_sig = scope.signal(0usize);
-    let draft = Rc::new(RefCell::new(WizardDraft {
-        name: "New Virtual Machine".to_owned(),
-        store_path: String::new(),
-        generation: 2,
-        startup_memory_mb: 4096,
-        dynamic_memory: true,
-        switch_idx: 0,
-        disk_mode: 0,
-        vhd_path: r"C:\ProgramData\Microsoft\Windows\Virtual Hard Disks\New Virtual Machine.vhdx".to_owned(),
-        vhd_size_gb: 64,
-        iso_path: String::new(),
-    }));
+struct NewVmDraft {
+    host: VmSettingsHost,
+    default_vhd_path: String,
+    name: String,
+    has_own_folder: bool,
+    folder: String,
+    generation: u8,
+    memory_mb: u64,
+    has_dynamic_memory: bool,
+    switch: Option<String>,
+    disk: DiskChoice,
+    /// Name and folder of the new disk; `None` while they follow those of the virtual machine.
+    disk_name: Option<String>,
+    disk_folder: Option<String>,
+    disk_size_gb: u64,
+    existing_disk: String,
+    install: InstallChoice,
+    image: String,
+    host_dvd: String,
+    floppy: String,
+}
 
-    let window = Window::new()?;
-    crate::theme::apply_app_icon(&window);
-    window.set_title(format!("New Virtual Machine Wizard — {server_key}"))?;
-    window.set_width(740.0)?;
-    window.set_height(500.0)?;
+impl NewVmDraft {
+    fn new(host: VmSettingsHost, settings: HostSettings) -> Self {
+        let (smallest, largest) = host.memory_range_mb;
+        Self {
+            memory_mb: DEFAULT_MEMORY_MB.clamp(smallest, largest.max(smallest)),
+            host_dvd: host
+                .dvd_drives
+                .first()
+                .map(|drive| drive.id.clone())
+                .unwrap_or_default(),
+            host,
+            default_vhd_path: settings.default_vhd_path,
+            name: "New Virtual Machine".to_owned(),
+            has_own_folder: false,
+            folder: settings.default_vm_path,
+            generation: 1,
+            has_dynamic_memory: false,
+            switch: None,
+            disk: DiskChoice::New,
+            disk_name: None,
+            disk_folder: None,
+            disk_size_gb: 127,
+            existing_disk: String::new(),
+            install: InstallChoice::Later,
+            image: String::new(),
+            floppy: String::new(),
+        }
+    }
 
-    let root = DockPanel::new()?;
+    fn disk_name(&self) -> String {
+        let name = &self.disk_name;
+        name.clone()
+            .unwrap_or_else(|| format!("{}.vhdx", file_name_of(&self.name)))
+    }
 
-    // Footer: Previous / Next / Finish / Cancel
-    let footer = StackPanel::new()?;
-    footer.set_orientation(Orientation::Horizontal)?;
-    footer.set_horizontal_alignment(HorizontalAlignment::Right)?;
-    footer.set_spacing(8.0)?;
-    footer.set_margin(Thickness::uniform(12.0))?;
+    fn disk_folder(&self) -> String {
+        if let Some(folder) = &self.disk_folder {
+            return folder.clone();
+        }
+        if self.has_own_folder {
+            let folder = host_join(self.folder.trim(), &file_name_of(&self.name));
+            return host_join(&folder, "Virtual Hard Disks");
+        }
+        self.default_vhd_path.clone()
+    }
 
-    let prev_btn = Button::new()?;
-    prev_btn.set_content("< Previous")?;
-    prev_btn.on_click(&scope, move |_| {
-        step_sig.update(|s| *s = s.saturating_sub(1));
-    })?;
+    /// The choice, when the generation and the network still allow it.
+    fn install(&self) -> InstallChoice {
+        if self.disk != DiskChoice::New || !self.install_choices().contains(&self.install) {
+            return InstallChoice::Later;
+        }
+        self.install
+    }
 
-    let next_btn = Button::new()?;
-    next_btn.set_content("Next >")?;
-    next_btn.on_click(&scope, move |_| {
-        step_sig.update(|s| {
-            if *s + 1 < STEPS.len() {
-                *s += 1;
+    fn install_choices(&self) -> Vec<InstallChoice> {
+        let mut choices = vec![InstallChoice::Later, InstallChoice::Image];
+        if self.generation == 1 {
+            if !self.host.dvd_drives.is_empty() {
+                choices.push(InstallChoice::HostDvd);
             }
-        });
-    })?;
+            choices.push(InstallChoice::Floppy);
+        }
+        if self.switch.is_some() {
+            choices.push(InstallChoice::Network);
+        }
+        choices
+    }
 
-    let finish_btn = Button::new()?;
-    finish_btn.classes()?.add("primary")?;
-    finish_btn.set_content("Finish")?;
-    {
-        let st = state.clone();
-        let sk = server_key;
-        let d = Rc::clone(&draft);
-        let sw_finish = switches.clone();
-        let win = window.clone();
-        finish_btn.on_click(&scope, move |_| {
-            let snap = d.borrow().clone();
-            let switch_id = if snap.switch_idx > 0 {
-                sw_finish.get(snap.switch_idx - 1).map(|s| s.id.clone())
-            } else {
-                None
-            };
-            let disk_option = match snap.disk_mode {
-                0 => NewVmDiskOption::CreateNew {
-                    path: snap.vhd_path,
-                    size_gb: snap.vhd_size_gb.max(1),
+    fn spec(&self) -> NewVmSpec {
+        NewVmSpec {
+            name: self.name.trim().to_owned(),
+            store_path: self.has_own_folder.then(|| self.folder.trim().to_owned()),
+            generation: self.generation,
+            processors: None,
+            startup_memory_mb: self.memory_mb,
+            dynamic_memory: self.has_dynamic_memory,
+            switch_id: self.switch.clone(),
+            disk: match self.disk {
+                DiskChoice::New => NewVmDisk::New {
+                    path: host_join(self.disk_folder().trim(), self.disk_name().trim()),
+                    size_gb: self.disk_size_gb,
                 },
-                1 => NewVmDiskOption::UseExisting { path: snap.vhd_path },
-                _ => NewVmDiskOption::AttachLater,
-            };
-            let spec = NewVmSpec {
-                name: snap.name,
-                store_path: (!snap.store_path.trim().is_empty()).then_some(snap.store_path),
-                generation: snap.generation,
-                startup_memory_mb: snap.startup_memory_mb.max(32),
-                dynamic_memory: snap.dynamic_memory,
-                switch_id,
-                disk_option,
-                install_iso_path: (!snap.iso_path.trim().is_empty()).then_some(snap.iso_path),
-            };
-            st.backend.send(BackendCmd::CreateVm {
-                server_key: sk.clone(),
-                spec,
-            });
-            let _ = win.close();
-        })?;
+                DiskChoice::Existing => NewVmDisk::Existing {
+                    path: self.existing_disk.trim().to_owned(),
+                },
+                DiskChoice::Later => NewVmDisk::None,
+            },
+            installation: match self.install() {
+                InstallChoice::Later => InstallSource::Later,
+                InstallChoice::Image => InstallSource::Image(self.image.trim().to_owned()),
+                InstallChoice::HostDvd => InstallSource::HostDvd(self.host_dvd.clone()),
+                InstallChoice::Floppy => InstallSource::Floppy(self.floppy.trim().to_owned()),
+                InstallChoice::Network => InstallSource::Network,
+            },
+            secure_boot: SecureBootSetup::Default,
+        }
     }
 
-    let cancel_btn = Button::new()?;
-    cancel_btn.set_content("Cancel")?;
-    {
-        let win = window.clone();
-        cancel_btn.on_click(&scope, move |_| {
-            let _ = win.close();
-        })?;
+    fn switch_name(&self) -> &str {
+        let switch = self.switch.as_ref();
+        let switch = switch.and_then(|id| self.host.switches.iter().find(|switch| switch.id == *id));
+        switch.map_or("Not connected", |switch| switch.name.as_str())
     }
+}
 
-    footer.children()?.add(prev_btn.clone())?;
-    footer.children()?.add(next_btn.clone())?;
-    footer.children()?.add(finish_btn)?;
-    footer.children()?.add(cancel_btn)?;
-
-    let footer_border = Border::new()?;
-    footer_border.classes()?.add("status-bar")?;
-    footer_border.set_child(&footer)?;
-    DockPanel::set_dock(&footer_border, Dock::Bottom)?;
-
-    // Two-pane wizard layout: Left steps list | Right current step content
-    let grid = Grid::new()?;
-    grid.set_column_definitions("250,*")?;
-
-    let steps_panel = StackPanel::new()?;
-    steps_panel.set_orientation(Orientation::Vertical)?;
-    steps_panel.set_margin(Thickness::uniform(12.0))?;
-    steps_panel.set_spacing(6.0)?;
-
-    {
-        let sp = steps_panel.clone();
-        let sc = scope.clone();
-        let pb = prev_btn;
-        let nb = next_btn;
-        let _ = scope.effect(move || {
-            let cur = step_sig.get();
-            let _ = pb.set_enabled(cur > 0);
-            let _ = nb.set_enabled(cur + 1 < STEPS.len());
-
-            let Ok(children) = sp.children() else {
-                return Ok(());
-            };
-            let _ = children.clear();
-            for (idx, label) in STEPS.iter().enumerate() {
-                if let Ok(btn) = Button::new() {
-                    let _ = btn
-                        .classes()
-                        .and_then(|c| c.add(if idx == cur { "nav-item-selected" } else { "nav-item" }));
-                    let _ = btn.set_horizontal_alignment(HorizontalAlignment::Stretch);
-                    let _ = btn.set_horizontal_content_alignment(HorizontalAlignment::Left);
-                    if let Ok(tb) = TextBlock::new() {
-                        let _ = tb.set_text(label);
-                        if idx == cur {
-                            let _ = tb.set_font_weight(FontWeight::DemiBold);
-                        }
-                        let _ = btn.set_content(&tb);
-                    }
-                    let _ = btn.on_click(&sc, move |_| step_sig.set(idx));
-                    let _ = children.add(btn);
+/// Read what the host offers, then open the wizard.
+pub fn open_new_vm_wizard(state: &AppState, server_key: &str) -> Result<()> {
+    let key = server_key.to_owned();
+    state.run(
+        server_key,
+        Lane::Shared,
+        "Reading what the server offers…",
+        |client| Box::pin(async move { Ok((client.vm_settings_host().await?, client.host_settings().await?)) }),
+        move |state, result| match result {
+            Ok((host, settings)) => {
+                if let Err(err) = show(state, &key, NewVmDraft::new(host, settings)) {
+                    state.report_error(err.to_string());
                 }
             }
-            Ok(())
-        });
-    }
-
-    let left_border = Border::new()?;
-    left_border.classes()?.add("pane")?;
-    left_border.set_child(&steps_panel)?;
-    Grid::set_column(&left_border, 0)?;
-
-    let page_panel = StackPanel::new()?;
-    page_panel.set_orientation(Orientation::Vertical)?;
-    page_panel.set_margin(Thickness::uniform(20.0))?;
-    page_panel.set_spacing(10.0)?;
-
-    {
-        let pp = page_panel.clone();
-        let sc = scope.clone();
-        let d = Rc::clone(&draft);
-        let sw_list = switches;
-        let _ = scope.effect(move || {
-            let cur = step_sig.get();
-            let Ok(children) = pp.children() else {
-                return Ok(());
-            };
-            let _ = children.clear();
-            let _ = render_step(&sc, cur, &d, &sw_list, &children);
-            Ok(())
-        });
-    }
-
-    let right_scroll = ScrollViewer::new()?;
-    right_scroll.set_content(&page_panel)?;
-    Grid::set_column(&right_scroll, 1)?;
-
-    grid.children()?.add(left_border)?;
-    grid.children()?.add(right_scroll)?;
-
-    root.children()?.add(footer_border)?;
-    root.children()?.add(grid)?;
-    window.set_content(&root)?;
-    scope.mount(window)?;
+            Err(err) => state.report_error(err.to_string()),
+        },
+    );
     Ok(())
 }
 
-fn render_step(
-    scope: &rustolonia::AppScope,
-    step: usize,
-    draft: &Rc<RefCell<WizardDraft>>,
-    switches: &[VirtualSwitchInfo],
-    children: &rustolonia::ControlList,
-) -> Result<()> {
-    let snap = draft.borrow().clone();
-    let title = TextBlock::new()?;
-    title.classes()?.add("dialog-title")?;
-    title.set_text(STEPS[step])?;
-    children.add(title)?;
+fn show(state: &AppState, server_key: &str, draft: NewVmDraft) -> Result<()> {
+    let dialog = Dialog {
+        title: format!("New Virtual Machine Wizard — {}", draft.host.name),
+        size: (860.0, 580.0),
+        accept: "Finish",
+        is_danger: false,
+        finishes_early: true,
+        pages: vec![
+            Page::new("Name and Location", name_page).checked(name_problem),
+            Page::new("Generation", generation_page),
+            Page::new("Memory", memory_page),
+            Page::new("Network", network_page),
+            Page::new("Virtual Hard Disk", disk_page).checked(disk_problem),
+            Page::new("Installation", install_page)
+                .checked(install_problem)
+                .shown_if(|draft| draft.disk == DiskChoice::New),
+            Page::new("Summary", summary_page),
+        ],
+        submit: create,
+    };
+    open_dialog(state, server_key, dialog, draft)?;
+    Ok(())
+}
 
-    match step {
-        0 => {
-            add_text(scope, children, "Virtual machine name:", &snap.name, {
-                let d = Rc::clone(draft);
-                move |v| d.borrow_mut().name = v
-            })?;
-            add_text(
-                scope,
-                children,
-                "Optional custom store path on Hyper-V host (blank = host default):",
-                &snap.store_path,
-                {
-                    let d = Rc::clone(draft);
-                    move |v| d.borrow_mut().store_path = v
-                },
-            )?;
-        }
-        1 => {
-            let combo = ComboBox::new()?;
-            for label in [
-                "Generation 1 (BIOS, IDE, Legacy NIC — older OSes)",
-                "Generation 2 (UEFI, Secure Boot, vTPM, SCSI — recommended)",
-            ] {
-                let item = ComboBoxItem::new()?;
-                item.set_content(label)?;
-                combo.items()?.add(item)?;
-            }
-            combo.set_selected_index(if snap.generation == 2 { 1 } else { 0 })?;
-            let d = Rc::clone(draft);
-            let r = combo.clone();
-            combo.on_selection_changed(scope, move |_| {
-                d.borrow_mut().generation = if r.selected_index().unwrap_or(1) == 1 { 2 } else { 1 };
-            })?;
-            children.add(combo)?;
-        }
-        2 => {
-            add_text(
-                scope,
-                children,
-                "Startup memory (MB):",
-                &snap.startup_memory_mb.to_string(),
-                {
-                    let d = Rc::clone(draft);
-                    move |v| {
-                        if let Ok(mb) = v.trim().parse::<u64>() {
-                            d.borrow_mut().startup_memory_mb = mb;
-                        }
-                    }
-                },
-            )?;
-            let dyn_cb = CheckBox::new()?;
-            dyn_cb.set_content("Use Dynamic Memory for this virtual machine")?;
-            dyn_cb.set_checked(Some(snap.dynamic_memory))?;
-            let d = Rc::clone(draft);
-            let r = dyn_cb.clone();
-            dyn_cb.on_is_checked_changed(scope, move |_| {
-                d.borrow_mut().dynamic_memory = r.is_checked().ok().flatten() == Some(true);
-            })?;
-            children.add(dyn_cb)?;
-        }
-        3 => {
-            let lbl = TextBlock::new()?;
-            lbl.set_text("Virtual Switch connection:")?;
-            children.add(lbl)?;
-            let combo = ComboBox::new()?;
-            let none_item = ComboBoxItem::new()?;
-            none_item.set_content("Not Connected")?;
-            combo.items()?.add(none_item)?;
-            for sw in switches {
-                let item = ComboBoxItem::new()?;
-                item.set_content(format!("{} ({})", sw.name, sw.switch_type.label()))?;
-                combo.items()?.add(item)?;
-            }
-            combo.set_selected_index(snap.switch_idx as i32)?;
-            let d = Rc::clone(draft);
-            let r = combo.clone();
-            combo.on_selection_changed(scope, move |_| {
-                d.borrow_mut().switch_idx = usize::try_from(r.selected_index().unwrap_or(0)).unwrap_or(0);
-            })?;
-            children.add(combo)?;
-        }
-        4 => {
-            let combo = ComboBox::new()?;
-            for opt in [
-                "Create a new dynamically expanding VHDX",
-                "Use an existing virtual hard disk",
-                "Attach a virtual hard disk later",
-            ] {
-                let item = ComboBoxItem::new()?;
-                item.set_content(opt)?;
-                combo.items()?.add(item)?;
-            }
-            combo.set_selected_index(snap.disk_mode as i32)?;
-            let d = Rc::clone(draft);
-            let r = combo.clone();
-            combo.on_selection_changed(scope, move |_| {
-                d.borrow_mut().disk_mode = usize::try_from(r.selected_index().unwrap_or(0)).unwrap_or(0);
-            })?;
-            children.add(combo)?;
-
-            add_text(
-                scope,
-                children,
-                "Virtual hard disk path on host (.vhdx / .vhd):",
-                &snap.vhd_path,
-                {
-                    let d = Rc::clone(draft);
-                    move |v| d.borrow_mut().vhd_path = v
-                },
-            )?;
-            add_text(
-                scope,
-                children,
-                "Disk size (GB, when creating new VHDX):",
-                &snap.vhd_size_gb.to_string(),
-                {
-                    let d = Rc::clone(draft);
-                    move |v| {
-                        if let Ok(gb) = v.trim().parse::<u64>() {
-                            d.borrow_mut().vhd_size_gb = gb;
-                        }
-                    }
-                },
-            )?;
-        }
-        5 => {
-            add_text(
-                scope,
-                children,
-                "Optional bootable ISO image file path on Hyper-V host (blank = install later):",
-                &snap.iso_path,
-                {
-                    let d = Rc::clone(draft);
-                    move |v| d.borrow_mut().iso_path = v
-                },
-            )?;
-        }
-        _ => {
-            let sw_name = if snap.switch_idx > 0 {
-                switches
-                    .get(snap.switch_idx - 1)
-                    .map(|s| s.name.as_str())
-                    .unwrap_or("Not Connected")
-            } else {
-                "Not Connected"
-            };
-            let disk_desc = match snap.disk_mode {
-                0 => format!("Create {} GB VHDX at {}", snap.vhd_size_gb, snap.vhd_path),
-                1 => format!("Use existing disk: {}", snap.vhd_path),
-                _ => "Attach later".to_owned(),
-            };
-            let summary = TextBlock::new()?;
-            summary.set_text(format!(
-                "Name: {}\n\
-                 Generation: Generation {}\n\
-                 Startup Memory: {} MB (Dynamic: {})\n\
-                 Network: {sw_name}\n\
-                 Hard Disk: {disk_desc}\n\
-                 Install ISO: {}\n\n\
-                 Click Finish to create this virtual machine on the Hyper-V host.",
-                snap.name,
-                snap.generation,
-                snap.startup_memory_mb,
-                if snap.dynamic_memory { "Yes" } else { "No" },
-                if snap.iso_path.is_empty() {
-                    "None"
-                } else {
-                    &snap.iso_path
-                },
-            ))?;
-            summary.set_text_wrapping(rustolonia::TextWrapping::Wrap)?;
-            children.add(summary)?;
-        }
+fn name_page(form: &Form<NewVmDraft>) -> Result<()> {
+    let (name, has_own_folder, folder) = {
+        let draft = form.draft();
+        (draft.name.clone(), draft.has_own_folder, draft.folder.clone())
+    };
+    form.note("Choose a name that tells what the virtual machine is for. \"Finish\" creates it with the usual values for the pages that follow.")?;
+    form.text("Name:", &name, |draft, value| draft.name = value)?;
+    form.toggle(
+        "Store the virtual machine in another folder",
+        has_own_folder,
+        |draft, value| {
+            draft.has_own_folder = value;
+        },
+    )?;
+    if has_own_folder {
+        form.path("Folder:", &folder, PathKind::Folder, |draft, value| {
+            draft.folder = value
+        })?;
+        form.note("The virtual machine gets a folder with its name there. Checkpoints go to it too: choose a disk with enough room.")?;
+    } else {
+        form.fact("Folder:", &folder)?;
     }
     Ok(())
 }
 
-fn add_text(
-    scope: &rustolonia::AppScope,
-    children: &rustolonia::ControlList,
-    label: &str,
-    initial: &str,
-    mut on_change: impl FnMut(String) + 'static,
-) -> Result<()> {
-    let lbl = TextBlock::new()?;
-    lbl.set_text(label)?;
-    children.add(lbl)?;
-    let tb = TextBox::new()?;
-    tb.set_text(initial)?;
-    let r = tb.clone();
-    tb.on_text_changed(scope, move |_| {
-        if let Ok(Some(val)) = r.text() {
-            on_change(val);
-        }
+fn name_problem(draft: &NewVmDraft) -> Option<String> {
+    let problem = if draft.name.trim().is_empty() {
+        "Enter the name of the virtual machine."
+    } else if draft.has_own_folder && draft.folder.trim().is_empty() {
+        "Enter the folder of the virtual machine."
+    } else {
+        return None;
+    };
+    Some(problem.to_owned())
+}
+
+fn generation_page(form: &Form<NewVmDraft>) -> Result<()> {
+    let current = form.draft().generation;
+    let set = |draft: &mut NewVmDraft, value| draft.generation = value;
+    form.choices(&[(1, "Generation 1")], &current, set)?;
+    form.note("With a BIOS and IDE disks, as in earlier versions of Hyper-V. For 32-bit systems and old ones.")?;
+    form.choices(&[(2, "Generation 2")], &current, set)?;
+    form.note("With UEFI firmware, Secure Boot and SCSI disks. The guest must be a 64-bit system that supports it.")?;
+    form.warning("The generation cannot change later.")
+}
+
+fn memory_page(form: &Form<NewVmDraft>) -> Result<()> {
+    let (memory, is_dynamic, (smallest, largest)) = {
+        let draft = form.draft();
+        (draft.memory_mb, draft.has_dynamic_memory, draft.host.memory_range_mb)
+    };
+    form.note("More memory than the least that the operating system asks for makes it faster.")?;
+    form.number("Memory at startup (MB):", memory, smallest..=largest, |draft, value| {
+        draft.memory_mb = value;
     })?;
-    children.add(tb)?;
+    form.note(&format!("From {smallest} to {largest} MB."))?;
+    form.check("Use dynamic memory", is_dynamic, |draft, value| {
+        draft.has_dynamic_memory = value;
+    })?;
+    form.note("The virtual machine then gets more or less memory as its guest needs it.")
+}
+
+fn network_page(form: &Form<NewVmDraft>) -> Result<()> {
+    let (switches, current) = {
+        let draft = form.draft();
+        (draft.host.switches.clone(), draft.switch.clone())
+    };
+    form.note("The virtual machine gets one network adapter. It can be connected to a virtual switch now or later.")?;
+    let mut names = vec!["Not connected".to_owned()];
+    names.extend(switches.iter().map(|switch| switch.name.clone()));
+    let selected = switches
+        .iter()
+        .position(|switch| Some(&switch.id) == current.as_ref())
+        .map_or(0, |index| index + 1);
+    form.select("Connection:", &names, Some(selected), move |form, index| {
+        let switch = index.checked_sub(1).and_then(|index| switches.get(index));
+        form.draft_mut().switch = switch.map(|switch| switch.id.clone());
+    })?;
     Ok(())
+}
+
+fn disk_page(form: &Form<NewVmDraft>) -> Result<()> {
+    let (choice, name, folder, size, existing) = {
+        let draft = form.draft();
+        (
+            draft.disk,
+            draft.disk_name(),
+            draft.disk_folder(),
+            draft.disk_size_gb,
+            draft.existing_disk.clone(),
+        )
+    };
+    let set = |draft: &mut NewVmDraft, value| draft.disk = value;
+    form.choices(&[(DiskChoice::New, "Create a virtual hard disk")], &choice, set)?;
+    if choice == DiskChoice::New {
+        form.note(
+            "A VHDX file that grows as data is written. The New Virtual Hard Disk Wizard makes the other types.",
+        )?;
+        form.text("Name of the file:", &name, |draft, value| draft.disk_name = Some(value))?;
+        form.path("Folder:", &folder, PathKind::Folder, |draft, value| {
+            draft.disk_folder = Some(value);
+        })?;
+        form.number("Size (GB, 64 TB at most):", size, 1..=MAX_DISK_GB, |draft, value| {
+            draft.disk_size_gb = value;
+        })?;
+    }
+    form.choices(
+        &[(DiskChoice::Existing, "Use a virtual hard disk that exists")],
+        &choice,
+        set,
+    )?;
+    if choice == DiskChoice::Existing {
+        form.path("File:", &existing, VHD_FILES, |draft, value| {
+            draft.existing_disk = value
+        })?;
+    }
+    form.choices(&[(DiskChoice::Later, "Attach a virtual hard disk later")], &choice, set)
+}
+
+fn disk_problem(draft: &NewVmDraft) -> Option<String> {
+    let has_extension = |path: &str, extensions: &[&str]| {
+        path.trim().rsplit_once('.').is_some_and(|(_, extension)| {
+            extensions
+                .iter()
+                .any(|expected| extension.eq_ignore_ascii_case(expected))
+        })
+    };
+    let problem = match draft.disk {
+        DiskChoice::New if !has_extension(&draft.disk_name(), &["vhdx"]) => "The name of the disk must end with .vhdx.",
+        DiskChoice::New if draft.disk_folder().trim().is_empty() => "Enter the folder of the disk.",
+        DiskChoice::Existing if draft.generation == 2 && !has_extension(&draft.existing_disk, &["vhdx", "avhdx"]) => {
+            "The second generation needs a VHDX file."
+        }
+        DiskChoice::Existing if !has_extension(&draft.existing_disk, &["vhdx", "vhd", "avhdx", "avhd"]) => {
+            "Choose a virtual hard disk (.vhdx or .vhd)."
+        }
+        _ => return None,
+    };
+    Some(problem.to_owned())
+}
+
+fn install_page(form: &Form<NewVmDraft>) -> Result<()> {
+    let (choices, current, image, drives, drive, floppy, generation) = {
+        let draft = form.draft();
+        (
+            draft.install_choices(),
+            draft.install(),
+            draft.image.clone(),
+            draft.host.dvd_drives.clone(),
+            draft.host_dvd.clone(),
+            draft.floppy.clone(),
+            draft.generation,
+        )
+    };
+    form.note("The virtual machine starts from the installation media that you choose here.")?;
+    for choice in &choices {
+        let label = match choice {
+            InstallChoice::Later => "Install an operating system later",
+            InstallChoice::Image => "Install from an image file (.iso)",
+            InstallChoice::HostDvd => "Install from a DVD drive of the server",
+            InstallChoice::Floppy => "Install from a virtual floppy disk (.vfd)",
+            InstallChoice::Network => "Install over the network",
+        };
+        form.choices(&[(*choice, label)], &current, |draft, value| draft.install = value)?;
+        if *choice != current {
+            continue;
+        }
+        match choice {
+            InstallChoice::Image => form.path("Image file:", &image, ISO_FILES, |draft, value| draft.image = value)?,
+            InstallChoice::Floppy => {
+                form.path("Floppy disk:", &floppy, FLOPPY_FILES, |draft, value| {
+                    draft.floppy = value
+                })?;
+            }
+            InstallChoice::HostDvd => {
+                let names: Vec<String> = drives.iter().map(|drive| drive.name.clone()).collect();
+                let selected = drives.iter().position(|other| other.id == drive);
+                let drives = drives.clone();
+                form.select("Drive:", &names, selected, move |form, index| {
+                    if let Some(drive) = drives.get(index) {
+                        form.draft_mut().host_dvd.clone_from(&drive.id);
+                    }
+                })?;
+            }
+            InstallChoice::Network if generation == 1 => {
+                form.note("The virtual machine gets a legacy network adapter: only that one can start it.")?;
+            }
+            InstallChoice::Network | InstallChoice::Later => {}
+        }
+    }
+    if !choices.contains(&InstallChoice::Network) {
+        form.note("To install over the network, connect the network adapter first.")?;
+    }
+    Ok(())
+}
+
+fn install_problem(draft: &NewVmDraft) -> Option<String> {
+    let problem = match draft.install() {
+        InstallChoice::Image if !draft.image.trim().to_ascii_lowercase().ends_with(".iso") => {
+            "Choose an image file (.iso)."
+        }
+        InstallChoice::Floppy if !draft.floppy.trim().to_ascii_lowercase().ends_with(".vfd") => {
+            "Choose a virtual floppy disk (.vfd)."
+        }
+        _ => return None,
+    };
+    Some(problem.to_owned())
+}
+
+fn summary_page(form: &Form<NewVmDraft>) -> Result<()> {
+    let (spec, switch) = {
+        let draft = form.draft();
+        (draft.spec(), draft.switch_name().to_owned())
+    };
+    form.note("The wizard will create this virtual machine.")?;
+    form.fact("Name:", &spec.name)?;
+    if let Some(folder) = &spec.store_path {
+        form.fact("Folder:", folder)?;
+    }
+    form.fact("Generation:", &spec.generation.to_string())?;
+    let dynamic = if spec.dynamic_memory { ", dynamic" } else { "" };
+    form.fact("Memory:", &format!("{} MB{dynamic}", spec.startup_memory_mb))?;
+    form.fact("Network:", &switch)?;
+    let disk = match &spec.disk {
+        NewVmDisk::New { path, size_gb } => format!("{path} (new, {size_gb} GB)"),
+        NewVmDisk::Existing { path } | NewVmDisk::Copy { path, .. } => path.clone(),
+        NewVmDisk::None => "None".to_owned(),
+    };
+    form.fact("Virtual hard disk:", &disk)?;
+    let source = match &spec.installation {
+        InstallSource::Later => "Installed later",
+        InstallSource::Image(path) | InstallSource::Floppy(path) => path,
+        InstallSource::HostDvd(_) => "From a DVD drive of the server",
+        InstallSource::Network => "Over the network",
+    };
+    form.fact("Operating system:", source)
+}
+
+fn create(form: &Form<NewVmDraft>) {
+    let spec = form.draft().spec();
+    let name = spec.name.clone();
+    form.submit_then(
+        Lane::Dedicated,
+        format!("Creating {name}…"),
+        format!("Created {name}."),
+        move |client| Box::pin(async move { client.create_vm(&spec).await }),
+        |form, id| {
+            form.state.select_vm(Some(id));
+            form.close();
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draft() -> NewVmDraft {
+        let host = VmSettingsHost {
+            memory_range_mb: (32, 1024),
+            ..Default::default()
+        };
+        let settings = HostSettings {
+            default_vhd_path: r"D:\VHD".to_owned(),
+            default_vm_path: r"D:\VM".to_owned(),
+            ..Default::default()
+        };
+        NewVmDraft::new(host, settings)
+    }
+
+    #[test]
+    fn the_disk_follows_the_virtual_machine_until_it_is_edited() {
+        let mut draft = draft();
+        draft.name = "a:b".to_owned();
+        assert_eq!(draft.disk_name(), "a_b.vhdx");
+        assert_eq!(draft.disk_folder(), r"D:\VHD");
+        draft.has_own_folder = true;
+        assert_eq!(draft.disk_folder(), r"D:\VM\a_b\Virtual Hard Disks");
+        draft.disk_name = Some("mine.vhdx".to_owned());
+        draft.name = "c".to_owned();
+        assert_eq!(draft.disk_name(), "mine.vhdx");
+        assert_eq!(draft.memory_mb, 1024);
+    }
+
+    #[test]
+    fn an_installation_that_is_no_longer_possible_is_dropped() {
+        let mut draft = draft();
+        draft.install = InstallChoice::Floppy;
+        assert_eq!(draft.install(), InstallChoice::Floppy);
+        draft.generation = 2;
+        assert_eq!(draft.spec().installation, InstallSource::Later);
+        draft.install = InstallChoice::Network;
+        assert_eq!(draft.install(), InstallChoice::Later);
+        draft.switch = Some("a".to_owned());
+        assert_eq!(draft.spec().installation, InstallSource::Network);
+        draft.disk = DiskChoice::Later;
+        assert_eq!(draft.spec().installation, InstallSource::Later);
+    }
+
+    #[test]
+    fn the_second_generation_refuses_old_disks() {
+        let mut draft = draft();
+        draft.disk = DiskChoice::Existing;
+        draft.existing_disk = r"C:\a.vhd".to_owned();
+        assert_eq!(disk_problem(&draft), None);
+        draft.generation = 2;
+        assert!(disk_problem(&draft).is_some());
+    }
 }

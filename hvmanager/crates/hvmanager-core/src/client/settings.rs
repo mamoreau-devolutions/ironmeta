@@ -8,8 +8,8 @@ use tracing::warn;
 
 use super::{
     CIMV2_NS, HyperVClient, REPLICATION_SERVICE, SECURITY_SERVICE, VM_MANAGEMENT_SERVICE, array_strings, extract_guid,
-    first_reference_in_array, first_string_in_array, full_object_path, is_guid, non_empty, parse_generation,
-    relative_object_path, row_bool, row_path, state_of,
+    first_reference_in_array, first_string_in_array, full_object_path, is_guid, non_empty, notes, notes_value,
+    parse_generation, relative_object_path, row_bool, row_path, state_of,
 };
 use crate::error::{HvError, Result};
 use crate::format::{
@@ -78,7 +78,7 @@ impl HyperVClient {
         Ok((settings, host))
     }
 
-    async fn vm_settings_host(&mut self) -> Result<VmSettingsHost> {
+    pub async fn vm_settings_host(&mut self) -> Result<VmSettingsHost> {
         let system = self
             .wmi
             .query_in(CIMV2_NS, "SELECT * FROM Win32_ComputerSystem")
@@ -196,7 +196,7 @@ impl HyperVClient {
             has_checkpoints,
             state: state_of(&vm),
             name: system.text("ElementName").to_owned(),
-            notes: array_strings(&system, "Notes").join("\n"),
+            notes: notes(&system),
             creation_time: format_dmtf_datetime(system.text("CreationTime")),
             generation,
             version: system.text("Version").to_owned(),
@@ -1290,11 +1290,6 @@ impl HyperVClient {
         }
         Ok(())
     }
-}
-
-/// Notes as Hyper-V stores them: an array with one text.
-pub(super) fn notes_value(notes: &str) -> CimValue {
-    CimValue::Array(vec![CimValue::String(notes.to_owned())])
 }
 
 /// An array with `text`, or empty without text.

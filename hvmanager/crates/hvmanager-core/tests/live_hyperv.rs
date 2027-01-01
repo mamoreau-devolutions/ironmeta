@@ -1,6 +1,9 @@
 //! Opt-in integration tests against a local Windows Hyper-V host (`HVMANAGER_LIVE_LOCAL=1` and `HVMANAGER_LIVE_CRUD=1`).
 
-use hvmanager_core::{EditVhdOperation, HyperVClient, NewVmDiskOption, NewVmSpec, ServerConnectionConfig, VhdFormat};
+use hvmanager_core::{
+    BiosBootDevice, BootEntryKind, ControllerKind, EditVhdOperation, HyperVClient, InstallSource, NewVmDisk, NewVmSpec,
+    QuickCreateSpec, SecureBootSetup, ServerConnectionConfig, VhdFormat,
+};
 
 #[tokio::test]
 async fn live_local_hyperv_read_only_smoke() {
@@ -24,11 +27,7 @@ async fn live_local_hyperv_read_only_smoke() {
     let vms = client.list_vms().await.expect("list_vms");
     assert!(!vms.is_empty());
 
-    // Inspect first VM's full hardware configuration and checkpoints.
-    let first = &vms[0];
-    let config = client.load_vm_config(&first.id).await.expect("load_vm_config");
-    assert_eq!(config.name, first.name);
-    let _checkpoints = client.list_checkpoints(&first.id).await.expect("list_checkpoints");
+    let _checkpoints = client.list_checkpoints(&vms[0].id).await.expect("list_checkpoints");
 
     // The settings of every virtual machine and checkpoint can be read, and are accepted as they are.
     for vm in &vms {
@@ -105,16 +104,15 @@ async fn live_local_hyperv_temp_vm_crud_lifecycle() {
     let vm_id = client
         .create_vm(&NewVmSpec {
             name: "hvmanager-e2e-temp-vm".to_owned(),
-            store_path: None,
             generation: 2,
             startup_memory_mb: 512,
             dynamic_memory: true,
-            switch_id: None,
-            disk_option: NewVmDiskOption::CreateNew {
+            disk: NewVmDisk::New {
                 path: vhd_path.clone(),
                 size_gb: 2,
             },
-            install_iso_path: None,
+            installation: InstallSource::Network,
+            ..Default::default()
         })
         .await
         .expect("create_vm");
@@ -125,7 +123,7 @@ async fn live_local_hyperv_temp_vm_crud_lifecycle() {
     assert!(info.max_internal_size_bytes >= 2 * 1024 * 1024 * 1024);
 
     client
-        .edit_vhd(&EditVhdOperation::Expand {
+        .edit_vhd(&EditVhdOperation::Resize {
             path: vhd_path.clone(),
             new_size_bytes: 3 * 1024 * 1024 * 1024,
         })
@@ -135,13 +133,23 @@ async fn live_local_hyperv_temp_vm_crud_lifecycle() {
     assert!(info2.max_internal_size_bytes >= 3 * 1024 * 1024 * 1024);
 
     // 4. Load full config, verify disk attached on SCSI Controller 0, rename VM, create & delete checkpoint
-    let cfg = client.load_vm_config(&vm_id).await.expect("load_vm_config");
-    assert_eq!(cfg.generation, 2);
-    assert!(cfg.controllers.iter().any(|c| {
-        c.drives
+    let (created, host) = client.vm_settings(&vm_id, None).await.expect("vm_settings");
+    assert_eq!(created.generation, 2);
+    assert_eq!(created.processor.count, (host.logical_processors / 2).max(1));
+    assert!(
+        created
+            .drives
             .iter()
-            .any(|d| d.host_resource_path.eq_ignore_ascii_case(&vhd_path))
-    }));
+            .any(|drive| drive.file().is_some_and(|file| file.eq_ignore_ascii_case(&vhd_path)))
+    );
+    assert_eq!(created.boot_order[0].kind, BootEntryKind::Network);
+    assert_eq!(
+        created.boot_value(&created.boot_order[0]),
+        created.network_adapters[0].name
+    );
+    first_generation(&mut client, &vhd_dir).await;
+    failure_leaves_nothing(&mut client).await;
+    quick_create_copies_the_disk(&mut client, &vhd_path).await;
 
     client
         .vm_rename(&vm_id, "hvmanager-e2e-temp-vm-renamed")
@@ -163,4 +171,78 @@ async fn live_local_hyperv_temp_vm_crud_lifecycle() {
     let _ = std::fs::remove_file(&vfd_path);
 
     client.close().await.expect("close");
+}
+
+/// The first generation, from a floppy and in a folder of its own.
+async fn first_generation(client: &mut HyperVClient, folder: &std::path::Path) {
+    let store = folder.join("hvmanager-e2e-store");
+    let floppy = folder.join("hvmanager-e2e-setup.vfd").to_string_lossy().into_owned();
+    let _ = client.create_virtual_floppy_disk(&floppy).await;
+    let spec = NewVmSpec {
+        name: "hvmanager-e2e-first".to_owned(),
+        store_path: Some(store.to_string_lossy().into_owned()),
+        generation: 1,
+        processors: Some(1),
+        startup_memory_mb: 512,
+        installation: InstallSource::Floppy(floppy.clone()),
+        ..Default::default()
+    };
+    let id = client.create_vm(&spec).await.expect("create_vm");
+    let (settings, _) = client.vm_settings(&id, None).await.expect("vm_settings");
+    client.vm_delete(&id).await.expect("vm_delete");
+    let _ = std::fs::remove_file(&floppy);
+    let _ = std::fs::remove_dir_all(&store);
+
+    assert_eq!(settings.floppy, floppy);
+    assert_eq!(settings.bios_boot_order[0], BiosBootDevice::FLOPPY);
+    assert!(
+        settings
+            .checkpoint_folder
+            .ends_with(r"hvmanager-e2e-store\hvmanager-e2e-first")
+    );
+    assert_eq!(settings.controllers_of(ControllerKind::Scsi), 1);
+    assert!(settings.drives.iter().any(hvmanager_core::Drive::is_dvd));
+}
+
+/// A step that fails takes back what was made before it.
+async fn failure_leaves_nothing(client: &mut HyperVClient) {
+    let spec = NewVmSpec {
+        name: "hvmanager-e2e-broken".to_owned(),
+        generation: 2,
+        startup_memory_mb: 512,
+        disk: NewVmDisk::Existing {
+            path: r"C:\hvmanager-e2e-missing\none.vhdx".to_owned(),
+        },
+        ..Default::default()
+    };
+    assert!(client.create_vm(&spec).await.is_err());
+    let vms = client.list_vms().await.expect("list_vms");
+    assert!(vms.iter().all(|vm| vm.name != "hvmanager-e2e-broken"));
+}
+
+/// The disk that is chosen as the source is not used itself.
+async fn quick_create_copies_the_disk(client: &mut HyperVClient, source: &str) {
+    let spec = QuickCreateSpec {
+        name: "hvmanager-e2e-quick".to_owned(),
+        generation: 2,
+        processors: Some(1),
+        startup_memory_mb: 512,
+        source: source.to_owned(),
+        secure_boot: SecureBootSetup::Off,
+        ..Default::default()
+    };
+    let id = client.quick_create_vm(&spec).await.expect("quick_create_vm");
+    let (settings, _) = client.vm_settings(&id, None).await.expect("vm_settings");
+    client.vm_delete(&id).await.expect("vm_delete");
+    let file = settings
+        .drives
+        .iter()
+        .find_map(|drive| drive.file())
+        .expect("disk")
+        .to_owned();
+    client.delete_host_file(&file).await.expect("delete_host_file");
+
+    assert!(!file.eq_ignore_ascii_case(source));
+    assert!(client.file_exists(source).await.expect("file_exists"));
+    assert!(!settings.security.has_secure_boot);
 }

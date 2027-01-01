@@ -25,7 +25,7 @@ use rustolonia::{
 };
 use tokio::sync::mpsc;
 
-use crate::backend::BackendCmd;
+use crate::backend::{BackendCmd, Lane};
 use crate::dialogs;
 use crate::icons;
 use crate::state::AppState;
@@ -41,6 +41,31 @@ const RESOLUTIONS: [(u16, u16, &str); 6] = [
 ];
 
 const RESIZE_DEBOUNCE_MS: u64 = 220;
+
+/// Read what a virtual machine is like now, then open its console.
+pub fn open_vm_console_by_id(state: &AppState, server_key: &str, vm_id: String) {
+    let key = server_key.to_owned();
+    state.run(
+        server_key,
+        Lane::Shared,
+        "Reading the virtual machine…",
+        |client| Box::pin(async move { client.list_vms().await }),
+        move |state, result| {
+            let opened = result.map_err(|err| err.to_string()).and_then(|vms| {
+                let servers = state.servers.get_untracked();
+                let server = servers.into_iter().find(|server| server.key == key);
+                let vm = vms.into_iter().find(|vm| vm.id.eq_ignore_ascii_case(&vm_id));
+                let (Some(server), Some(vm)) = (server, vm) else {
+                    return Err("The virtual machine is gone.".to_owned());
+                };
+                open_vm_console(state, server.key, server.config, vm).map_err(|err| err.to_string())
+            });
+            if let Err(err) = opened {
+                state.report_error(err);
+            }
+        },
+    );
+}
 
 /// Open a standalone Rustolonia VMConnect console window for `vm` on `server`.
 pub fn open_vm_console(
@@ -1537,8 +1562,13 @@ fn read_os_clipboard_text() -> Option<String> {
         let ptr = unsafe { GlobalLock(handle) };
         if !ptr.is_null() {
             let mut len = 0usize;
-            // SAFETY: CF_UNICODETEXT buffer is guaranteed NUL-terminated UTF-16 by Win32.
-            while unsafe { *ptr.add(len) } != 0 && len < 65_536 {
+            loop {
+                // SAFETY: Win32 ends CF_UNICODETEXT with a NUL, and `len` is not past it.
+                let unit = unsafe { ptr.add(len) };
+                // SAFETY: As above.
+                if unsafe { unit.read() } == 0 || len == 65_536 {
+                    break;
+                }
                 len += 1;
             }
             // SAFETY: Slice covers `len` valid UTF-16 code units before the NUL terminator.
@@ -1612,7 +1642,7 @@ fn encode_bgra_png(width: u32, height: u32, bgra: &[u8]) -> Vec<u8> {
     for y in 0..h {
         raw.push(0); // filter type 0 (None)
         let row = &bgra[y * w * 4..(y + 1) * w * 4];
-        for px in row.chunks_exact(4) {
+        for px in row.as_chunks::<4>().0 {
             raw.extend_from_slice(&[px[2], px[1], px[0], 255]);
         }
     }
