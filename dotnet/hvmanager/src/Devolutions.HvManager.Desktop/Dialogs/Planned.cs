@@ -212,29 +212,8 @@ internal static class Planned
             edit(draft, folders => folders with { SmartPaging = value }));
     }
 
-    /// <summary>The resource pools of a kind, with "None" for none: <c>vm_settings/storage.rs</c> <c>pool_list</c>.</summary>
+    /// <summary>The resource pools of a kind: <c>vm_settings/storage.rs</c> <c>pool_list</c>.</summary>
     public static void PoolList<D>(Form<D> form, IReadOnlyList<string> pools, string current, Action<Form<D>, string> set)
-        where D : class
-    {
-        if (pools.Count == 0 && current.Length == 0)
-        {
-            return;
-        }
-
-        List<string> all = ["", .. pools];
-        if (!all.Contains(current))
-        {
-            all.Add(current);
-        }
-
-        var names = all.Select(pool => pool.Length == 0 ? "None" : pool).ToList();
-        var selected = all.IndexOf(current);
-        form.Select("Resource pool:", names, selected < 0 ? null : selected, (form, index) =>
-        {
-            if (index < all.Count)
-            {
-                set(form, all[index]);
-            }
-        });
-    }
+        where D : class =>
+        VmSettingsStorage.PoolList(form, pools, current, set);
 }

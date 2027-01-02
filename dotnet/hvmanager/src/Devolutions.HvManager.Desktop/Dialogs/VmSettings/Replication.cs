@@ -95,13 +95,7 @@ internal static class VmSettingsReplication
             settings with { BypassProxy = value }));
     }
 
-    // A copy of interval_label of dialogs/replication.rs, whose port is another dialog.
-    private static string IntervalLabel(ushort seconds) => seconds switch
-    {
-        30 => "30 seconds",
-        900 => "15 minutes",
-        _ => "5 minutes",
-    };
+    private static string IntervalLabel(ushort seconds) => ReplicationDialogs.IntervalLabel(seconds);
 
     private static void Certificates(Form<VmDraft> form, ReplicationLink link, string current)
     {
@@ -125,33 +119,8 @@ internal static class VmSettingsReplication
             (form, certificates) => form.Change(draft => draft.Certificates = certificates));
     }
 
-    // A copy of certificate_choice of dialogs/replication.rs, whose port is another dialog.
-    private static void CertificateChoice(Form<VmDraft> form, List<HostCertificate> certificates, string current, Action<VmDraft, string> set)
-    {
-        if (certificates.Count == 0)
-        {
-            form.Warning("No certificate of this server can be used. It needs one in its personal store with its private key, for client and server authentication, issued to the name of the server.");
-            return;
-        }
-
-        var labels = certificates
-            .Select(certificate => $"{certificate.Subject} \u2014 issued by {certificate.Issuer}, valid until {certificate.NotAfter}")
-            .ToList();
-        var selected = certificates.FindIndex(certificate =>
-            string.Equals(certificate.Thumbprint, current, StringComparison.OrdinalIgnoreCase));
-        var thumbprints = certificates.Select(certificate => certificate.Thumbprint).ToList();
-        form.Select("Certificate:", labels, selected < 0 ? null : selected, (form, index) =>
-        {
-            if (index < thumbprints.Count)
-            {
-                set(form.Draft, thumbprints[index]);
-            }
-        });
-        if (selected < 0 && current.Length != 0)
-        {
-            form.Warning($"The certificate in use, {current}, is not among the usable certificates of this server.");
-        }
-    }
+    private static void CertificateChoice(Form<VmDraft> form, List<HostCertificate> certificates, string current, Action<VmDraft, string> set) =>
+        ReplicationDialogs.CertificateChoice(form, certificates, current, set);
 
     public static void Disks(Form<VmDraft> form)
     {

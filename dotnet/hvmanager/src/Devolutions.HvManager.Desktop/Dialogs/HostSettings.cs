@@ -719,35 +719,9 @@ internal static class HostSettingsDialog
     private static void ChangeReplica(HostDraft draft, Func<HostReplicationSettings, HostReplicationSettings> change) =>
         draft.Settings = draft.Settings with { Replication = change(draft.Settings.Replication) };
 
-    /// <summary>The certificate of the server for replication, as dialogs/replication.rs chooses it.</summary>
     private static void CertificateChoice(
-        Form<HostDraft> form, IReadOnlyList<HostCertificate> certificates, string current, Action<HostDraft, string> set)
-    {
-        if (certificates.Count == 0)
-        {
-            form.Warning(
-                "No certificate of this server can be used. It needs one in its personal store with its private key, for "
-                + "client and server authentication, issued to the name of the server.");
-            return;
-        }
-
-        var labels = certificates
-            .Select(certificate => $"{certificate.Subject} \u2014 issued by {certificate.Issuer}, valid until {certificate.NotAfter}")
-            .ToList();
-        var position = certificates.ToList().FindIndex(certificate => certificate.Thumbprint.Equals(current, StringComparison.OrdinalIgnoreCase));
-        int? selected = position < 0 ? null : position;
-        form.Select("Certificate:", labels, selected, (form, index) =>
-        {
-            if (index < certificates.Count)
-            {
-                set(form.Draft, certificates[index].Thumbprint);
-            }
-        });
-        if (selected is null && current.Length > 0)
-        {
-            form.Warning($"The certificate in use, {current}, is not among the usable certificates of this server.");
-        }
-    }
+        Form<HostDraft> form, IReadOnlyList<HostCertificate> certificates, string current, Action<HostDraft, string> set) =>
+        ReplicationDialogs.CertificateChoice(form, certificates, current, set);
 
     internal static string? EntryProblem(EntryDraft draft)
     {
