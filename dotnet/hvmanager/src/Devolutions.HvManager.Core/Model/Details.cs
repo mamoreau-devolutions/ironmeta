@@ -19,6 +19,17 @@ public sealed record VmDetails
     public VmReplicationInfo Replication { get; init; } = new();
 
     public VmThumbnail? Thumbnail { get; init; }
+
+    public bool Equals(VmDetails? other) =>
+        other is not null
+        && VmId == other.VmId
+        && Checkpoints.SequenceEqual(other.Checkpoints)
+        && IsClustered == other.IsClustered
+        && Devices == other.Devices
+        && Replication == other.Replication
+        && Thumbnail == other.Thumbnail;
+
+    public override int GetHashCode() => HashCode.Combine(VmId, Checkpoints.Count);
 }
 
 /// <summary>What a checkpoint holds.</summary>
@@ -36,6 +47,11 @@ public sealed record DeviceDetails
     public MemoryDetails Memory { get; init; } = new();
 
     public IReadOnlyList<AdapterDetails> Adapters { get; init; } = [];
+
+    public bool Equals(DeviceDetails? other) =>
+        other is not null && Memory == other.Memory && Adapters.SequenceEqual(other.Adapters);
+
+    public override int GetHashCode() => HashCode.Combine(Memory, Adapters.Count);
 }
 
 public sealed record MemoryDetails

@@ -70,25 +70,19 @@
       <Setter Property="HorizontalContentAlignment" Value="Left" />
     </Style>
 
-    <Style Selector="Button.vm-row">
+    <Style Selector="Button.col-header">
       <Setter Property="Background" Value="Transparent" />
       <Setter Property="BorderThickness" Value="0" />
-      <Setter Property="CornerRadius" Value="2" />
-      <Setter Property="Padding" Value="8,5" />
-      <Setter Property="HorizontalAlignment" Value="Stretch" />
-      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+      <Setter Property="CornerRadius" Value="0" />
+      <Setter Property="Padding" Value="0,5,8,5" />
     </Style>
-    <Style Selector="Button.vm-row:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#16808080" />
+    <Style Selector="Button.col-header:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#18808080" />
     </Style>
 
-    <Style Selector="Button.vm-row-selected">
-      <Setter Property="Background" Value="#280067C0" />
-      <Setter Property="BorderThickness" Value="0" />
-      <Setter Property="CornerRadius" Value="2" />
-      <Setter Property="Padding" Value="8,5" />
-      <Setter Property="HorizontalAlignment" Value="Stretch" />
-      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+    <Style Selector="Border.list-header">
+      <Setter Property="BorderBrush" Value="#28808080" />
+      <Setter Property="BorderThickness" Value="0,0,0,1" />
     </Style>
 
     <Style Selector="TabItem">

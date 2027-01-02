@@ -156,6 +156,26 @@ public sealed record VmSummary
 
     /// <summary>What the host does with the virtual machine at the moment.</summary>
     public VmTask? Task { get; init; }
+
+    /// <summary>Equal when all the fields are, the lists item by item: the derived equality of Rust.</summary>
+    public bool Equals(VmSummary? other) =>
+        other is not null
+        && OperationalStatus.SequenceEqual(other.OperationalStatus)
+        && IpAddresses.SequenceEqual(other.IpAddresses)
+        && SameScalars(other);
+
+    public override int GetHashCode() => HashCode.Combine(Id, Name, State);
+
+    private bool SameScalars(VmSummary other) =>
+        Id == other.Id && Name == other.Name && State == other.State && ProcessorCount == other.ProcessorCount
+        && CpuUsage == other.CpuUsage && AssignedMemoryMb == other.AssignedMemoryMb && Uptime == other.Uptime
+        && Status == other.Status && ConfigurationVersion == other.ConfigurationVersion && Generation == other.Generation
+        && GuestOs == other.GuestOs && CreationTime == other.CreationTime && Notes == other.Notes
+        && Heartbeat == other.Heartbeat && Replication == other.Replication && IsUpgradable == other.IsUpgradable
+        && CheckpointCount == other.CheckpointCount && CurrentCheckpoint == other.CurrentCheckpoint
+        && CheckpointPolicy == other.CheckpointPolicy && CanMakeProductionCheckpoint == other.CanMakeProductionCheckpoint
+        && HasAutomaticCheckpoints == other.HasAutomaticCheckpoints && HasSavedState == other.HasSavedState
+        && EnhancedSession == other.EnhancedSession && IsShielded == other.IsShielded && Task == other.Task;
 }
 
 public sealed record CurrentCheckpoint
@@ -246,7 +266,13 @@ public sealed record CheckpointNode
 }
 
 /// <summary>Virtual machine screen thumbnail decoded to RGBA8.</summary>
-public sealed record VmThumbnail(ushort Width, ushort Height, byte[] Rgba);
+public sealed record VmThumbnail(ushort Width, ushort Height, byte[] Rgba)
+{
+    public bool Equals(VmThumbnail? other) =>
+        other is not null && Width == other.Width && Height == other.Height && Rgba.AsSpan().SequenceEqual(other.Rgba);
+
+    public override int GetHashCode() => HashCode.Combine(Width, Height, Rgba.Length);
+}
 
 /// <summary>Storage controller (IDE or SCSI) attached to a VM.</summary>
 public sealed record VmStorageController

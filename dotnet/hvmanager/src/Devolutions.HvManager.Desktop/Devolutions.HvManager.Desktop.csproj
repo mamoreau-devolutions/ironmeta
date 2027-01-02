@@ -9,11 +9,13 @@
     <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
     <EnableSingleFileAnalyzer>true</EnableSingleFileAnalyzer>
     <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Description>Cross-platform Avalonia UI desktop port of Hyper-V Manager (clean-room, zero MMC dependency).</Description>
   </PropertyGroup>
 
   <ItemGroup>
     <AvaloniaResource Include="Assets\**" />
+    <InternalsVisibleTo Include="Devolutions.HvManager.Tests" />
   </ItemGroup>
 
   <ItemGroup>

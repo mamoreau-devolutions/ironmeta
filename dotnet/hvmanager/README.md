@@ -22,9 +22,18 @@ dotnet test hvmanager/Devolutions.HvManager.slnx --artifacts-path ../target/dotn
 
 The port of the rewritten Rust `hvmanager-core` is under way. Its foundation is ported: errors, follower, formatting,
 connection, persistence, console options, VM sharing, the model base, the clock, jobs, and the client base with all its
-helpers. The remaining client and model modules come next, in files marked `TODO(wave2)`. Until the UI is rewritten
-on the new core, `Devolutions.HvManager.Desktop` and `Devolutions.HvManager.Rdp` are out of the solution and do not
-build.
+helpers. The remaining client and model modules come next, in files marked `TODO(wave2)`.
+
+The desktop app ports the Rust `hvmanager-ui` one module per file. The foundation is in place:
+- The main window, the menus, the VM list, the checkpoint tree and the details pane.
+- The state, the backend and the commands.
+- The dialog toolkit (`Dialogs/Form.cs`, `Dialogs/Sections.cs`).
+- The small dialogs (about, questions, columns, connect to server, browse, jobs and events).
+
+`Ui/Reactive.cs` stands in for the signals, effects and memos of Rustolonia. The other dialogs and the console are
+opened through the partial methods of `DialogLauncher` (`Dialogs/DialogLauncher.cs`). Until a dialog is ported, its
+body in `Dialogs/NotPorted/` says it is not available. To port one, delete its `NotPorted` file and implement the same
+partial methods in the new dialog file.
 
 The core follows the Rust module layout: `client/<m>.rs` becomes `Client/<M>.cs`, a part of
 `public sealed partial class HyperVClient`, and `model/<m>.rs` becomes `Model/<M>.cs`. Everything is in the namespace

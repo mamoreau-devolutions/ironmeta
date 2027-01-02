@@ -14,7 +14,7 @@ public sealed class RdpSessionTests
         Mode = mode,
     };
 
-    private static Desktop OddDesktop() => new() { Width = 1367, Height = 768, Scale = 150 };
+    private static Rdp.Desktop OddDesktop() => new() { Width = 1367, Height = 768, Scale = 150 };
 
     [Fact]
     public void ADomainIsApartFromTheUser()
@@ -55,7 +55,7 @@ public sealed class RdpSessionTests
     {
         static MonitorArea Monitor(int left, bool isPrimary) => new(left, 0, 1920, 1080, isPrimary);
 
-        var desktop = new Desktop { Width = 3840, Height = 1080, Monitors = [Monitor(0, true), Monitor(1920, false)] };
+        var desktop = new Rdp.Desktop { Width = 3840, Height = 1080, Monitors = [Monitor(0, true), Monitor(1920, false)] };
         var settings = ClientSettings.Of(Request(new Mode.Enhanced(new SessionOptions(), desktop)));
         Assert.Equal(2, settings.Monitors.Count);
         Assert.Equal(3839, settings.Monitors[1].Left + settings.Monitors[1].Width - 1);
