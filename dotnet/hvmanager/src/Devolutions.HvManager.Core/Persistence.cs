@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
 namespace Devolutions.HvManager.Core;
@@ -219,7 +220,27 @@ public sealed class AppPreferences
         }
 
         var text = File.ReadAllText(path);
+        if (IsLegacyFormat(text))
+        {
+            File.Move(path, path + ".old", overwrite: true);
+            return CreateDefault();
+        }
+
         return JsonSerializer.Deserialize(text, PersistenceJsonContext.Default.AppPreferences) ?? CreateDefault();
+    }
+
+    // The first C# version wrote camelCase names and other values; it is set aside rather than half read.
+    private static bool IsLegacyFormat(string text)
+    {
+        try
+        {
+            return JsonNode.Parse(text) is JsonObject root
+                && root.Any(property => property.Key.Any(char.IsUpper));
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     /// <summary>Save preferences to <paramref name="path"/>, creating parent directories as needed.</summary>

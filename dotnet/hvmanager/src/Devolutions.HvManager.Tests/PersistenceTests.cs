@@ -33,4 +33,25 @@ public sealed class PersistenceTests
             dir.Delete(recursive: true);
         }
     }
+
+    [Fact]
+    public void TheFormatOfTheFirstVersionIsSetAside()
+    {
+        var dir = Directory.CreateTempSubdirectory("hvmanager-tests-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "config.json");
+            File.WriteAllText(path, """{ "theme": "Dark", "servers": [{ "host": "hv01", "useCurrentUser": true }], "refreshIntervalSecs": 15 }""");
+
+            var loaded = AppPreferences.LoadFrom(path);
+            Assert.Equal(AppPreferences.CreateDefault().Theme, loaded.Theme);
+            Assert.DoesNotContain(loaded.Servers, server => server.Host == "hv01");
+            Assert.False(File.Exists(path));
+            Assert.True(File.Exists(path + ".old"));
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
 }

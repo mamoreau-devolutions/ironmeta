@@ -20,20 +20,19 @@ dotnet test hvmanager/Devolutions.HvManager.slnx --artifacts-path ../target/dotn
 
 ## Status
 
-The port of the rewritten Rust `hvmanager-core` is under way. Its foundation is ported: errors, follower, formatting,
-connection, persistence, console options, VM sharing, the model base, the clock, jobs, and the client base with all its
-helpers. The remaining client and model modules come next, in files marked `TODO(wave2)`.
+The C# port follows the rewritten Rust code: every module of `hvmanager-core`, `hvmanager-rdp` and `hvmanager-ui` is
+ported, with the Rust unit tests and the opt-in live tests (`HVMANAGER_LIVE_LOCAL=1`, `HVMANAGER_LIVE_CRUD=1`; run
+the classes that change virtual machines one at a time).
 
-The desktop app ports the Rust `hvmanager-ui` one module per file. The foundation is in place:
-- The main window, the menus, the VM list, the checkpoint tree and the details pane.
-- The state, the backend and the commands.
-- The dialog toolkit (`Dialogs/Form.cs`, `Dialogs/Sections.cs`).
-- The small dialogs (about, questions, columns, connect to server, browse, jobs and events).
+The desktop app ports `hvmanager-ui` one module per file: the main window, menus, VM list, checkpoint tree and
+details pane; the dialog toolkit (`Dialogs/Form.cs`, `Dialogs/Sections.cs`); every dialog and wizard; and the console
+window (`VmConsole/`). `Ui/Reactive.cs` stands in for the signals, effects and memos of Rustolonia. Dialogs are opened
+through the partial methods of `DialogLauncher` (`Dialogs/DialogLauncher.cs`).
 
-`Ui/Reactive.cs` stands in for the signals, effects and memos of Rustolonia. The other dialogs and the console are
-opened through the partial methods of `DialogLauncher` (`Dialogs/DialogLauncher.cs`). Until a dialog is ported, its
-body in `Dialogs/NotPorted/` says it is not available. To port one, delete its `NotPorted` file and implement the same
-partial methods in the new dialog file.
+Checked live: the main window, the console window against a running virtual machine (frames, menus, closing), and
+the core live tests. Not checked on screen yet: most dialogs and wizards, console input, full screen on several
+monitors, and everything the Rust README lists as unchecked (replication and migration between two hosts, clusters,
+real Plug and Play devices). The DCOM transport was not tested, because the local host refuses DCOM.
 
 The core follows the Rust module layout: `client/<m>.rs` becomes `Client/<M>.cs`, a part of
 `public sealed partial class HyperVClient`, and `model/<m>.rs` becomes `Model/<M>.cs`. Everything is in the namespace
@@ -42,7 +41,10 @@ The core follows the Rust module layout: `client/<m>.rs` becomes `Client/<M>.cs`
 The port differs from the Rust code in these ways:
 
 - Preferences are saved under `hvmanager-dotnet` so that the two versions do not share one file. The JSON is
-  source-generated and keeps the serde names.
+  source-generated and keeps the serde names. A file of the first C# version (camelCase names) is renamed
+  `config.json.old` and the defaults are used.
+- The menu of the console window is drawn in the window, not a native menu. Outside Windows, a copied picture is
+  pasted into the guest as the path of a PNG file.
 - The Rust `console` module is `ConsoleDefaults`, so that it does not hide `System.Console`. The replication
   constants are in `ReplicationConstants`, and `authorization_changes` is `AuthorizationChangesOf`.
 - `RowExtensions.Text` renders dates and intervals in DMTF form, as WMI sends them over DCOM, whatever the transport.
