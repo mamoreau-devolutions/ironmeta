@@ -644,10 +644,10 @@ internal static class HostSettingsDialog
 
         if (settings.ReplicaBroker is { } broker)
         {
-            form.Warning(
-                $"This server is a node of a failover cluster. Its Hyper-V Replica Broker, {broker}, sets replication for all "
-                + $"the nodes: change it in Failover Cluster Manager. Other servers replicate to {broker}, not to this node.");
-            form.SetEditable(false);
+            form.Note(
+                $"This server is a node of a failover cluster. Its Hyper-V Replica Broker, {broker}, gives these settings to "
+                + $"all the nodes, and other servers replicate to {broker}, not to this node. For certificates, every node needs "
+                + "one issued to its own name and one issued to the name of the broker.");
         }
 
         form.Toggle("Use this computer as a Replica server", replica.RecoveryServerEnabled, (draft, value) =>

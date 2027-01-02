@@ -611,11 +611,11 @@ fn replication(form: &Form<HostDraft>, settings: &HostSettings) -> Result<()> {
         return form.warning("The replication settings of this server cannot be read.");
     }
     if let Some(broker) = &settings.replica_broker {
-        form.warning(&format!(
-            "This server is a node of a failover cluster. Its Hyper-V Replica Broker, {broker}, sets replication for all \
-             the nodes: change it in Failover Cluster Manager. Other servers replicate to {broker}, not to this node."
+        form.note(&format!(
+            "This server is a node of a failover cluster. Its Hyper-V Replica Broker, {broker}, gives these settings to \
+             all the nodes, and other servers replicate to {broker}, not to this node. For certificates, every node needs \
+             one issued to its own name and one issued to the name of the broker."
         ))?;
-        form.set_editable(false);
     }
     form.toggle(
         "Use this computer as a Replica server",

@@ -40,8 +40,8 @@ They are skipped unless their variable is set, and need a local Hyper-V host:
 
 Not checked against a real host: replication and live migration between two hosts, Fibre Channel, physical DVD
 drives, full-screen sessions on several monitors, and the resizing of an enhanced session after its logon.
-On a node of a failover cluster, the Hyper-V Replica Broker is found and its replication settings are shown read-only,
-but this was never checked on a real cluster. Plug and Play devices (MTP and PTP: media players, phones, cameras) are
+On a node of a failover cluster, the Hyper-V Replica Broker is found and the replication settings, which it gives to
+every node, can be changed there; this was never checked on a real cluster. Plug and Play devices (MTP and PTP: media players, phones, cameras) are
 redirected on Windows, but were not checked with a real device. The event list reads the channels of
 Hyper-V with the event log service ([MS-EVEN6]), and only the System log over WMI when the firewall of the host blocks
 that service. The gallery of Quick Create is only for the local computer.
